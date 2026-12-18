@@ -174,7 +174,7 @@ void RuntimeSettingsView::ReGpuGraphics() {
   int selected = scaler == "dlss" ? 3 : scaler == "fsr3" ? 2 : scaler == "fsr1" ? 1 : 0;
   if (ImGui::Combo("Scene upscaler", &selected, "Off\0FSR 1\0FSR 3\0DLSS\0"))
     SaveRestart("bfbc2_upscaler", scalers[selected]);
-  combo("bfbc2_upscale_quality", "Quality", "Native AA\0Quality\0Balanced\0Performance\0Ultra performance\0", 4);
+  combo("bfbc2_upscale_quality", "Quality", "Native AA (DLAA, no FPS gain)\0Quality\0Balanced\0Performance\0Ultra performance\0", 4);
   if (selected != 3) slider("bfbc2_upscale_sharpness", "FSR sharpness", 0.f, 1.f);
   option("bfbc2_frame_generation", "AMD frame generation");
 #if BFBC2_HAS_DXR
@@ -203,6 +203,9 @@ void RuntimeSettingsView::ReGpuGraphics() {
   combo("bfbc2_shader_scope", "Prepare shaders", "Automatic\0Selected map\0All multiplayer\0All installed maps\0", 3);
   ImGui::TextWrapped("Automatic restores recorded pipelines in the background and warms them "
                      "during map loads. The other choices scan whole archives before startup.");
+  option("bfbc2_async_shaders", "Compile shaders in the background");
+  ImGui::TextWrapped("Objects appear once their shaders are ready instead of freezing "
+                     "loading screens and gameplay.");
   option("bfbc2_optimize_shaders", "Optimize shader bytecode");
   ImGui::TextWrapped("Can take much longer to prepare on the first launch. "
                      "Optimized shaders remain cached. Show FPS reports GPU and shader wait times.");

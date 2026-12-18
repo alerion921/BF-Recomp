@@ -104,6 +104,13 @@ shader variants and pipeline combinations during play.
 shaders, including replacements for standard cached bytecode. This can
 take substantially longer on the first run and defaults to off.
 
+**Shader compilation** (`bfbc2_async_shaders`, ReGPU) defaults to
+Background. A draw whose shader or pipeline is still compiling is skipped,
+and the object appears a moment later. With Wait, each draw blocks the
+renderer. A cold multiplayer map has about 200 new shaders at 0.3-1.5 s each,
+which froze the join screen. Explicit `REGPU_ASYNC_SHADERS` /
+`REGPU_ASYNC_PIPELINES` environment values take precedence.
+
 **Show FPS** reports base FPS before frame generation. **GPU** is the mean
 time between GPU timestamps, which can include gaps between submissions.
 **Build** measures time spent waiting for shaders or building and waiting

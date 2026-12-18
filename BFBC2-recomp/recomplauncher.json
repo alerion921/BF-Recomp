@@ -213,7 +213,7 @@
       "id": "bfbc2_upscale_quality", "label": "Upscale quality", "group": "Upscaling",
       "help": "Quality uses 67% of output width and height. Performance uses 50%. Native AA enables DLAA with DLSS. FSR 1 uses Quality for Native AA.",
       "choices": [
-        { "label": "Native AA", "set": {"bfbc2_upscale_quality":"0"} },
+        { "label": "Native AA (DLAA)", "set": {"bfbc2_upscale_quality":"0"} },
         { "label": "Quality", "set": {"bfbc2_upscale_quality":"1"} },
         { "label": "Balanced", "set": {"bfbc2_upscale_quality":"2"} },
         { "label": "Performance", "set": {"bfbc2_upscale_quality":"3"} },
@@ -329,6 +329,16 @@
         { "label": "All installed maps", "set": {"bfbc2_shader_scope":"3"} }
       ],
       "defaults": {"bfbc2_shader_scope":"0"},
+      "when": {"bfbc2_gpu_system":"\"regpu\""}
+    },
+    {
+      "id": "bfbc2_async_shaders", "label": "Shader compilation", "group": "Performance",
+      "help": "Background: objects appear once their shaders are compiled, so joining a map never freezes. Wait: every draw waits for its shader (freezes on new maps until cached).",
+      "choices": [
+        { "label": "Background", "set": {"bfbc2_async_shaders":"true"} },
+        { "label": "Wait", "set": {"bfbc2_async_shaders":"false"} }
+      ],
+      "defaults": {"bfbc2_async_shaders":"true"},
       "when": {"bfbc2_gpu_system":"\"regpu\""}
     },
     {

@@ -90,6 +90,9 @@ REXCVAR_DEFINE_INT32(bfbc2_shader_scope, 0, "BFBC2/Graphics",
 REXCVAR_DEFINE_BOOL(bfbc2_optimize_shaders, false, "BFBC2/Graphics",
                     "Optimize ReGPU shader bytecode at build time while retaining the pipeline library")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(bfbc2_async_shaders, true, "BFBC2/Graphics",
+                    "ReGPU: skip a draw until its shader and pipeline finish compiling instead of freezing")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(bfbc2_frame_generation, false, "BFBC2/Graphics", "FidelityFX frame generation")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(bfbc2_ray_effects, 0, "BFBC2/Graphics", "DXR contact shadows (1), AO (2), or both (3)")
@@ -843,6 +846,19 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
         "ReGPU: settled opaque draw skipping restored by explicit "
         "REGPU_NO_SETTLED_SKIP=0 rollback");
   }
+  // A cold multiplayer level brings ~200 new shaders (0.3-1.5 s each in FXC plus the
+  // driver's pipeline compile). Waiting on each one froze the join/loading screen.
+  if (REXCVAR_GET(bfbc2_async_shaders)) {
+    // SetSwitch, not _putenv_s: REGPU_ASYNC_SHADERS is a static switch that may
+    // already have read the environment.
+    if (!std::getenv("REGPU_ASYNC_SHADERS")) {
+      regpu::driver::SetSwitch("REGPU_ASYNC_SHADERS", true);
+    }
+    if (!std::getenv("REGPU_ASYNC_PIPELINES")) {
+      regpu::driver::SetSwitch("REGPU_ASYNC_PIPELINES", true);
+    }
+    REXLOG_INFO("ReGPU: asynchronous shader and pipeline compilation (draws appear when ready)");
+  }
 
   g_memory = function_dispatcher->memory();
   g_dispatcher = function_dispatcher;
@@ -873,8 +889,10 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
   const double refresh_hz = float(video_mode.refresh_rate);
   const double configured_guest_vblank_hz =
       rex::cvar::Query<double>("bfbc2_regpu_guest_vblank_hz");
+  // 0 keeps ReGPU's own cadence (twice the frame cap, VdSwap limits the rate).
+  // Forcing the 60 Hz video mode made BC2's two-vblank present wait cap at 30 fps.
   const double guest_vblank_hz =
-      configured_guest_vblank_hz > 0.0 ? configured_guest_vblank_hz : refresh_hz;
+      configured_guest_vblank_hz > 0.0 ? configured_guest_vblank_hz : 0.0;
 
   const int filter = std::clamp(rex::cvar::Query<int32_t>("anisotropic_override"), -1, 5);
   if ((REXCVAR_GET(bfbc2_lean_fetch) || filter >= 0) && !std::getenv("REGPU_LEAN_FETCH")) {
