@@ -55,6 +55,7 @@ $SdkVertexConstantsPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-verte
 $SdkVulkanBaselinePatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-baseline.patch"
 $SdkVulkanUpscalersPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-upscalers.patch"
 $SdkFrameGenerationPatch = Join-Path $RepoRoot "patches\rexglue-bc2-frame-generation.patch"
+$SdkVulkanPresentationPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-presentation.patch"
 
 # The portable BF-Recomp tree vendors BC2 without a third_party SDK gitlink.
 # Its launcher reads the patch declarations above and owns the pinned checkout.
@@ -174,7 +175,8 @@ Apply-GitPatch `
 
 # The Vulkan follow-up extends RequestVertexBuffers in the memory patch.
 # On a repeated setup the original hunk no longer reverse-applies.
-if (-not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkVertexFetchPatch -Reverse)) {
+$hasPresentation = Test-GitPatch -Repository $SdkPath -PatchPath $SdkVulkanPresentationPatch -Reverse
+if (-not $hasPresentation -and -not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkVertexFetchPatch -Reverse)) {
     Apply-GitPatch `
         -Repository $SdkPath `
         -PatchPath $SdkGraphicsPatch `
@@ -299,7 +301,7 @@ if (-not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkMnkRawLookPatch -Rev
 }
 
 # Stage 3 extends the existing FPS overlay and Vulkan upscaler hunks.
-$hasFrameGeneration = Test-GitPatch -Repository $SdkPath -PatchPath $SdkFrameGenerationPatch -Reverse
+$hasFrameGeneration = $hasPresentation -or (Test-GitPatch -Repository $SdkPath -PatchPath $SdkFrameGenerationPatch -Reverse)
 if (-not $hasFrameGeneration) {
     Apply-GitPatch `
         -Repository $SdkPath `
@@ -316,15 +318,17 @@ if (-not $hasUpscalers) {
         -Description "BFBC2 level notifications and Vulkan pipeline streaming"
 }
 
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkVertexFetchPatch `
-    -Description "BFBC2 Vulkan vertex address aliases and bounded vertex fetches"
+if (-not $hasPresentation) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkVertexFetchPatch `
+        -Description "BFBC2 Vulkan vertex address aliases and bounded vertex fetches"
 
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkVertexConstantsPatch `
-    -Description "BFBC2 Vulkan scalar vertex addressing and bounded palette reads"
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkVertexConstantsPatch `
+        -Description "BFBC2 Vulkan scalar vertex addressing and bounded palette reads"
+}
 
 if (-not $hasUpscalers) {
     Apply-GitPatch `
@@ -340,10 +344,17 @@ if (-not $hasFrameGeneration) {
         -Description "BFBC2 Vulkan DLSS, FSR 3, scene capture and NVIDIA frame generation"
 }
 
+if (-not $hasPresentation) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkFrameGenerationPatch `
+        -Description "BFBC2 FSR 3 frame generation and F2 presentation counters"
+}
+
 Apply-GitPatch `
     -Repository $SdkPath `
-    -PatchPath $SdkFrameGenerationPatch `
-    -Description "BFBC2 FSR 3 frame generation and F2 presentation counters"
+    -PatchPath $SdkVulkanPresentationPatch `
+    -Description "BFBC2 Vulkan pacing, live graphics settings, overlays and vertex streams"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

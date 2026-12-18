@@ -306,6 +306,8 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
           ImGui::EndCombo();
         }
         ImGui::TextDisabled("The lower of the gameplay and main menu limits applies in menus.");
+        if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan")
+          ImGui::TextDisabled("The cap includes generated frames. At 2x, rendered FPS targets half the cap.");
       }
       ImGui::EndTabItem();
     }
@@ -363,24 +365,24 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
       }
       ImGui::Separator();
       if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan") {
-        ImGui::TextUnformatted("Vulkan upscaling (restart required)");
+        ImGui::TextUnformatted("Vulkan upscaling (live)");
         constexpr const char* modes[] = {"off", "dlss", "dlaa", "fsr3", "fsr3_native"};
         const auto currentMode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
         int mode = 0;
         for (int i = 1; i < 5; ++i) if (currentMode == modes[i]) mode = i;
         if (ImGui::Combo("Upscaling", &mode, "Off\0DLSS\0DLAA\0FSR 3\0FSR 3 Native AA\0"))
-          SaveRestart("bfbc2_vk_upscaler", modes[mode]);
+          Apply("bfbc2_vk_upscaler", modes[mode]);
         if (mode) {
           if (mode == 1 || mode == 3) {
             int quality = rex::cvar::Query<int32_t>("bfbc2_vk_quality") - 1;
             if (ImGui::Combo("Upscale quality", &quality, "Quality\0Balanced\0Performance\0"))
-              SaveRestart("bfbc2_vk_quality", std::to_string(quality + 1));
+              Apply("bfbc2_vk_quality", std::to_string(quality + 1));
           } else {
             ImGui::TextDisabled("Native AA needs 2x render scale for 1440p or 3x for 4K.");
           }
           int sharp = int(std::round(20.0 * rex::cvar::Query<double>("bfbc2_vk_sharpness")));
           if (ImGui::SliderInt("Scene sharpness", &sharp, 0, 20, "%d / 20"))
-            SaveRestart("bfbc2_vk_sharpness", std::to_string(sharp / 20.0));
+            Apply("bfbc2_vk_sharpness", std::to_string(sharp / 20.0));
           int fg = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? 2 :
                    rex::cvar::Query<bool>("bfbc2_vk_dlssg") ? 1 : 0;
           if (ImGui::Combo("Frame generation", &fg, "Off\0NVIDIA DLSS 2x\0FSR 3 2x\0")) {
@@ -389,14 +391,14 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
             if (rex::cvar::SetFlagByName("bfbc2_vk_dlssg", fg == 1 ? "true" : "false") &&
                 rex::cvar::SetFlagByName("bfbc2_vk_fsr3fg", fg == 2 ? "true" : "false") &&
                 rex::cvar::SaveConfigValues(config_path_, {"bfbc2_vk_dlssg", "bfbc2_vk_fsr3fg"})) {
-              status_ = "Frame generation saved. Restart to apply.";
+              status_ = "Frame generation saved. Check F2 for active effects.";
             } else {
               rex::cvar::SetFlagByName("bfbc2_vk_dlssg", oldNvidia ? "true" : "false");
               rex::cvar::SetFlagByName("bfbc2_vk_fsr3fg", oldAmd ? "true" : "false");
               status_ = "Could not save frame generation.";
             }
           }
-          ImGui::TextDisabled("Experimental. F2 shows active effects and rendered and presented FPS.");
+          ImGui::TextDisabled("F2 shows active effects and FPS. Switching modes may briefly pause rendering.");
           ImGui::TextDisabled("Motion is estimated from camera rotation.");
         }
         ImGui::Separator();

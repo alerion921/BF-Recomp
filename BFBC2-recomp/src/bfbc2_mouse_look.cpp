@@ -8,6 +8,9 @@
 #include <numbers>
 
 #include <rex/cvar.h>
+#ifdef BFBC2_VULKAN_PACING
+#include <rex/ui/bc2_video.h>
+#endif
 #include <rex/input/input_system.h>
 #include <rex/memory.h>
 #include <rex/runtime.h>
@@ -16,7 +19,15 @@
 void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
                     PPCRegister& input) {
   auto* runtime = rex::Runtime::instance();
-  if (!runtime || !input.u32) return;
+  if (!runtime || !runtime->memory() || !input.u32) return;
+  // The soldier update copies the current zoom level to input+0xb0.
+  // Use the same selector as the game, including toggle zoom and rebinds.
+  const uint32_t zoom = *runtime->memory()->TranslateVirtual<rex::be<uint32_t>*>(
+      input.u32 + 0xb0);
+#ifdef BFBC2_VULKAN_PACING
+  // A stationary mouse can still trigger a change in projection.
+  rex::ui::bc2::ReportZoom(zoom != 0);
+#endif
   auto* controls = dynamic_cast<rex::input::InputSystem*>(runtime->input_system());
   double dx = 0.0, dy = 0.0;
   if (!controls || !controls->TakeRawMouseDelta(dx, dy) ||
@@ -24,10 +35,6 @@ void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
     return;
   }
 
-  // The soldier update copies the current zoom level to input+0xb0.
-  // Use the same selector as the game, including toggle zoom and rebinds.
-  const uint32_t zoom = *runtime->memory()->TranslateVirtual<rex::be<uint32_t>*>(
-      input.u32 + 0xb0);
   constexpr double kRadiansPerCount = 0.07 * std::numbers::pi / 180.0;
   double scale = kRadiansPerCount * rex::cvar::Query<double>("mnk_sensitivity");
   if (zoom != 0) {

@@ -8,6 +8,9 @@
 #include <thread>
 
 #include <rex/cvar.h>
+#ifdef BFBC2_VULKAN_PACING
+#include <rex/ui/bc2_video.h>
+#endif
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/runtime.h>
@@ -35,7 +38,7 @@ bool InFrontend(uint32_t game) {
   // Same client and state fields used in the surrounding mode selection.
   // Leave loading screens, in-level overlays and the F1 dialog alone.
   const uint32_t client = read(game + 0xb4);
-  if (!client) return false;
+  if (!client) return true;
   const uint32_t state = read(client + 0xa0);
   constexpr uint32_t kStateFrontEnd = 1;
   constexpr uint32_t kStateWaitingUIFrontend = 12;
@@ -96,6 +99,13 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   }
   const bool frontend = InFrontend(game.u32);
   ReportGameplayVblank(realtime && !frontend);
+#ifdef BFBC2_VULKAN_PACING
+  if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan") {
+    rex::ui::bc2::ReportFrontend(frontend);
+    if (realtime) mode.u64 = 3;
+    return;  // The renderer paces both real and generated presentations.
+  }
+#endif
   if (!realtime) {
     PaceClient(0);
     return;
@@ -108,7 +118,7 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   // tick frequency, or the independent server job's timer.
   mode.u64 = 3;
 
-  // Vulkan has no DXGI present limiter. Pace its client once per frame.
+  // Older SDK builds without Vulkan presenter pacing use the client limiter.
   // D3D12 and ReGPU already limit presentation, so only add a slower menu cap.
   const int menu = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
   double fps = menu > 0 && frontend ? double(menu) : 0.0;

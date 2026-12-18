@@ -1,0 +1,664 @@
+diff --git a/include/rex/graphics/pipeline/shader/shader.h b/include/rex/graphics/pipeline/shader/shader.h
+index 4cf3854..47c7b56 100644
+--- a/include/rex/graphics/pipeline/shader/shader.h
++++ b/include/rex/graphics/pipeline/shader/shader.h
+@@ -715,6 +715,8 @@ class Shader {
+     // Bitmap of all vertex fetch constants read by the shader.
+     // Each bit corresponds to a storage index [0-95].
+     uint32_t vertex_fetch_bitmap[96 / 32];
++    // Largest signed attribute displacement before each vertex stream.
++    uint32_t vertex_prefix_words[96];
+ 
+     // Total number of kConstantFloat registers read by the shader.
+     uint32_t float_count;
+diff --git a/include/rex/ui/bc2_video.h b/include/rex/ui/bc2_video.h
+new file mode 100644
+index 0000000..182e645
+--- /dev/null
++++ b/include/rex/ui/bc2_video.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++// Game and GameDlc both report into the same renderer in rexruntime.
++namespace rex::ui::bc2 {
++void ReportFrontend(bool frontend);
++void ReportZoom(bool zoomed);
++}
++
++#if BC2_VK_TEMPORAL
++#include <atomic>
++#include <chrono>
++namespace rex::ui::bc2 {
++inline std::atomic<bool> frontend{true};
++inline std::atomic<bool> zoomed{false};
++inline std::atomic<unsigned> video_generation{0};
++inline thread_local bool replay_overlay = false;
++
++double OutputLimit();
++class Pacer {
++  using Clock = std::chrono::steady_clock;
++  Clock::time_point due_{};
++  double rate_ = 0;
++ public:
++  void Wait(double rate);
++};
++inline Pacer producer, presentation_clock;
++inline bool pair_submitted = false;  // command processor thread only
++}  // namespace rex::ui::bc2
++#endif
+diff --git a/include/rex/ui/vulkan/bf_fsr3fg.h b/include/rex/ui/vulkan/bf_fsr3fg.h
+index a1eea4a..596e665 100644
+--- a/include/rex/ui/vulkan/bf_fsr3fg.h
++++ b/include/rex/ui/vulkan/bf_fsr3fg.h
+@@ -35,6 +35,7 @@ namespace bffg {
+ // Vulkan device is made: the device then gets the queues and the timeline
+ // semaphore feature the swapchain needs.
+ inline std::atomic<bool> requested{false};
++inline std::atomic<bool> capable{false};
+ // Queues the swapchain wants besides the presenter's own (present, async
+ // compute, image acquire), in the graphics queue family.
+ constexpr uint32_t kExtraQueues = 3;
+diff --git a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
+index ac71fbe..b115216 100644
+--- a/include/rex/ui/vulkan/presenter.h
++++ b/include/rex/ui/vulkan/presenter.h
+@@ -23,6 +23,7 @@
+ #include <rex/ui/surface.h>
+ #include <rex/ui/vulkan/device.h>
+ #include <rex/ui/vulkan/bf_fsr3fg.h>
++#include <rex/ui/bc2_video.h>
+ #include <rex/ui/vulkan/instance.h>
+ #include <rex/ui/vulkan/submission_tracker.h>
+ #include <rex/ui/vulkan/ui_samplers.h>
+@@ -205,6 +206,7 @@ class VulkanPresenter final : public Presenter {
+                          const GuestOutputPaintConfig& guest_output_paint_config,
+                          const std::shared_ptr<GuestOutputImage>& guest_output_image, bool generated = false);
+   struct GuestOutputImageInstance {
++    unsigned video_generation = 0;
+     std::shared_ptr<GuestOutputImage> interpolated;
+     float interpolated_interval_ms = 0.f;
+     // Refresher-side reference (painting has its own references for the purpose
+@@ -434,6 +436,7 @@ class VulkanPresenter final : public Presenter {
+     VkExtent2D swapchain_extent = {};
+     bool swapchain_is_fifo = false;
+     bool requested_vsync = false;
++    bool requested_fsr_fg = false;
+     std::vector<VkImage> swapchain_images;
+     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
+     // One presentation-wait ("draw complete") semaphore per swapchain image,
+diff --git a/src/graphics/pipeline/shader/spirv_translator_alu.cpp b/src/graphics/pipeline/shader/spirv_translator_alu.cpp
+index ba7abc4..4bf82c7 100644
+--- a/src/graphics/pipeline/shader/spirv_translator_alu.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_alu.cpp
+@@ -969,10 +969,8 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
+       GetOperandScalarXY(operand_storage[0], instr.scalar_operands[0], a, b);
+       if (instr.scalar_opcode == ucode::AluScalarOpcode::kMaxAs ||
+           instr.scalar_opcode == ucode::AluScalarOpcode::kMaxAsf) {
+-        // Match the BF1943/BC1 scalar address clamp for vertex constant
+-        // palettes. Leave vector maxa and other shader stages signed.
+-        const bool palette = IsSpirvVertexShader() && !IsSpirvComputeShader() &&
+-                             current_shader().constant_register_map().float_dynamic_addressing;
++        // BC2's D3D12 path preserves signed a0 until the instruction's
++        // constant base is added. Clamping a0 alone changes valid bone rows.
+         spv::Id maxa_address;
+         if (instr.scalar_opcode == ucode::AluScalarOpcode::kMaxAs) {
+           maxa_address = builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, a,
+@@ -987,7 +985,7 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
+                     type_float_, ext_inst_glsl_std_450_, GLSLstd450NClamp,
+                     builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                      GLSLstd450Floor, maxa_address),
+-                    palette ? const_float_0_ : builder_->makeFloatConstant(-256.0f),
++                    builder_->makeFloatConstant(-256.0f),
+                     builder_->makeFloatConstant(255.0f))),
+             var_main_address_register_);
+       }
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+index 95a75fd..ec69a7f 100644
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -128,14 +128,30 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
+                                            builder_->makeIntConstant(int(word_offset)));
+     }
+     word_composite_indices[word_index] = word_count;
+-    // Unsigned comparison rejects negative relative offsets too. Guard the
+-    // load itself, including on devices with a single shared-memory binding.
+-    const spv::Id in_bounds = builder_->createBinOp(
+-        spv::OpULessThan, type_bool_,
+-        builder_->createUnaryOp(spv::OpBitcast, type_uint_, word_address), size_words);
++    // Match the absolute upper bound used by BF1943. A signed instruction
++    // displacement may refer to the resident prefix before the stream base.
++    // Reject negative indices, physical underflow and reads past the end.
++    const auto physical = builder_->createBinOp(spv::OpIAdd, type_int_, base, word_address);
++    auto relative = word_address;
++    auto extent = size_words;
++    if (word_offset < 0) {
++      relative = address;
++      extent = builder_->createBinOp(spv::OpIAdd, type_uint_, size_words,
++                                     builder_->makeUintConstant(uint32_t(-word_offset)));
++    }
++    auto in_bounds = builder_->createBinOp(spv::OpULessThan, type_bool_,
++        builder_->createUnaryOp(spv::OpBitcast, type_uint_, relative), extent);
++    if (word_offset < 0) {
++      const auto nonempty = builder_->createBinOp(spv::OpINotEqual, type_bool_,
++          size_words, builder_->makeUintConstant(0));
++      in_bounds = builder_->createBinOp(spv::OpLogicalAnd, type_bool_, in_bounds, nonempty);
++      const auto physical_ok = builder_->createBinOp(spv::OpULessThan, type_bool_,
++          builder_->createUnaryOp(spv::OpBitcast, type_uint_, physical),
++          builder_->makeUintConstant(xenos::kPhysicalVertexDwordMask+1));
++      in_bounds = builder_->createBinOp(spv::OpLogicalAnd, type_bool_, in_bounds, physical_ok);
++    }
+     SpirvBuilder::IfBuilder valid(in_bounds, spv::SelectionControlMaskNone, *builder_);
+-    const spv::Id value = LoadUint32FromSharedMemory(
+-        builder_->createBinOp(spv::OpIAdd, type_int_, base, word_address));
++    const spv::Id value = LoadUint32FromSharedMemory(physical);
+     valid.makeEndIf();
+     word_composite_constituents[word_count++] = valid.createMergePhi(value, const_uint_0_);
+   }
+diff --git a/src/graphics/pipeline/shader/translator.cpp b/src/graphics/pipeline/shader/translator.cpp
+index e472251..dc8bfdd 100644
+--- a/src/graphics/pipeline/shader/translator.cpp
++++ b/src/graphics/pipeline/shader/translator.cpp
+@@ -393,6 +393,16 @@ void Shader::GatherVertexFetchInformation(const VertexFetchInstruction& op,
+     return;
+   }
+ 
++  // A mini fetch inherits the descriptor of the preceding full fetch.
++  // Signed offsets in interleaved streams can reach words before the base.
++  if (fetch_instr.attributes.offset < 0) {
++    const uint32_t slot = previous_vfetch_full.fetch_constant_index();
++    if (slot < 96) {
++      auto& prefix = constant_register_map_.vertex_prefix_words[slot];
++      prefix = std::max(prefix, uint32_t(-fetch_instr.attributes.offset));
++    }
++  }
++
+   // Try to allocate an attribute on an existing binding.
+   // If no binding for this fetch slot is found create it.
+   using VertexBinding = Shader::VertexBinding;
+diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
+index 1724db0..626f285 100644
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -92,7 +92,9 @@ bool RequestVertexBuffers(const Shader::ConstantRegisterMap& constant_map,
+                       fetch_index, guest_dwords << 2, physical_dwords << 2, fetch.size << 2);
+         }
+       }
+-      if (!shared_memory.RequestRange(physical_dwords << 2, fetch.size << 2)) {
++      const uint32_t prefix = address_dword_mask == xenos::kPhysicalVertexDwordMask
++          ? std::min(physical_dwords, constant_map.vertex_prefix_words[fetch_index]) : 0;
++      if (!shared_memory.RequestRange((physical_dwords-prefix) << 2, (fetch.size+prefix) << 2)) {
+         REXGPU_ERROR("Failed to request vertex buffer at 0x{:08X} (size {}) in shared memory",
+                      physical_dwords << 2, fetch.size << 2);
+         return false;
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_composite.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_composite.cs.glsl
+index cf909b1..ebe65bd 100644
+--- a/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_composite.cs.glsl
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_composite.cs.glsl
+@@ -20,7 +20,11 @@ void main() {
+   if (p.fallback != 0u) { imageStore(composite,q,finalColor); return; }
+   vec3 before = textureLod(preHUD,uv,0.).rgb;
+   vec3 delta = abs(before-finalColor.rgb);
+-  float hud = smoothstep(.035,.16,max(delta.r,max(delta.g,delta.b)));
++  // The final resolve is authoritative for late weapon, optic and UI
++  // draws. Preserve faint changes too, down to 8-bit quantization noise.
++  float change = max(delta.r,max(delta.g,delta.b));
++  float hud = smoothstep(1.5/255.,5./255.,change);
++  if (hud >= 1.) { imageStore(composite,q,finalColor); return; }
+   vec3 c = texelFetch(temporal,q,0).rgb;
+   if (any(isnan(c)) || any(isinf(c))) c = finalColor.rgb;
+   if (p.sharpen > 0.) {
+@@ -31,5 +35,8 @@ void main() {
+              textureLod(temporal,uv-vec2(0.,d.y),0.).rgb;
+     c += clamp(c-.25*n,vec3(-.06),vec3(.06))*p.sharpen;
+   }
++  // Carry the signed residual through translucent edges, including dark
++  // elements where a brightness threshold alone would drop the overlay.
++  c += finalColor.rgb-before;
+   imageStore(composite,q,vec4(mix(clamp(c,0.,1.),finalColor.rgb,hud),finalColor.a));
+ }
+diff --git a/src/graphics/vulkan/bf_dlss.cpp b/src/graphics/vulkan/bf_dlss.cpp
+index 593fdcf..a64744b 100644
+--- a/src/graphics/vulkan/bf_dlss.cpp
++++ b/src/graphics/vulkan/bf_dlss.cpp
+@@ -132,8 +132,7 @@ std::vector<std::string> Prepare(VkInstance instance, VkPhysicalDevice physical_
+   }
+   prepared = physical_device;
+   auto extensions = DeviceExtensions(instance,physical_device);
+-  fg_present = rex::cvar::Query<bool>("bfbc2_vk_dlssg") &&
+-      std::filesystem::is_regular_file(std::filesystem::path(exe).parent_path()/L"nvngx_dlssg.dll",ec);
++  fg_present = std::filesystem::is_regular_file(std::filesystem::path(exe).parent_path()/L"nvngx_dlssg.dll",ec);
+   if (fg_present) {
+     auto extra = DeviceExtensions(instance,physical_device,true);
+     extensions.insert(extensions.end(),extra.begin(),extra.end());
+@@ -290,14 +289,13 @@ void Shutdown(const ui::vulkan::VulkanDevice* device) {
+   if (fg_params && fg_params != params) NVSDK_NGX_VULKAN_DestroyParameters(fg_params);
+   fg_params = nullptr;
+   fg_feature = nullptr;
+-  fg_present = false;
+   if (feature) NVSDK_NGX_VULKAN_ReleaseFeature(feature);
+   feature = nullptr;
+   if (params) NVSDK_NGX_VULKAN_DestroyParameters(params);
+   params = nullptr;
+   if (initialized && device) NVSDK_NGX_VULKAN_Shutdown1(device->device());
+   tried = ok = initialized = false;
+-  prepared = VK_NULL_HANDLE;
++  // Keep device discovery for live effect changes on the same VkDevice.
+ }
+ 
+ }  // namespace bfdlss
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index b4c0856..f79b710 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -2616,6 +2616,12 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+     return;
+   }
+ 
++#if BC2_VK_TEMPORAL
++  // Pace every guest swap, including Splash and the frontend before the
++  // client clock hook runs. Only halve the budget for a working pair.
++  const auto limit = ui::bc2::OutputLimit();
++  ui::bc2::producer.Wait(limit * (ui::bc2::pair_submitted && !ui::bc2::frontend ? .5 : 1.));
++#endif
+   LogGpuClockTelemetry();
+   pipeline_cache_->PrewarmLevel(rex::filesystem::level_open_sequence.load(std::memory_order_relaxed));
+ 
+@@ -3414,6 +3420,12 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   // End the frame even if did not present for any reason (the image refresher
+   // was not called), to prevent leaking per-frame resources.
+   EndSubmission(true);
++#if BC2_VK_TEMPORAL
++  if (scene_fx::PendingChange() && AwaitAllQueueOperationsCompletion()) {
++    scene_fx::Shutdown();
++    scene_fx::Start(GetVulkanDevice());
++  }
++#endif
+ }
+ 
+ bool VulkanCommandProcessor::PushBufferMemoryBarrier(
+diff --git a/src/graphics/vulkan/scene_fx.cpp b/src/graphics/vulkan/scene_fx.cpp
+index d797b5e..82d662d 100644
+--- a/src/graphics/vulkan/scene_fx.cpp
++++ b/src/graphics/vulkan/scene_fx.cpp
+@@ -15,6 +15,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <unordered_set>
++#include <optional>
+ 
+ namespace rex::graphics::vulkan::scene_fx {
+ namespace {
+@@ -94,7 +95,7 @@ struct Camera {
+ struct State {
+   const Device* d{};
+   bool on{}, dlss{}, native{}, initialized{}, failed{}, fg{}, recorded{}, dispatched{};
+-  bool amd{}, publish{}, current{};
++  bool amd{}, publish{}, current{}, zoomed{};
+   bool fgReported{}, depth{}, past{}, previous{}, cut{}, reported{}, missed{};
+   int quality{};
+   float sharp{}, jx{}, jy{}, interval{};
+@@ -124,6 +125,7 @@ struct State {
+   void Fail(const char* reason) {
+     if (!failed) REXLOG_WARN("BC2 Vulkan temporal effects disabled: {}", reason);
+     failed = true;
++    ui::vulkan::bffg::requested = false;
+     ui::vulkan::VulkanPresenter::request_interpolation.store(false);
+     on = false;
+     jx = jy = 0;
+@@ -279,13 +281,33 @@ void Upscale(VkCommandBuffer cb, const void* payload) {
+ bool Fits(const Attachment& a) { return a.width >= s.sw && a.height >= s.sh; }
+ } // namespace
+ 
++namespace {
++struct Options {
++  std::string mode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
++  int quality = rex::cvar::Query<int32_t>("bfbc2_vk_quality");
++  bool amd = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg");
++  bool nvidia = !amd && rex::cvar::Query<bool>("bfbc2_vk_dlssg");
++  bool operator==(const Options&) const = default;
++};
++std::optional<Options> settings;
++} // namespace
++
++bool PendingChange() {
++  // Only read settings on the command processor, after closing the frame.
++  s.sharp = float(rex::cvar::Query<double>("bfbc2_vk_sharpness"));
++  return !settings || *settings != Options{};
++}
+ void Start(const Device* device) {
+-  const auto mode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
++  const auto& config = settings.emplace();
++  const auto& mode = config.mode;
++  ui::vulkan::bffg::requested = false;
++  ui::bc2::pair_submitted = false;
++  ++ui::bc2::video_generation;
+   if (mode.empty() || mode == "off") return;
+   s.d = device;
+   s.dlss = mode == "dlss" || mode == "dlaa";
+   s.native = mode == "dlaa" || mode == "fsr3_native";
+-  s.quality = s.native ? 0 : std::clamp(rex::cvar::Query<int32_t>("bfbc2_vk_quality"),1,3);
++  s.quality = s.native ? 0 : std::clamp(config.quality,1,3);
+   s.sharp = float(rex::cvar::Query<double>("bfbc2_vk_sharpness"));
+   VkPhysicalDeviceFeatures features{};
+   const auto& fn = device->vulkan_instance()->functions();
+@@ -301,8 +323,9 @@ void Start(const Device* device) {
+   if (s.dlss ? !bfdlss::Available(device) : !bffsr::Available())
+     return s.Fail("requested upscaler unavailable on this device or runtime missing");
+   s.on = true;
+-  s.amd = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") && ui::vulkan::bffg::requested;
+-  if (!rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") && rex::cvar::Query<bool>("bfbc2_vk_dlssg")) {
++  s.amd = config.amd && ui::vulkan::bffg::capable;
++  ui::vulkan::bffg::requested = s.amd;
++  if (config.nvidia) {
+     s.fg = bfdlss::CanGenerate(device);
+     if (!s.fg) REXLOG_WARN("BC2 DLSS-G unavailable, check nvngx_dlssg.dll, adapter and driver");
+   }
+@@ -310,7 +333,7 @@ void Start(const Device* device) {
+ }
+ 
+ void EndDepth(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache) {
+-  if (!s.on || !s.initialized || !cp.submission_open()) return;
++  if (!s.on || !s.initialized || !cp.submission_open() || ui::bc2::frontend) return;
+   s.Begin(cp.GetCurrentFrame());
+   if (s.depth || s.draws < 12) return;
+   Attachment target;
+@@ -341,7 +364,7 @@ void EndDepth(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache) {
+ void Observe(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache,
+              uint32_t width, uint32_t height, bool depth, bool opaqueScreen,
+              uint64_t shader, const uint32_t* view) {
+-  if (!s.on || !s.initialized) return;
++  if (!s.on || !s.initialized || ui::bc2::frontend) return;
+   s.Begin(cp.GetCurrentFrame());
+   if (depth && !s.reported && !s.missed) {
+     ++s.depthDraws;
+@@ -371,7 +394,10 @@ void Observe(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache,
+ }
+ 
+ void Jitter(VkViewport& viewport) {
+-  if (!s.on || !s.initialized || s.past || !s.previous ||
++  // Do not perturb HUD projections or the compressed first-person depth pass.
++  if (!s.on || !s.initialized || s.past || !s.previous || ui::bc2::frontend ||
++      std::abs(viewport.maxDepth - viewport.minDepth) < .25f ||
++      s.zoomed != ui::bc2::zoomed.load(std::memory_order_relaxed) ||
+       viewport.width != float(s.sw) || viewport.height != float(s.sh)) return;
+   viewport.x += s.jx * float(s.sw)/s.w;
+   viewport.y += s.jy * float(s.sh)/s.h;
+@@ -382,6 +408,11 @@ VkImageView Record(VulkanCommandProcessor& cp, VkImageView final_view, uint32_t&
+                    uint32_t scale_x, uint32_t scale_y) {
+   if (!s.on) return VK_NULL_HANDLE;
+   s.Begin(cp.GetCurrentFrame());
++  if (ui::bc2::frontend.load()) {
++    s.previous = false;
++    s.jx = s.jy = 0;
++    return VK_NULL_HANDLE;
++  }
+   if (!s.initialized) {
+     if (!width || !height || display_width < 640 || display_height < 360) return VK_NULL_HANDLE;
+     s.dw = display_width;
+@@ -402,7 +433,10 @@ VkImageView Record(VulkanCommandProcessor& cp, VkImageView final_view, uint32_t&
+     return VK_NULL_HANDLE;
+   }
+   if (display_width != s.dw || display_height != s.dh) {
+-    s.Fail("video mode changed, restart to recreate the temporal context");
++    // Present the native frame and retire old-size resources after submission.
++    settings.reset();
++    s.previous = false;
++    s.jx = s.jy = 0;
+     return VK_NULL_HANDLE;
+   }
+   if (!s.depth || !s.past || !s.candidates) {
+@@ -428,7 +462,10 @@ VkImageView Record(VulkanCommandProcessor& cp, VkImageView final_view, uint32_t&
+   f.quality = s.quality; f.sharpness = s.sharp;
+   f.jitter_x = s.jx; f.jitter_y = s.jy;
+   f.frame_ms = s.previous ? std::chrono::duration<float,std::milli>(now-s.last).count() : 16.67f;
+-  f.reset = !s.previous || s.cut || s.hash != s.lastHash || f.frame_ms > 100.f;
++  const bool zoomed = ui::bc2::zoomed.load(std::memory_order_relaxed);
++  f.reset = !s.previous || s.cut || s.hash != s.lastHash || f.frame_ms > 100.f ||
++            s.zoomed != zoomed;
++  s.zoomed = zoomed;
+   s.last = now;
+   s.lastHash = s.hash;
+   s.prior = s.camera;
+@@ -506,6 +543,7 @@ void CopyFrame(VkCommandBuffer cb, const void* data) {
+   s.publish = true;
+ }
+ void Finish(Output& out) {
++  ui::bc2::pair_submitted = s.current && s.dispatched && (s.interval > 0 || s.publish);
+   if (!s.current || !s.dispatched) return;
+   using Mode = ui::bc2::Upscaler;
+   out.upscaler = s.dlss ? (s.native ? Mode::DLAA : Mode::DLSS)
+diff --git a/src/graphics/vulkan/scene_fx.h b/src/graphics/vulkan/scene_fx.h
+index 1b8a7f2..4e59989 100644
+--- a/src/graphics/vulkan/scene_fx.h
++++ b/src/graphics/vulkan/scene_fx.h
+@@ -17,6 +17,7 @@ VkImageView Record(VulkanCommandProcessor& cp, VkImageView final_view, uint32_t&
+                    uint32_t scale_x, uint32_t scale_y);
+ void Generate(VulkanCommandProcessor& cp, ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& out);
+ void Finish(ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& out);
++bool PendingChange();
+ void Shutdown();
+ }  // namespace scene_fx
+ }  // namespace rex::graphics::vulkan
+diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
+index 50a26d0..144803b 100644
+--- a/src/ui/imgui_drawer.cpp
++++ b/src/ui/imgui_drawer.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/ui/bc2_video.h>
+ #include <algorithm>
+ #include <cfloat>
+ #include <cstdlib>
+@@ -579,6 +580,12 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
+ 
+   ImGui::SetCurrentContext(internal_state_);
+ 
++#if BC2_VK_TEMPORAL
++  if (bc2::replay_overlay) {
++    if (auto* data = ImGui::GetDrawData()) RenderDrawLists(data, ui_draw_context);
++    return;
++  }
++#endif
+   ImGuiIO& io = ImGui::GetIO();
+ 
+   // The UI coordinate space is PHYSICAL pixels, 1:1 with the render target -
+diff --git a/src/ui/vulkan/bf_fsr3fg.cpp b/src/ui/vulkan/bf_fsr3fg.cpp
+index ef1f545..63a55a7 100644
+--- a/src/ui/vulkan/bf_fsr3fg.cpp
++++ b/src/ui/vulkan/bf_fsr3fg.cpp
+@@ -272,6 +272,11 @@ bool Available() { return Load(); }
+ 
+ VkResult CreateSwapchain(const VulkanDevice* device, const VkSwapchainCreateInfoKHR& create_info,
+                          VkSwapchainKHR old_swapchain, VkSwapchainKHR* swapchain_out) {
++  if ((!requested || g.failed) && g.swapchain && old_swapchain == g.swapchain) {
++    // A replacement handle belongs to FFX, never pass it to Vulkan directly.
++    Teardown(device);
++    old_swapchain = VK_NULL_HANDLE;
++  }
+   if (requested && !g.failed && Load()) {
+     VkSwapchainKHR old = old_swapchain;
+     bool gone = false;  // old is destroyed already (the caller's later destroy of it is then a no-op)
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index de1a3fa..df89fdd 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -267,9 +267,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   // Append only extensions that the adapter advertises. Preserve any
+   // existing ReXGlue feature flags when an extension is already requested.
+   bool ngx_extension = false;
+-  const auto mode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
+-  if (with_gpu_emulation && properties.vendorID == 0x10DE &&
+-      (mode == "dlss" || mode == "dlaa" || (mode != "off" && rex::cvar::Query<bool>("bfbc2_vk_dlssg")))) {
++  // Device extensions and queues cannot be added after creation. Reserve
++  // supported features now, then switch the effects at frame boundaries.
++  if (with_gpu_emulation && properties.vendorID == 0x10DE) {
+     for (const auto& name : rex::graphics::bfdlss::Prepare(vulkan_instance->instance(), physical_device)) {
+       requested_extensions.try_emplace(name, &ngx_extension);
+     }
+@@ -521,7 +521,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ #if BC2_VK_TEMPORAL
+   if (with_swapchain && with_gpu_emulation) {
+     bffg::requested = false;
+-    if (mode != "off" && rex::cvar::Query<bool>("bfbc2_vk_fsr3fg")) {
++    bffg::capable = false;
++    {
+       const uint32_t family = device->queue_family_graphics_compute_;
+       constexpr uint32_t count = 1 + bffg::kExtraQueues;
+       if (get_physical_device_properties2_supported && properties.apiVersion >= VK_API_VERSION_1_2 &&
+@@ -529,7 +530,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+         if (bffg::Available()) {
+           device->queue_families_[family].queues.resize(count);
+           features_1_2.enabled.timelineSemaphore = VK_TRUE;
+-          bffg::requested = true;
++          bffg::capable = true;
+           REXLOG_INFO("BC2 FSR 3 FG: reserved four graphics queues and timeline semaphores");
+         }
+       } else {
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index b83005b..fa2fa84 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -29,6 +29,58 @@
+ #include <rex/ui/vulkan/presenter.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++#if BC2_VK_TEMPORAL
++#include <windows.h>
++namespace rex::ui::bc2 {
++__declspec(dllexport) void ReportFrontend(bool value) {
++  if (frontend.exchange(value) != value)
++    REXLOG_INFO("BC2 frame pacing switched to {}", value ? "main menu" : "gameplay");
++}
++__declspec(dllexport) void ReportZoom(bool value) {
++  zoomed.store(value, std::memory_order_relaxed);
++}
++double OutputLimit() {
++  const double game = rex::cvar::Query<bool>("d3d12_present_frame_limiter")
++      ? std::clamp(rex::cvar::Query<double>("d3d12_present_frame_limiter_fps"), 1., 1000.) : 0.;
++  const int menu = frontend.load() ? rex::cvar::Query<int32_t>("bfbc2_menu_fps") : 0;
++  return menu > 0 && (!game || menu < game) ? double(menu) : game;
++}
++void Pacer::Wait(double rate) {
++  auto now = Clock::now();
++  if (rate_ != rate || !rate) {
++    due_ = now;
++    rate_ = rate;
++  }
++  if (!rate) return;
++  const auto period = std::chrono::duration_cast<Clock::duration>(
++      std::chrono::duration<double>(1. / rate));
++  if (now < due_) {
++    // Wait without holding a Vulkan queue lock or changing system timer resolution.
++    struct Timer {
++      HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, 2 /* high resolution */,
++                                             TIMER_MODIFY_STATE | SYNCHRONIZE);
++      ~Timer() { if (handle) CloseHandle(handle); }
++    };
++    static thread_local Timer timer;
++    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(due_-now).count();
++    if (ns > 200000) {
++      LARGE_INTEGER timeout;
++      timeout.QuadPart = -(ns-150000)/100;
++      if (timer.handle && SetWaitableTimer(timer.handle, &timeout, 0, nullptr, nullptr, FALSE))
++        WaitForSingleObject(timer.handle, INFINITE);
++      else
++        std::this_thread::sleep_until(due_);
++    }
++    while (Clock::now() < due_) YieldProcessor();
++    now = Clock::now();
++  }
++  // Absorb small wake-up errors but never burst through a missed deadline.
++  if (now-due_ > std::chrono::microseconds(250)) due_ = now;
++  due_ += period;
++}
++}  // namespace rex::ui::bc2
++#endif
++
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+ #include <ffx_api/ffx_api.h>
+ #include <ffx_api/ffx_upscale.h>
+@@ -1131,6 +1183,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+   }
+ 
+   paint_context_.requested_vsync = rex::cvar::Query<bool>("vsync");
++  paint_context_.requested_fsr_fg = bffg::requested.load();
+   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
+   return SurfacePaintConnectResult::kSuccess;
+ }
+@@ -1153,7 +1206,12 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
+   }
+ 
+   GuestOutputImageInstance& image_instance = guest_output_images_[mailbox_index];
+-  if (image_instance.image && (image_instance.image->extent().width != frontbuffer_width ||
++  unsigned generation = 0;
++#if BC2_VK_TEMPORAL
++  generation = bc2::video_generation.load();
++#endif
++  if (image_instance.image && (image_instance.video_generation != generation ||
++                               image_instance.image->extent().width != frontbuffer_width ||
+                                image_instance.image->extent().height != frontbuffer_height)) {
+     guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
+         image_instance.last_refresher_submission);
+@@ -1167,6 +1225,7 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
+       return false;
+     }
+     image_instance.SetToNewImage(std::move(new_image), guest_output_image_next_version_++);
++    image_instance.video_generation = generation;
+   }
+ 
+   VulkanGuestOutputRefreshContext context(is_8bpc_out_ref, image_instance.image->image(),
+@@ -1685,15 +1744,26 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+     // Both images share the same mailbox acquisition. The normal paint path
+     // supplies swapchain synchronization and a lifetime reference for each.
+     const auto start = std::chrono::steady_clock::now();
+-    const auto r = PaintImage(false,guest_output_properties,guest_output_paint_config,interpolated,true);
++    const auto r = PaintImage(execute_ui_drawers,guest_output_properties,guest_output_paint_config,interpolated,true);
+     if (r != PaintResult::kPresented && r != PaintResult::kPresentedSuboptimal) return r;
+     static thread_local bool reported_dlssg = false;
+     if (!reported_dlssg) {
+       REXLOG_INFO("BC2 DLSS-G 2x: first interpolated frame presented");
+       reported_dlssg = true;
+     }
+-    if (!paint_context_.requested_vsync)
++#if BC2_VK_TEMPORAL
++    if (!paint_context_.requested_vsync && !bc2::OutputLimit())
+       std::this_thread::sleep_until(start + std::chrono::microseconds(int64_t(interval_ms * 1000.f)));
++    if (execute_ui_drawers) {
++      // Use identical ImGui commands on both halves of the pair. Never
++      // run an input callback or advance a widget a second time.
++      struct Replay {
++        Replay() { bc2::replay_overlay = true; }
++        ~Replay() { bc2::replay_overlay = false; }
++      } replay;
++      return PaintImage(true,guest_output_properties,guest_output_paint_config,guest_output_image);
++    }
++#endif
+   }
+   return PaintImage(execute_ui_drawers,guest_output_properties,guest_output_paint_config,guest_output_image);
+ }
+@@ -1702,7 +1772,8 @@ Presenter::PaintResult VulkanPresenter::PaintImage(
+     bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
+     const GuestOutputPaintConfig& guest_output_paint_config,
+     const std::shared_ptr<GuestOutputImage>& guest_output_image, bool generated) {
+-  if (paint_context_.requested_vsync != rex::cvar::Query<bool>("vsync"))
++  if (paint_context_.requested_vsync != rex::cvar::Query<bool>("vsync") ||
++      paint_context_.requested_fsr_fg != bffg::requested.load())
+     return PaintResult::kNotPresentedConnectionOutdated;
+   const auto timing_start = std::chrono::steady_clock::now();
+   // Begin the submission in place of the one not currently potentially used on
+@@ -2423,6 +2494,13 @@ Presenter::PaintResult VulkanPresenter::PaintImage(
+   present_info.pImageIndices = &swapchain_image_index;
+   present_info.pResults = nullptr;
+   VkResult present_result;
++#if BC2_VK_TEMPORAL
++  double limit = bc2::OutputLimit();
++  // DLSS-G calls this twice. FFX submits the pair inside one QueuePresent.
++  if (bffg::active && guest_output_image && guest_output_image->fsr_frame.seq)
++    limit *= .5;
++  bc2::presentation_clock.Wait(limit);
++#endif
+   const auto timing_present_start = std::chrono::steady_clock::now();
+   {
+     const VulkanDevice::Queue::Acquisition queue_acquisition =

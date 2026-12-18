@@ -107,7 +107,7 @@
     },
     {
       "id": "frame_limit", "label": "Gameplay FPS limit", "group": "Display",
-      "help": "Caps Direct3D 12 presentation or the unlocked Vulkan client loop. Enable Unlock gameplay FPS for rates above the console limit.",
+      "help": "Caps presented FPS including generated frames. Enable Unlock gameplay FPS for rates above the console limit.",
       "choices": [
         { "label": "Off", "set": { "d3d12_present_frame_limiter": "false" } },
         { "label": "30", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "30.0" } },
@@ -155,7 +155,7 @@
     },
     {
       "id": "render_preset", "label": "Rendering preset", "group": "Upscaling",
-      "help": "Changes draw scale and output filter together. Fast renders at 1Ã— and uses FSR 1 when the window is larger.",
+      "help": "Changes draw scale and output filter together. Fast renders at 1Ãƒâ€” and uses FSR 1 when the window is larger.",
       "choices": [
         { "label": "Fast", "set": {"resolution_scale":"1","draw_resolution_scale_x":"1","draw_resolution_scale_y":"1","present_effect":"\"fsr\""} },
         { "label": "Balanced", "set": {"resolution_scale":"2","draw_resolution_scale_x":"2","draw_resolution_scale_y":"2","present_effect":"\"bilinear\""} },
@@ -166,7 +166,7 @@
     {
       "id": "bfbc2_vk_upscaler", "label": "Upscaling", "group": "Upscaling",
       "when": {"gpu_backend":"\"vulkan\""},
-      "help": "ReXGlue Vulkan. Restart to apply. Native AA needs 2x render scale at 1440p or 3x at 4K. DLSS and DLAA require NVIDIA RTX. Missing scene inputs use the original frame.",
+      "help": "ReXGlue Vulkan. Change live with F1. Native AA needs 2x render scale at 1440p or 3x at 4K. DLSS and DLAA require NVIDIA RTX. Missing scene inputs use the original frame.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_vk_upscaler":"\"off\""}},
         {"label":"DLSS", "set":{"bfbc2_vk_upscaler":"\"dlss\""}},
@@ -190,14 +190,14 @@
     {
       "id": "bfbc2_vk_sharpness", "label": "Scene sharpness", "group": "Upscaling",
       "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Sharpens the temporal result before the HUD is restored. Restart to apply.",
+      "help": "Sharpens the temporal result before the HUD is restored.",
       "slider": {"key":"bfbc2_vk_sharpness", "min":0, "max":1, "step":0.05, "format":"%.2f"},
       "defaults": {"bfbc2_vk_sharpness":"0.3"}
     },
     {
       "id": "bfbc2_vk_dlssg", "label": "Frame generation", "group": "Upscaling",
       "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Experimental 2x interpolation requires active temporal upscaling or native AA. FSR 3 also works on supported NVIDIA GPUs. Restart to apply. Press F2 for actual status. Motion and HUD artifacts are possible.",
+      "help": "Experimental 2x interpolation requires active temporal upscaling or native AA. FSR 3 also works on supported NVIDIA GPUs. Press F2 for actual status. Motion and HUD artifacts are possible.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}},
         {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_vk_dlssg":"true","bfbc2_vk_fsr3fg":"false"}},
@@ -207,7 +207,7 @@
     },
     {
       "id": "present_effect", "label": "Output filter", "group": "Upscaling",
-      "help": "FSR 1 reconstructs a larger image from a smaller frame. CAS sharpens the finished picture. Set Render scale to 1Ã— for 720p to 1440p upscaling.",
+      "help": "FSR 1 reconstructs a larger image from a smaller frame. CAS sharpens the finished picture. Set Render scale to 1Ãƒâ€” for 720p to 1440p upscaling.",
       "choices": [
         { "label": "Bilinear", "set": {"present_effect":"\"bilinear\""} },
         { "label": "CAS", "set": {"present_effect":"\"cas\""} },

@@ -62,15 +62,15 @@ REXCVAR_DEFINE_STRING(bfbc2_gpu_system, "rexglue", "BFBC2/Debug",
 // Separate keys keep old ReGPU profiles from silently enabling effects.
 REXCVAR_DEFINE_STRING(bfbc2_vk_upscaler, "off", "BFBC2/Graphics", "Vulkan temporal upscaler")
     .allowed({"off", "dlss", "dlaa", "fsr3", "fsr3_native"})
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(bfbc2_vk_quality, 1, "BFBC2/Graphics", "1 quality, 2 balanced, 3 performance")
-    .range(1, 3).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .range(1, 3).lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(bfbc2_vk_sharpness, 0.3, "BFBC2/Graphics", "Vulkan scene sharpening")
-    .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(bfbc2_vk_fsr3fg, false, "BFBC2/Graphics", "Frame generation (FSR 3)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(bfbc2_vk_dlssg, false, "BFBC2/Graphics", "NVIDIA DLSS Frame Generation (2x)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace {
 
@@ -216,6 +216,11 @@ void Bfbc2RecompApp::OnPostInitLogging() {
 void Bfbc2RecompApp::OnPreSetup(rex::RuntimeConfig &config) {
   const std::string gpu_system = REXCVAR_GET(bfbc2_gpu_system);
   const std::string gpu_backend = rex::cvar::Query<std::string>("gpu_backend");
+  if (gpu_backend == "vulkan") {
+    // Keep presentation on the UI thread with or without F1/F2. Otherwise
+    // the interpolation delay stalls the next frame on the command processor.
+    rex::cvar::SetFlagByName("host_present_from_non_ui_thread", "false");
+  }
   if (REXCVAR_GET(bfbc2_vk_upscaler) == "off") {
     if (REXCVAR_GET(bfbc2_vk_dlssg) || REXCVAR_GET(bfbc2_vk_fsr3fg))
       REXLOG_INFO("BC2 frame generation inactive because temporal upscaling is off");

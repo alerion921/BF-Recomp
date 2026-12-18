@@ -59,9 +59,20 @@ if(WIN32 AND REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/graphics/vulkan/scene_fx.c
     endif()
 endif()
 include(generated/rexglue.cmake)
+if(WIN32 AND TARGET rexgraphics AND BC2_FFX AND BC2_VK_HEADERS)
+    # FidelityFX's loader checks _WINDOWS, which clang++ doesn't define
+    # automatically. Without it ffxLoadFunctions compiles to an empty body.
+    set_property(SOURCE "${REXSDK_DIR}/src/graphics/vulkan/bf_fsr3.cpp"
+        TARGET_DIRECTORY rexgraphics APPEND PROPERTY COMPILE_DEFINITIONS _WINDOWS=1)
+endif()
+
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
 foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
     if(TARGET ${module})
+        if(WIN32 AND BC2_FFX AND BC2_VK_HEADERS AND REXGLUE_USE_VULKAN
+           AND EXISTS "${REXSDK_DIR}/include/rex/ui/bc2_video.h")
+            target_compile_definitions(${module} PRIVATE BFBC2_VULKAN_PACING=1)
+        endif()
         target_sources(${module} PRIVATE
             src/bfbc2_frame_timing.cpp
             src/bfbc2_mouse_look.cpp
