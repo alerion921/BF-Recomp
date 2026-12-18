@@ -47,7 +47,7 @@
   "settings": [
     {
       "id": "renderer", "label": "Renderer", "group": "Display",
-      "help": "Both renderers support F1. ReXGlue supports texture mods. ReGPU is experimental and adds Direct3D 12 scene upscaling, frame generation and DXR. Restart after changes.",
+      "help": "Choose ReXGlue for Vulkan or Direct3D 12. ReGPU uses Direct3D 12 with scene upscaling, frame generation and DXR. Both support F1. Restart after changes.",
       "choices": [
         { "label": "ReXGlue", "set": {"bfbc2_gpu_system":"\"rexglue\""} },
         { "label": "ReGPU · DLSS / FSR 3", "set": {"bfbc2_gpu_system":"\"regpu\"","gpu_backend":"\"d3d12\""} }
@@ -114,7 +114,7 @@
     },
     {
       "id": "frame_limit", "label": "Gameplay FPS limit", "group": "Display",
-      "help": "Caps Direct3D 12 presentation. Enable Unlock gameplay FPS for rates above the console limit.",
+      "help": "Caps Direct3D 12 presentation or the unlocked Vulkan client loop. Enable Unlock gameplay FPS for rates above the console limit.",
       "choices": [
         { "label": "Off", "set": { "d3d12_present_frame_limiter": "false" } },
         { "label": "30", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "30.0" } },
@@ -321,7 +321,7 @@
     },
     {
       "id": "bfbc2_shader_scope", "label": "Prepare shaders", "group": "Performance",
-      "help": "Automatic prepares installed multiplayer maps for hosting and joining, including DLC and rotations. Otherwise it prepares the selected level. Preparing many maps can take a long time on first launch. Shaders are cached across runs.",
+      "help": "Automatic restores recorded pipelines in the background and prepares shaders during level loading. The other choices compile whole shader databases at startup and can take a long time.",
       "choices": [
         { "label": "Automatic", "set": {"bfbc2_shader_scope":"0"} },
         { "label": "Selected map", "set": {"bfbc2_shader_scope":"1"} },
@@ -333,7 +333,7 @@
     },
     {
       "id": "bfbc2_optimize_shaders", "label": "Optimize shader bytecode", "group": "Performance",
-      "help": "Ask the Direct3D compiler to optimize shaders before play. First preparation may take much longer. Existing optimized shaders remain usable with this off. Keeps the pipeline library.",
+      "help": "Optimize Direct3D shader bytecode. First compilation takes longer and may cause stutter. Optimized shaders stay cached if you switch this off.",
       "choices": [
         { "label": "Standard", "set": {"bfbc2_optimize_shaders":"false"} },
         { "label": "Optimized", "set": {"bfbc2_optimize_shaders":"true"} }
@@ -418,15 +418,48 @@
       "defaults": { "swap_post_effect": "\"none\"" }
     },
     {
-      "id": "backend", "label": "Graphics API", "group": "Advanced",
+      "id": "backend", "label": "Graphics API", "group": "Display",
       "when": { "bfbc2_gpu_system": "\"rexglue\"" },
-      "help": "Automatic picks Direct3D 12. Try Vulkan if the game doesn't start or looks wrong.",
+      "help": "Automatic picks Direct3D 12 on Windows. Vulkan supports background pipeline creation, level warmup and a local driver cache. Restart the game to switch.",
       "choices": [
         { "label": "Automatic", "set": { "gpu_backend": "\"auto\"" } },
         { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"" } },
         { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"" } }
       ],
       "defaults": { "gpu_backend": "\"auto\"" }
+    },
+    {
+      "id": "vk_pipeline_mode", "label": "Vulkan pipelines", "group": "Performance",
+      "help": "Background prioritizes live draws while restoring stored pipelines. Synchronous waits for each build. Switching modes takes full effect on restart.",
+      "when": {"bfbc2_gpu_system":"\"rexglue\"","gpu_backend":"\"vulkan\""},
+      "choices": [
+        { "label": "Background", "set": {"async_shader_compilation":"true"} },
+        { "label": "Synchronous", "set": {"async_shader_compilation":"false"} }
+      ],
+      "defaults": {"async_shader_compilation":"true"}
+    },
+    {
+      "id": "vk_workers", "label": "Vulkan pipeline workers", "group": "Performance",
+      "help": "Auto reserves CPU time for the game. A lower count can reduce CPU contention during shader preparation.",
+      "when": {"bfbc2_gpu_system":"\"rexglue\"","gpu_backend":"\"vulkan\"","async_shader_compilation":"true"},
+      "choices": [
+        { "label": "Auto", "set": {"vulkan_pipeline_creation_threads":"-1"} },
+        { "label": "2", "set": {"vulkan_pipeline_creation_threads":"2"} },
+        { "label": "4", "set": {"vulkan_pipeline_creation_threads":"4"} },
+        { "label": "8", "set": {"vulkan_pipeline_creation_threads":"8"} }
+      ],
+      "defaults": {"vulkan_pipeline_creation_threads":"-1"}
+    },
+    {
+      "id": "texture_budget", "label": "Texture cache", "group": "Performance",
+      "help": "Soft and hard eviction limits in GiB. Higher limits can reduce repeated texture uploads if you have enough spare video memory.",
+      "when": {"bfbc2_gpu_system":"\"rexglue\""},
+      "choices": [
+        { "label": "1 / 2 GiB", "set": {"texture_cache_memory_limit_soft":"1024","texture_cache_memory_limit_hard":"2048"} },
+        { "label": "2 / 4 GiB", "set": {"texture_cache_memory_limit_soft":"2048","texture_cache_memory_limit_hard":"4096"} },
+        { "label": "4 / 8 GiB", "set": {"texture_cache_memory_limit_soft":"4096","texture_cache_memory_limit_hard":"8192"} }
+      ],
+      "defaults": {"texture_cache_memory_limit_soft":"2048","texture_cache_memory_limit_hard":"4096"}
     },
     {
       "id": "msaa", "label": "Native 2x MSAA", "group": "Advanced",

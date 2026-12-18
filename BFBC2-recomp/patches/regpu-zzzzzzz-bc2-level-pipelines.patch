@@ -1,0 +1,239 @@
+diff --git a/include/regpu/regpu.h b/include/regpu/regpu.h
+--- a/include/regpu/regpu.h
++++ b/include/regpu/regpu.h
+@@ -139,6 +139,8 @@
+     bool (*clearBeforeDraw)(uint64_t vs, uint64_t ps, uint32_t vsTag, uint32_t psTag, float colour[4]) = nullptr;
+     // Optional: each frame the game finishes (VdSwap), on the renderer's thread.
+     void (*onSwap)(uint64_t frame) = nullptr;
++    // When set, stream stored pipelines and prepare new levels on file-open events.
++    uint64_t (*levelSequence)() = nullptr;
+     // Optional: a character typed into the game window (WM_CHAR), e.g. for cheat codes.
+     void (*onChar)(wchar_t c) = nullptr;
+     // Optional diagnostics: log every host thread's stack (a wait that looks hung); the calling
+diff --git a/src/gpu/shader_scan.cpp b/src/gpu/shader_scan.cpp
+--- a/src/gpu/shader_scan.cpp
++++ b/src/gpu/shader_scan.cpp
+@@ -11,6 +11,8 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <deque>
++#include <cstdlib>
+ #include <mutex>
+ #include <thread>
+ #include <unordered_set>
+@@ -30,7 +32,7 @@
+ 
+ std::mutex g_mutex;
+ std::unordered_set<uint64_t> g_seen;
+-std::vector<ScannedShader> g_found;
++std::deque<ScannedShader> g_found;
+ std::atomic<uint64_t> g_totalFound{ 0 };
+ std::thread g_scanThread;
+ 
+@@ -142,6 +144,30 @@
+         return;
+     g_scanThread = std::thread([] {
+         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++        // In automatic mode, sample loaded objects only around a transition.
++        // Keep this 512 MiB walk off the render thread and out of steady play.
++        const auto sequence = regpu::GetHost().levelSequence;
++        if (sequence && !getenv("REGPU_BC2_CONTINUOUS_SCAN"))
++        {
++            uint64_t seen = 0;
++            unsigned tick = 0;
++            while (!ReGpuWaitForStop(std::chrono::milliseconds(250)))
++            {
++                const uint64_t current = sequence();
++                if (current != seen)
++                {
++                    seen = current;
++                    tick = 0;
++                }
++                if (tick < 12)
++                {
++                    ++tick;
++                    if (tick == 2 || tick == 6 || tick == 12)
++                        ShaderScanNow(1);
++                }
++            }
++            return;
++        }
+         while (!ReGpuStopping())
+         {
+             if (ReGpuWaitForStop(std::chrono::milliseconds(1500)))
+@@ -164,8 +190,10 @@
+         return false;
+     const size_t n = std::min(maxCount, g_found.size());
+     for (size_t i = 0; i < n; i++)
+-        out.push_back(std::move(g_found[i]));
+-    g_found.erase(g_found.begin(), g_found.begin() + n);
++    {
++        out.push_back(std::move(g_found.front()));
++        g_found.pop_front();
++    }
+     return true;
+ }
+ 
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -4189,8 +4189,10 @@
+     void Start()
+     {
+         std::filesystem::create_directories(RegpuUserDir() / "shadercache");
+-        // All but one core: the first boot compiles the whole game behind the overlay.
+-        const unsigned n = std::max(2u, std::thread::hardware_concurrency() - 1);
++        // Leave CPU time for guest threads and D3D12 while playing.
++        const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
++        const unsigned n = regpu::GetHost().levelSequence ? std::clamp(hw / 3, 2u, 6u)
++                                                        : std::max(2u, hw - 1);
+         for (unsigned i = 0; i < n; i++)
+             workers.emplace_back([this] { Run(); });
+     }
+@@ -4204,7 +4206,7 @@
+             if (later)
+             {
+                 waiting++;
+-                if (park.load())
++                if (park.load() && !regpu::GetHost().levelSequence)
+                     parked.insert(cs);
+                 else
+                     background.push_back(cs);
+@@ -5175,10 +5177,10 @@
+ {
+     g_pipelineLibrary.Init(device);
+     g_manifest.Load();
+-    // With package databases, scan at boot rather than repeatedly walking
+-    // the entire guest address range during gameplay. Unknown draws still
+-    // request their own shaders directly.
+-    if (!regpu::GetHost().staticShaders || getenv("REGPU_NO_STATIC_SHADERS") ||
++    // Disable synchronous scans even on draws before the first swap.
++    if (regpu::GetHost().levelSequence)
++        g_compiler.park = true;
++    if (regpu::GetHost().levelSequence || !regpu::GetHost().staticShaders || getenv("REGPU_NO_STATIC_SHADERS") ||
+         getenv("REGPU_NO_PRECOMPILE") || getenv("REGPU_BC2_CONTINUOUS_SCAN"))
+         ShaderScanStart();
+ }
+@@ -8424,6 +8426,85 @@
+ 
+ // ---- Warm-up: rebuilds every shader/pipeline recorded in the manifest in the
+ // background (on this thread a few ms per frame) while the game boots and sits in menus.
++// Translation and D3D12 object registration stay on the command processor.
++// The compiler and pipeline pools perform the expensive builds. Retain pending
++// work between swaps so an in-flight shader never causes a file reread or a
++// rotation of the full manifest.
++void StreamStoredPipelines(uint64_t sequence)
++{
++    using Clock = std::chrono::steady_clock;
++    static uint64_t previous = 0;
++    static std::deque<PipelineKey> pending;
++    static std::vector<std::shared_ptr<PipelineEntry>> building;
++    const bool loading = sequence != previous;
++    previous = sequence;
++    if (g_manifest.next == g_manifest.pending.size() && pending.empty() && building.empty())
++        return;
++
++    const auto start = Clock::now();
++    const auto deadline = start + (loading ? std::chrono::microseconds(1500000)
++                                           : std::chrono::microseconds(450));
++    const bool temporal = GetSettings().upscaler == Settings::Upscaler::Fsr3 ||
++        (GetSettings().upscaler == Settings::Upscaler::Dlss && DlssInit(g_r.device));
++    auto fetch = [](uint64_t hash, bool pixel) -> const CompiledShader* {
++        const auto it = g_r.shaders.find(hash);
++        if (it != g_r.shaders.end()) return it->second.get();
++        std::vector<uint32_t> code;
++        if (!Manifest::LoadShader(pixel, hash, code) || code.empty()) return nullptr;
++        const auto& cs = GetShader(hash, code, pixel, true);
++        TrackManifestCacheKey(cs.cacheKey);
++        return &cs;
++    };
++    do
++    {
++        std::erase_if(building, [](const auto& e) { return e->state.load(std::memory_order_acquire) != 0; });
++        const size_t limit = loading ? 48 : 12;
++        while (pending.size() + building.size() < limit && g_manifest.next < g_manifest.pending.size())
++            pending.push_back(g_manifest.pending[g_manifest.next++]);
++        bool advanced = false;
++        for (size_t count = pending.size(); count && Clock::now() < deadline && !ReGpuStopping(); --count)
++        {
++            const PipelineKey key = pending.front();
++            pending.pop_front();
++            const bool motion = (key.flags & 4) != 0;
++            if ((!motion || temporal) && !g_r.pipelines.count(key))
++            {
++                const auto* vs = fetch(key.vs, false);
++                const auto* ps = fetch(key.ps, true);
++                if (motion && vs && ps && vs->IsReady() && ps->IsReady())
++                {
++                    vs = MotionShader(*vs);
++                    ps = MotionShader(*ps);
++                }
++                if (vs && ps)
++                {
++                    if (vs->state.load() == CompiledShader::Pending || ps->state.load() == CompiledShader::Pending)
++                    {
++                        pending.push_back(key);
++                        continue;
++                    }
++                    if (vs->IsReady() && ps->IsReady())
++                        if (auto entry = EnsurePipeline(*vs, *ps, key))
++                            building.push_back(std::move(entry));
++                }
++            }
++            ++g_stats.warmDone;
++            advanced = true;
++        }
++        if (pending.empty() && building.empty() && g_manifest.next == g_manifest.pending.size())
++            break;
++        if (!advanced)
++        {
++            if (!loading) break;
++            Sleep(1);
++        }
++    } while (!ReGpuStopping() && Clock::now() < deadline);
++    if (loading)
++        Log("BC2 level prewarm: %.1f ms, %zu recorded pipelines left in background",
++            std::chrono::duration<double, std::milli>(Clock::now() - start).count(),
++            g_manifest.pending.size() - g_manifest.next + pending.size() + building.size());
++}
++
+ void WarmupStep()
+ {
+     // Avoid spending up to 3 ms of each gameplay frame on speculative work.
+@@ -8432,6 +8513,12 @@
+         AdvanceLookahead(0.3);
+     SeedStep();
+     static LiveSwitch off("REGPU_NO_WARMUP");
++    if (regpu::GetHost().levelSequence)
++    {
++        if (!off && !getenv("REGPU_NO_PRECOMPILE"))
++            StreamStoredPipelines(regpu::GetHost().levelSequence());
++        return;
++    }
+     if (off || g_manifest.next >= g_manifest.pending.size())
+         return;
+     const auto start = std::chrono::steady_clock::now();
+@@ -8492,7 +8579,9 @@
+     const uint64_t nowMs = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+     const bool recentCold = g_stats.lastColdMs.load() && nowMs - g_stats.lastColdMs.load() < 4000;
+     const bool warming = g_stats.warmTotal.load() && g_stats.warmDone.load() < g_stats.warmTotal.load();
+-    if (g_stats.busy.load() == 0 && !recentCold && !warming && !g_hold.active)
++    // Speculative work should not replace the FPS counter during gameplay.
++    if (!g_hold.active && (regpu::GetHost().levelSequence ||
++        (g_stats.busy.load() == 0 && !recentCold && !warming)))
+     {
+         if (!GetSettings().showFps)
+             return false;
+@@ -12211,6 +12300,11 @@
+     if (g_precompileDone)
+         return;
+     g_precompileDone = true;
++    if (regpu::GetHost().levelSequence)
++    {
++        Log("BC2: streaming %zu recorded pipelines, no startup archive scan", g_manifest.pending.size());
++        return;
++    }
+     // From here on the game runs: speculative finds wait for a draw that needs them.
+     struct ParkAfter
+     {

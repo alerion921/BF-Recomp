@@ -2,6 +2,7 @@
 // just before the main timer's SetMode call, once per client frame.
 #include "bfbc2_recomp_init.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -31,10 +32,10 @@ bool InFrontend(uint32_t game) {
   return state == kStateFrontEnd || state == kStateWaitingUIFrontend;
 }
 
-void PaceFrontend(int32_t fps) {
+void PaceClient(double fps) {
   using Clock = std::chrono::steady_clock;
   static thread_local Clock::time_point next{};
-  static thread_local int32_t previous_fps = 0;
+  static thread_local double previous_fps = 0;
   if (fps != previous_fps) {
     next = {};
     previous_fps = fps;
@@ -67,7 +68,7 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
     last_setting = static_cast<int>(realtime);
   }
   if (!realtime) {
-    PaceFrontend(0);
+    PaceClient(0);
     return;
   }
 
@@ -78,13 +79,18 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   // tick frequency, or the independent server job's timer.
   mode.u64 = 3;
 
-  // The present limiter already handles gameplay. Add a slower deadline
-  // only in the frontend, without changing the user's saved gameplay cap.
-  int32_t fps = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
-  if (fps <= 0 || !InFrontend(game.u32) ||
-      (rex::cvar::Query<bool>("d3d12_present_frame_limiter") &&
-       rex::cvar::Query<double>("d3d12_present_frame_limiter_fps") <= fps)) {
-    fps = 0;
+  // Vulkan has no DXGI present limiter. Pace its client once per frame.
+  // D3D12 and ReGPU already limit presentation, so only add a slower menu cap.
+  const int menu = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
+  double fps = menu > 0 && InFrontend(game.u32) ? double(menu) : 0.0;
+  if (rex::cvar::Query<bool>("d3d12_present_frame_limiter")) {
+    const double limit = std::clamp(
+        rex::cvar::Query<double>("d3d12_present_frame_limiter_fps"), 1.0, 1000.0);
+    if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan") {
+      fps = fps > 0 ? std::min(fps, limit) : limit;
+    } else if (limit <= fps) {
+      fps = 0;
+    }
   }
-  PaceFrontend(fps);
+  PaceClient(fps);
 }

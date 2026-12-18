@@ -201,9 +201,8 @@ void RuntimeSettingsView::ReGpuGraphics() {
   slider("bfbc2_saturation", "Saturation", 0.f, 2.f);
   ImGui::Separator();
   combo("bfbc2_shader_scope", "Prepare shaders", "Automatic\0Selected map\0All multiplayer\0All installed maps\0", 3);
-  ImGui::TextWrapped("Automatic prepares all multiplayer maps when hosting or joining from the "
-                     "launcher and the selected level otherwise. Preparing many maps can take a "
-                     "long time on first launch.");
+  ImGui::TextWrapped("Automatic restores recorded pipelines in the background and warms them "
+                     "during map loads. The other choices scan whole archives before startup.");
   option("bfbc2_optimize_shaders", "Optimize shader bytecode");
   ImGui::TextWrapped("Can take much longer to prepare on the first launch. "
                      "Optimized shaders remain cached. Show FPS reports GPU and shader wait times.");
@@ -356,13 +355,31 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
         if (changed) presenter->SetGuestOutputPaintConfigFromUIThread(paint);
       }
       ImGui::Separator();
-      ImGui::TextUnformatted("Direct3D 12 performance");
-      DrawBool("bfbc2_wait_previous_resolve", "Reduce GPU waits",
-               "Wait for the previous GPU copy when available in fast readback mode.");
-      DrawBool("d3d12_submit_on_primary_buffer_end", "Submit each command buffer",
-               "Turn off to batch GPU work. This can increase latency.");
-      DrawBool("d3d12_gpu_timestamp_buckets", "Detailed GPU timings",
-               "Enable the FPS counter to see GPU draw and resolve timings. Profiling adds overhead.");
+      if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan") {
+        ImGui::TextUnformatted("Vulkan performance");
+        DrawBool("async_shader_compilation", "Background pipeline creation",
+                 "Affects new draws now and pipeline loading on the next launch.");
+        if (rex::cvar::Query<bool>("async_shader_compilation")) {
+          const auto threads = rex::cvar::Query<int32_t>("vulkan_pipeline_creation_threads");
+          const auto current = threads < 0 ? std::string("Auto") : std::to_string(threads);
+          if (ImGui::BeginCombo("Pipeline workers (restart)", current.c_str())) {
+            for (int n : {-1, 2, 4, 8}) {
+              const auto label = n < 0 ? std::string("Auto") : std::to_string(n);
+              if (ImGui::Selectable(label.c_str(), threads == n))
+                SaveRestart("vulkan_pipeline_creation_threads", std::to_string(n));
+            }
+            ImGui::EndCombo();
+          }
+        }
+      } else {
+        ImGui::TextUnformatted("Direct3D 12 performance");
+        DrawBool("bfbc2_wait_previous_resolve", "Reduce GPU waits",
+                 "Wait for the previous GPU copy when available in fast readback mode.");
+        DrawBool("d3d12_submit_on_primary_buffer_end", "Submit each command buffer",
+                 "Turn off to batch GPU work. This can increase latency.");
+        DrawBool("d3d12_gpu_timestamp_buckets", "Detailed GPU timings",
+                 "Enable the FPS counter to see GPU draw and resolve timings. Profiling adds overhead.");
+      }
       DrawBool("presenter_present_cadence_log", "Log frame pacing",
                "Write frame timing variation to the game log every 600 frames.");
       ImGui::EndTabItem();

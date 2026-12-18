@@ -49,11 +49,34 @@ an intact weapon, or an intact collectible and a missing weapon, have been
 observed separately. The causes and any connection to the AI issue are not
 established.
 
-The user reports an additional ReXGlue Vulkan-specific baseline defect:
-first-person weapons and rigged or skinned models can be absent. This overlaps
-the general missing-weapon symptom but adds a backend-specific rigged-model
-failure. It is recorded for the R0 oracle inventory and deferred; the ReGPU CPU
-work does not attempt a Vulkan fix, and ReGPU itself remains D3D12-only.
+### ReXGlue Vulkan weapons and skinned models
+
+The reported Vulkan defect affects first-person weapons and skinned models.
+The BC2 SDK patch now follows the shared BF1943 and BC1 Vulkan vertex path.
+Both the residency request and the SPIR-V load mask the guest dword address
+to the physical 512 MiB backing. Previously an aliased address could make
+the residency request fail and discard the whole draw. Follow-up mini
+fetches reuse the last full fetch's base, offset, size and endian mode.
+Individual words outside the declared range return zero, including packed
+bone indices and weights. The original fetch type checks remain enabled.
+
+BC2's Vulkan vertex shaders with dynamic float constants also use the
+BF1943/BC1 scalar MAXAs/MAXAsF address range of 0 through 255. Vector MAXA
+retains signed addressing. The translator checks the final constant row
+after adding the instruction's base, substitutes a safe index before the
+load and returns zero for an invalid row. This covers relative reads of
+animation matrices without changing static constants or pixel shaders.
+The affected shader instructions occur in the Onslaught cache. The cache
+does not record per-draw values or prove which meshes were affected.
+
+Visual confirmation is pending. The first remapped descriptor on the
+rendering thread logs `Vulkan vertex alias`. This indicates a remapped
+buffer, without identifying which model used it. A useful comparison is the
+same weapon and animated squad members before and after a map change.
+The patch leaves Direct3D 12 unchanged. The intermittent mission 2 symptoms
+described above may have other causes.
+
+### Earlier investigation
 
 The current SDK patch fixes several independently verified shared-memory,
 physical-alias watch, texture invalidation, vertex-buffer residency, resolve
@@ -267,11 +290,11 @@ Broader routes remain part of R5.
 
 ## ReGPU first-boot shader cache cost and broader-route coverage
 
-ReGPU scans the startup UI and the levels selected by
-[Prepare shaders](../GraphicsOptions.md#regpu-shader-preparation).
-Automatic hosting and joining now include all multiplayer levels in the
-active package manifest. Compilation time, disk use and warm startup time
-for this combined set with temporal shaders have not been measured.
+ReGPU Automatic restores recorded pipelines in the background and prepares
+shaders on level opens. Scanning the startup UI and entire map archives is
+now opt-in through [Prepare shaders](../GraphicsOptions.md#regpu-shader-preparation).
+Compilation time, disk use and warm startup time for the optional combined
+set with temporal shaders have not been measured.
 
 In the earlier single-level SP_02 measurements, a
 fresh level cache took 171.7 seconds to compile 2,726 shaders; the shared

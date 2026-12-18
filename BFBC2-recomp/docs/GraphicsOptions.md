@@ -41,25 +41,59 @@ Look and picture adjustments affect the entire finished frame, including
 the HUD. Stock at 1.0 brightness and saturation with contrast disabled
 skips that pass.
 
+## Vulkan and level loading
+
+Choose **Display → Renderer → ReXGlue**, then **Graphics API → Vulkan**.
+Existing renderer selections are preserved. ReGPU uses Direct3D 12.
+The launcher build applies the ReXGlue SDK patch as well as the ReGPU
+patches. A standalone SDK checkout needs the updated Initialize-Sdk script.
+
+With **Performance → Vulkan pipelines → Background**, BC2 translates stored
+shaders in parallel and queues stored pipelines separately from live draws.
+The graphics thread still reads the cache and joins translation workers.
+**Pipeline workers** controls concurrency. **Auto** uses half the logical
+processors, up to eight. **Texture cache** sets soft and hard limits for
+ReXGlue. Larger limits can help if textures are being evicted frequently.
+Change worker count before launch or save it in **F1 → Graphics** and restart.
+
+On clean shutdown BC2 saves the Vulkan driver's pipeline cache under
+`cache/shaders`. Different GPU and driver versions use separate files.
+The existing shader descriptions are retained. A first visit to a level can
+still require new shaders, and asynchronous draws may skip an incomplete
+frame. **Synchronous** is available for comparison.
+
+Vulkan background mode and ReGPU Automatic both detect successful guest
+opens of `level-00.fbrb`, including DLC and rotations, ignoring shared
+archives. At the next swap, each gives stored pipelines a 1.5 second
+loading budget and continues outstanding work in the background. A single
+driver call, translation or disk read can extend this budget. This only
+prepares work known to the cache. Gameplay can still encounter new variants.
+
+The Vulkan gameplay cap uses the unlocked client clock. The menu uses the
+lower enabled rate. V-Sync requests FIFO presentation and changing it in F1
+recreates the Vulkan swapchain. A separate [vertex fetch patch](Implementation/KnownIssues.md#rexglue-vulkan-weapons-and-skinned-models)
+addresses a dropped-draw path for weapons and skinned meshes. Visual
+confirmation is pending. ReGPU's temporal effects remain Direct3D 12 only.
+
 ## ReGPU shader preparation
 
 Set **Prepare shaders** under **Performance** in the launcher or **F1 → Graphics**
 in the game. F1 changes take effect at the next launch.
 
-| Setting | What BC2 reads before play |
+| Setting | Preparation policy |
 | --- | --- |
-| Automatic (default) | All installed multiplayer levels when hosting or joining from the launcher. Otherwise the selected campaign or package level. |
-| Selected map | The hosted map, the advertised map when available, or the configured package level (normally SP_01). This shortens first startup but can leave the next map cold. |
+| Automatic (default) | Restore recorded pipelines incrementally, including motion variants. Sample loaded shader objects on a worker during startup and map transitions. Skip archive scans. |
+| Selected map | Scan the hosted map, the advertised map when available, or the configured package level (normally SP_01) before play. |
 | All multiplayer | Every multiplayer level in the active package manifest, even when opening the game without a server address. |
 | All installed maps | Multiplayer and campaign levels in the active package manifest. |
 
-The scan includes mode variants, Onslaught, Vietnam and other installed DLC.
+The optional multiplayer scan includes mode variants, Onslaught, Vietnam and other installed DLC.
 It skips common archives and deduplicates identical shaders across levels.
 The multi-map index uses the active package revisions. BC2 rebuilds it when
 the set changes or the index fails to load. The per-level prewarm script
 continues to prepare just its requested cache group.
 
-Budget extra time and disk space on the first launch. A cold cache across
+Budget extra time and disk space for explicit archive scans. A cold cache across
 many levels could take hours and several GiB, especially with DLSS or FSR 3
 motion shaders. The combined set has not been benchmarked. Hosting and joining
 wait for the renderer to finish its first swap. Later launches reuse

@@ -49,6 +49,9 @@ $SdkSocketByteOrderPatch = Join-Path $RepoRoot "patches\rexglue-socket-byte-orde
 $SdkMnkPcControlsPatch = Join-Path $RepoRoot "patches\rexglue-mnk-pc-controls.patch"
 $SdkMnkRawLookPatch = Join-Path $RepoRoot "patches\rexglue-mnk-raw-look.patch"
 $SdkResolvePacingPatch = Join-Path $RepoRoot "patches\rexglue-bc2-resolve-pacing.patch"
+$SdkLevelPipelinesPatch = Join-Path $RepoRoot "patches\rexglue-bc2-level-pipelines.patch"
+$SdkVertexFetchPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-vertex-fetch.patch"
+$SdkVertexConstantsPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-vertex-constants.patch"
 
 function Invoke-Git {
     param([string[]]$Arguments)
@@ -153,10 +156,14 @@ Apply-GitPatch `
     -PatchPath $SdkScalarFpuPatch `
     -Description "ReXGlue precise scalar floating point"
 
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkGraphicsPatch `
-    -Description "ReXGlue graphics memory and readback synchronization"
+# The Vulkan follow-up extends RequestVertexBuffers in the memory patch.
+# On a repeated setup the original hunk no longer reverse-applies.
+if (-not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkVertexFetchPatch -Reverse)) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkGraphicsPatch `
+        -Description "ReXGlue graphics memory and readback synchronization"
+}
 
 Apply-GitPatch `
     -Repository $SdkPath `
@@ -279,6 +286,21 @@ Apply-GitPatch `
     -Repository $SdkPath `
     -PatchPath $SdkResolvePacingPatch `
     -Description "BFBC2 fast D3D12 resolve pacing"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkLevelPipelinesPatch `
+    -Description "BFBC2 level notifications and Vulkan pipeline streaming"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkVertexFetchPatch `
+    -Description "BFBC2 Vulkan vertex address aliases and bounded vertex fetches"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkVertexConstantsPatch `
+    -Description "BFBC2 Vulkan scalar vertex addressing and bounded palette reads"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

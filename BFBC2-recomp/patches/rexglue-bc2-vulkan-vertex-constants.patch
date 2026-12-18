@@ -1,0 +1,71 @@
+diff --git a/src/graphics/pipeline/shader/spirv_translator_alu.cpp b/src/graphics/pipeline/shader/spirv_translator_alu.cpp
+--- a/src/graphics/pipeline/shader/spirv_translator_alu.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_alu.cpp
+@@ -969,8 +969,10 @@
+       GetOperandScalarXY(operand_storage[0], instr.scalar_operands[0], a, b);
+       if (instr.scalar_opcode == ucode::AluScalarOpcode::kMaxAs ||
+           instr.scalar_opcode == ucode::AluScalarOpcode::kMaxAsf) {
+-        // maxas: a0 = (int)clamp(floor(src0.a + 0.5), -256.0, 255.0)
+-        // maxasf: a0 = (int)clamp(floor(src0.a), -256.0, 255.0)
++        // Match the BF1943/BC1 scalar address clamp for vertex constant
++        // palettes. Leave vector maxa and other shader stages signed.
++        const bool palette = IsSpirvVertexShader() && !IsSpirvComputeShader() &&
++                             current_shader().constant_register_map().float_dynamic_addressing;
+         spv::Id maxa_address;
+         if (instr.scalar_opcode == ucode::AluScalarOpcode::kMaxAs) {
+           maxa_address = builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, a,
+@@ -985,7 +987,8 @@
+                     type_float_, ext_inst_glsl_std_450_, GLSLstd450NClamp,
+                     builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                      GLSLstd450Floor, maxa_address),
+-                    builder_->makeFloatConstant(-256.0f), builder_->makeFloatConstant(255.0f))),
++                    palette ? const_float_0_ : builder_->makeFloatConstant(-256.0f),
++                    builder_->makeFloatConstant(255.0f))),
+             var_main_address_register_);
+       }
+       if (a == b) {
+diff --git a/src/graphics/pipeline/shader/spirv_translator.cpp b/src/graphics/pipeline/shader/spirv_translator.cpp
+--- a/src/graphics/pipeline/shader/spirv_translator.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator.cpp
+@@ -3529,6 +3529,7 @@
+                                 operand.storage_source == InstructionStorageSource::kConstantFloat);
+   EnsureBuildPointAvailable();
+   spv::Id vec4_pointer = spv::NoResult;
++  spv::Id valid_row = spv::NoResult;
+   switch (operand.storage_source) {
+     case InstructionStorageSource::kRegister:
+       assert_true(var_main_registers_ != spv::NoResult);
+@@ -3540,6 +3541,18 @@
+       break;
+     case InstructionStorageSource::kConstantFloat:
+       assert_true(uniform_float_constants_ != spv::NoResult);
++      if (operand.storage_addressing_mode == InstructionStorageAddressingMode::kAddressRegisterRelative &&
++          IsSpirvVertexShader() && !IsSpirvComputeShader()) {
++        // Check c[base + a0], not just a0. An unused lane can address
++        // beyond the last palette row even with a valid address register.
++        // Select a safe index before the access chain and zero invalid lanes.
++        const auto count = current_shader().constant_register_map().float_count;
++        valid_row = builder_->createBinOp(
++            spv::OpULessThan, type_bool_,
++            builder_->createUnaryOp(spv::OpBitcast, type_uint_, index),
++            builder_->makeUintConstant(count));
++        index = builder_->createTriOp(spv::OpSelect, type_int_, valid_row, index, const_int_0_);
++      }
+       id_vector_temp_util_.clear();
+       // The first and the only structure member.
+       id_vector_temp_util_.push_back(const_int_0_);
+@@ -3552,7 +3565,13 @@
+       assert_unhandled_case(operand.storage_source);
+   }
+   assert_true(vec4_pointer != spv::NoResult);
+-  return builder_->createLoad(vec4_pointer, spv::NoPrecision);
++  const spv::Id value = builder_->createLoad(vec4_pointer, spv::NoPrecision);
++  if (valid_row == spv::NoResult) {
++    return value;
++  }
++  return builder_->createTriOp(
++      spv::OpSelect, type_float4_, builder_->smearScalar(spv::NoPrecision, valid_row, type_bool4_),
++      value, const_float4_0_);
+ }
+ 
+ spv::Id SpirvShaderTranslator::ApplyOperandModifiers(spv::Id operand_value,

@@ -31,6 +31,7 @@
 #include <regpu/regpu.h>
 
 #include <rex/cvar.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
@@ -84,7 +85,7 @@ REXCVAR_DEFINE_INT32(bfbc2_msaa, 1, "BFBC2/Graphics", "ReGPU samples per pixel")
 REXCVAR_DEFINE_BOOL(bfbc2_lean_fetch, false, "BFBC2/Graphics", "Use simplified 2D texture sampling")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(bfbc2_shader_scope, 0, "BFBC2/Graphics",
-                     "ReGPU startup shaders: automatic, selected map, multiplayer, or all maps")
+                     "ReGPU shaders: background with level warmup, selected map, multiplayer, or all maps")
     .range(0, 3).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(bfbc2_optimize_shaders, false, "BFBC2/Graphics",
                     "Optimize ReGPU shader bytecode at build time while retaining the pipeline library")
@@ -129,6 +130,12 @@ std::filesystem::path g_static_shader_shared_package;
 std::string g_static_shader_level;
 enum class ShaderScope { Automatic, Selected, Multiplayer, All };
 ShaderScope g_static_shader_scope = ShaderScope::Selected;
+
+ShaderScope StartupShaderScope() {
+  // Inventory scripts request one cache group per run.
+  return std::getenv("REGPU_SHADER_CACHE_GROUP") ? ShaderScope::Selected :
+         static_cast<ShaderScope>(REXCVAR_GET(bfbc2_shader_scope));
+}
 
 // Ring lifecycle, for the R4 check that a module's new ring replaces the old
 // one without stale packets. The generation counts VdInitializeRingBuffer
@@ -755,6 +762,12 @@ void ConfigureReGpuStaticShaderScan(const EffectivePackageView& package_view,
                                     const std::filesystem::path& game_data_root,
                                     std::string_view level_directory) {
   std::lock_guard lock(g_static_shader_mutex);
+  g_static_shader_scope = StartupShaderScope();
+  if (g_static_shader_scope == ShaderScope::Automatic) {
+    g_static_shader_packages.reset();
+    REXLOG_INFO("ReGPU: restoring recorded pipelines in the background, warming on level opens");
+    return;
+  }
   g_static_shader_packages = package_view;
   g_static_shader_shared_package =
       game_data_root / "dist" / "xenon" / "async" / "startup-00.fbrb";
@@ -763,11 +776,6 @@ void ConfigureReGpuStaticShaderScan(const EffectivePackageView& package_view,
   // Select the shader database independently of the game's mounted aliases.
   auto map = rex::cvar::Query<std::string>("online_host_map");
   const bool joining = !rex::cvar::Query<std::string>("online_join").empty();
-  auto scope = static_cast<ShaderScope>(REXCVAR_GET(bfbc2_shader_scope));
-  if (scope == ShaderScope::Automatic)
-    scope = joining || !map.empty() ? ShaderScope::Multiplayer : ShaderScope::Selected;
-  // The inventory script explicitly requests one cache group per run.
-  g_static_shader_scope = std::getenv("REGPU_SHADER_CACHE_GROUP") ? ShaderScope::Selected : scope;
   if (map.empty() && joining)
     map = rex::cvar::Query<std::string>("online_join_map");
   if (!map.empty() && map.size() <= 32 &&
@@ -963,7 +971,13 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
   host.logThreadStacks = &HostLogThreadStacks;
   host.currentStack = &HostCurrentStack;
   host.slowFrame = &HostSlowFrame;
-  host.staticShaders = &HostStaticShaders;
+  if (StartupShaderScope() == ShaderScope::Automatic) {
+    host.levelSequence = []() -> uint64_t {
+      return rex::filesystem::level_open_sequence.load(std::memory_order_relaxed);
+    };
+  } else {
+    host.staticShaders = &HostStaticShaders;
+  }
   host.bootScreen = &DrawReGpuBootScreen;
   // ReGPU evaluates its explicit diagnostic size list only when the host
   // callback is null, so let that opt-in override the BFBC2 policy.

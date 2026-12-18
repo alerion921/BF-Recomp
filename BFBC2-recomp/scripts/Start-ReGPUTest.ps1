@@ -120,6 +120,7 @@ if ($profileEnabled -and $NormalSequence) {
 }
 $arguments = @("--bfbc2_gpu_system=regpu")
 if ($prewarmEnabled) {
+    $arguments += "--bfbc2_shader_scope=1"
     $prewarmOverlay = "levels/$($PrewarmLevel.ToLowerInvariant())"
 }
 if ($profileEnabled) {
