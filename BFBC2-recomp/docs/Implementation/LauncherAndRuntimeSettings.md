@@ -88,11 +88,11 @@ choosing one settings source.
 
 ## In-game menu
 
-Press **Escape** to open or close the in-game settings menu. The menu contains
+Press **F1** to open or close the in-game settings menu. The menu contains
 only curated settings whose ReXGlue cvars are marked for hot reload:
 
-- **Video:** vertical synchronization, FPS counter, texture filtering, and the
-  Direct3D 12 host frame limiter.
+- **Video** includes vertical synchronization, the FPS counter, texture filtering,
+  client frame timing, the Direct3D 12 presentation limit and a main menu limit.
 - **Controls:** mouse-and-keyboard mode, mouse capture and sensitivity,
   controller vibration, and the standard keyboard/mouse bindings.
 - **Audio:** mute.
@@ -104,6 +104,20 @@ the menu reports the error.
 Opening the menu releases relative mouse capture. ReXGlue suppresses guest
 gameplay input while ImGui owns keyboard or mouse input, then restores normal
 input when the menu closes. The menu does not pause the game simulation.
+
+### Frame timing
+
+The Game and GameDlc hooks select the game's elapsed-time timer mode for
+the main client when `bfbc2_realtime_frames` is enabled (the default).
+The game still derives simulation ticks from its own clock. The server
+job and the secondary clock keep their original modes. Disabling the setting
+restores the original mode selection on the next client frame.
+
+The existing `d3d12_present_frame_limiter` and
+`d3d12_present_frame_limiter_fps` settings control presentation.
+`bfbc2_menu_fps` adds a main menu ceiling of 30 FPS by default. Set it
+to 60 for a faster menu or 0 to follow gameplay. Opening F1 during a match
+does not switch to the main menu ceiling.
 
 ## Safety boundary
 

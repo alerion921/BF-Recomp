@@ -1,0 +1,159 @@
+diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
+index 3b060a9..2ac8761 100644
+--- a/include/rex/input/input_system.h
++++ b/include/rex/input/input_system.h
+@@ -38,6 +38,7 @@ class InputSystem : public system::IInputSystem {
+   void AttachWindow(rex::ui::Window* window);
+   void SetActiveCallback(std::function<bool()> callback);
+   void SetMenuChordCallback(std::function<void()> callback);
++  bool TakeRawMouseDelta(double& dx, double& dy);
+ 
+   X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags, X_INPUT_CAPABILITIES* out_caps);
+   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state);
+diff --git a/include/rex/input/mnk/mnk_input_driver.h b/include/rex/input/mnk/mnk_input_driver.h
+index 35a0d65..0aa6655 100644
+--- a/include/rex/input/mnk/mnk_input_driver.h
++++ b/include/rex/input/mnk/mnk_input_driver.h
+@@ -46,6 +46,7 @@ class MnkInputDriver final : public InputDriver,
+   void OnWindowAvailable(rex::ui::Window* window) override;
+   void SetMouseLookActive(bool active);
+   bool IsMouseLookActive() const;
++  bool TakeRawMouseDelta(double& dx, double& dy);
+ 
+   // WindowInputListener
+   void OnKeyDown(rex::ui::KeyEvent& e) override;
+@@ -91,6 +92,7 @@ class MnkInputDriver final : public InputDriver,
+   // the time since the previous poll.
+   std::chrono::steady_clock::time_point aim_last_time_{};
+   bool aim_time_valid_ = false;
++  std::chrono::steady_clock::time_point raw_until_{};
+   int32_t aim_last_rx_ = 0;
+   int32_t aim_last_ry_ = 0;
+ 
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 4a087b9..e1b6a4d 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -42,8 +42,8 @@ constexpr const char* kDefaultInputBackend =
+ }  // namespace
+ 
+ REXCVAR_DEFINE_STRING(input_backend, kDefaultInputBackend, "Input", "Input backend: sdl, xinput")
+-    .allowed({"sdl", "xinput"})
+-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++    .allowed({"sdl", "xinput"})
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
+ // Back+Start is deliberately not the default: Steam Input uses View+Menu
+@@ -158,6 +158,15 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
++bool InputSystem::TakeRawMouseDelta(double& dx, double& dy) {
++  for (const auto& driver : drivers_) {
++    if (auto* mouse = dynamic_cast<mnk::MnkInputDriver*>(driver.get())) {
++      return mouse->TakeRawMouseDelta(dx, dy);
++    }
++  }
++  return false;
++}
++
+ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   SCOPE_profile_cpu_f("hid");
+ 
+diff --git a/src/input/mnk/mnk_input_driver.cpp b/src/input/mnk/mnk_input_driver.cpp
+index 0e18961..de3cfcc 100644
+--- a/src/input/mnk/mnk_input_driver.cpp
++++ b/src/input/mnk/mnk_input_driver.cpp
+@@ -42,6 +42,10 @@ REXCVAR_DEFINE_DOUBLE(mnk_aim_curve, 1.0, "Input",
+                       "Mouse aim response exponent (above 1 boosts small movements)")
+     .range(0.25, 4.0);
+ REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "Input", "Invert mouse vertical aim");
++REXCVAR_DEFINE_BOOL(mnk_raw_aim, true, "Input", "Direct mouse look in supported infantry views");
++REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 1.0, "Input",
++                      "Direct mouse sensitivity multiplier while zoomed")
++    .range(0.05, 2.0);
+ 
+ REXCVAR_DEFINE_STRING(keybind_a, "Space", "Input/Keybinds/Controller", "A button");
+ REXCVAR_DEFINE_STRING(keybind_b, "C", "Input/Keybinds/Controller", "B button");
+@@ -158,6 +162,8 @@ void MnkInputDriver::SetMouseLookActive(bool active) {
+       mouse_dx_ = 0.0f;
+       mouse_dy_ = 0.0f;
+       mouse_position_valid_ = false;
++      raw_until_ = {};
++      aim_time_valid_ = false;
+     }
+     QueueMouseCaptureUpdate(false);
+   }
+@@ -167,7 +173,36 @@ bool MnkInputDriver::IsMouseLookActive() const {
+   return mouse_look_active_.load(std::memory_order_relaxed);
+ }
+ 
++// The soldier look update is the only consumer while it runs. Outside that
++// view (e.g. in a vehicle) regular stick emulation resumes automatically.
++bool MnkInputDriver::TakeRawMouseDelta(double& dx, double& dy) {
++  const bool enabled = IsEnabled() && is_active() && IsMouseLookActive() &&
++                       has_focus_.load(std::memory_order_relaxed) && REXCVAR_GET(mnk_raw_aim);
++  std::lock_guard lock(state_mutex_);
++  const auto now = std::chrono::steady_clock::now();
++  dx = dy = 0.0;
++  if (!enabled) {
++    if (raw_until_ != std::chrono::steady_clock::time_point{}) {
++      raw_until_ = {};
++      mouse_dx_ = mouse_dy_ = 0.0f;
++    }
++    return false;
++  }
++  // Keep fresh input on capture, but never replay a stick smoothing tail
++  // or movement accumulated while a previous direct session was paused.
++  if (now < raw_until_ ||
++      (!aim_time_valid_ && raw_until_ == std::chrono::steady_clock::time_point{})) {
++    dx = mouse_dx_;
++    dy = mouse_dy_;
++  }
++  mouse_dx_ = mouse_dy_ = 0.0f;
++  aim_time_valid_ = false;
++  raw_until_ = now + std::chrono::milliseconds(150);
++  return true;
++}
++
+ void MnkInputDriver::ClearStateLocked() {
++  raw_until_ = {};
+   std::memset(key_down_, 0, sizeof(key_down_));
+   mouse_dx_ = 0.0f;
+   mouse_dy_ = 0.0f;
+@@ -423,9 +458,14 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
+ 
+   int32_t rx = 0;
+   int32_t ry = 0;
+-  if (mouse_look_active) {
++  const bool direct = now < raw_until_ && REXCVAR_GET(mnk_raw_aim);
++  if (!direct && raw_until_ != std::chrono::steady_clock::time_point{}) {
++    raw_until_ = {};
++    mouse_dx_ = mouse_dy_ = 0.0f;
++  }
++  if (mouse_look_active && !direct) {
+     ComputeAimLocked(now, rx, ry);
+-  } else {
++  } else if (!mouse_look_active) {
+     mouse_dx_ = 0.0f;
+     mouse_dy_ = 0.0f;
+     aim_time_valid_ = false;
+@@ -553,6 +593,8 @@ void MnkInputDriver::ApplyMouseCapture() {
+     mouse_dx_ = 0.0f;
+     mouse_dy_ = 0.0f;
+     mouse_position_valid_ = false;
++    raw_until_ = {};
++    aim_time_valid_ = false;
+   }
+   RecenterCursor();
+ }
+@@ -580,6 +622,8 @@ void MnkInputDriver::ReleaseMouseCapture() {
+   mouse_dx_ = 0.0f;
+   mouse_dy_ = 0.0f;
+   mouse_position_valid_ = false;
++  raw_until_ = {};
++  aim_time_valid_ = false;
+ }
+ 
+ void MnkInputDriver::RecenterCursor() {

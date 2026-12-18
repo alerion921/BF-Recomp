@@ -46,10 +46,10 @@ constexpr std::array<KeybindSpec, RuntimeSettingsDialog::kKeybindCount>
 
 constexpr std::array<const char*, 7> kAnisotropyLabels = {
     "Game default", "Off", "1x", "2x", "4x", "8x", "16x"};
-constexpr std::array<const char*, 6> kFrameRateLabels = {
-    "60 FPS", "90 FPS", "120 FPS", "144 FPS", "165 FPS", "240 FPS"};
-constexpr std::array<double, 6> kFrameRates = {
-    60.0, 90.0, 120.0, 144.0, 165.0, 240.0};
+constexpr std::array<const char*, 7> kFrameRateLabels = {
+    "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "165 FPS", "240 FPS"};
+constexpr std::array<double, 7> kFrameRates = {
+    30.0, 60.0, 90.0, 120.0, 144.0, 165.0, 240.0};
 
 int ClosestFrameRateIndex(double value) {
   int closest = 0;
@@ -187,23 +187,42 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
         }
       }
 
+      DrawBool("bfbc2_realtime_frames", "Unlock gameplay FPS",
+               "Use elapsed time for client frames. Turn off to restore console timing.");
       if (IsLiveSetting("d3d12_present_frame_limiter") &&
           IsLiveSetting("d3d12_present_frame_limiter_fps")) {
         bool limiter =
             rex::cvar::Query<bool>("d3d12_present_frame_limiter");
-        if (ImGui::Checkbox("Host frame limiter", &limiter)) {
+        if (ImGui::Checkbox("Limit gameplay FPS", &limiter)) {
           Apply("d3d12_present_frame_limiter",
                 limiter ? "true" : "false");
         }
         int frame_rate = ClosestFrameRateIndex(
             rex::cvar::Query<double>("d3d12_present_frame_limiter_fps"));
         ImGui::BeginDisabled(!limiter);
-        if (ImGui::Combo("Frame limit", &frame_rate, kFrameRateLabels.data(),
+        if (ImGui::Combo("Gameplay limit", &frame_rate, kFrameRateLabels.data(),
                          static_cast<int>(kFrameRateLabels.size()))) {
           Apply("d3d12_present_frame_limiter_fps",
                 std::to_string(kFrameRates[frame_rate]));
         }
         ImGui::EndDisabled();
+      }
+      if (rex::cvar::Query<bool>("bfbc2_realtime_frames") &&
+          IsLiveSetting("bfbc2_menu_fps")) {
+        const int32_t fps = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
+        constexpr std::array<int32_t, 3> rates = {30, 60, 0};
+        constexpr std::array<const char*, 3> labels = {
+            "30 FPS", "60 FPS", "Follow gameplay"};
+        const std::string current = fps ? std::to_string(fps) + " FPS" : "Follow gameplay";
+        if (ImGui::BeginCombo("Main menu limit", current.c_str())) {
+          for (size_t i = 0; i < rates.size(); ++i) {
+            if (ImGui::Selectable(labels[i], fps == rates[i])) {
+              Apply("bfbc2_menu_fps", std::to_string(rates[i]));
+            }
+          }
+          ImGui::EndCombo();
+        }
+        ImGui::TextDisabled("The lower of the gameplay and main menu limits applies in menus.");
       }
       ImGui::EndTabItem();
     }
@@ -220,6 +239,8 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
 
       ImGui::BeginDisabled(!mnk_enabled);
       DrawBool("mnk_capture_mouse", "Capture mouse while playing");
+      DrawBool("mnk_raw_aim", "1:1 infantry mouse aim",
+               "Turn a fixed angle per count on foot. Enable capture for raw input.");
       if (IsLiveSetting("mnk_sensitivity")) {
         float sensitivity = static_cast<float>(
             rex::cvar::Query<double>("mnk_sensitivity"));
@@ -228,6 +249,19 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
                                ImGuiSliderFlags_AlwaysClamp)) {
           Apply("mnk_sensitivity", std::to_string(sensitivity));
         }
+      }
+      const bool direct = IsLiveSetting("mnk_raw_aim") &&
+                          rex::cvar::Query<bool>("mnk_raw_aim");
+      if (direct && IsLiveSetting("mnk_ads_sensitivity")) {
+        float ads = static_cast<float>(rex::cvar::Query<double>("mnk_ads_sensitivity"));
+        if (ImGui::SliderFloat("1:1 ADS sensitivity", &ads, 0.05f, 2.0f,
+                               "%.2fx", ImGuiSliderFlags_AlwaysClamp)) {
+          Apply("mnk_ads_sensitivity", std::to_string(ads));
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("1.00x keeps the hip-fire turn distance while zoomed.");
+        }
+        ImGui::TextDisabled("Deadzone and curve apply only to stick emulation.");
       }
       if (IsLiveSetting("mnk_aim_deadzone")) {
         float deadzone = static_cast<float>(

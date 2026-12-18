@@ -48,6 +48,10 @@ REXCVAR_DEFINE_STRING(gameplay_test_settings_root, "", "BFBC2/Debug",
                       "Directory containing the isolated gameplay-test XenonGameSettings.cfg");
 REXCVAR_DEFINE_BOOL(normal_frontend_settings, false, "BFBC2",
                     "Use a menu-enabled in-memory copy of XenonGameSettings.cfg");
+REXCVAR_DEFINE_BOOL(bfbc2_realtime_frames, true, "BFBC2",
+                    "Use elapsed time for client frames while keeping the original simulation rate");
+REXCVAR_DEFINE_INT32(bfbc2_menu_fps, 30, "BFBC2",
+                     "Additional main menu frame limit (0 follows gameplay)").range(0, 240);
 REXCVAR_DEFINE_STRING(
     direct_campaign_settings_level, "", "BFBC2/Debug",
     "Use an in-memory XenonGameSettings.cfg that loads SP_01 through SP_04 directly");

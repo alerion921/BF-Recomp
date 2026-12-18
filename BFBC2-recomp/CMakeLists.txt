@@ -15,6 +15,16 @@ endif()
 
 include(generated/rexglue.cmake)
 
+# Only the gameplay modules contain the frame timing and soldier aim hooks.
+foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
+    if(TARGET ${module})
+        target_sources(${module} PRIVATE
+            src/bfbc2_frame_timing.cpp
+            src/bfbc2_mouse_look.cpp
+        )
+    endif()
+endforeach()
+
 option(BFBC2_ENABLE_REGPU "Build the experimental ReGPU graphics system (Windows AMD64, D3D12)" OFF)
 if(BFBC2_ENABLE_REGPU)
     include(cmake/bfbc2_regpu.cmake)

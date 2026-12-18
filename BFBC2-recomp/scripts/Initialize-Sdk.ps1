@@ -47,6 +47,7 @@ $SdkDlcModuleVariantPatch = Join-Path $RepoRoot "patches\rexglue-dlc-module-vari
 $SdkXboxLiveEmulationPatch = Join-Path $RepoRoot "patches\rexglue-xbox-live-emulation.patch"
 $SdkSocketByteOrderPatch = Join-Path $RepoRoot "patches\rexglue-socket-byte-order.patch"
 $SdkMnkPcControlsPatch = Join-Path $RepoRoot "patches\rexglue-mnk-pc-controls.patch"
+$SdkMnkRawLookPatch = Join-Path $RepoRoot "patches\rexglue-mnk-raw-look.patch"
 
 function Invoke-Git {
     param([string[]]$Arguments)
@@ -261,10 +262,17 @@ Apply-GitPatch `
     -PatchPath $SdkSocketByteOrderPatch `
     -Description "ReXGlue socket address byte order (sendto, recvfrom)"
 
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkMnkPcControlsPatch `
-    -Description "ReXGlue keyboard/mouse aim, wheel binds and invert"
+# Raw look extends the stick fallback in the PC controls patch.
+if (-not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkMnkRawLookPatch -Reverse)) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkMnkPcControlsPatch `
+        -Description "ReXGlue keyboard/mouse aim, wheel binds and invert"
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkMnkRawLookPatch `
+        -Description "ReXGlue direct mouse look"
+}
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

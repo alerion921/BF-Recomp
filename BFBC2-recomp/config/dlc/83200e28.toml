@@ -1,6 +1,18 @@
 longjmp_address = 0x83207D90
 setjmp_address = 0x83207AC0
 
+# Soldier aim after the stick curve, before the game's yaw wrap and pitch limits.
+[[midasm_hook]]
+address = 0x82C70A08
+name = "Bfbc2MouseLook"
+registers = ["f12", "f31", "r30"]
+
+# Main client clock only, immediately before the game's timer mode setter.
+[[midasm_hook]]
+address = 0x82C0A324
+name = "Bfbc2FrameTiming"
+registers = ["r4", "r28"]
+
 [functions]
 0x82B80088 = {}
 0x82B83978 = {}

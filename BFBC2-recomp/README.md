@@ -92,12 +92,18 @@ It removes any test-level overrides from that copy without changing the
 original file. It also enables fast resolve readback, which is required for
 SP_01's rendered scene rather than only its text and HUD overlays.
 
-Press **Escape** while the game is running to open the in-game settings menu.
+Press **F1** while the game is running to open the in-game settings menu.
 It exposes only settings verified safe to change live, applies them
 immediately, and saves them automatically. Gameplay input is suppressed while
 the menu owns keyboard or mouse input, but the game simulation does not pause.
 See [Launcher and in-game settings](docs/Implementation/LauncherAndRuntimeSettings.md)
 for the complete startup/runtime split.
+
+Under **F1 → Video**, **Unlock gameplay FPS** uses the game's elapsed-time
+clock for client frames. It defaults to on. The Direct3D 12 gameplay limit
+sets a ceiling on presentation while the simulation keeps its original tick
+rate. The main menu defaults to 30 FPS. Choose 60 FPS or **Follow gameplay**
+to change it. Turn off **Unlock gameplay FPS** to restore console timing.
 
 Focus the game window and press Enter at the title screen. Mouse capture uses
 native relative motion on Win32 and SDL and releases automatically when the
@@ -110,7 +116,7 @@ Default mouse-and-keyboard controls:
 | Input | Xbox control | Typical BFBC2 action |
 | --- | --- | --- |
 | W / A / S / D | Left stick | Move |
-| Mouse | Right stick | Look |
+| Mouse | Direct infantry aim or right stick | Look |
 | Left mouse | Right trigger | Fire |
 | Right mouse | Left trigger | Aim |
 | Space | A | Jump / select |
@@ -122,6 +128,17 @@ Default mouse-and-keyboard controls:
 | Middle mouse | Right-stick click | Melee |
 | Arrow keys | D-pad | D-pad actions |
 | Tab / Enter | Back / Start | Scoreboard / pause |
+
+**1:1 infantry mouse aim** is enabled by default. Use mouse capture for raw
+relative movement. At `mnk_sensitivity = 1.0`, each mouse count turns the view
+by 0.07 degrees on foot. The default `mnk_ads_sensitivity = 1.0` keeps the same
+turn distance when zoomed. Lower it for finer adjustments.
+`mnk_invert_y` reverses vertical movement. The game still applies its own
+pitch limits and aim assist. Controller input stays on the original path.
+
+Set `mnk_raw_aim = false` to use stick emulation everywhere. The stick curve
+and deadzone settings apply to that path. When the soldier aim update stops,
+the driver falls back to stick emulation after 150 ms.
 
 Use `--mnk_sensitivity=<value>` to tune look speed. Bindings are cvars such as
 `--keybind_b=E,C` and accept comma-separated alternatives. Mouse button names

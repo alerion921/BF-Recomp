@@ -33,7 +33,9 @@
         "draw_resolution_scale_x": "2",
         "draw_resolution_scale_y": "2",
         "mnk_mode": "true",
-        "mnk_capture_mouse": "true"
+        "mnk_capture_mouse": "true",
+        "mnk_raw_aim": "true",
+        "mnk_ads_sensitivity": "0.65"
       }
     }
   ],
@@ -92,18 +94,39 @@
       "defaults": { "show_fps_counter": "false" }
     },
     {
-      "id": "frame_limit", "label": "Frame rate limit", "group": "Display",
-      "help": "Caps the frame rate for smoother pacing and less heat. Direct3D 12 only.",
+      "id": "realtime_frames", "label": "Unlock gameplay FPS", "group": "Display",
+      "help": "Use elapsed time for client frames. Turn off to restore the original console timing.",
+      "choices": [
+        { "label": "On", "set": { "bfbc2_realtime_frames": "true" } },
+        { "label": "Off", "set": { "bfbc2_realtime_frames": "false" } }
+      ],
+      "defaults": { "bfbc2_realtime_frames": "true" }
+    },
+    {
+      "id": "frame_limit", "label": "Gameplay FPS limit", "group": "Display",
+      "help": "Caps Direct3D 12 presentation. Enable Unlock gameplay FPS for rates above the console limit.",
       "choices": [
         { "label": "Off", "set": { "d3d12_present_frame_limiter": "false" } },
         { "label": "30", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "30.0" } },
         { "label": "60", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "60.0" } },
+        { "label": "90", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "90.0" } },
         { "label": "120", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "120.0" } },
         { "label": "144", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "144.0" } },
         { "label": "165", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "165.0" } },
         { "label": "240", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "240.0" } }
       ],
       "defaults": { "d3d12_present_frame_limiter": "false", "d3d12_present_frame_limiter_fps": "120.0" }
+    },
+    {
+      "id": "menu_fps", "label": "Main menu FPS limit", "group": "Display",
+      "help": "The lower of the gameplay and main menu limits applies in the main menu.",
+      "choices": [
+        { "label": "30", "set": { "bfbc2_menu_fps": "30" } },
+        { "label": "60", "set": { "bfbc2_menu_fps": "60" } },
+        { "label": "Follow gameplay", "set": { "bfbc2_menu_fps": "0" } }
+      ],
+      "defaults": { "bfbc2_menu_fps": "30" },
+      "when": { "bfbc2_realtime_frames": "true" }
     },
     {
       "id": "aspect", "label": "Aspect ratio", "group": "Display",
@@ -190,22 +213,39 @@
       "defaults": { "mnk_mode": "false", "mnk_capture_mouse": "false" }
     },
     {
+      "id": "raw_aim", "label": "1:1 infantry mouse aim", "group": "Controls",
+      "help": "Use a fixed angle per mouse count when aiming on foot. Mouse capture gives raw relative movement. Other views keep stick controls.",
+      "choices": [
+        { "label": "On", "set": { "mnk_raw_aim": "true" } },
+        { "label": "Off", "set": { "mnk_raw_aim": "false" } }
+      ],
+      "defaults": { "mnk_raw_aim": "true" },
+      "when": { "mnk_mode": "true" }
+    },
+    {
       "id": "sensitivity", "label": "Mouse sensitivity", "group": "Controls",
-      "help": "How fast the mouse turns the view. 1.0 is a full stick turn at a moderate mouse speed.",
+      "help": "With 1:1 infantry aim, 1.0 turns the view by 0.07 degrees per mouse count before zoom.",
       "slider": { "key": "mnk_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
       "defaults": { "mnk_sensitivity": "1.0" },
       "when": { "mnk_mode": "true" }
     },
     {
+      "id": "ads_sensitivity", "label": "1:1 ADS sensitivity", "group": "Controls",
+      "help": "Multiplier when aiming down sights. Set to 1.0 for the same turn distance as hip fire.",
+      "slider": { "key": "mnk_ads_sensitivity", "min": 0.05, "max": 2, "step": 0.05, "format": "%.2f" },
+      "defaults": { "mnk_ads_sensitivity": "1.0" },
+      "when": { "mnk_mode": "true", "mnk_raw_aim": "true" }
+    },
+    {
       "id": "aim_deadzone", "label": "Aim deadzone compensation", "group": "Controls",
-      "help": "Skips the game's stick deadzone so small mouse movements turn the view. Raise it if slow movements are ignored.",
+      "help": "Applies to stick emulation only. Raise it if the stick deadzone hides small movements.",
       "slider": { "key": "mnk_aim_deadzone", "min": 0, "max": 0.6, "step": 0.01, "format": "%.2f" },
       "defaults": { "mnk_aim_deadzone": "0.2" },
       "when": { "mnk_mode": "true" }
     },
     {
       "id": "aim_curve", "label": "Aim response curve", "group": "Controls",
-      "help": "Cancels the game's stick acceleration. Raise it if slow aiming feels too fast, lower it if fine aiming feels sluggish.",
+      "help": "Applies to stick emulation only. Adjusts the response to small movements.",
       "slider": { "key": "mnk_aim_curve", "min": 0.25, "max": 4, "step": 0.05, "format": "%.2f" },
       "defaults": { "mnk_aim_curve": "1.0" },
       "when": { "mnk_mode": "true" }

@@ -442,8 +442,9 @@ function renderBfSettings(g, data, body) {
 
 // Bad Company 2: the game's recomplauncher.json describes its settings (TOML values).
 function renderManifestSettings(g, data, body) {
-  const vals = { ...data.values };
-  const cur = (k, s) => (vals[k] !== undefined ? vals[k] : (s.defaults || {})[k]);
+  // A visibility condition can depend on another setting whose default
+  // has not been written to the user's TOML yet.
+  const vals = Object.assign({}, ...data.schema.map((s) => s.defaults), data.values);
   if (!data.installed) {
     body.append(h('div', { class: 'alert warn', style: 'margin:0 0 14px' },
       'These are saved next to the game once it is built. Build it first, then change them here.'));
@@ -458,11 +459,11 @@ function renderManifestSettings(g, data, body) {
     let n = 0;
     for (const s of data.schema.filter((x) => (x.group || 'General') === grp)) {
       if (s.advanced && !showAdvanced) continue;
-      if (s.when && !Object.entries(s.when).every(([k, x]) => cur(k, s) === x)) continue;
+      if (s.when && !Object.entries(s.when).every(([k, x]) => vals[k] === x)) continue;
       let control;
       if (s.slider) {
         const sl = s.slider;
-        const num = Number(String(cur(sl.key, s)).replace(/"/g, '')) || sl.min;
+        const num = Number(String(vals[sl.key]).replace(/"/g, '')) || sl.min;
         const digits = (/%\.(\d)f/.exec(sl.format || '') || [0, 2])[1];
         const out = h('output', {}, num.toFixed(digits));
         const input = h('input', { type: 'range', min: sl.min, max: sl.max, step: sl.step, value: num });
@@ -471,7 +472,7 @@ function renderManifestSettings(g, data, body) {
         input.disabled = !data.installed;
         control = h('div', { class: 'slider' }, input, out);
       } else {
-        const isOn = (c) => Object.entries(c.set).every(([k, x]) => cur(k, s) === x);
+        const isOn = (c) => Object.entries(c.set).every(([k, x]) => vals[k] === x);
         control = h('div', { class: 'seg' }, s.choices.map((c) => h('button', {
           class: isOn(c) ? 'on' : '', disabled: !data.installed, onclick: () => saveSettings(g, c.set),
         }, c.label)));

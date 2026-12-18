@@ -1,0 +1,80 @@
+// Compiled into Game and GameDlc. The hook runs on the client loop thread
+// just before the main timer's SetMode call, once per client frame.
+#include "bfbc2_recomp_init.h"
+
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#include <rex/cvar.h>
+#include <rex/memory.h>
+#include <rex/runtime.h>
+#include <rex/system/xmemory.h>
+
+namespace {
+
+bool InFrontend(uint32_t game) {
+  auto* runtime = rex::Runtime::instance();
+  if (!game || !runtime || !runtime->memory()) return false;
+  auto read = [memory = runtime->memory()](uint32_t address) -> uint32_t {
+    return *memory->TranslateVirtual<rex::be<uint32_t>*>(address);
+  };
+
+  // Same client and state fields used in the surrounding mode selection.
+  // Leave loading screens, in-level overlays and the F1 dialog alone.
+  const uint32_t client = read(game + 0xb4);
+  if (!client) return false;
+  const uint32_t state = read(client + 0xa0);
+  constexpr uint32_t kStateFrontEnd = 1;
+  constexpr uint32_t kStateWaitingUIFrontend = 12;
+  return state == kStateFrontEnd || state == kStateWaitingUIFrontend;
+}
+
+void PaceFrontend(int32_t fps) {
+  using Clock = std::chrono::steady_clock;
+  static thread_local Clock::time_point next{};
+  static thread_local int32_t previous_fps = 0;
+  if (fps != previous_fps) {
+    next = {};
+    previous_fps = fps;
+  }
+  if (fps <= 0) return;
+
+  // Wait only for the remainder of a frame. Retain the cadence across small
+  // scheduler delays, but never replay missed frames after a stall.
+  const auto interval = std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(1.0 / fps));
+  const auto now = Clock::now();
+  if (next > now) {
+    std::this_thread::sleep_until(next);
+    next += interval;
+  } else {
+    next = now + interval;
+  }
+}
+
+}  // namespace
+
+void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
+  if (!rex::cvar::Query<bool>("bfbc2_realtime_frames")) {
+    PaceFrontend(0);
+    return;
+  }
+
+  // Mode 3 is BC2's variable-delta path, also used by its second clock.
+  // It computes elapsed time and derives whole ticks from the original
+  // tick frequency. Modes 0/2 wait for Game.MaxFps or two vblanks, while
+  // mode 1 advances a fixed step per frame. Don't edit Game.MaxFps, the
+  // tick frequency, or the independent server job's timer.
+  mode.u64 = 3;
+
+  // The present limiter already handles gameplay. Add a slower deadline
+  // only in the frontend, without changing the user's saved gameplay cap.
+  int32_t fps = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
+  if (fps <= 0 || !InFrontend(game.u32) ||
+      (rex::cvar::Query<bool>("d3d12_present_frame_limiter") &&
+       rex::cvar::Query<double>("d3d12_present_frame_limiter_fps") <= fps)) {
+    fps = 0;
+  }
+  PaceFrontend(fps);
+}
