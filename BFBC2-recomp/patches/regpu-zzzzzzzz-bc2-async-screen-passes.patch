@@ -1,0 +1,14 @@
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -10582,7 +10582,9 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
+     }
+     g_waitWhat = "shader";
+     g_waitBlend = gpureg::Get(RB_BLENDCONTROL0);
+-    if (!asyncShaders)
++    // BFBC2: screen passes (tonemap, exposure, bloom) wait even with async shaders: a skipped
++    // luminance pass leaves the title's adapted exposure dark for the rest of the session.
++    if (!asyncShaders || ScreenPassMustDraw())
+         WaitHoldingImpl([&] {
+             return vs.state.load(std::memory_order_acquire) != CompiledShader::Pending && ps.state.load(std::memory_order_acquire) != CompiledShader::Pending;
+         });

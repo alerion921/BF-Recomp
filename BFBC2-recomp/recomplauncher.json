@@ -230,7 +230,7 @@
       "when": {"bfbc2_gpu_system":"\"regpu\""}
     },
     {
-      "id": "bfbc2_frame_generation", "label": "Frame generation", "group": "Upscaling",
+      "id": "bfbc2_frame_generation", "label": "Frame generation (FSR 3, works with DLSS)", "group": "Upscaling",
       "help": "AMD FidelityFX interpolates frames on ReGPU with DLSS or FSR 3. Off or FSR 1 switches to FSR 3 Native AA while enabled. The HUD can show artifacts. Base FPS measures real frames.",
       "choices": [
         { "label": "Off", "set": {"bfbc2_frame_generation":"false"} },

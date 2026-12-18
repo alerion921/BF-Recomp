@@ -13,6 +13,16 @@
 #include <rex/runtime.h>
 #include <rex/system/xmemory.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 bool InFrontend(uint32_t game) {
@@ -55,6 +65,23 @@ void PaceClient(double fps) {
   }
 }
 
+// ReGPU (in the host executable) runs guest vblanks at the video mode rate for
+// splash and frontend videos, and much faster in gameplay so BC2's vblank
+// presents don't cap it at 30 fps. Only the state change is reported.
+void ReportGameplayVblank(bool gameplay) {
+#ifdef _WIN32
+  using SetFn = void (*)(bool);
+  static const SetFn set = reinterpret_cast<SetFn>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(nullptr), "Bfbc2RegpuSetGameplayVblank")));
+  static thread_local int last = -1;
+  if (!set || last == int(gameplay)) return;
+  last = int(gameplay);
+  set(gameplay);
+#else
+  (void)gameplay;
+#endif
+}
+
 }  // namespace
 
 void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
@@ -67,6 +94,8 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
                 mode.u32, realtime ? 3u : mode.u32);
     last_setting = static_cast<int>(realtime);
   }
+  const bool frontend = InFrontend(game.u32);
+  ReportGameplayVblank(realtime && !frontend);
   if (!realtime) {
     PaceClient(0);
     return;
@@ -82,7 +111,7 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   // Vulkan has no DXGI present limiter. Pace its client once per frame.
   // D3D12 and ReGPU already limit presentation, so only add a slower menu cap.
   const int menu = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
-  double fps = menu > 0 && InFrontend(game.u32) ? double(menu) : 0.0;
+  double fps = menu > 0 && frontend ? double(menu) : 0.0;
   if (rex::cvar::Query<bool>("d3d12_present_frame_limiter")) {
     const double limit = std::clamp(
         rex::cvar::Query<double>("d3d12_present_frame_limiter_fps"), 1.0, 1000.0);

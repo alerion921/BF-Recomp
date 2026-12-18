@@ -159,6 +159,13 @@ std::atomic<bool> g_ring_check_pending{false};
 std::atomic<uint64_t> g_vblank_interrupts{0};
 std::atomic<uint64_t> g_cp_interrupts{0};
 
+// Guest vblank rates. The splash and frontend play videos timed by vblanks,
+// so they get the video mode rate. Gameplay presents on vblanks too, so it
+// gets ReGPU's own fast cadence (0) and the frame cap sets the frame rate.
+std::atomic<double> g_menu_vblank_hz{60.0};
+std::atomic<double> g_gameplay_vblank_hz{0.0};
+std::atomic<int> g_gameplay_vblank{-2};  // -2: ReGPU not running
+
 std::mutex g_threads_mutex;
 std::unique_ptr<std::vector<rex::system::object_ref<rex::system::XHostThread>>> g_threads;
 
@@ -889,10 +896,14 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
   const double refresh_hz = float(video_mode.refresh_rate);
   const double configured_guest_vblank_hz =
       rex::cvar::Query<double>("bfbc2_regpu_guest_vblank_hz");
-  // 0 keeps ReGPU's own cadence (twice the frame cap, VdSwap limits the rate).
-  // Forcing the 60 Hz video mode made BC2's two-vblank present wait cap at 30 fps.
+  // Splash and frontend use the video mode rate; gameplay uses ReGPU's own
+  // cadence (twice the frame cap), since 60 Hz caps BC2 at 30 fps. See
+  // Bfbc2RegpuSetGameplayVblank.
   const double guest_vblank_hz =
-      configured_guest_vblank_hz > 0.0 ? configured_guest_vblank_hz : 0.0;
+      configured_guest_vblank_hz > 0.0 ? configured_guest_vblank_hz : refresh_hz;
+  g_menu_vblank_hz.store(guest_vblank_hz);
+  g_gameplay_vblank_hz.store(configured_guest_vblank_hz > 0.0 ? configured_guest_vblank_hz : 0.0);
+  g_gameplay_vblank.store(-1);
 
   const int filter = std::clamp(rex::cvar::Query<int32_t>("anisotropic_override"), -1, 5);
   if ((REXCVAR_GET(bfbc2_lean_fetch) || filter >= 0) && !std::getenv("REGPU_LEAN_FETCH")) {
@@ -1087,6 +1098,7 @@ void ReGpuGraphicsSystem::BeginShutdown() {
   }
   REXLOG_INFO("ReGPU: shutdown began after {} presented frames; stopping GPU work",
               g_swaps.load());
+  g_gameplay_vblank.store(-2);
   regpu::Stop();
   regpu::GetHost() = {};
   g_memory = nullptr;
@@ -1101,3 +1113,15 @@ void ReGpuGraphicsSystem::Shutdown() {
 }
 
 }  // namespace bfbc2
+
+// Called by the gameplay modules (bfbc2_frame_timing.cpp) through
+// GetProcAddress, since they are separate DLLs. ReXGlue-only builds lack it.
+extern "C" __declspec(dllexport) void Bfbc2RegpuSetGameplayVblank(bool gameplay) {
+  const int state = gameplay ? 1 : 0;
+  int previous = bfbc2::g_gameplay_vblank.load();
+  do {
+    if (previous == -2 || previous == state) return;
+  } while (!bfbc2::g_gameplay_vblank.compare_exchange_weak(previous, state));
+  regpu::driver::SetRefreshRate(gameplay ? bfbc2::g_gameplay_vblank_hz.load()
+                                         : bfbc2::g_menu_vblank_hz.load());
+}

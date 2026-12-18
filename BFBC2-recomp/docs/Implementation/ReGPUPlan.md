@@ -273,6 +273,9 @@ Oracle data that depends on these tools must come from ReXGlue runs.
   blended-effect behavior but defaults `REGPU_NO_SETTLED_SKIP=1` to make
   settled opaque draws wait. An explicit `0` restores upstream behavior
   through the adapter normalization described above.
+- With `bfbc2_async_shaders`, `regpu-zzzzzzzz-bc2-async-screen-passes.patch`
+  still makes screen passes (tonemap, exposure, bloom) wait for their
+  shaders. Skipping BC2's luminance pass left the adapted exposure dark.
 - Fence timing that improves overlap can allow the title to overwrite memory
   before the host GPU consumes it. PGR4 needed overwrite tracing and a revised
   truthful-fence path.

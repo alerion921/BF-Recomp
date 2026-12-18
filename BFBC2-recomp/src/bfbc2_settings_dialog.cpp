@@ -176,7 +176,7 @@ void RuntimeSettingsView::ReGpuGraphics() {
     SaveRestart("bfbc2_upscaler", scalers[selected]);
   combo("bfbc2_upscale_quality", "Quality", "Native AA (DLAA, no FPS gain)\0Quality\0Balanced\0Performance\0Ultra performance\0", 4);
   if (selected != 3) slider("bfbc2_upscale_sharpness", "FSR sharpness", 0.f, 1.f);
-  option("bfbc2_frame_generation", "AMD frame generation");
+  option("bfbc2_frame_generation", "Frame generation (FSR 3, works with DLSS)");
 #if BFBC2_HAS_DXR
   combo("bfbc2_ray_effects", "DXR", "Off\0Contact shadows\0Ambient occlusion\0Both\0", 3);
   ImGui::TextDisabled("DXR uses visible surfaces and a camera-relative light.");

@@ -103,7 +103,8 @@ set(_bfbc2_regpu_cache_neutral_patches
     "regpu-zzz-stop-lifecycle.patch"
     "regpu-zzzz-resolve-fetch-layout.patch"
     "regpu-zzzzzz-bc2-prewarm.patch"
-    "regpu-zzzzzzz-bc2-level-pipelines.patch")
+    "regpu-zzzzzzz-bc2-level-pipelines.patch"
+    "regpu-zzzzzzzz-bc2-async-screen-passes.patch")
 foreach(_patch IN LISTS _bfbc2_regpu_patches)
     file(SHA256 "${_patch}" _hash)
     string(APPEND _bfbc2_regpu_patch_stamp "${_hash}")

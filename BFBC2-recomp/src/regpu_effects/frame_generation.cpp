@@ -53,7 +53,7 @@ void Disable() {
 }
 }
 
-bool CreateSwapChain(ID3D12Device* device, IDXGIFactory4* factory, ID3D12CommandQueue* queue,
+bool FsrCreateSwapChain(ID3D12Device* device, IDXGIFactory4* factory, ID3D12CommandQueue* queue,
                      HWND hwnd, DXGI_SWAP_CHAIN_DESC1& sd, IDXGISwapChain3** output) {
     ffxCreateContextDescFrameGenerationVersion version{};
     version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
@@ -88,7 +88,7 @@ bool CreateSwapChain(ID3D12Device* device, IDXGIFactory4* factory, ID3D12Command
     sc.swapchain = &chain;
     if (ffxCreateContext(&swapContext, &sc.header, nullptr) != FFX_API_RETURN_OK || !chain) {
         Log("BC2 FG: swap chain unavailable, keeping native presentation");
-        Shutdown();
+        FsrShutdown();
         return false;
     }
     width = sd.Width;
@@ -100,7 +100,7 @@ bool CreateSwapChain(ID3D12Device* device, IDXGIFactory4* factory, ID3D12Command
     return true;
 }
 
-void PrepareFrame(ID3D12GraphicsCommandList* list, const DlssSetup& s, const DlssFrame& in) {
+void FsrPrepareFrame(ID3D12GraphicsCommandList* list, const DlssSetup& s, const DlssFrame& in) {
     if (!generation || failed || prepared || s.outputWidth != width || s.outputHeight != height ||
         !s.depthInverted || !in.depth || !in.motion) return;
     bool reset = !enabled || in.reset || in.frameTimeMs > 100.f;
@@ -135,17 +135,17 @@ void PrepareFrame(ID3D12GraphicsCommandList* list, const DlssSetup& s, const Dls
     }
 }
 
-bool RecentlyGenerated() {
+bool FsrRecentlyGenerated() {
     const auto last = generated.load();
     return enabled && last && sequence >= last && sequence - last <= 3;
 }
 
-void BeforePresent(bool gameplay) {
+void FsrBeforePresent(bool gameplay) {
     if (!gameplay || !prepared) Disable();
     prepared = false;
 }
 
-void Shutdown() {
+void FsrShutdown() {
     Disable();
     if (swapContext) {
         ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait{};
@@ -160,16 +160,31 @@ void Shutdown() {
     sequence = 0;
     generated = 0;
     dispatchError = false;
+}
+#else
+bool FsrCreateSwapChain(ID3D12Device*, IDXGIFactory4*, ID3D12CommandQueue*, HWND,
+                     DXGI_SWAP_CHAIN_DESC1&, IDXGISwapChain3**) { return false; }
+void FsrPrepareFrame(ID3D12GraphicsCommandList*, const DlssSetup&, const DlssFrame&) {}
+void FsrBeforePresent(bool) {}
+bool FsrRecentlyGenerated() { return false; }
+void FsrShutdown() {}
+#endif
+
+
+// The public entry points; the FidelityFX path is the only backend for now.
+bool CreateSwapChain(ID3D12Device* device, IDXGIFactory4* factory, ID3D12CommandQueue* queue,
+                     HWND hwnd, DXGI_SWAP_CHAIN_DESC1& sd, IDXGISwapChain3** output) {
+    return FsrCreateSwapChain(device, factory, queue, hwnd, sd, output);
+}
+void PrepareFrame(ID3D12GraphicsCommandList* list, const DlssSetup& s, const DlssFrame& in) {
+    FsrPrepareFrame(list, s, in);
+}
+void BeforePresent(bool gameplay) { FsrBeforePresent(gameplay); }
+bool RecentlyGenerated() { return FsrRecentlyGenerated(); }
+void Shutdown() {
+    FsrShutdown();
 #ifdef BC2_DXR
     ReleaseTracing();
 #endif
 }
-#else
-bool CreateSwapChain(ID3D12Device*, IDXGIFactory4*, ID3D12CommandQueue*, HWND,
-                     DXGI_SWAP_CHAIN_DESC1&, IDXGISwapChain3**) { return false; }
-void PrepareFrame(ID3D12GraphicsCommandList*, const DlssSetup&, const DlssFrame&) {}
-void BeforePresent(bool) {}
-bool RecentlyGenerated() { return false; }
-void Shutdown() {}
-#endif
 }
