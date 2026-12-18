@@ -58,6 +58,8 @@ $SdkFrameGenerationPatch = Join-Path $RepoRoot "patches\rexglue-bc2-frame-genera
 $SdkVulkanPresentationPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-presentation.patch"
 $SdkDx12DlssPatch = Join-Path $RepoRoot "patches\rexglue-bc2-dx12-dlss.patch"
 $SdkFrameCadencePatch = Join-Path $RepoRoot "patches\rexglue-bc2-frame-cadence.patch"
+$SdkDx12StallsPatch = Join-Path $RepoRoot "patches\rexglue-bc2-dx12-stalls.patch"
+$SdkDx12PrewarmPatch = Join-Path $RepoRoot "patches\rexglue-bc2-dx12-prewarm.patch"
 
 # The portable BF-Recomp tree vendors BC2 without a third_party SDK gitlink.
 # Its launcher reads the patch declarations above and owns the pinned checkout.
@@ -370,6 +372,16 @@ Apply-GitPatch `
     -Repository $SdkPath `
     -PatchPath $SdkFrameCadencePatch `
     -Description "BC2 fresh frame timing, UI wakeups and Vulkan readback pacing"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkDx12StallsPatch `
+    -Description "BC2 DX12 device warmup, pipeline creation and repeated resolve pacing"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkDx12PrewarmPatch `
+    -Description "BC2 DX12 map pipeline warmup and adaptive DLSS frame generation"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

@@ -77,11 +77,89 @@ RuntimeSettingsDialog::RuntimeSettingsDialog(
 }
 
 void RuntimeSettingsDialog::Show() { view_.Show(); SetDrawActive(true); }
-void RuntimeSettingsDialog::Hide() { view_.Hide(); SetDrawActive(false); }
+void RuntimeSettingsDialog::Hide() {
+  private_mode_ = nullptr;
+  view_.Hide();
+  SetDrawActive(false);
+}
 void RuntimeSettingsDialog::Toggle() { visible() ? Hide() : Show(); }
 void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
-  view_.Draw(io, imgui_drawer());
+  if (private_mode_) DrawPrivate(io);
+  else view_.Draw(io, imgui_drawer());
   if (!visible()) SetDrawActive(false);
+}
+
+void RuntimeSettingsDialog::ShowPrivate(OnlineMode& online, PrivatePage page) {
+  if (private_mode_ && page == PrivatePage::kPicker) {
+    Hide();
+    return;
+  }
+  view_.Hide();
+  private_mode_ = &online;
+  private_page_ = page;
+  direct_ = false;
+  const auto& levels = online.private_levels();
+  if (page == PrivatePage::kTeam || page == PrivatePage::kCoop) {
+    for (size_t i = 0; i < levels.size(); ++i) {
+      if (levels[i].id.starts_with("ONS_") == (page == PrivatePage::kCoop)) {
+        level_ = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  SetDrawActive(true);
+}
+
+void RuntimeSettingsDialog::DrawPrivate(ImGuiIO& io) {
+  const float unit = ImGui::GetFontSize();
+  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+                          ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  ImGui::SetNextWindowSize(ImVec2(std::min(38.f * unit, io.DisplaySize.x), 0));
+  bool open = !ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  if (ImGui::Begin("Private Game##bfbc2", &open, ImGuiWindowFlags_NoCollapse |
+                   ImGuiWindowFlags_AlwaysAutoResize)) {
+    const auto& levels = private_mode_->private_levels();
+    const bool ready = private_mode_->PrivateReady() && !levels.empty();
+    ImGui::TextWrapped("Start without Xbox Live. This match stays off the LAN and master lists.");
+    if (!ready) {
+      ImGui::TextWrapped("Return to the main menu to start a private game.");
+    } else {
+      if (private_page_ == PrivatePage::kError) {
+        ImGui::TextWrapped("Could not start a local match. Check the [Online] log entries.");
+      }
+      ImGui::Spacing();
+      ImGui::SetNextItemWidth(-1.f);
+      if (ImGui::BeginCombo("##private-level", levels[level_].label.c_str(),
+                            ImGuiComboFlags_HeightLarge)) {
+        for (int i = 0; i < static_cast<int>(levels.size()); ++i) {
+          ImGui::PushID(i);
+          if (ImGui::Selectable(levels[i].label.c_str(), i == level_)) level_ = i;
+          if (i == level_) ImGui::SetItemDefaultFocus();
+          ImGui::PopID();
+        }
+        ImGui::EndCombo();
+      }
+      ImGui::Spacing();
+      const int port = private_mode_->DirectPort();
+      if (port) ImGui::Checkbox("Allow direct IP connections", &direct_);
+      if (port && direct_) {
+        ImGui::TextWrapped("No password. Anyone who can reach UDP port %d can join.", port);
+      } else {
+        ImGui::TextDisabled("Only this PC can join.");
+      }
+      ImGui::Spacing();
+      if (ImGui::Button("Start private game") &&
+          private_mode_->QueuePrivate(level_, port && direct_)) open = false;
+      if (private_page_ == PrivatePage::kOnlineChoice) {
+        ImGui::SameLine();
+        if (ImGui::Button("Continue online") && private_mode_->QueuePrivate(-1)) open = false;
+      }
+      ImGui::SameLine();
+    }
+    if (ImGui::Button("Cancel")) open = false;
+  }
+  ImGui::End();
+  if (!open) Hide();
 }
 
 RuntimeSettingsView::RuntimeSettingsView(std::filesystem::path config_path)
@@ -427,6 +505,9 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
           Apply("bfbc2_dx_sharpness", std::to_string(sharp / 20.0));
         DrawBool("bfbc2_dx_dlssg", "NVIDIA DLSS Frame Generation (2x)",
                  "Includes generated frames in the FPS cap. Disable for a rendered FPS benchmark.");
+        if (rex::cvar::Query<bool>("bfbc2_dx_dlssg"))
+          DrawBool("bfbc2_dx_adaptive_fg", "Adaptive frame generation",
+                   "With a cap, use 2x only when sustained rendered FPS falls below half the cap.");
         ImGui::EndDisabled();
         ImGui::TextDisabled("Gameplay only. F2 shows active effects. Camera motion is estimated.");
         ImGui::Separator();

@@ -64,6 +64,10 @@ REXCVAR_DEFINE_BOOL(bfbc2_dx_dlss, false, "BFBC2/Graphics", "DX12 NVIDIA DLSS Su
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(bfbc2_dx_dlssg, false, "BFBC2/Graphics", "DX12 NVIDIA frame generation (2x)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(bfbc2_dx_adaptive_fg, false, "BFBC2/Graphics", "Prefer real frames above half the output cap")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(bfbc2_dx_map_warmup, 384, "BFBC2/Graphics", "Maximum additional DX12 map pipelines at startup")
+    .range(0, 1024).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(bfbc2_dx_quality, 3, "BFBC2/Graphics", "DX12 DLSS quality")
     .range(1, 3).lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(bfbc2_dx_sharpness, 0.3, "BFBC2/Graphics", "DX12 DLSS sharpening")
@@ -382,7 +386,15 @@ void Bfbc2RecompApp::OnPostLaunchModule(rex::system::XThread *thread) {
     REX_FATAL("Cannot install BFBC2 native frame capture hooks");
     return;
   }
-  online_.Start(runtime(), package_view_.dlc_version);
+  std::function<void(bfbc2::PrivatePage)> show_private;
+  if (runtime_settings_dialog_) {
+    show_private = [this](bfbc2::PrivatePage page) {
+      app_context().CallInUIThreadDeferred([this, page] {
+        if (runtime_settings_dialog_) runtime_settings_dialog_->ShowPrivate(online_, page);
+      });
+    };
+  }
+  online_.Start(runtime(), package_view_, std::move(show_private));
   if (package_view_.dlc_version != 0) {
     // The gameplay-test tooling hooks fixed addresses in the disc's Game.xex.
     REXLOG_INFO("Gameplay-test tooling is disabled while downloadable content version {} "
@@ -420,7 +432,7 @@ void Bfbc2RecompApp::OnCreateDialogs(rex::ui::ImGuiDrawer *drawer) {
     survey_dialog_ = std::make_unique<bfbc2::SurveyDialog>(drawer, native_renderer_);
   }
   rex::ui::RegisterBind("bind_bfbc2_online", "F9",
-                        "Host or join the launcher's multiplayer server now",
+                        "Open Private Game or start the launcher's host/join request",
                         [this] { online_.Trigger(); });
 }
 

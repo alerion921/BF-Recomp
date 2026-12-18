@@ -202,6 +202,16 @@
       "defaults": {"bfbc2_dx_dlssg":"false"}
     },
     {
+      "id": "bfbc2_dx_adaptive_fg", "label": "Adaptive frame generation", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true", "bfbc2_dx_dlssg":"true"},
+      "help": "Prefer real frames when performance is high. Enable 2x for sustained drops below half your FPS cap. Uncapped gameplay keeps fixed 2x.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_adaptive_fg":"false"}},
+        {"label":"On", "set":{"bfbc2_dx_adaptive_fg":"true"}}
+      ],
+      "defaults": {"bfbc2_dx_adaptive_fg":"false"}
+    },
+    {
       "id": "bfbc2_vk_upscaler", "label": "Upscaling", "group": "Upscaling",
       "when": {"gpu_backend":"\"vulkan\""},
       "help": "ReXGlue Vulkan. Change live with F1. Native AA needs 2x render scale at 1440p or 3x at 4K. DLSS and DLAA require NVIDIA RTX. Missing scene inputs use the original frame.",
@@ -275,6 +285,17 @@
         { "label": "On", "set": {"present_dither":"true"} }
       ],
       "defaults": {"present_dither":"false"}
+    },
+    {
+      "id": "bfbc2_dx_map_warmup", "label": "DX12 map pipeline warmup", "group": "Performance",
+      "when": {"gpu_backend":"\"d3d12\""},
+      "help": "Use installed map shader pairs and previously recorded draw states to prepare likely pipelines at startup. Extended can increase startup time and memory. Recorded pipelines are loaded even when Off.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_map_warmup":"0"}},
+        {"label":"Standard", "set":{"bfbc2_dx_map_warmup":"384"}},
+        {"label":"Extended", "set":{"bfbc2_dx_map_warmup":"1024"}}
+      ],
+      "defaults": {"bfbc2_dx_map_warmup":"384"}
     },
     {
       "id": "latency", "label": "Presentation queue", "group": "Performance",

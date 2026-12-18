@@ -24,6 +24,7 @@
 #endif
 
 #include "bfbc2_online.h"
+#include "bfbc2_package_manifest.h"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -82,6 +84,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 // Game.xex (downloadable content) addresses.
+constexpr uint32_t kMenuVtable = 0x82A14FD4;         // constructor at 82D85E4C
 constexpr uint32_t kMenuHandler = 0x82D91048;        // (this, char* action, char* arg)
 constexpr uint32_t kMenuHandlerVtableSlot = 0x82A14FFC;
 constexpr uint32_t kHostActionName = 0x82A26F20;     // "hostMultiplayerLocal"
@@ -104,6 +107,16 @@ constexpr uint32_t kClientInstance = 0x82CED470;     // () -> client network
 constexpr uint32_t kConnectSecondaryMessage = 40;
 constexpr uint32_t kMessageSize = 144;
 constexpr std::string_view kHostActionText = "hostMultiplayerLocal";
+
+// Game.xex#83200e28. Same typed settings lookup used at 82C41D74 and
+// 82E20BD4. Resolve on the frontend thread, never from ImGui.
+constexpr uint32_t kSettings = 0x83662F5C;
+constexpr uint32_t kFindSetting = 0x82BAFB98;
+constexpr uint32_t kOnslaughtName = 0x82A09C70;
+constexpr uint32_t kPlayersName = 0x82A1CEF8;
+constexpr uint32_t kServerPortName = 0x82A06E60;
+constexpr uint32_t kBoolType = 0x83D03614;
+constexpr uint32_t kIntType = 0x83D03664;
 
 struct Hook {
   uint32_t address;
@@ -131,6 +144,11 @@ Hook g_socket_receive{kSocketReceive, &SocketReceiveHook};
 
 enum class Mode { kNone, kHost, kJoin };
 
+struct PrivateRequest {
+  int level = -2;  // Idle. -1 resumes the original online request.
+  int port = 0;    // Local only unless explicitly selected for this match.
+};
+
 struct State {
   Mode mode = Mode::kNone;
   bool trace = false;
@@ -140,6 +158,14 @@ struct State {
   std::atomic<bool> graphics_pending{false};
   std::atomic<bool> auto_done{false};
   std::atomic<bool> hosting{false};
+  std::atomic<bool> in_frontend{false};
+  std::atomic<PrivateRequest> private_request{};
+  std::atomic<int> direct_port{0};
+  bool port_changed = false;
+  uint32_t previous_port = 0;
+  bool private_active = false;
+  uint32_t previous_players = 0;
+  uint8_t previous_onslaught = 0;
   std::atomic<uint32_t> menu_this{0};
   std::atomic<int64_t> menu_seen_ms{0};
   std::atomic<int64_t> first_pump_ms{0};
@@ -160,18 +186,18 @@ void Announce(const std::string& line) {
 
 bool Committed(uint32_t address, uint32_t size) {
   auto* memory = rex::Runtime::instance()->memory();
-  if (address < 0x1000) {
+  if (address < 0x1000 || !size || size - 1 > UINT32_MAX - address) {
     return false;
   }
-  for (uint32_t page = address & ~0xFFFu; page < address + size; page += 0x1000) {
+  for (uint32_t page = address & ~0xFFFu;; page += 0x1000) {
     auto* heap = memory->LookupHeap(page);
     rex::memory::HeapAllocationInfo info{};
     if (!heap || !heap->QueryRegionInfo(page, &info) ||
         !(info.state & rex::memory::kMemoryAllocationCommit)) {
       return false;
     }
+    if (page == ((address + size - 1) & ~0xFFFu)) return true;
   }
-  return true;
 }
 
 uint32_t LoadWord(uint32_t address) {
@@ -268,25 +294,26 @@ std::string ModeName(const std::string& map) {
 
 // ---- Hosting and joining ----
 
-void Host(PPCContext& ctx, uint8_t* base) {
+bool Host(PPCContext& ctx, uint8_t* base, const std::string& level, bool local) {
   PPCFunc* handler = g_menu.original.load();
   const uint32_t self = g.menu_this.load();
-  const uint32_t action = GuestString(kHostActionText);
-  const uint32_t map = GuestString(g.map);
-  if (!handler || !action || !map) {
-    REXLOG_ERROR("[Online] cannot host {}: the menu is not hooked yet", g.map);
-    return;
+  const uint32_t map = GuestString(level);
+  if (!handler || !map || (local && !self)) {
+    REXLOG_ERROR("[Online] cannot host {}: the menu is not hooked yet", level);
+    return false;
   }
   if (!self) {
     REXLOG_WARN("[Online] the main menu has not been used yet; hosting without its object");
   }
-  REXLOG_INFO("[Online] hosting {} (menu 0x{:08X})", g.map, self);
-  g.hosting = true;
-  CallGuest(ctx, base, handler, self, action, map);
-  Announce("hosting " + g.map);
+  REXLOG_INFO("[Online] hosting {} (menu 0x{:08X}, unlisted={})", level, self, local);
+  g.hosting = !local;
+  CallGuest(ctx, base, handler, self, kHostActionName, map);
+  if (local) return true;  // No LAN beacon or master announcement.
+  Announce("hosting " + level);
   if (auto* owner = g.owner.load()) {
     owner->StartServices();
   }
+  return true;
 }
 
 void Join(PPCContext& ctx, uint8_t* base) {
@@ -320,6 +347,109 @@ void Join(PPCContext& ctx, uint8_t* base) {
   Announce("joining " + g.address);
 }
 
+// Keep launcher and campaign defaults intact. The title caches pointers to
+// these fields, so edit their values and resolve them again after a level.
+bool PrivateSettings(PPCContext& ctx, uint8_t* base, bool restore, bool coop = false,
+                     int direct_port = 0) {
+  // Stop widening socket binds even if a level change invalidated the
+  // settings manager. Retain the saved port for a later restore attempt.
+  if (restore) g.direct_port = 0;
+  auto* lookup = Guest(kFindSetting);
+  const uint32_t manager = LoadWord(kSettings);
+  if (!lookup || manager < 4 || !Committed(manager - 4, 100)) return false;
+  const uint32_t flag = CallGuest(ctx, base, lookup, manager, kOnslaughtName, kBoolType);
+  const uint32_t players = CallGuest(ctx, base, lookup, manager, kPlayersName, kIntType);
+  const bool change_port = restore ? g.port_changed : direct_port != 0;
+  const uint32_t port = change_port
+      ? CallGuest(ctx, base, lookup, manager, kServerPortName, kIntType) : 0;
+  if (change_port && (!Committed(port, 4) || (port & 3))) return false;
+  if (!Committed(flag, 1) || !Committed(players, 4) || (players & 3) ||
+      REX_LOAD_U8(flag) > 1 || REX_LOAD_U32(players) > 64) {
+    return false;
+  }
+  if (!restore) {
+    g.previous_players = REX_LOAD_U32(players);
+    g.previous_onslaught = REX_LOAD_U8(flag);
+  }
+  REX_STORE_U8(flag, restore ? g.previous_onslaught : uint8_t(coop));
+  REX_STORE_U32(players, restore ? g.previous_players : 1u);
+  if (change_port) {
+    if (!restore) g.previous_port = REX_LOAD_U32(port);
+    REX_STORE_U32(port, restore ? g.previous_port : static_cast<uint32_t>(direct_port));
+  }
+  g.direct_port = direct_port;
+  g.port_changed = direct_port != 0;
+  g.private_active = !restore;
+  return true;
+}
+
+void RunPrivateRequest(PPCContext& ctx, uint8_t* base) {
+  if (g.private_request.load().level == -2) return;
+  const auto request = g.private_request.exchange(PrivateRequest{});
+  auto* owner = g.owner.load();
+  if (request.level == -2 || !owner || !owner->PrivateReady() || !GameDataMatches()) return;
+  const uint32_t self = g.menu_this.load();
+  const uint32_t table = LoadWord(self);
+  if (table != kMenuVtable) {
+    REXLOG_ERROR("[Online] local menu object changed (vtable 0x{:08X}), ignoring request", table);
+    owner->ShowPrivate(PrivatePage::kError);
+    return;
+  }
+  if (request.level == -1) {
+    const uint32_t action = GuestString("presenceRequestOnline");
+    const uint32_t arg = GuestString("1");
+    if (action && arg) CallGuest(ctx, base, g_menu.original.load(), self, action, arg);
+    return;
+  }
+  const auto& levels = owner->private_levels();
+  if (static_cast<size_t>(request.level) >= levels.size() || g.private_active) return;
+  const auto& level = levels[request.level].id;
+  if (!PrivateSettings(ctx, base, false, level.starts_with("ONS_"), request.port)) {
+    REXLOG_ERROR("[Online] could not resolve local server settings");
+    owner->ShowPrivate(PrivatePage::kError);
+    return;
+  }
+  g.in_frontend = false;
+  if (!Host(ctx, base, level, true)) {
+    PrivateSettings(ctx, base, true);
+    g.in_frontend = true;
+    owner->ShowPrivate(PrivatePage::kError);
+  }
+}
+
+bool PrivateMenu(PPCContext& ctx, uint8_t* base, OnlineMode& owner,
+                 std::string_view action, std::string_view arg) {
+  const bool entering = action == "onEnterPage" || action == "transitionTo";
+  const bool campaign = action == "newSP" || action == "startSingleplayer" ||
+                        action == "startSavedSingleplayer" || action == "continueSP";
+  const bool main = entering && (arg == "main" || arg == "main_nam" || arg == "river-main");
+  if (g.private_active && (main || campaign) && !PrivateSettings(ctx, base, true)) {
+    REXLOG_ERROR("[Online] could not restore server settings on return to menu");
+  }
+  if (main || (entering && (arg == "coop-create" || arg == "mp-teammatch"))) {
+    g.in_frontend = !g.private_active;
+  } else if (campaign || entering || action == "doSpawn") {
+    g.in_frontend = false;
+    g.private_request = PrivateRequest{};
+  }
+  if (!owner.PrivateReady()) return false;
+  if (action == "onEnterPage" && (arg == "coop-create" || arg == "mp-teammatch")) {
+    owner.ShowPrivate(arg == "coop-create" ? PrivatePage::kCoop : PrivatePage::kTeam);
+    return false;  // Keep the page transition and Back handling intact.
+  }
+  if (action == "startPeerHostedGame" && arg.find(",string,public,NO") != arg.npos) {
+    owner.ShowPrivate(PrivatePage::kCoop);
+    return true;
+  }
+  // The main movie can ask to go online *before* naming the selected
+  // page. This request is shared, so keep a route to its original action.
+  if (action == "presenceRequestOnline" && arg == "1") {
+    owner.ShowPrivate(PrivatePage::kOnlineChoice);
+    return true;
+  }
+  return false;
+}
+
 // ---- Hooks ----
 
 void MenuHandlerHook(PPCContext& ctx, uint8_t* base) {
@@ -327,9 +457,18 @@ void MenuHandlerHook(PPCContext& ctx, uint8_t* base) {
   g.menu_this = ctx.r3.u32;
   int64_t expected = 0;
   g.menu_seen_ms.compare_exchange_strong(expected, NowMs());
-  if (g.trace || logged.fetch_add(1) < 60) {
-    REXLOG_INFO("[Online] menu 0x{:08X} action '{}' arg '{}'", ctx.r3.u32,
-                LoadString(ctx.r4.u32), LoadString(ctx.r5.u32));
+  const bool log = g.trace || (g.mode != Mode::kNone && logged.fetch_add(1) < 60);
+  if (g.mode == Mode::kNone || log) {
+    const auto action = LoadString(ctx.r4.u32);
+    const auto arg = LoadString(ctx.r5.u32, action == "startPeerHostedGame" ? 512 : 96);
+    auto* owner = g.owner.load();
+    if (g.mode == Mode::kNone && owner && PrivateMenu(ctx, base, *owner, action, arg)) {
+      REXLOG_INFO("[Online] local menu opened for {}", action);
+      return;
+    }
+    if (log) {
+      REXLOG_INFO("[Online] menu 0x{:08X} action '{}' arg '{}'", ctx.r3.u32, action, arg);
+    }
   }
   if (PPCFunc* original = g_menu.original.load()) {
     original(ctx, base);
@@ -342,7 +481,9 @@ void FrontendPumpHook(PPCContext& ctx, uint8_t* base) {
   }
   // The guest can already be pumping menu events while ReGPU compiles.
   // Keep F9 queued and start the automatic delay after preparation.
-  if (g.mode == Mode::kNone || g.graphics_pending.load()) {
+  if (g.graphics_pending.load()) return;
+  if (g.mode == Mode::kNone) {
+    RunPrivateRequest(ctx, base);
     return;
   }
   const int64_t now = NowMs();
@@ -368,7 +509,7 @@ void FrontendPumpHook(PPCContext& ctx, uint8_t* base) {
   g.auto_done = true;
   REXLOG_INFO("[Online] starting: {}", reason);
   if (g.mode == Mode::kHost) {
-    Host(ctx, base);
+    Host(ctx, base, g.map, false);
   } else {
     Join(ctx, base);
   }
@@ -402,7 +543,10 @@ void SocketOpenHook(PPCContext& ctx, uint8_t* base) {
   if (readable) {
     port = REX_LOAD_U16(address + 2);
     ip = REX_LOAD_U32(address + 4);
-    if (g.hosting && ip == kLoopback && REXCVAR_GET(online_force_listen)) {
+    // A private host only opens the explicitly selected game port. Other
+    // loopback sockets (including the client's port 1001) stay local.
+    const bool direct = port && port == g.direct_port.load();
+    if ((g.hosting || direct) && ip == kLoopback && REXCVAR_GET(online_force_listen)) {
       REX_STORE_U32(address + 4, 0);
       REXLOG_INFO("[Online] socket: the server listens on every interface, not only 127.0.0.1");
       ip = 0;
@@ -489,6 +633,42 @@ void ClientListenerHook(PPCContext& ctx, uint8_t* base) {
   if (PPCFunc* original = g_listener.original.load()) {
     original(ctx, base);
   }
+}
+
+// Match the launcher's level IDs, including maps available only on disc.
+std::vector<PrivateLevel> InstalledLevels(rex::Runtime& runtime,
+                                          const EffectivePackageView& packages) {
+  std::vector<PrivateLevel> levels;
+  const auto disc = runtime.game_data_root() / "dist/xenon/levels";
+  auto add = [&](std::string id, std::string label) {
+    const auto file = "levels/" + id + "/level-00.fbrb";
+    std::error_code ec;
+    if (packages.Find(file) || std::filesystem::is_regular_file(disc / id / "level-00.fbrb", ec)) {
+      levels.push_back({std::move(id), std::move(label)});
+    }
+  };
+  add("ONS_MP_002", "Onslaught - Valparaiso");
+  add("ONS_MP_004", "Onslaught - Isla Inocentes");
+  add("ONS_MP_005", "Onslaught - Atacama Desert");
+  add("ONS_MP_008", "Onslaught - Nelson Bay");
+  static constexpr const char* maps[][2] = {
+      {"MP_001", "Panama Canal"}, {"MP_002", "Valparaiso"}, {"MP_003", "Laguna Alta"},
+      {"MP_004", "Isla Inocentes"}, {"MP_005", "Atacama Desert"}, {"MP_006", "Arica Harbor"},
+      {"MP_007", "White Pass"}, {"MP_008", "Nelson Bay"}, {"MP_009", "Laguna Presa"},
+      {"MP_012", "Port Valdez"}, {"MP_SP_002", "Cold War"}, {"MP_SP_005", "Heavy Metal"},
+      {"BC1_OASIS_", "Oasis"}, {"BC1_HARVEST_DAY_", "Harvest Day"},
+      {"NAM_MP_002", "Vietnam / Vantage Point"}, {"NAM_MP_003", "Vietnam / Hill 137"},
+      {"NAM_MP_005", "Vietnam / Cao Son Temple"}, {"NAM_MP_006", "Vietnam / Phu Bai Valley"},
+      {"NAM_MP_007", "Vietnam / Operation Hastings"}};
+  for (const auto& [code, name] : maps) {
+    for (const char* suffix : {"", "GR", "R", "CQ", "SR", "SDM"}) {
+      const std::string id = std::string(code) + suffix;
+      auto mode = ModeName(id);
+      if (mode.starts_with("Squad%20")) mode.replace(5, 3, " ");
+      add(id, mode + " - " + name);
+    }
+  }
+  return levels;
 }
 
 bool ValidMap(const std::string& map) {
@@ -602,7 +782,12 @@ void SetOnlineGraphicsPending(bool pending) {
 }
 
 std::vector<std::string> OnlineSettingsDirectives() {
-  std::vector<std::string> out;
+  // A cold level can stall both sides of the local connection long enough
+  // for the normal load deadline to expire. Cover the wait for the peer
+  // after local loading too. Leave active gameplay timeouts unchanged.
+  std::vector<std::string> out = {"Client.LoadingTimeout 90.0",
+                                  "Client.LoadedTimeout 90.0",
+                                  "Server.LoadingTimeout 90.0"};
   const std::string map = HostMap();
   const std::string join = JoinAddress();
   if (map.empty() && join.empty()) {
@@ -622,7 +807,8 @@ std::vector<std::string> OnlineSettingsDirectives() {
   return out;
 }
 
-void OnlineMode::Start(rex::Runtime* runtime, uint32_t dlc_version) {
+void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packages,
+                       std::function<void(PrivatePage)> show_private) {
   g.trace = REXCVAR_GET(online_trace);
   g.map = HostMap();
   g.address = JoinAddress();
@@ -635,10 +821,8 @@ void OnlineMode::Start(rex::Runtime* runtime, uint32_t dlc_version) {
                  REXCVAR_GET(online_join));
   }
   g.mode = !g.map.empty() ? Mode::kHost : !g.address.empty() ? Mode::kJoin : Mode::kNone;
-  if (g.mode == Mode::kNone && !g.trace) {
-    return;
-  }
-  if (dlc_version == 0) {
+  if (packages.dlc_version == 0) {
+    if (g.mode == Mode::kNone && !g.trace) return;
     REXLOG_WARN("[Online] online play needs the downloadable content's Game.xex; it is not "
                 "installed or not active");
     return;
@@ -646,10 +830,16 @@ void OnlineMode::Start(rex::Runtime* runtime, uint32_t dlc_version) {
   if (!runtime || install_.joinable()) {
     return;
   }
+  if (g.mode == Mode::kNone && packages.dlc_version == 3 && show_private) {
+    levels_ = InstalledLevels(*runtime, packages);
+    if (!levels_.empty()) show_private_ = std::move(show_private);
+  }
+  if (g.mode == Mode::kNone && !show_private_ && !g.trace) return;
   REXLOG_INFO("[Online] {} (port {})",
               g.mode == Mode::kHost   ? "hosting " + g.map
               : g.mode == Mode::kJoin ? "joining " + g.address
-                                      : std::string("tracing"),
+              : show_private_ ? "local private matches (F9), " + std::to_string(levels_.size()) + " maps"
+                              : std::string("tracing"),
               REXCVAR_GET(online_port));
   g.owner = this;
   stop_ = false;
@@ -668,11 +858,16 @@ void OnlineMode::Start(rex::Runtime* runtime, uint32_t dlc_version) {
       if (!ready_since) {
         ready_since = NowMs();
       }
-      // The function table is filled in after the image is loaded.
-      if (NowMs() - ready_since < 3000) {
+      // The function table is filled in after the image is loaded. For
+      // ordinary Play, catch the first menu entry as soon as it is available.
+      if (g.mode != Mode::kNone && NowMs() - ready_since < 3000) {
         continue;
       }
       for (Hook* hook : hooks) {
+        if (g.mode == Mode::kNone && !g.trace && hook != &g_menu && hook != &g_pump &&
+            hook != &g_socket) {
+          continue;
+        }
         if (hook == &g_listener && g.mode == Mode::kHost && !g.trace) {
           continue;
         }
@@ -691,9 +886,31 @@ void OnlineMode::Start(rex::Runtime* runtime, uint32_t dlc_version) {
   });
 }
 
+bool OnlineMode::PrivateReady() const {
+  return g.owner.load() == this && !stop_ && show_private_ && g.in_frontend &&
+         g.menu_this && g_menu.original.load() && g_pump.original.load();
+}
+
+int OnlineMode::DirectPort() const {
+  return g_socket.original.load() && REXCVAR_GET(online_force_listen)
+             ? REXCVAR_GET(online_port) : 0;
+}
+
+bool OnlineMode::QueuePrivate(int level, bool direct) {
+  if (!PrivateReady() || level < -1 || level >= static_cast<int>(levels_.size())) return false;
+  const int port = direct ? DirectPort() : 0;
+  if (direct && !port) return false;
+  PrivateRequest idle;
+  return g.private_request.compare_exchange_strong(idle, PrivateRequest{level, port});
+}
+
+void OnlineMode::ShowPrivate(PrivatePage page) {
+  if (!stop_ && show_private_) show_private_(page);
+}
+
 void OnlineMode::Trigger() {
   if (g.mode == Mode::kNone) {
-    REXLOG_INFO("[Online] F9: neither hosting nor joining (start from the launcher's Servers tab)");
+    ShowPrivate(PrivatePage::kPicker);
     return;
   }
   g.trigger = true;

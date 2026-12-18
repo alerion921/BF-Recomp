@@ -68,6 +68,10 @@ if(WIN32 AND TARGET rexgraphics AND BC2_FFX AND BC2_VK_HEADERS)
         TARGET_DIRECTORY rexgraphics APPEND PROPERTY COMPILE_DEFINITIONS _WINDOWS=1)
 endif()
 
+if(TARGET bfbc2_recomp_GameDlc)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_connect_name.cpp)
+endif()
+
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
 foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
     if(TARGET ${module})
@@ -144,6 +148,26 @@ endif()
 
 rexglue_setup_target(bfbc2_recomp)
 target_link_libraries(bfbc2_recomp PRIVATE bfbc2_formats)
+
+# The launcher links "game" to the selected disc and keeps extracted DLC
+# alongside userdata. Index those packages at install time, never on Play.
+set(BFBC2_INSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Games/bfbc2" CACHE PATH
+    "BC2 installation containing dlc and userdata")
+if(WIN32 AND IS_DIRECTORY "${BFBC2_INSTALL_DIR}" AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/game/dist/xenon")
+    add_executable(bfbc2_dx_index tools/bfbc2_dx_index.cpp)
+    set_target_properties(bfbc2_dx_index PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tools")
+    target_link_libraries(bfbc2_dx_index PRIVATE bfbc2_formats)
+    if(REXSDK_DIR)
+        target_include_directories(bfbc2_dx_index PRIVATE "${REXSDK_DIR}/thirdparty/xxHash")
+    else()
+        target_include_directories(bfbc2_dx_index PRIVATE third_party/rexglue-sdk/thirdparty/xxHash)
+    endif()
+    add_custom_target(bfbc2_dx_map_index ALL
+        COMMAND bfbc2_dx_index "${CMAKE_CURRENT_SOURCE_DIR}/game/dist/xenon"
+                "${BFBC2_INSTALL_DIR}/dlc" "${BFBC2_INSTALL_DIR}/userdata/cache/shaders"
+        COMMENT "Indexing BC2 campaign, multiplayer and DLC shader pairs for DX12"
+        VERBATIM)
+endif()
 
 if(TARGET rexgraphics AND BC2_VK_HEADERS AND BC2_FFX)
     if(BC2_NGX)

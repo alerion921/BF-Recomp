@@ -1,0 +1,405 @@
+diff --git a/include/rex/graphics/d3d12/pipeline_cache.h b/include/rex/graphics/d3d12/pipeline_cache.h
+index 7a9d6a2..0f6a182 100644
+--- a/include/rex/graphics/d3d12/pipeline_cache.h
++++ b/include/rex/graphics/d3d12/pipeline_cache.h
+@@ -227,6 +227,11 @@ class PipelineCache {
+     PipelineDescription description;
+   });
+ 
++  void AppendMapPipelines(const std::filesystem::path& path,
++                          std::vector<PipelineStoredDescription>& records, size_t budget);
++  void StorePipeline(uint64_t hash, const PipelineDescription& description);
++  size_t map_hits_ = 0;
++
+   struct PipelineRuntimeDescription {
+     ID3D12RootSignature* root_signature;
+     D3D12Shader::D3D12Translation* vertex_shader;
+@@ -349,6 +354,7 @@ class PipelineCache {
+     PipelineRuntimeDescription description;
+     D3D12Shader::D3D12Translation* pending_vertex_shader = nullptr;
+     D3D12Shader::D3D12Translation* pending_pixel_shader = nullptr;
++    bool predicted = false;
+     uint8_t priority = 0;
+   };
+   struct PipelineCreationPriorityComparator {
+diff --git a/include/rex/ui/bc2_dx_timing.h b/include/rex/ui/bc2_dx_timing.h
+index 3fa2914..3ea8312 100644
+--- a/include/rex/ui/bc2_dx_timing.h
++++ b/include/rex/ui/bc2_dx_timing.h
+@@ -76,4 +76,5 @@ struct Profile {
+   uint64_t totals[8]{};
+ };
+ inline Profile profile;
++inline std::atomic<bool> adaptive_idle{false};
+ }  // namespace rex::ui::bc2::dx
+diff --git a/src/graphics/d3d12/bc2_temporal.cpp b/src/graphics/d3d12/bc2_temporal.cpp
+index a706aae..0f91894 100644
+--- a/src/graphics/d3d12/bc2_temporal.cpp
++++ b/src/graphics/d3d12/bc2_temporal.cpp
+@@ -3,6 +3,7 @@
+ #include "bc2_temporal.h"
+ #include <rex/graphics/d3d12/command_processor.h>
+ #include <rex/ui/bc2_video.h>
++#include <rex/ui/bc2_dx_timing.h>
+ #include <rex/logging.h>
+ #include <rex/cvar.h>
+ #include <nvsdk_ngx_helpers.h>
+@@ -69,8 +70,50 @@ struct Frame {
+   float rotation[4][4] = {{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}};
+   bool reset = true;
+ };
++// A fixed 2x pair consumes two slots of the output cap even when the
++// renderer could deliver more unique frames. Measure real production cost
++// over sustained windows, excluding the command processor's own sleep.
++struct AdaptiveGeneration {
++  double limit{}, work_ms{}, elapsed_ms{};
++  unsigned samples{};
++  bool paired{}, idle{};
++
++  bool ShouldGenerate(const Frame& f) {
++    const double cap = ui::bc2::OutputLimit();
++    if (!rex::cvar::Query<bool>("bfbc2_dx_adaptive_fg") || cap <= 0) {
++      *this = {};
++      return true;
++    }
++    if (cap != limit) {
++      *this = {};
++      limit = cap;
++    }
++    if (f.reset || f.frame_ms > 40.f) {
++      elapsed_ms = work_ms = 0;
++      samples = 0;
++    } else {
++      const double sleep = ui::bc2::dx::last_pacer.load(std::memory_order_relaxed) / 1000.;
++      work_ms += std::max(.1, f.frame_ms - sleep);
++      elapsed_ms += f.frame_ms;
++      ++samples;
++      if (elapsed_ms >= 750. && samples >= 20) {
++        const double rate = 1000. * samples / work_ms;
++        // Hysteresis prevents repeated switches near the crossover.
++        const bool next = paired ? rate < cap * .60 : rate < cap * .48;
++        if (next != paired)
++          REXLOG_INFO("BC2 DX12 adaptive FG: {} (estimated {:.1f} rendered FPS, cap {:.1f})",
++                      next ? "2x" : "real frames", rate, cap);
++        paired = next;
++        elapsed_ms = work_ms = 0;
++        samples = 0;
++      }
++    }
++    return paired;
++  }
++};
+ struct State {
+   Options opt;
++  AdaptiveGeneration adaptive;
+   bool failed{}, initialized{}, ready{}, resize{}, captured{}, previous{}, zoom{}, fg{}, used{};
+   UINT sw{},sh{},zw{},zh{},draws{},phase{},misses{};
+   uint64_t id=UINT64_MAX;
+@@ -505,11 +548,18 @@ void Execute(List* cmd, UINT index) {
+     dispatch(s.composite.Get(),5,dw,dh);
+     Transition(cmd,s.upscaled.Get(),read,write);
+     Transition(cmd,out.real.Get(),write,read);
+-    if(s.fg) {
++    const bool resume = s.adaptive.idle;
++    s.adaptive.idle = s.fg && !s.adaptive.ShouldGenerate(f);
++    ui::bc2::dx::adaptive_idle.store(s.adaptive.idle, std::memory_order_relaxed);
++    if (s.fg && !s.adaptive.idle) {
++      // Never interpolate across a gap. Reset only generation history,
++      // leaving the super-resolution history and camera samples intact.
++      auto generation = f;
++      generation.reset |= resume;
+       Transition(cmd,out.generated.Get(),paint,write);
+-      s.fg=Generate(cmd,f,out);
++      s.fg=Generate(cmd,generation,out);
+       Transition(cmd,out.generated.Get(),write,paint);
+-      if(s.fg && !f.reset) out.interval_ms=std::clamp(f.frame_ms*.5f,.5f,16.67f);
++      if(s.fg && !generation.reset) out.interval_ms=std::clamp(f.frame_ms*.5f,.5f,16.67f);
+     }
+     Transition(cmd,out.real.Get(),read,paint);
+     if (!s.previous && s.misses) {
+@@ -528,6 +578,10 @@ void Execute(List* cmd, UINT index) {
+ void EndFrame() {
+   s.pending=nullptr;
+   s.previous=s.used;
++  if (!s.used || !s.fg) {
++    s.adaptive = {};
++    ui::bc2::dx::adaptive_idle.store(false, std::memory_order_relaxed);
++  }
+   if(!s.used) ui::bc2::pair_submitted=false;
+   s.draws=0;
+   s.camera={};
+diff --git a/src/graphics/d3d12/pipeline_cache.cpp b/src/graphics/d3d12/pipeline_cache.cpp
+index c72b611..61dd0c3 100644
+--- a/src/graphics/d3d12/pipeline_cache.cpp
++++ b/src/graphics/d3d12/pipeline_cache.cpp
+@@ -17,6 +17,8 @@
+ #include <cmath>
+ #include <cstring>
+ #include <deque>
++#include <fstream>
++#include <map>
+ #include <mutex>
+ #include <set>
+ #include <string>
+@@ -220,6 +222,138 @@ void PipelineCache::Shutdown() {
+   ui::d3d12::util::ReleaseAndNull(dxbc_converter_);
+ }
+ 
++// Predict only the common opaque pass. The map index supplies actual linked
++// programs, never native binaries. Full description equality is still required
++// for a hit, including every render-target, shader and depth/stencil bit.
++void PipelineCache::AppendMapPipelines(const std::filesystem::path& path,
++                                      std::vector<PipelineStoredDescription>& records,
++                                      size_t budget) {
++  std::ifstream file(path, std::ios::binary);
++  auto get = [&](auto& x) { return bool(file.read(reinterpret_cast<char*>(&x), sizeof(x))); };
++  uint64_t revision;
++  uint32_t magic, count;
++  if (!get(revision) || !get(magic) || magic != 0x42435031 || !get(count) || count > 262144) {
++    REXGPU_INFO("BC2 DX12 map warmup: missing or invalid map index, using recorded pipelines");
++    return;
++  }
++
++  using Mod = DxbcShaderTranslator::Modification;
++  struct Pattern {
++    PipelineDescription state;
++    unsigned uses = 0;
++  };
++  std::map<std::string, Pattern> frequencies;
++  std::set<std::pair<uint64_t, uint64_t>> seen;
++  for (const auto& record : records) {
++    auto d = record.description;
++    if (!d.pixel_shader_hash) continue;
++    seen.emplace(d.vertex_shader_hash, d.pixel_shader_hash);
++    auto vs = Mod(d.vertex_shader_modification).vertex;
++    auto ps = Mod(d.pixel_shader_modification).pixel;
++    if (vs.host_vertex_shader_type != Shader::HostVertexShaderType::kVertex ||
++        vs.dynamic_addressable_register_count || vs.user_clip_plane_count ||
++        vs.output_point_size || vs.vertex_kill_and || ps.dynamic_addressable_register_count ||
++        ps.param_gen_enable || ps.interpolators_centroid ||
++        ps.depth_stencil_mode != Mod::DepthStencilMode::kEarlyHint ||
++        !ps.interpolator_mask || ps.interpolator_mask != vs.interpolator_mask ||
++        !d.render_targets[0].used || d.render_targets[1].used ||
++        d.render_targets[2].used || d.render_targets[3].used) continue;
++    d.vertex_shader_hash = d.pixel_shader_hash = 0;
++    auto& pattern = frequencies[std::string(reinterpret_cast<const char*>(&d), sizeof(d))];
++    pattern.state = d;
++    ++pattern.uses;
++  }
++  std::map<unsigned, Pattern> common;
++  for (const auto& [key, pattern] : frequencies) {
++    auto mask = Mod(pattern.state.vertex_shader_modification).vertex.interpolator_mask;
++    if (pattern.uses >= 4 && pattern.uses > common[mask].uses) common[mask] = pattern;
++  }
++  if (common.empty()) {
++    REXGPU_INFO("BC2 DX12 map warmup: insufficient matching draw history");
++    return;
++  }
++  struct Code {
++    uint64_t hash;
++    std::vector<uint32_t> words;
++  } vertex, pixel;
++  auto read = [&](Code& code) {
++    uint32_t n;
++    if (!get(code.hash) || !get(n) || !n || n > 65535 || n % 3) return false;
++    code.words.resize(n);
++    return file.read(reinterpret_cast<char*>(code.words.data()), n * 4) &&
++           XXH3_64bits(code.words.data(), n * 4) == code.hash;
++  };
++  auto load = [&](xenos::ShaderType type, const Code& code) -> D3D12Shader* {
++    auto* shader = LoadShader(type, code.words.data(), uint32_t(code.words.size()), code.hash);
++    if (shader->type() != type) return nullptr;
++    if (!shader->is_ucode_analyzed()) shader->AnalyzeUcode(ucode_disasm_buffer_);
++    if (shader->uses_register_dynamic_addressing() || shader->memexport_eM_written())
++      return nullptr;
++    return shader;
++  };
++  auto prepare = [&](D3D12Shader* shader, uint64_t mod) {
++    auto* tr = static_cast<D3D12Shader::D3D12Translation*>(shader->GetOrCreateTranslation(mod));
++    if (tr->is_translated()) return tr->is_valid();
++    if (TranslateAnalyzedShader(*shader_translator_, *tr, dxbc_converter_, dxc_utils_, dxc_compiler_))
++      return true;
++    shader->DestroyTranslation(mod);
++    return false;
++  };
++  const size_t original = records.size();
++  size_t analyzed = 0;
++  for (uint32_t i = 0; i < count && records.size() - original < budget; ++i) {
++    if (!read(vertex) || !read(pixel)) break;
++    if (vertex.hash == pixel.hash || !seen.emplace(vertex.hash, pixel.hash).second) continue;
++    if (++analyzed > budget * 12) break;
++    auto* vs = load(xenos::ShaderType::kVertex, vertex);
++    if (!vs) continue;
++    auto* ps = load(xenos::ShaderType::kPixel, pixel);
++    if (!ps || ps->writes_color_targets() != 1 || !ps->implicit_early_z_write_allowed()) continue;
++    uint32_t unused;
++    const auto mask = vs->writes_interpolators() & ps->GetInterpolatorInputMask({}, {}, unused);
++    auto it = common.find(mask);
++    if (it == common.end()) continue;
++    auto d = it->second.state;
++    if (!prepare(vs, d.vertex_shader_modification) || !prepare(ps, d.pixel_shader_modification))
++      continue;
++    d.vertex_shader_hash = vertex.hash;
++    d.pixel_shader_hash = pixel.hash;
++    records.push_back({XXH3_64bits(&d, sizeof(d)), d});
++  }
++  REXGPU_INFO("BC2 DX12 map warmup: {} predictions, {} recorded pipelines, {} indexed pairs",
++              records.size() - original, original, count);
++}
++
++void PipelineCache::StorePipeline(uint64_t hash, const PipelineDescription& description) {
++  if (pipeline_storage_file_) {
++    // Predicted translations bypass the normal translation-time write. Save
++    // guest code only on first use, including hits with a different state.
++    // Do this on insertion/promotion, never on ordinary cached draws.
++    if (shader_storage_file_ && !REXCVAR_GET(async_shader_compilation)) {
++      for (uint64_t id : {description.vertex_shader_hash, description.pixel_shader_hash}) {
++        if (!id) continue;
++        auto it = shaders_.find(id);
++        if (it == shaders_.end() || it->second->ucode_storage_index() == shader_storage_index_)
++          continue;
++        it->second->set_ucode_storage_index(shader_storage_index_);
++        shader_storage_file_flush_needed_ = true;
++        std::lock_guard<std::mutex> lock(storage_write_request_lock_);
++        storage_write_shader_queue_.push_back(it->second);
++      }
++    }
++    assert_not_null(storage_write_thread_);
++    pipeline_storage_file_flush_needed_ = true;
++    {
++      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
++      storage_write_pipeline_queue_.emplace_back();
++      PipelineStoredDescription& stored_description = storage_write_pipeline_queue_.back();
++      stored_description.description_hash = hash;
++      std::memcpy(&stored_description.description, &description, sizeof(description));
++    }
++    storage_write_request_cond_.notify_all();
++  }
++}
++
+ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_root,
+                                             uint32_t title_id, bool blocking) {
+   ShutdownShaderStorage();
+@@ -532,6 +666,18 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+            shader_storage_file_);
+   }
+ 
++  // Keep predictions out of the persistent files until an exact gameplay hit.
++  const size_t recorded_count = pipeline_stored_descriptions.size();
++  map_hits_ = 0;
++  if (title_id == 0x454108A8 && recorded_count && !edram_rov_used &&
++      !creation_threads_.empty() && !REXCVAR_GET(async_shader_compilation)) {
++    const int budget = rex::cvar::Query<int32_t>("bfbc2_dx_map_warmup");
++    if (budget > 0)
++      AppendMapPipelines(shader_storage_root / "bc2-pairs.bin", pipeline_stored_descriptions,
++                         size_t(std::min(budget, 1024)));
++  }
++  const bool warming = pipeline_stored_descriptions.size() > recorded_count;
++
+   // Create the pipelines.
+   if (!pipeline_stored_descriptions.empty()) {
+     uint64_t pipeline_creation_start_ = rex::chrono::Clock::QueryHostTickCount();
+@@ -542,7 +688,7 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+     size_t creation_thread_needed_count =
+         std::max(std::min(pipeline_stored_descriptions.size(), logical_processor_count) - size_t(1),
+                  creation_thread_original_count);
+-    while (creation_threads_.size() < creation_thread_original_count) {
++    while (warming && creation_threads_.size() < creation_thread_needed_count) {
+       size_t creation_thread_index = creation_threads_.size();
+       std::unique_ptr<rex::thread::Thread> creation_thread = rex::thread::Thread::Create(
+           {}, [this, creation_thread_index]() { CreationThread(creation_thread_index); });
+@@ -624,6 +770,8 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+                   sizeof(pipeline_description));
+ 
+       Pipeline* new_pipeline = new Pipeline;
++      new_pipeline->predicted = &pipeline_stored_description >=
++                                pipeline_stored_descriptions.data() + recorded_count;
+       std::memcpy(&new_pipeline->description, &pipeline_runtime_description,
+                   sizeof(pipeline_runtime_description));
+       new_pipeline->root_signature.store(pipeline_runtime_description.root_signature,
+@@ -695,6 +843,20 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+       }
+     }
+ 
++    if (warming) {
++      // Match the live submission barrier, including when no extra workers
++      // were needed. A failed prediction must never block a real retry.
++      EndSubmission();
++      for (auto it = pipelines_.begin(); it != pipelines_.end();) {
++        Pipeline* pipeline = it->second;
++        if (pipeline->predicted && !pipeline->state.load(std::memory_order_acquire)) {
++          delete pipeline;
++          it = pipelines_.erase(it);
++        } else {
++          ++it;
++        }
++      }
++    }
+     REXGPU_INFO(
+         "Created {} graphics pipelines (not including reading the "
+         "descriptions) from the storage in {} milliseconds",
+@@ -706,7 +868,7 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+     rex::filesystem::TruncateStdioFile(
+         pipeline_storage_file_,
+         uint64_t(sizeof(pipeline_storage_file_header) +
+-                 sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));
++                 sizeof(PipelineStoredDescription) * recorded_count));
+   } else {
+     rex::filesystem::TruncateStdioFile(pipeline_storage_file_, 0);
+     pipeline_storage_file_header.magic = pipeline_storage_magic;
+@@ -1017,6 +1179,12 @@ bool PipelineCache::ConfigurePipeline(
+     Pipeline* found_pipeline = it->second;
+     if (!std::memcmp(&found_pipeline->description.description, &description, sizeof(description))) {
+       PROFILE_PIPELINE_CACHE_HIT();
++      if (found_pipeline->predicted) {
++        found_pipeline->predicted = false;
++        StorePipeline(hash, description);
++        if (++map_hits_ == 1 || map_hits_ % 32 == 0)
++          REXGPU_INFO("BC2 DX12 map warmup: {} exact first-use hits", map_hits_);
++      }
+       current_pipeline_ = found_pipeline;
+       *pipeline_handle_out = found_pipeline;
+       *root_signature_out = found_pipeline->root_signature.load(std::memory_order_acquire);
+@@ -1059,18 +1227,7 @@ bool PipelineCache::ConfigurePipeline(
+     new_pipeline->state.store(CreateD3D12Pipeline(runtime_description), std::memory_order_release);
+   }
+ 
+-  if (pipeline_storage_file_) {
+-    assert_not_null(storage_write_thread_);
+-    pipeline_storage_file_flush_needed_ = true;
+-    {
+-      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+-      storage_write_pipeline_queue_.emplace_back();
+-      PipelineStoredDescription& stored_description = storage_write_pipeline_queue_.back();
+-      stored_description.description_hash = hash;
+-      std::memcpy(&stored_description.description, &description, sizeof(description));
+-    }
+-    storage_write_request_cond_.notify_all();
+-  }
++  StorePipeline(hash, description);
+ 
+   current_pipeline_ = new_pipeline;
+   *pipeline_handle_out = new_pipeline;
+diff --git a/src/ui/overlay/fps_overlay.cpp b/src/ui/overlay/fps_overlay.cpp
+index e074188..232a7ef 100644
+--- a/src/ui/overlay/fps_overlay.cpp
++++ b/src/ui/overlay/fps_overlay.cpp
+@@ -86,10 +86,14 @@ void FpsOverlayDialog::OnDraw(ImGuiIO& io) {
+         rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
+     status("Upscaler ", up, choice == "dlss" ? "DLSS" : choice == "dlaa" ? "DLAA" :
+            choice == "fsr3" ? "FSR 3" : choice == "fsr3_native" ? "FSR 3 Native AA" : nullptr);
+-    status("Frame gen", fg, fg ? nullptr : dx12 ?
+-           (rex::cvar::Query<bool>("bfbc2_dx_dlssg") ? "DLSS-G" : nullptr) :
+-           rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? "FSR 3" :
+-           rex::cvar::Query<bool>("bfbc2_vk_dlssg") ? "DLSS-G" : nullptr);
++    if (dx12 && !fg && bc2::dx::adaptive_idle.load(std::memory_order_relaxed)) {
++      ImGui::TextUnformatted("Frame gen  Adaptive idle");
++    } else {
++      status("Frame gen", fg, fg ? nullptr : dx12 ?
++             (rex::cvar::Query<bool>("bfbc2_dx_dlssg") ? "DLSS-G" : nullptr) :
++             rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? "FSR 3" :
++             rex::cvar::Query<bool>("bfbc2_vk_dlssg") ? "DLSS-G" : nullptr);
++    }
+     ImGui::Separator();
+     if (rendered) {
+       ImGui::Text("avg %.2f ms", stats.frame_time_ms);

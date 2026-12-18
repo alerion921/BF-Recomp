@@ -5,6 +5,7 @@
 #include <string>
 
 #include <rex/ui/imgui_dialog.h>
+#include "bfbc2_online.h"
 
 namespace bfbc2 {
 
@@ -38,10 +39,16 @@ class RuntimeSettingsDialog final : public rex::ui::ImGuiDialog {
   void Toggle();
   void Show();
   void Hide();
-  bool visible() const { return view_.visible(); }
+  void ShowPrivate(OnlineMode& online, PrivatePage page);
+  bool visible() const { return private_mode_ || view_.visible(); }
  protected:
   void OnDraw(ImGuiIO& io) override;
  private:
+  void DrawPrivate(ImGuiIO& io);
+  OnlineMode* private_mode_ = nullptr;
+  PrivatePage private_page_ = PrivatePage::kPicker;
+  int level_ = 0;
+  bool direct_ = false;
   RuntimeSettingsView view_;
 };
 
