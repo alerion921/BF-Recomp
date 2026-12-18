@@ -1,0 +1,291 @@
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+index 578533b..86d1553 100644
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -12,6 +12,7 @@
+ // Disable warnings about unused parameters for kernel functions
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cstring>
+@@ -34,6 +34,8 @@
+ REXCVAR_DEFINE_UINT32(user_language, 1, "Kernel", "User's language ID");
+ REXCVAR_DEFINE_UINT32(xam_signin_ui_auto_close_ms, 1200, "Kernel",
+                       "Duration to keep the stubbed sign-in UI active before auto-closing");
++REXCVAR_DEFINE_BOOL(xam_user_profile_trace, false, "Kernel/Debug",
++                    "Trace Xam user identity and profile calls");
+ 
+ namespace rex {
+ namespace kernel {
+@@ -43,10 +45,28 @@ using namespace rex::system::xam;
+ 
+ extern std::atomic<int> xam_dialogs_shown_;
+ 
++namespace {
++
++uint32_t CurrentGuestLr() {
++  XThread* thread = XThread::GetCurrentThread();
++  if (!thread || !thread->thread_state() || !thread->thread_state()->context()) {
++    return 0;
++  }
++  return thread->thread_state()->context()->lr;
++}
++
++}  // namespace
++
+ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+   assert_true(type_mask == 1 || type_mask == 2 || type_mask == 3 || type_mask == 4 ||
+               type_mask == 7);
+   if (!xuid_ptr) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetXUID user={} type_mask=0x{:X} "
++          "result=0x{:08X} xuid_ptr=null lr=0x{:08X}",
++          user_index, type_mask, X_E_INVALIDARG, CurrentGuestLr());
++    }
+     return X_E_INVALIDARG;
+   }
+   uint32_t result = X_E_NO_SUCH_USER;
+@@ -71,10 +92,19 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+     result = X_E_INVALIDARG;
+   }
+   *xuid_ptr = xuid;
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    REXKRNL_INFO(
++        "[UserProfile] XamUserGetXUID user={} type_mask=0x{:X} "
++        "result=0x{:08X} xuid=0x{:016X} lr=0x{:08X}",
++        user_index, type_mask, result, xuid, CurrentGuestLr());
++  }
+   return result;
+ }
+ 
+ u32 XamUserGetSigninState_entry(u32 user_index) {
++  static std::array<std::atomic<uint64_t>, 5> trace_calls{};
++  static std::array<std::atomic<uint32_t>, 5> trace_states{};
++
+   uint32_t signin_state = 0;
+   if (user_index < 4) {
+     if (user_index == 0) {
+@@ -82,6 +112,17 @@ u32 XamUserGetSigninState_entry(u32 user_index) {
+        signin_state = user_profile->signin_state();
+     }
+   }
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    const size_t trace_index = std::min<size_t>(user_index, trace_calls.size() - 1);
++    const uint64_t calls = trace_calls[trace_index].fetch_add(1) + 1;
++    const uint32_t previous = trace_states[trace_index].exchange(signin_state);
++    if (calls == 1 || previous != signin_state || calls % 300 == 0) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetSigninState user={} state={} calls={} "
++          "lr=0x{:08X}",
++          user_index, signin_state, calls, CurrentGuestLr());
++    }
++  }
+   return signin_state;
+ }
+ 
+@@ -97,31 +128,68 @@ static_assert_size(X_USER_SIGNIN_INFO, 40);
+ 
+ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNIN_INFO> info) {
+   if (!info) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetSigninInfo user={} flags=0x{:X} "
++          "result=0x{:08X} info=null lr=0x{:08X}",
++          user_index, flags, X_E_INVALIDARG, CurrentGuestLr());
++    }
+     return X_E_INVALIDARG;
+   }
+ 
+   std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
+   if (user_index) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetSigninInfo user={} flags=0x{:X} "
++          "result=0x{:08X} lr=0x{:08X}",
++          user_index, flags, X_E_NO_SUCH_USER, CurrentGuestLr());
++    }
+     return X_E_NO_SUCH_USER;
+   }
+ 
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+   if (!user_profile->is_signed_in()) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetSigninInfo user={} flags=0x{:X} "
++          "result=0x{:08X} lr=0x{:08X}",
++          user_index, flags, X_E_NO_SUCH_USER, CurrentGuestLr());
++    }
+     return X_E_NO_SUCH_USER;
+   }
+ 
+   info->xuid = user_profile->xuid();
+   info->signin_state = user_profile->signin_state();
+   rex::string::util_copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    REXKRNL_INFO(
++        "[UserProfile] XamUserGetSigninInfo user={} flags=0x{:X} "
++        "result=0x{:08X} xuid=0x{:016X} state={} name_length={} lr=0x{:08X}",
++        user_index, flags, X_E_SUCCESS, user_profile->xuid(),
++        user_profile->signin_state(), std::strlen(info->name), CurrentGuestLr());
++  }
+   return X_E_SUCCESS;
+ }
+ 
+ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
+   if (user_index >= 4) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetName user={} result=0x{:08X} "
++          "buffer_len={} lr=0x{:08X}",
++          user_index, X_E_INVALIDARG, buffer_len, CurrentGuestLr());
++    }
+     return X_E_INVALIDARG;
+   }
+ 
+   if (user_index) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetName user={} result=0x{:08X} "
++          "buffer_len={} lr=0x{:08X}",
++          user_index, X_E_NO_SUCH_USER, buffer_len, CurrentGuestLr());
++    }
+     return X_E_NO_SUCH_USER;
+   }
+ 
+@@ -130,34 +198,76 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
+     if (buffer && buffer_len) {
+       buffer[0] = '\0';
+     }
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetName user={} result=0x{:08X} "
++          "buffer_len={} lr=0x{:08X}",
++          user_index, X_ERROR_NO_SUCH_USER, buffer_len, CurrentGuestLr());
++    }
+     return X_ERROR_NO_SUCH_USER;
+   }
+ 
+   const auto& user_name = user_profile->name();
+   rex::string::util_copy_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    REXKRNL_INFO(
++        "[UserProfile] XamUserGetName user={} result=0x{:08X} "
++        "buffer_len={} name_length={} lr=0x{:08X}",
++        user_index, X_E_SUCCESS, buffer_len, user_name.size(), CurrentGuestLr());
++  }
+   return X_E_SUCCESS;
+ }
+ 
+ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_len) {
+   if (user_index >= 4) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetGamerTag user={} result=0x{:08X} "
++          "buffer_len={} lr=0x{:08X}",
++          user_index, X_E_INVALIDARG, buffer_len, CurrentGuestLr());
++    }
+     return X_E_INVALIDARG;
+   }
+ 
+   if (user_index) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetGamerTag user={} result=0x{:08X} "
++          "buffer_len={} lr=0x{:08X}",
++          user_index, X_E_NO_SUCH_USER, buffer_len, CurrentGuestLr());
++    }
+     return X_E_NO_SUCH_USER;
+   }
+ 
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+   if (!user_profile->is_signed_in()) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetGamerTag user={} result=0x{:08X} "
++          "buffer_len={} lr=0x{:08X}",
++          user_index, X_ERROR_NO_SUCH_USER, buffer_len, CurrentGuestLr());
++    }
+     return X_ERROR_NO_SUCH_USER;
+   }
+ 
+   if (!buffer || buffer_len < 16) {
++    if (REXCVAR_GET(xam_user_profile_trace)) {
++      REXKRNL_INFO(
++          "[UserProfile] XamUserGetGamerTag user={} result=0x{:08X} "
++          "buffer_len={} lr=0x{:08X}",
++          user_index, X_E_INVALIDARG, buffer_len, CurrentGuestLr());
++    }
+     return X_E_INVALIDARG;
+   }
+ 
+   auto user_name = rex::string::to_utf16(user_profile->name());
+   rex::string::util_copy_and_swap_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    REXKRNL_INFO(
++        "[UserProfile] XamUserGetGamerTag user={} result=0x{:08X} "
++        "buffer_len={} name_length={} lr=0x{:08X}",
++        user_index, X_E_SUCCESS, buffer_len, user_name.size(), CurrentGuestLr());
++  }
+   return X_E_SUCCESS;
+ }
+ 
+@@ -328,8 +438,19 @@ u32 XamUserReadProfileSettings_entry(u32 title_id, u32 user_index, u32 xuid_coun
+                                      u32 setting_count, mapped_u32 setting_ids,
+                                      mapped_u32 buffer_size_ptr, mapped_void buffer_ptr,
+                                      ppc_ptr_t<XAM_OVERLAPPED> overlapped) {
+-  return XamUserReadProfileSettingsEx(title_id, user_index, xuid_count, xuids, setting_count,
+-                                      setting_ids, 0, buffer_size_ptr, buffer_ptr, overlapped);
++  const uint32_t result =
++      XamUserReadProfileSettingsEx(title_id, user_index, xuid_count, xuids, setting_count,
++                                   setting_ids, 0, buffer_size_ptr, buffer_ptr, overlapped);
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    REXKRNL_INFO(
++        "[UserProfile] XamUserReadProfileSettings title=0x{:08X} user={} "
++        "xuid_count={} setting_count={} buffer_size={} overlapped={} "
++        "result=0x{:08X} lr=0x{:08X}",
++        title_id, user_index, xuid_count, setting_count,
++        buffer_size_ptr ? static_cast<uint32_t>(*buffer_size_ptr) : 0,
++        static_cast<bool>(overlapped), result, CurrentGuestLr());
++  }
++  return result;
+ }
+ 
+ u32 XamUserReadProfileSettingsEx_entry(u32 title_id, u32 user_index, u32 xuid_count,
+@@ -337,8 +458,19 @@ u32 XamUserReadProfileSettingsEx_entry(u32 title_id, u32 user_index, u32 xuid_co
+                                        mapped_u32 buffer_size_ptr, u32 unk_2,
+                                        mapped_void buffer_ptr,
+                                        ppc_ptr_t<XAM_OVERLAPPED> overlapped) {
+-  return XamUserReadProfileSettingsEx(title_id, user_index, xuid_count, xuids, setting_count,
+-                                      setting_ids, unk_2, buffer_size_ptr, buffer_ptr, overlapped);
++  const uint32_t result =
++      XamUserReadProfileSettingsEx(title_id, user_index, xuid_count, xuids, setting_count,
++                                   setting_ids, unk_2, buffer_size_ptr, buffer_ptr, overlapped);
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    REXKRNL_INFO(
++        "[UserProfile] XamUserReadProfileSettingsEx title=0x{:08X} user={} "
++        "xuid_count={} setting_count={} buffer_size={} unk=0x{:X} "
++        "overlapped={} result=0x{:08X} lr=0x{:08X}",
++        title_id, user_index, xuid_count, setting_count,
++        buffer_size_ptr ? static_cast<uint32_t>(*buffer_size_ptr) : 0, unk_2,
++        static_cast<bool>(overlapped), result, CurrentGuestLr());
++  }
++  return result;
+ }
+ 
+ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_count,
+@@ -535,6 +667,12 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32
+ u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
+   // Mask values vary. Probably matching user types? Local/remote?
+   KernelState* kernel_state = REX_KERNEL_STATE();
++  if (REXCVAR_GET(xam_user_profile_trace)) {
++    REXKRNL_INFO(
++        "[UserProfile] XamShowSigninUI unk=0x{:X} mask=0x{:X} "
++        "result=0x{:08X} lr=0x{:08X}",
++        unk, unk_mask, X_ERROR_SUCCESS, CurrentGuestLr());
++  }
+ 
+   // Showing sign-in is a system-UI operation. It should not imply that a local
+   // profile has signed in; titles observe the UI notification and then continue

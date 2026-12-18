@@ -1,0 +1,41 @@
+diff --git a/include/rex/kernel/xam/input_injection.h b/include/rex/kernel/xam/input_injection.h
+--- a/include/rex/kernel/xam/input_injection.h
++++ b/include/rex/kernel/xam/input_injection.h
+@@ -14,6 +14,11 @@ struct SyntheticInputStep {
+   uint32_t poll_count;
+   uint8_t left_trigger = 0;
+   uint8_t right_trigger = 0;
++  // A nonzero stick axis replaces the device's value for that axis.
++  int16_t thumb_lx = 0;
++  int16_t thumb_ly = 0;
++  int16_t thumb_rx = 0;
++  int16_t thumb_ry = 0;
+ };
+ 
+ using SyntheticInputToken = uint64_t;
+diff --git a/src/kernel/xam/xam_input.cpp b/src/kernel/xam/xam_input.cpp
+--- a/src/kernel/xam/xam_input.cpp
++++ b/src/kernel/xam/xam_input.cpp
+@@ -123,7 +123,21 @@ void ApplySyntheticInput(X_INPUT_STATE* input_state, uint32_t user_index) {
+   }
+ 
+   const auto& step = g_synthetic_input_steps[g_synthetic_input_step_index];
+-  if (step.buttons != 0 || step.left_trigger != 0 || step.right_trigger != 0) {
++  const bool has_stick =
++      step.thumb_lx != 0 || step.thumb_ly != 0 || step.thumb_rx != 0 || step.thumb_ry != 0;
++  if (step.buttons != 0 || step.left_trigger != 0 || step.right_trigger != 0 || has_stick) {
++    if (step.thumb_lx != 0) {
++      input_state->gamepad.thumb_lx = step.thumb_lx;
++    }
++    if (step.thumb_ly != 0) {
++      input_state->gamepad.thumb_ly = step.thumb_ly;
++    }
++    if (step.thumb_rx != 0) {
++      input_state->gamepad.thumb_rx = step.thumb_rx;
++    }
++    if (step.thumb_ry != 0) {
++      input_state->gamepad.thumb_ry = step.thumb_ry;
++    }
+     input_state->gamepad.buttons =
+         static_cast<uint16_t>(static_cast<uint16_t>(input_state->gamepad.buttons) | step.buttons);
+     input_state->gamepad.left_trigger =

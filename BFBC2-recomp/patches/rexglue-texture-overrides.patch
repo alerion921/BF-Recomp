@@ -1,0 +1,1092 @@
+diff --git a/include/rex/graphics/d3d12/texture_cache.h b/include/rex/graphics/d3d12/texture_cache.h
+index a5e58c8..3354686 100644
+--- a/include/rex/graphics/d3d12/texture_cache.h
++++ b/include/rex/graphics/d3d12/texture_cache.h
+@@ -22,6 +22,7 @@
+ #include <rex/graphics/d3d12/shader.h>
+ #include <rex/graphics/d3d12/shared_memory.h>
+ #include <rex/graphics/pipeline/texture/cache.h>
++#include <rex/graphics/pipeline/texture/override.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/register_file.h>
+ #include <rex/graphics/xenos.h>
+@@ -39,6 +40,7 @@ class D3D12TextureCache final : public TextureCache {
+   struct TextureSRVKey {
+     TextureKey key;
+     uint32_t host_swizzle;
++    uint32_t override_descriptor_index;
+     uint8_t swizzled_signs;
+   };
+ 
+@@ -95,6 +97,8 @@ class D3D12TextureCache final : public TextureCache {
+   // (notifying the command processor about that), so this must be called before
+   // binding the actual drawing pipeline.
+   void RequestTextures(uint32_t used_texture_mask) override;
++  void SetTextureOverrideShaders(const D3D12Shader& vertex_shader,
++                                 const D3D12Shader* pixel_shader);
+ 
+   // Returns whether texture SRV keys stored externally are still valid for the
+   // current bindings and host shader binding layout. Both keys and
+@@ -225,6 +229,7 @@ class D3D12TextureCache final : public TextureCache {
+ 
+   class D3D12Texture final : public Texture {
+    public:
++    friend class D3D12TextureCache;
+     union SRVDescriptorKey {
+       uint32_t key;
+       struct {
+@@ -272,6 +277,11 @@ class D3D12TextureCache final : public TextureCache {
+     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
+     D3D12_RESOURCE_STATES resource_state_;
+     std::unique_ptr<D3D12Texture> texture_3d_as_2d_;
++    uint64_t override_checked_revision_ = 0;
++    const TextureOverride* matched_override_ = nullptr;
++    bool override_checked_ = false;
++    bool override_binding_reported_ = false;
++    bool unsafe_override_reported_ = false;
+ 
+     // For bindful - indices in the non-shader-visible descriptor cache for
+     // copying to the shader-visible heap (much faster than recreating, which,
+@@ -311,12 +321,14 @@ class D3D12TextureCache final : public TextureCache {
+     // TextureBinding returned from FindOrCreateTextureDescriptor.
+     uint32_t descriptor_index;
+     uint32_t descriptor_index_signed;
++    uint32_t override_descriptor_index;
+ 
+     D3D12TextureBinding() { Reset(); }
+ 
+     void Reset() {
+       descriptor_index = UINT32_MAX;
+       descriptor_index_signed = UINT32_MAX;
++      override_descriptor_index = UINT32_MAX;
+     }
+   };
+ 
+@@ -357,6 +369,10 @@ class D3D12TextureCache final : public TextureCache {
+                              bool bindless_resources_used);
+ 
+   bool Initialize();
++  const TextureOverride* FindTextureOverride(D3D12Texture& texture);
++  D3D12Texture* GetOrCreateOverrideTexture(const TextureOverride& replacement,
++                                           const TextureKey& key);
++  uint32_t GetValidOverrideDescriptor(uint32_t fetch_constant_index, bool is_signed) const;
+ 
+   // Whether decompression is needed on the host (Direct3D only allows creation
+   // of block-compressed textures with 4x4-aligned dimensions on PC).
+@@ -458,6 +474,14 @@ class D3D12TextureCache final : public TextureCache {
+ 
+   D3D12CommandProcessor& command_processor_;
+   bool bindless_resources_used_;
++  TextureOverridePack override_pack_;
++  struct OverrideGpuResource {
++    std::unique_ptr<D3D12Texture> texture;
++    Microsoft::WRL::ComPtr<ID3D12Resource> upload;
++    bool failed = false;
++  };
++  std::vector<OverrideGpuResource> override_gpu_resources_;
++  uint32_t override_shader_safe_mask_ = 0;
+ 
+   Microsoft::WRL::ComPtr<ID3D12RootSignature> load_root_signature_;
+   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, kLoadShaderCount> load_pipelines_;
+diff --git a/include/rex/graphics/d3d12/texture_override.h b/include/rex/graphics/d3d12/texture_override.h
+new file mode 100644
+index 0000000..37e863e
+--- /dev/null
++++ b/include/rex/graphics/d3d12/texture_override.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include <string>
++#include <vector>
++
++#include <rex/graphics/pipeline/texture/override.h>
++#include <rex/ui/d3d12/d3d12_api.h>
++
++namespace rex::graphics::d3d12 {
++
++struct PreparedTextureOverride {
++  Microsoft::WRL::ComPtr<ID3D12Resource> texture;
++  Microsoft::WRL::ComPtr<ID3D12Resource> upload;
++  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
++};
++
++bool PrepareTextureOverride(ID3D12Device& device, D3D12_HEAP_FLAGS default_heap_flags,
++                            const TextureOverride& replacement, PreparedTextureOverride& prepared,
++                            std::string& error);
++
++}  // namespace rex::graphics::d3d12
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index 45851f6..e796b5e 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -256,6 +256,7 @@ class TextureCache {
+     static constexpr uint32_t kOutdatedBitBase = UINT32_C(1) << 0;
+     static constexpr uint32_t kOutdatedBitMips = UINT32_C(1) << 1;
+     uint32_t outdated_mask() const { return outdated_mask_.load(std::memory_order_acquire); }
++    uint64_t content_revision() const { return content_revision_.load(std::memory_order_acquire); }
+ 
+     bool base_outdated(const std::unique_lock<std::recursive_mutex>& global_lock) const {
+       return base_outdated_;
+@@ -311,6 +312,7 @@ class TextureCache {
+     // Whether the recent mip data needs reloading from the memory.
+     bool mips_outdated_ = false;
+     std::atomic<uint32_t> outdated_mask_{0};
++    std::atomic<uint64_t> content_revision_{0};
+     // Watch handles for the memory ranges.
+     SharedMemory::WatchHandle base_watch_handle_ = nullptr;
+     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
+diff --git a/include/rex/graphics/pipeline/texture/override.h b/include/rex/graphics/pipeline/texture/override.h
+new file mode 100644
+index 0000000..46fead2
+--- /dev/null
++++ b/include/rex/graphics/pipeline/texture/override.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <cstdint>
++#include <filesystem>
++#include <span>
++#include <string>
++#include <vector>
++
++namespace rex::graphics {
++
++struct ParsedTextureFetchInstruction;
++
++struct TextureOverrideMip {
++  uint32_t width = 0;
++  uint32_t height = 0;
++  uint32_t row_bytes = 0;
++  uint32_t row_count = 0;
++  size_t offset = 0;
++};
++
++struct TextureOverride {
++  std::string source_hash;
++  std::string source_mip_hash;
++  std::string source_name;
++  uint32_t guest_width = 0;
++  uint32_t guest_height = 0;
++  uint32_t guest_size = 0;
++  uint32_t guest_mip_size = 0;
++  uint32_t width = 0;
++  uint32_t height = 0;
++  std::vector<TextureOverrideMip> mips;
++  std::vector<uint8_t> blocks;
++
++  bool MatchesSourceMips(std::span<const uint8_t> data) const;
++};
++
++std::filesystem::path GetTextureOverrideDirectory(bool& explicit_directory);
++bool IsTextureOverrideFetchSafe(const ParsedTextureFetchInstruction& instruction,
++                                bool pixel_shader);
++
++class TextureOverridePack {
++ public:
++  bool Load(const std::filesystem::path& directory, bool required);
++  bool HasCandidate(uint32_t width, uint32_t height, uint32_t size) const;
++  const TextureOverride* FindBaseCandidate(uint32_t width, uint32_t height, uint32_t size,
++                                           const std::string& hash) const;
++  const std::vector<TextureOverride>& entries() const { return entries_; }
++
++ private:
++  std::vector<TextureOverride> entries_;
++};
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
+index b598fd8..fb1c591 100644
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -81,6 +81,10 @@ class SharedMemory {
+   bool RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count);
+   bool RequestRange(uint32_t start, uint32_t length);
+ 
++  bool CopyCpuBackedTexture(uint32_t base_start, uint32_t base_length, uint32_t mip_start,
++                            uint32_t mip_length, std::vector<uint8_t>& base_out,
++                            std::vector<uint8_t>& mips_out);
++
+   const uint8_t* DebugTranslatePhysical(uint32_t address) const {
+     return memory_.TranslatePhysical<const uint8_t*>(address);
+   }
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index 66ec3e1..e11f529 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -31,6 +31,7 @@ set(REXGRAPHICS_SYSTEM_SOURCES
+     pipeline/render_target/cache.cpp
+     shared_memory.cpp
+     pipeline/texture/cache.cpp
++    pipeline/texture/override.cpp
+     pipeline/texture/conversion.cpp
+     pipeline/shader/interpreter.cpp
+     pipeline/shader/translator.cpp
+@@ -89,6 +90,7 @@ if(REXGLUE_USE_D3D12)
+         d3d12/shader.cpp
+         d3d12/shared_memory.cpp
+         d3d12/texture_cache.cpp
++        d3d12/texture_override.cpp
+         d3d12/deferred_command_list.cpp
+         d3d12/pipeline_cache.cpp
+     )
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index e683ccf..d96b100 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -2724,6 +2724,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   {
+     REX_D3D12_DRAW_STAGE_TIMER(kDrawStageTextureUs);
++    texture_cache_->SetTextureOverrideShaders(*vertex_shader, pixel_shader);
+     texture_cache_->RequestTextures(used_texture_mask);
+   }
+ 
+diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
+index b597141..05b83e8 100644
+--- a/src/graphics/d3d12/texture_cache.cpp
++++ b/src/graphics/d3d12/texture_cache.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <cfloat>
+ #include <cstddef>
+ #include <cstring>
+@@ -18,10 +19,12 @@
+ #include <utility>
+ 
+ #include <rex/assert.h>
++#include <rex/crypto/sha256.h>
+ #include <rex/dbg.h>
+ #include <rex/graphics/d3d12/command_processor.h>
+ #include <rex/graphics/d3d12/shared_memory.h>
+ #include <rex/graphics/d3d12/texture_cache.h>
++#include <rex/graphics/d3d12/texture_override.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/pipeline/texture/info.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+@@ -377,6 +380,7 @@ D3D12TextureCache::~D3D12TextureCache() {
+   // While the texture descriptor cache still exists (referenced by
+   // ~D3D12Texture), destroy all textures.
+   DestroyAllTextures(true);
++  override_gpu_resources_.clear();
+ 
+   // First release the buffers to detach them from the heaps.
+   for (std::unique_ptr<ScaledResolveVirtualBuffer>& scaled_resolve_buffer_ptr :
+@@ -391,6 +395,11 @@ bool D3D12TextureCache::Initialize() {
+   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+ 
++  bool explicit_directory = false;
++  const std::filesystem::path override_directory = GetTextureOverrideDirectory(explicit_directory);
++  override_pack_.Load(override_directory, explicit_directory);
++  override_gpu_resources_.resize(override_pack_.entries().size());
++
+   if (IsDrawResolutionScaled()) {
+     // Buffers not used yet - no need aliasing barriers to change ownership of
+     // gigabytes between even and odd buffers.
+@@ -647,6 +656,8 @@ bool D3D12TextureCache::Initialize() {
+ 
+ void D3D12TextureCache::ClearCache() {
+   TextureCache::ClearCache();
++  override_gpu_resources_.clear();
++  override_gpu_resources_.resize(override_pack_.entries().size());
+ 
+   // Clear texture descriptor cache.
+   srv_descriptor_cache_free_.clear();
+@@ -654,6 +665,136 @@ void D3D12TextureCache::ClearCache() {
+   srv_descriptor_cache_.clear();
+ }
+ 
++void D3D12TextureCache::SetTextureOverrideShaders(const D3D12Shader& vertex_shader,
++                                                  const D3D12Shader* pixel_shader) {
++  override_shader_safe_mask_ = 0;
++  if (override_pack_.entries().empty() || !pixel_shader) {
++    return;
++  }
++  uint32_t unsafe_mask = 0;
++  for (const Shader::TextureBinding& binding : vertex_shader.texture_bindings()) {
++    if (binding.fetch_constant < 32) {
++      unsafe_mask |= UINT32_C(1) << binding.fetch_constant;
++    }
++  }
++  for (const Shader::TextureBinding& binding : pixel_shader->texture_bindings()) {
++    if (binding.fetch_constant < 32 && !IsTextureOverrideFetchSafe(binding.fetch_instr, true)) {
++      unsafe_mask |= UINT32_C(1) << binding.fetch_constant;
++    }
++  }
++  override_shader_safe_mask_ = ~unsafe_mask;
++}
++
++const TextureOverride* D3D12TextureCache::FindTextureOverride(D3D12Texture& texture) {
++  const TextureKey& key = texture.key();
++  if (key.dimension != xenos::DataDimension::k2DOrStacked || key.GetDepthOrArraySize() != 1 ||
++      key.format != xenos::TextureFormat::k_DXT1 || !key.tiled ||
++      key.endianness != xenos::Endian::k8in16 || key.signed_separate || key.scaled_resolve ||
++      key.pitch * 32 != key.GetWidth() || !key.base_page || !key.mip_page ||
++      key.base_page == key.mip_page ||
++      key.mip_max_level + 1 != uint32_t(std::bit_width(std::max(key.GetWidth(), key.GetHeight()))) ||
++      !texture.GetGuestMipsSize() ||
++      !override_pack_.HasCandidate(key.GetWidth(), key.GetHeight(), texture.GetGuestBaseSize()) ||
++      texture.outdated_mask()) {
++    return nullptr;
++  }
++  const uint64_t revision = texture.content_revision();
++  if (texture.override_checked_ && texture.override_checked_revision_ == revision) {
++    return texture.matched_override_;
++  }
++  std::vector<uint8_t> base;
++  std::vector<uint8_t> mips;
++  if (!shared_memory().CopyCpuBackedTexture(key.base_page << 12, texture.GetGuestBaseSize(),
++                                            key.mip_page << 12, texture.GetGuestMipsSize(), base,
++                                            mips)) {
++    return nullptr;
++  }
++  const std::string hash = rex::crypto::sha256(
++      std::string_view(reinterpret_cast<const char*>(base.data()), base.size()));
++  const TextureOverride* candidate = override_pack_.FindBaseCandidate(
++      key.GetWidth(), key.GetHeight(), texture.GetGuestBaseSize(), hash);
++  if (candidate && !candidate->MatchesSourceMips(mips)) {
++    candidate = nullptr;
++  }
++  if (texture.content_revision() != revision || texture.outdated_mask()) {
++    return nullptr;
++  }
++  texture.override_checked_ = true;
++  texture.override_checked_revision_ = revision;
++  texture.matched_override_ = candidate;
++  if (texture.matched_override_) {
++    REXGPU_INFO("Matched local texture override '{}' at {:08X}+{} with mips {:08X}+{}",
++                texture.matched_override_->source_name, key.base_page << 12,
++                texture.GetGuestBaseSize(), key.mip_page << 12, texture.GetGuestMipsSize());
++  }
++  return texture.matched_override_;
++}
++
++uint32_t D3D12TextureCache::GetValidOverrideDescriptor(uint32_t fetch_constant_index,
++                                                       bool is_signed) const {
++  if (is_signed) {
++    return UINT32_MAX;
++  }
++  const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
++  if (!binding || !binding->texture) {
++    return UINT32_MAX;
++  }
++  const D3D12Texture& texture = *static_cast<const D3D12Texture*>(binding->texture);
++  if (!texture.override_checked_ || texture.outdated_mask() ||
++      texture.override_checked_revision_ != texture.content_revision()) {
++    return UINT32_MAX;
++  }
++  return d3d12_texture_bindings_[fetch_constant_index].override_descriptor_index;
++}
++
++D3D12TextureCache::D3D12Texture* D3D12TextureCache::GetOrCreateOverrideTexture(
++    const TextureOverride& replacement, const TextureKey& key) {
++  const size_t index = size_t(&replacement - override_pack_.entries().data());
++  assert_true(index < override_gpu_resources_.size());
++  OverrideGpuResource& cached = override_gpu_resources_[index];
++  if (cached.texture || cached.failed) {
++    return cached.texture.get();
++  }
++  cached.failed = true;
++  if (GetDXGIUnormFormat(key) != DXGI_FORMAT_BC1_UNORM) {
++    REXGPU_WARN("Using original texture for '{}': native D3D12 BC1 sampling is unavailable",
++                replacement.source_name);
++    return nullptr;
++  }
++  const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
++  PreparedTextureOverride prepared;
++  std::string error;
++  if (!PrepareTextureOverride(*provider.GetDevice(), provider.GetHeapFlagCreateNotZeroed(),
++                              replacement, prepared, error)) {
++    REXGPU_ERROR("Cannot prepare replacement texture '{}': {}", replacement.source_name, error);
++    return nullptr;
++  }
++  cached.texture = std::make_unique<D3D12Texture>(
++      *this, key, prepared.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, false);
++  cached.upload = std::move(prepared.upload);
++  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++  for (UINT mip = 0; mip < UINT(replacement.mips.size()); ++mip) {
++    D3D12_TEXTURE_COPY_LOCATION destination = {};
++    destination.pResource = cached.texture->resource();
++    destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    destination.SubresourceIndex = mip;
++    D3D12_TEXTURE_COPY_LOCATION source = {};
++    source.pResource = cached.upload.Get();
++    source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    source.PlacedFootprint = prepared.footprints[mip];
++    command_list.D3DCopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
++  }
++  const D3D12_RESOURCE_STATES read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
++                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++  command_processor_.PushTransitionBarrier(cached.texture->resource(),
++                                            cached.texture->SetResourceState(read_state), read_state);
++  cached.failed = false;
++  REXGPU_INFO("Created local replacement '{}' at {}x{} with {} mips",
++              replacement.source_name, replacement.width, replacement.height,
++              replacement.mips.size());
++  return cached.texture.get();
++}
++
+ void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
+   TextureCache::BeginSubmission(new_submission_index);
+ 
+@@ -704,6 +845,55 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
+ 
+   TextureCache::RequestTextures(used_texture_mask);
+ 
++  if (!override_pack_.entries().empty()) {
++    uint32_t candidates = used_texture_mask;
++    uint32_t candidate_index;
++    while (rex::bit_scan_forward(candidates, &candidate_index)) {
++      candidates &= ~(UINT32_C(1) << candidate_index);
++      D3D12TextureBinding& d3d12_binding = d3d12_texture_bindings_[candidate_index];
++      d3d12_binding.override_descriptor_index = UINT32_MAX;
++      const TextureBinding* binding = GetValidTextureBinding(candidate_index);
++      if (!binding || !binding->texture ||
++          texture_util::IsAnySignSigned(binding->swizzled_signs)) {
++        continue;
++      }
++      const xenos::xe_gpu_texture_fetch_t fetch = register_file().GetTextureFetch(candidate_index);
++      if (fetch.stacked || fetch.num_format || fetch.mip_min_level ||
++          fetch.mip_filter == xenos::TextureFilter::kBaseMap) {
++        continue;
++      }
++      D3D12Texture& texture = *static_cast<D3D12Texture*>(binding->texture);
++      const TextureOverride* replacement = FindTextureOverride(texture);
++      if (!replacement) {
++        continue;
++      }
++      if (!(override_shader_safe_mask_ & (UINT32_C(1) << candidate_index))) {
++        if (!texture.unsafe_override_reported_) {
++          REXGPU_WARN("Using original texture for '{}': shader fetch uses unsupported LOD, "
++                      "coordinates, offsets, or vertex sampling",
++                      replacement->source_name);
++          texture.unsafe_override_reported_ = true;
++        }
++        continue;
++      }
++      const uint64_t revision = texture.content_revision();
++      D3D12Texture* override_texture = GetOrCreateOverrideTexture(*replacement, texture.key());
++      if (!override_texture || texture.content_revision() != revision || texture.outdated_mask()) {
++        continue;
++      }
++      d3d12_binding.override_descriptor_index =
++          FindOrCreateTextureDescriptor(*override_texture, binding->key.dimension, false,
++                                        binding->host_swizzle);
++      if (d3d12_binding.override_descriptor_index != UINT32_MAX &&
++          !texture.override_binding_reported_) {
++        REXGPU_INFO("Bound replacement '{}' to fetch {} ({} descriptors)",
++                    replacement->source_name, candidate_index,
++                    bindless_resources_used_ ? "bindless" : "bindful");
++        texture.override_binding_reported_ = true;
++      }
++    }
++  }
++
+   // Pre-create 3D-as-2D wrappers before draw setup. Wrapper loading may bind
+   // compute pipelines and must happen in the texture request phase.
+   if (REXCVAR_GET(gpu_3d_to_2d_texture)) {
+@@ -779,7 +969,10 @@ bool D3D12TextureCache::AreActiveTextureSRVKeysUpToDate(
+       continue;
+     }
+     if (key.key != binding->key || key.host_swizzle != binding->host_swizzle ||
+-        key.swizzled_signs != binding->swizzled_signs) {
++        key.swizzled_signs != binding->swizzled_signs ||
++        key.override_descriptor_index != GetValidOverrideDescriptor(
++                                             host_shader_bindings[i].fetch_constant,
++                                             host_shader_bindings[i].is_signed)) {
+       return false;
+     }
+   }
+@@ -796,11 +989,14 @@ void D3D12TextureCache::WriteActiveTextureSRVKeys(
+       key.key.MakeInvalid();
+       key.host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_0000;
+       key.swizzled_signs = kSwizzledSignsUnsigned;
++      key.override_descriptor_index = UINT32_MAX;
+       continue;
+     }
+     key.key = binding->key;
+     key.host_swizzle = binding->host_swizzle;
+     key.swizzled_signs = binding->swizzled_signs;
++    key.override_descriptor_index = GetValidOverrideDescriptor(
++        host_shader_bindings[i].fetch_constant, host_shader_bindings[i].is_signed);
+   }
+ }
+ 
+@@ -838,7 +1034,9 @@ void D3D12TextureCache::WriteActiveTextureBindfulSRV(
+                                                            xenos::DataDimension::k2DOrStacked,
+                                                            false, binding->host_swizzle);
+         } else {
+-          descriptor_index = d3d12_binding.descriptor_index;
++          uint32_t override_descriptor = GetValidOverrideDescriptor(fetch_constant_index, false);
++          descriptor_index = override_descriptor != UINT32_MAX ? override_descriptor
++                                                               : d3d12_binding.descriptor_index;
+         }
+       }
+     }
+@@ -904,8 +1102,12 @@ uint32_t D3D12TextureCache::GetActiveTextureBindlessSRVIndex(
+                                                          use_signed, binding->host_swizzle);
+       }
+     } else {
+-      descriptor_index = host_shader_binding.is_signed ? d3d12_binding.descriptor_index_signed
+-                                                       : d3d12_binding.descriptor_index;
++      const uint32_t override_descriptor =
++          GetValidOverrideDescriptor(fetch_constant_index, host_shader_binding.is_signed);
++      descriptor_index = host_shader_binding.is_signed
++                             ? d3d12_binding.descriptor_index_signed
++                             : (override_descriptor != UINT32_MAX ? override_descriptor
++                                                                  : d3d12_binding.descriptor_index);
+     }
+   }
+   if (descriptor_index == UINT32_MAX) {
+@@ -2083,7 +2285,7 @@ uint32_t D3D12TextureCache::FindOrCreateTextureDescriptor(D3D12Texture& texture,
+     return UINT32_MAX;
+   }
+ 
+-  uint32_t mip_levels = texture_key.mip_max_level + 1;
++  uint32_t mip_levels = texture.resource()->GetDesc().MipLevels;
+   ID3D12Resource* resource_for_view = texture.resource();
+   switch (dimension) {
+     case xenos::DataDimension::k3D:
+diff --git a/src/graphics/d3d12/texture_override.cpp b/src/graphics/d3d12/texture_override.cpp
+new file mode 100644
+index 0000000..099eeae
+--- /dev/null
++++ b/src/graphics/d3d12/texture_override.cpp
+@@ -0,0 +1,108 @@
++#include <rex/graphics/d3d12/texture_override.h>
++
++#include <algorithm>
++#include <bit>
++#include <cstring>
++#include <utility>
++
++#include <fmt/format.h>
++#include <rex/ui/d3d12/d3d12_util.h>
++
++namespace rex::graphics::d3d12 {
++
++bool PrepareTextureOverride(ID3D12Device& device, D3D12_HEAP_FLAGS default_heap_flags,
++                            const TextureOverride& replacement, PreparedTextureOverride& prepared,
++                            std::string& error) {
++  prepared = {};
++  error.clear();
++  if (!replacement.width || !replacement.height || replacement.width > 2048 ||
++      replacement.height > 2048 || replacement.width % 4 || replacement.height % 4 ||
++      replacement.mips.size() !=
++          size_t(std::bit_width(std::max(replacement.width, replacement.height)))) {
++    error = "invalid texture dimensions or mip count";
++    return false;
++  }
++  for (const TextureOverrideMip& mip : replacement.mips) {
++    if (!mip.row_bytes || !mip.row_count || mip.offset > replacement.blocks.size() ||
++        size_t(mip.row_bytes) * mip.row_count > replacement.blocks.size() - mip.offset) {
++      error = "invalid mip payload";
++      return false;
++    }
++  }
++  D3D12_RESOURCE_DESC desc = {};
++  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++  desc.Width = replacement.width;
++  desc.Height = replacement.height;
++  desc.DepthOrArraySize = 1;
++  desc.MipLevels = UINT16(replacement.mips.size());
++  desc.Format = DXGI_FORMAT_BC1_UNORM;
++  desc.SampleDesc.Count = 1;
++  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++  PreparedTextureOverride result;
++  HRESULT hr = device.CreateCommittedResource(
++      &ui::d3d12::util::kHeapPropertiesDefault, default_heap_flags, &desc,
++      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&result.texture));
++  if (FAILED(hr)) {
++    error = fmt::format("cannot create texture: HRESULT {:08X}", uint32_t(hr));
++    return false;
++  }
++  result.footprints.resize(replacement.mips.size());
++  std::vector<UINT> row_counts(replacement.mips.size());
++  std::vector<UINT64> row_sizes(replacement.mips.size());
++  UINT64 upload_size = 0;
++  device.GetCopyableFootprints(&desc, 0, UINT(replacement.mips.size()), 0,
++                               result.footprints.data(), row_counts.data(), row_sizes.data(),
++                               &upload_size);
++  if (!upload_size || upload_size > 64 * 1024 * 1024) {
++    error = "invalid upload allocation size";
++    return false;
++  }
++  for (size_t i = 0; i < replacement.mips.size(); ++i) {
++    const auto& footprint = result.footprints[i];
++    const TextureOverrideMip& mip = replacement.mips[i];
++    const uint64_t end = footprint.Offset +
++                         uint64_t(footprint.Footprint.RowPitch) * (mip.row_count - 1) +
++                         mip.row_bytes;
++    if (row_counts[i] != mip.row_count || row_sizes[i] != mip.row_bytes || end > upload_size) {
++      error = "unexpected BC1 upload layout";
++      return false;
++    }
++  }
++  D3D12_RESOURCE_DESC upload_desc = {};
++  upload_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++  upload_desc.Width = upload_size;
++  upload_desc.Height = 1;
++  upload_desc.DepthOrArraySize = 1;
++  upload_desc.MipLevels = 1;
++  upload_desc.SampleDesc.Count = 1;
++  upload_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++  hr = device.CreateCommittedResource(
++      &ui::d3d12::util::kHeapPropertiesUpload, D3D12_HEAP_FLAG_NONE, &upload_desc,
++      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&result.upload));
++  if (FAILED(hr)) {
++    error = fmt::format("cannot allocate upload buffer: HRESULT {:08X}", uint32_t(hr));
++    return false;
++  }
++  uint8_t* mapped = nullptr;
++  const D3D12_RANGE read_range = {0, 0};
++  hr = result.upload->Map(0, &read_range, reinterpret_cast<void**>(&mapped));
++  if (FAILED(hr)) {
++    error = fmt::format("cannot map upload buffer: HRESULT {:08X}", uint32_t(hr));
++    return false;
++  }
++  for (size_t i = 0; i < replacement.mips.size(); ++i) {
++    const TextureOverrideMip& mip = replacement.mips[i];
++    for (uint32_t row = 0; row < mip.row_count; ++row) {
++      std::memcpy(mapped + result.footprints[i].Offset +
++                      size_t(row) * result.footprints[i].Footprint.RowPitch,
++                  replacement.blocks.data() + mip.offset + size_t(row) * mip.row_bytes,
++                  mip.row_bytes);
++    }
++  }
++  const D3D12_RANGE written_range = {0, SIZE_T(upload_size)};
++  result.upload->Unmap(0, &written_range);
++  prepared = std::move(result);
++  return true;
++}
++
++}  // namespace rex::graphics::d3d12
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 92659cb..ae97831 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -1269,6 +1269,7 @@ void TextureCache::Texture::MarkAsOutdatedAndUnwatch(
+     outdated_mask_.fetch_or(kOutdatedBitMips, std::memory_order_release);
+   }
+   if (loaded_base || loaded_mips) {
++    content_revision_.fetch_add(1, std::memory_order_release);
+     texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
+   }
+ }
+@@ -1303,6 +1304,7 @@ void TextureCache::Texture::MarkAsUsed() {
+ void TextureCache::Texture::WatchCallback(
+     [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip,
+     bool invalidated_by_gpu) {
++  content_revision_.fetch_add(1, std::memory_order_release);
+   texture_cache().DebugLogTeamProfileBackgroundTextureCandidate(
+       invalidated_by_gpu ? (is_mip ? "invalidate-gpu-mips" : "invalidate-gpu-base")
+                          : (is_mip ? "invalidate-cpu-mips" : "invalidate-cpu-base"),
+diff --git a/src/graphics/pipeline/texture/override.cpp b/src/graphics/pipeline/texture/override.cpp
+new file mode 100644
+index 0000000..a48cc37
+--- /dev/null
++++ b/src/graphics/pipeline/texture/override.cpp
+@@ -0,0 +1,311 @@
++#include <rex/graphics/pipeline/texture/override.h>
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <charconv>
++#include <chrono>
++#include <fstream>
++#include <limits>
++#include <string_view>
++#include <unordered_set>
++
++#include <rex/cvar.h>
++#include <rex/crypto/sha256.h>
++#include <rex/graphics/pipeline/shader/shader.h>
++#include <rex/logging.h>
++#include <rex/runtime.h>
++
++REXCVAR_DEFINE_BOOL(texture_overrides, true, "GPU/Textures",
++                    "Load local texture overrides when the override directory exists")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_STRING(texture_override_directory, "", "GPU/Textures",
++                      "Override the default user-data mods/textures directory")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
++namespace rex::graphics {
++namespace {
++
++constexpr std::string_view kManifestMagic = "rex-texture-overrides-v2";
++constexpr uintmax_t kMaxManifestSize = 1024 * 1024;
++constexpr uintmax_t kMaxTextureSize = 64 * 1024 * 1024;
++constexpr size_t kMaxTextureCount = 16;
++constexpr size_t kMaxPackSize = 256 * 1024 * 1024;
++
++uint32_t ReadU32(const std::vector<uint8_t>& data, size_t offset) {
++  return uint32_t(data[offset]) | (uint32_t(data[offset + 1]) << 8) |
++         (uint32_t(data[offset + 2]) << 16) | (uint32_t(data[offset + 3]) << 24);
++}
++
++bool ParseU32(std::string_view value, uint32_t& result) {
++  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
++  return error == std::errc{} && end == value.data() + value.size();
++}
++
++bool IsHash(std::string_view value) {
++  return value.size() == 64 &&
++         std::all_of(value.begin(), value.end(), [](char c) {
++           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++         });
++}
++
++bool ReadFile(const std::filesystem::path& path, uintmax_t limit, std::vector<uint8_t>& out,
++              std::string& error) {
++  std::error_code ec;
++  const uintmax_t size = std::filesystem::file_size(path, ec);
++  if (ec) {
++    error = ec.message();
++    return false;
++  }
++  if (size > limit || size > std::numeric_limits<size_t>::max()) {
++    error = "file exceeds the size limit";
++    return false;
++  }
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    error = "cannot open file";
++    return false;
++  }
++  out.resize(size_t(size));
++  if (!out.empty() && !input.read(reinterpret_cast<char*>(out.data()), out.size())) {
++    error = "file is truncated or unreadable";
++    return false;
++  }
++  return true;
++}
++
++bool ParseDds(const std::vector<uint8_t>& data, TextureOverride& result, std::string& error) {
++  if (data.size() < 128 || ReadU32(data, 0) != UINT32_C(0x20534444) || ReadU32(data, 4) != 124 ||
++      (ReadU32(data, 8) & UINT32_C(0xA1007)) != UINT32_C(0xA1007) ||
++      ReadU32(data, 24) != 0 || ReadU32(data, 76) != 32 || ReadU32(data, 80) != 4 ||
++      ReadU32(data, 84) != UINT32_C(0x31545844) ||
++      (ReadU32(data, 108) & UINT32_C(0x401008)) != UINT32_C(0x401008) ||
++      ReadU32(data, 112) != 0) {
++    error = "not a complete 2D legacy BC1 DDS";
++    return false;
++  }
++  const uint32_t height = ReadU32(data, 12);
++  const uint32_t width = ReadU32(data, 16);
++  const uint32_t mip_count = ReadU32(data, 28);
++  if (width <= result.guest_width || height <= result.guest_height || width > 2048 ||
++      height > 2048 || width % 4 || height % 4 || width % result.guest_width ||
++      !std::has_single_bit(width / result.guest_width) ||
++      uint64_t(width) * result.guest_height != uint64_t(height) * result.guest_width ||
++      mip_count != uint32_t(std::bit_width(std::max(width, height)))) {
++    error = "invalid dimensions or incomplete mip chain";
++    return false;
++  }
++  if (ReadU32(data, 20) != uint64_t(width / 4) * (height / 4) * 8) {
++    error = "invalid DDS base-mip size";
++    return false;
++  }
++  result.width = width;
++  result.height = height;
++  size_t offset = 0;
++  for (uint32_t mip = 0; mip < mip_count; ++mip) {
++    TextureOverrideMip layout;
++    layout.width = std::max(width >> mip, 1u);
++    layout.height = std::max(height >> mip, 1u);
++    layout.row_bytes = std::max((layout.width + 3) / 4, 1u) * 8;
++    layout.row_count = std::max((layout.height + 3) / 4, 1u);
++    layout.offset = offset;
++    offset += size_t(layout.row_bytes) * layout.row_count;
++    result.mips.push_back(layout);
++  }
++  if (offset > kMaxTextureSize || data.size() != 128 + offset) {
++    error = "DDS mip payload is truncated or has trailing data";
++    return false;
++  }
++  result.blocks.assign(data.begin() + 128, data.end());
++  return true;
++}
++
++}  // namespace
++
++bool TextureOverride::MatchesSourceMips(std::span<const uint8_t> data) const {
++  if (data.size() != guest_mip_size || data.empty()) {
++    return false;
++  }
++  return rex::crypto::sha256(
++             std::string_view(reinterpret_cast<const char*>(data.data()), data.size())) ==
++         source_mip_hash;
++}
++
++bool IsTextureOverrideFetchSafe(const ParsedTextureFetchInstruction& instruction,
++                                bool pixel_shader) {
++  const auto& attributes = instruction.attributes;
++  return pixel_shader && instruction.opcode == ucode::FetchOpcode::kTextureFetch &&
++         instruction.dimension == xenos::FetchOpDimension::k2D &&
++         !attributes.unnormalized_coordinates && attributes.use_computed_lod &&
++         !attributes.use_register_lod && !attributes.use_register_gradients &&
++         attributes.mip_filter != xenos::TextureFilter::kBaseMap &&
++         attributes.offset_x == 0.0f && attributes.offset_y == 0.0f &&
++         attributes.offset_z == 0.0f;
++}
++
++std::filesystem::path GetTextureOverrideDirectory(bool& explicit_directory) {
++  explicit_directory = false;
++  if (!REXCVAR_GET(texture_overrides)) {
++    return {};
++  }
++  const std::string configured_directory = REXCVAR_GET(texture_override_directory);
++  if (!configured_directory.empty()) {
++    explicit_directory = true;
++    return std::filesystem::path(configured_directory);
++  }
++  const rex::Runtime* runtime = rex::Runtime::instance();
++  return runtime ? runtime->user_data_root() / "mods" / "textures" : std::filesystem::path{};
++}
++
++bool TextureOverridePack::Load(const std::filesystem::path& directory, bool required) {
++  entries_.clear();
++  if (directory.empty()) {
++    return true;
++  }
++  const auto load_started = std::chrono::steady_clock::now();
++  std::error_code ec;
++  const bool exists = std::filesystem::exists(directory, ec);
++  if (ec || !exists) {
++    if (ec || required) {
++      REXGPU_ERROR("Texture override directory '{}' is unavailable: {}", directory.string(),
++                   ec ? ec.message() : "not found");
++      return false;
++    }
++    return true;
++  }
++  if (!std::filesystem::is_directory(directory, ec) || ec) {
++    REXGPU_ERROR("Texture override path '{}' is not a readable directory: {}", directory.string(),
++                 ec ? ec.message() : "not a directory");
++    return false;
++  }
++  const auto manifest_path = directory / "textures.manifest";
++  std::vector<uint8_t> manifest_bytes;
++  std::string error;
++  if (!ReadFile(manifest_path, kMaxManifestSize, manifest_bytes, error)) {
++    REXGPU_ERROR("Cannot load texture override manifest '{}': {}", manifest_path.string(), error);
++    return false;
++  }
++  const std::string manifest(manifest_bytes.begin(), manifest_bytes.end());
++  size_t position = manifest.find('\n');
++  std::string_view header(manifest.data(), position == std::string::npos ? manifest.size() : position);
++  if (header.ends_with('\r')) {
++    header.remove_suffix(1);
++  }
++  if (header != kManifestMagic) {
++    REXGPU_ERROR("Invalid texture override manifest header in '{}'", manifest_path.string());
++    return false;
++  }
++  if (position == std::string::npos) {
++    return true;
++  }
++  ++position;
++  size_t total_bytes = 0;
++  size_t line_number = 1;
++  size_t line_count = 0;
++  std::unordered_set<std::string> seen_hashes;
++  while (position < manifest.size()) {
++    ++line_number;
++    const size_t end = manifest.find('\n', position);
++    std::string_view line(manifest.data() + position,
++                          (end == std::string::npos ? manifest.size() : end) - position);
++    position = end == std::string::npos ? manifest.size() : end + 1;
++    if (line.ends_with('\r')) {
++      line.remove_suffix(1);
++    }
++    if (line.empty()) {
++      continue;
++    }
++    if (++line_count > kMaxTextureCount) {
++      REXGPU_ERROR("Texture override manifest '{}' exceeds {} entries", manifest_path.string(),
++                   kMaxTextureCount);
++      entries_.clear();
++      return false;
++    }
++    std::array<std::string_view, 8> fields;
++    size_t start = 0;
++    bool malformed = false;
++    for (size_t i = 0; i < fields.size(); ++i) {
++      const size_t tab = line.find('\t', start);
++      if ((i + 1 == fields.size()) != (tab == std::string_view::npos)) {
++        malformed = true;
++        break;
++      }
++      fields[i] = line.substr(start, tab == std::string_view::npos ? tab : tab - start);
++      start = tab == std::string_view::npos ? line.size() : tab + 1;
++    }
++    TextureOverride replacement;
++    if (malformed || !IsHash(fields[0]) || !ParseU32(fields[1], replacement.guest_width) ||
++        !ParseU32(fields[2], replacement.guest_height) ||
++        !ParseU32(fields[3], replacement.guest_size) || replacement.guest_width < 128 ||
++        replacement.guest_height < 128 || replacement.guest_width > 2048 ||
++        replacement.guest_height > 2048 || replacement.guest_width % 128 ||
++        replacement.guest_height % 128 ||
++        uint64_t(replacement.guest_width) * replacement.guest_height / 2 !=
++            replacement.guest_size ||
++        !IsHash(fields[4]) || !ParseU32(fields[5], replacement.guest_mip_size) ||
++        !replacement.guest_mip_size || replacement.guest_mip_size > kMaxTextureSize ||
++        fields[6] != std::string(fields[0]) + ".dds" || fields[7].empty()) {
++      REXGPU_ERROR("Invalid texture override entry at '{}':{}", manifest_path.string(), line_number);
++      continue;
++    }
++    replacement.source_hash = std::string(fields[0]);
++    replacement.source_mip_hash = std::string(fields[4]);
++    replacement.source_name = std::string(fields[7]);
++    if (!seen_hashes.insert(replacement.source_hash).second) {
++      REXGPU_ERROR("Ambiguous duplicate texture hash at '{}':{}", manifest_path.string(),
++                   line_number);
++      entries_.clear();
++      return false;
++    }
++    const auto texture_path = directory / std::string(fields[6]);
++    const auto canonical_parent = std::filesystem::canonical(texture_path.parent_path(), ec);
++    if (ec) {
++      REXGPU_ERROR("Cannot resolve texture override directory '{}': {}", directory.string(),
++                   ec.message());
++      continue;
++    }
++    const auto canonical_texture = std::filesystem::canonical(texture_path, ec);
++    if (ec || canonical_texture.parent_path() != canonical_parent) {
++      REXGPU_ERROR("Texture override '{}' is missing or escapes its directory", texture_path.string());
++      continue;
++    }
++    std::vector<uint8_t> dds;
++    if (!ReadFile(canonical_texture, kMaxTextureSize + 128, dds, error) ||
++        !ParseDds(dds, replacement, error)) {
++      REXGPU_ERROR("Invalid texture override '{}' for '{}': {}", texture_path.string(),
++                   replacement.source_name, error);
++      continue;
++    }
++    if (replacement.blocks.size() > kMaxPackSize - total_bytes) {
++      REXGPU_ERROR("Texture override pack '{}' exceeds its memory limit", directory.string());
++      entries_.clear();
++      return false;
++    }
++    total_bytes += replacement.blocks.size();
++    entries_.push_back(std::move(replacement));
++  }
++  const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++      std::chrono::steady_clock::now() - load_started);
++  REXGPU_INFO("Loaded {} texture override(s) from '{}' in {} ms", entries_.size(),
++              directory.string(), load_ms.count());
++  return true;
++}
++
++bool TextureOverridePack::HasCandidate(uint32_t width, uint32_t height, uint32_t size) const {
++  return std::any_of(entries_.begin(), entries_.end(), [&](const TextureOverride& entry) {
++    return entry.guest_width == width && entry.guest_height == height && entry.guest_size == size;
++  });
++}
++
++const TextureOverride* TextureOverridePack::FindBaseCandidate(
++    uint32_t width, uint32_t height, uint32_t size, const std::string& hash) const {
++  for (const TextureOverride& entry : entries_) {
++    if (entry.guest_width == width && entry.guest_height == height && entry.guest_size == size &&
++        entry.source_hash == hash) {
++      return &entry;
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+index c8b03d4..e455b3b 100644
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -223,6 +223,51 @@ void SharedMemory::UnregisterGlobalWatch(GlobalWatchHandle handle) {
+   delete watch;
+ }
+ 
++bool SharedMemory::CopyCpuBackedTexture(uint32_t base_start, uint32_t base_length,
++                                       uint32_t mip_start, uint32_t mip_length,
++                                       std::vector<uint8_t>& base_out,
++                                       std::vector<uint8_t>& mips_out) {
++  base_out.clear();
++  mips_out.clear();
++  auto valid_range = [](uint32_t start, uint32_t length) {
++    return start <= kBufferSize && length <= kBufferSize - start;
++  };
++  if (!base_length || !valid_range(base_start, base_length) ||
++      !valid_range(mip_start, mip_length)) {
++    return false;
++  }
++  auto global_lock = global_critical_region_.Acquire();
++  const uint64_t* valid = active_valid_flags_.load(std::memory_order_relaxed);
++  if (!valid) {
++    return false;
++  }
++  auto cpu_backed = [&](uint32_t start, uint32_t length) {
++    if (!length) {
++      return true;
++    }
++    const uint32_t first = start >> page_size_log2_;
++    const uint32_t last = (start + length - 1) >> page_size_log2_;
++    for (uint32_t page = first; page <= last; ++page) {
++      const uint64_t bit = UINT64_C(1) << (page & 63);
++      if ((valid[page >> 6] & bit) == 0 ||
++          (system_page_flags_valid_and_gpu_written_[page >> 6] & bit) != 0) {
++        return false;
++      }
++    }
++    return true;
++  };
++  if (!cpu_backed(base_start, base_length) || !cpu_backed(mip_start, mip_length)) {
++    return false;
++  }
++  const uint8_t* base = memory_.TranslatePhysical<const uint8_t*>(base_start);
++  base_out.assign(base, base + base_length);
++  if (mip_length) {
++    const uint8_t* mips = memory_.TranslatePhysical<const uint8_t*>(mip_start);
++    mips_out.assign(mips, mips + mip_length);
++  }
++  return true;
++}
++
+ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(uint32_t start, uint32_t length,
+                                                          WatchCallback callback,
+                                                          void* callback_context,
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index e7596b0..9791c90 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -24,6 +24,7 @@
+ #include <rex/dbg.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/pipeline/texture/info.h>
++#include <rex/graphics/pipeline/texture/override.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/vulkan/command_processor.h>
+ #include <rex/graphics/vulkan/deferred_command_buffer.h>
+@@ -3251,6 +3252,20 @@ void VulkanTextureCache::UseScaledResolveBufferForWrite(uint64_t written_start_s
+ }
+ 
+ bool VulkanTextureCache::Initialize() {
++  bool explicit_directory = false;
++  const std::filesystem::path override_directory = GetTextureOverrideDirectory(explicit_directory);
++  if (!override_directory.empty()) {
++    std::error_code error;
++    const bool exists = std::filesystem::exists(override_directory, error);
++    if (error) {
++      REXGPU_ERROR("Cannot inspect texture override directory '{}': {}",
++                   override_directory.string(), error.message());
++    } else if (explicit_directory || exists) {
++      REXGPU_WARN("Texture overrides are not supported by Vulkan; using original textures "
++                  "instead of '{}'",
++                  override_directory.string());
++    }
++  }
+   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   const ui::vulkan::VulkanInstance::Functions& ifn = vulkan_device->vulkan_instance()->functions();
+   const VkPhysicalDevice physical_device = vulkan_device->physical_device();

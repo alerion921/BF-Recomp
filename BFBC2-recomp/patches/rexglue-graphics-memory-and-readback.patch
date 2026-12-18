@@ -1,0 +1,1798 @@
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 3f43fad0f0301ca0fbf9eed25fa3f7cfd08d606a..1c8f625bbcf10b50606cbc9f514fefb9b63c682b 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -344,7 +344,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool CanEndSubmissionImmediately() const;
+   bool AwaitAllQueueOperationsCompletion() {
+     CheckSubmissionFence(submission_current_);
+-    return submission_completed_ + 1 >= submission_current_;
++    return !device_removed_ && !submission_open_ && !queue_operations_done_since_submission_signal_ &&
++           submission_completed_ + 1 >= submission_current_;
+   }
+   void LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason);
+ 
+@@ -446,9 +447,6 @@ class D3D12CommandProcessor : public CommandProcessor {
+   uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
+   void WriteGuestOcclusionResult(xenos::xe_gpu_depth_sample_counts* sample_counts,
+                                  uint64_t samples);
+-  void InvalidateAllVertexBufferResidency();
+-  void InvalidateVertexBufferResidency(uint32_t vfetch_index);
+-  void InvalidateVertexBufferResidencyRange(uint32_t first_vfetch, uint32_t last_vfetch);
+ 
+   void WriteGammaRampSRV(bool is_pwl, D3D12_CPU_DESCRIPTOR_HANDLE handle) const;
+ 
+@@ -725,12 +723,6 @@ class D3D12CommandProcessor : public CommandProcessor {
+   uint64_t gpu_profile_bucket_us_[size_t(rex::perf::DrawBucket::kCount)] = {};
+   uint64_t gpu_profile_span_us_ = 0;
+   uint32_t gpu_profile_frames_ = 0;
+-  struct VertexBufferState {
+-    uint32_t address = UINT32_MAX;
+-    uint32_t size = UINT32_MAX;
+-  };
+-  std::array<VertexBufferState, 96> vertex_buffer_states_{};
+-  uint64_t vertex_buffers_in_sync_[2] = {};
+ 
+   D3D12_INDEX_BUFFER_VIEW current_index_buffer_view_ = {};
+   bool current_index_buffer_view_valid_ = false;
+diff --git a/include/rex/graphics/d3d12/queue_fence.h b/include/rex/graphics/d3d12/queue_fence.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a2f6288bc9d38251c45851a1919865923345481
+--- /dev/null
++++ b/include/rex/graphics/d3d12/queue_fence.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <cstdint>
++#include <windows.h>
++
++namespace rex::graphics::d3d12 {
++
++template <typename Queue, typename Fence, typename Event>
++HRESULT SignalQueueFenceAndArmEvent(Queue* queue, Fence* fence, uint64_t value, Event event) {
++  HRESULT signal_result = queue->Signal(fence, value);
++  return FAILED(signal_result) ? signal_result : fence->SetEventOnCompletion(value, event);
++}
++
++}  // namespace rex::graphics::d3d12
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index 33b2ccaff638ed56344562f8b28fe31b3e6660bd..45851f6e9d68ae3d9b6a1962158731a18aa6444d 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -263,7 +263,10 @@ class TextureCache {
+     bool mips_outdated(const std::unique_lock<std::recursive_mutex>& global_lock) const {
+       return mips_outdated_;
+     }
+-    void MakeUpToDateAndWatch(const std::unique_lock<std::recursive_mutex>& global_lock);
++    void MakeUpToDateAndWatch(const std::unique_lock<std::recursive_mutex>& global_lock,
++                              bool loaded_base, bool loaded_mips);
++    void MarkAsOutdatedAndUnwatch(const std::unique_lock<std::recursive_mutex>& global_lock,
++                                  bool loaded_base, bool loaded_mips);
+ 
+     void WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip,
+                        bool invalidated_by_gpu);
+diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
+index ce4f329b6aeb4e519489e13509a12ee7486b76a4..b598fd8817fc71067627352c9e430d4210533ac1 100644
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -32,6 +32,7 @@ class SharedMemory {
+   virtual ~SharedMemory();
+   // Call in the implementation-specific ClearCache.
+   virtual void ClearCache();
++  // Discards CPU-backed pages and notifies their watches, retaining GPU data.
+   void SetSystemPageBlocksValidWithGpuDataWritten();
+   void InvalidateAllPages();
+ 
+@@ -193,16 +194,13 @@ class SharedMemory {
+   // Things below should be fully protected by global_critical_region.
+   // ***************************************************************************
+ 
+-  // Double-buffered valid-page flags for lockless checks in RequestRanges.
++  // Double-buffered valid-page flags, protected by the global critical region.
+   std::vector<uint64_t> valid_buffer_a_;
+   std::vector<uint64_t> valid_buffer_b_;
+   std::atomic<uint64_t*> active_valid_flags_{nullptr};
+   std::atomic<uint64_t*> staging_valid_flags_{nullptr};
+   // Subset of valid pages containing data written by the GPU.
+   std::vector<uint64_t> system_page_flags_valid_and_gpu_written_;
+-  // Dirty state tracking for frame-end page-state refresh.
+-  std::atomic<bool> gpu_written_data_dirty_{false};
+-  std::atomic<uint32_t> dirty_blocks_{0};
+   uint32_t num_system_page_flags_ = 0;
+ 
+   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
+@@ -262,6 +260,7 @@ class SharedMemory {
+   // Triggers the watches (global and per-range), removing triggered range
+   // watches.
+   void FireWatches(uint32_t page_first, uint32_t page_last, bool invalidated_by_gpu);
++  void RefreshValidPageBlocks(bool notify_watches);
+   // Unlinks and frees the range and its nodes. Call this in the global critical
+   // region.
+   void UnlinkWatchRange(WatchRange* range);
+diff --git a/include/rex/graphics/util/draw.h b/include/rex/graphics/util/draw.h
+index 950d0e0e08e7fed3ae2946db3328d0fb8f2377f7..2a97af858a17326cd2d8ae5e3879dfc34b678391 100644
+--- a/include/rex/graphics/util/draw.h
++++ b/include/rex/graphics/util/draw.h
+@@ -23,8 +23,15 @@
+ #include <rex/graphics/xenos.h>
+ #include <rex/memory.h>
+ 
++namespace rex::graphics {
++class SharedMemory;
++}
++
+ namespace rex::graphics::draw_util {
+ 
++bool RequestVertexBuffers(const Shader::ConstantRegisterMap& constant_map,
++                          const RegisterFile& registers, SharedMemory& shared_memory);
++
+ constexpr bool IsPrimitiveLine(bool vgt_output_path_is_tessellation_enable,
+                                xenos::PrimitiveType type) {
+   if (vgt_output_path_is_tessellation_enable && type == xenos::PrimitiveType::kLinePatch) {
+diff --git a/include/rex/graphics/util/readback.h b/include/rex/graphics/util/readback.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..476177ce30ce9a38b74e6acd3e3c50092aaba789
+--- /dev/null
++++ b/include/rex/graphics/util/readback.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::graphics::readback {
++
++struct SlotState {
++  bool has_buffer;
++  bool is_mapped;
++  uint32_t allocation_size;
++  uint32_t written_size;
++  uint64_t submission_written;
++  uint64_t submission_completed;
++};
++
++enum class DelayedReadbackAction {
++  kWaitForCurrent,
++  kCopyPrevious,
++  kSkipPrevious,
++};
++
++constexpr DelayedReadbackAction SelectDelayedReadback(const SlotState& previous,
++                                                      uint32_t required_size,
++                                                      bool copy_every_frame) {
++  if (!previous.has_buffer || !previous.is_mapped || required_size > previous.allocation_size ||
++      required_size > previous.written_size || !previous.submission_written) {
++    return DelayedReadbackAction::kWaitForCurrent;
++  }
++  if (!copy_every_frame) {
++    return DelayedReadbackAction::kSkipPrevious;
++  }
++  return previous.submission_written <= previous.submission_completed
++             ? DelayedReadbackAction::kCopyPrevious
++             : DelayedReadbackAction::kWaitForCurrent;
++}
++
++constexpr bool HasPendingSubmission(uint64_t submission_written, uint64_t submission_completed) {
++  return submission_written > submission_completed;
++}
++
++}  // namespace rex::graphics::readback
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 0cafcfa187887b5d938c7cb6ee3dc033cd87a1c7..5e2b9e2489081ec76cbf00bd45fd9df70e2246ab 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -434,7 +434,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   bool EndSubmission(bool is_swap);
+   bool AwaitAllQueueOperationsCompletion() {
+     CheckSubmissionFenceAndDeviceLoss(GetCurrentSubmission());
+-    return !submission_open_ && submissions_in_flight_fences_.empty();
++    return !device_lost_ && !submission_open_ && submissions_in_flight_fences_.empty();
+   }
+   // Keep primary-buffer-end submit behavior aligned with D3D12: only submit
+   // when immediate submission is safe.
+@@ -467,9 +467,6 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void ProcessGpuTimestampResults();
+   uint32_t BeginGpuTimestampedDraw(rex::perf::DrawBucket bucket);
+   void EndGpuTimestampedDraw(uint32_t start_query);
+-  void InvalidateAllVertexBufferResidency();
+-  void InvalidateVertexBufferResidency(uint32_t vfetch_index);
+-  void InvalidateVertexBufferResidencyRange(uint32_t first_vfetch, uint32_t last_vfetch);
+   struct ReadbackBuffer {
+     VkBuffer buffers[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+     VkDeviceMemory memories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+@@ -856,12 +853,6 @@ class VulkanCommandProcessor : public CommandProcessor {
+   uint64_t gpu_profile_span_us_ = 0;
+   uint64_t gpu_profile_submissions_ = 0;
+   uint32_t gpu_profile_frames_ = 0;
+-  struct VertexBufferState {
+-    uint32_t address = UINT32_MAX;
+-    uint32_t size = UINT32_MAX;
+-  };
+-  std::array<VertexBufferState, 96> vertex_buffer_states_{};
+-  uint64_t vertex_buffers_in_sync_[2] = {};
+   std::unordered_map<uint64_t, ReadbackBuffer> readback_buffers_;
+   std::unordered_map<uint64_t, ReadbackBuffer> memexport_readback_buffers_;
+ 
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index 944e71ff387c76850d7f8b40e84f5cf5d686ad56..ba46b220a56bc8d6858882e0a0a676ace1389197 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -297,11 +297,22 @@ class PhysicalHeap : public BaseHeap {
+   // Returns true if any page in the range was watched.
+   bool TriggerCallbacks(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
+                         uint32_t virtual_address, uint32_t length, bool is_write,
+-                        bool unwatch_exact_range, bool unprotect = true);
++                        bool unwatch_exact_range, bool unprotect = true,
++                        bool include_pending = false);
+ 
+   uint32_t GetPhysicalAddress(uint32_t address) const;
+ 
+  protected:
++  void ProtectWatchRange(uint32_t first_system_page, uint32_t end_system_page,
++                         rex::memory::PageAccess access);
++  bool TriggerCallbacksLocked(const std::unique_lock<std::recursive_mutex>& global_lock,
++                              uint32_t virtual_address, uint32_t length, bool is_write,
++                              bool unwatch_exact_range, bool unprotect, bool include_pending);
++  void RestoreAccessCallbacks(uint32_t virtual_address, uint32_t length);
++  void FinishAllocation(const std::unique_lock<std::recursive_mutex>& global_lock,
++                        uint32_t virtual_address, uint32_t length, uint32_t allocation_type,
++                        uint32_t protect);
++
+   VirtualHeap* parent_heap_;
+ 
+   uint32_t system_page_size_;
+@@ -311,6 +322,8 @@ class PhysicalHeap : public BaseHeap {
+     // Whether writing to each page should result trigger invalidation
+     // callbacks.
+     uint64_t notify_on_invalidation;
++    // Watches requested while this guest view was not writable.
++    uint64_t pending_invalidation;
+   };
+   // Protected by global_critical_region. Flags for each 64 system pages,
+   // interleaved as blocks, so bit scan can be used to quickly extract ranges.
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 1f4f04c34c31e423ea1fc4b2cd32d1ff66441b82..e683ccfd33f0cefeb10e160295b49d05cb7e6a2a 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/dbg.h>
+ #include <rex/perf/counter.h>
+ #include <rex/graphics/d3d12/command_processor.h>
++#include <rex/graphics/d3d12/queue_fence.h>
+ #include <rex/graphics/d3d12/native_rhi_d3d12.h>
+ #include <rex/graphics/native_guest_renderer.h>
+ #include <rex/graphics/d3d12/graphics_system.h>
+@@ -28,6 +29,7 @@
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/util/draw.h>
++#include <rex/graphics/util/readback.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/kernel/xboxkrnl/video.h>
+ #include <rex/chrono/clock.h>
+@@ -162,7 +164,6 @@ void D3D12CommandProcessor::InsertDebugMarker(const char* format, ...) {
+ 
+ void D3D12CommandProcessor::ClearCaches() {
+   CommandProcessor::ClearCaches();
+-  InvalidateAllVertexBufferResidency();
+   cache_clear_requested_ = true;
+ }
+ 
+@@ -172,36 +173,6 @@ void D3D12CommandProcessor::InvalidateGpuMemory() {
+   }
+ }
+ 
+-void D3D12CommandProcessor::InvalidateAllVertexBufferResidency() {
+-  vertex_buffers_in_sync_[0] = 0;
+-  vertex_buffers_in_sync_[1] = 0;
+-  for (VertexBufferState& state : vertex_buffer_states_) {
+-    state.address = UINT32_MAX;
+-    state.size = UINT32_MAX;
+-  }
+-}
+-
+-void D3D12CommandProcessor::InvalidateVertexBufferResidency(uint32_t vfetch_index) {
+-  if (vfetch_index >= vertex_buffer_states_.size()) {
+-    return;
+-  }
+-  vertex_buffers_in_sync_[vfetch_index >> 6] &= ~(uint64_t(1) << (vfetch_index & 63));
+-}
+-
+-void D3D12CommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first_vfetch,
+-                                                                 uint32_t last_vfetch) {
+-  if (first_vfetch > last_vfetch) {
+-    std::swap(first_vfetch, last_vfetch);
+-  }
+-  if (first_vfetch >= vertex_buffer_states_.size()) {
+-    return;
+-  }
+-  last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
+-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
+-    InvalidateVertexBufferResidency(vfetch_index);
+-  }
+-}
+-
+ void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
+                                                     uint32_t title_id, bool blocking) {
+   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
+@@ -1023,7 +994,6 @@ bool D3D12CommandProcessor::SetupContext() {
+     REXGPU_ERROR("Failed to initialize base command processor context");
+     return false;
+   }
+-  InvalidateAllVertexBufferResidency();
+   UpdateDebugMarkersEnabled();
+ 
+   const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
+@@ -1803,7 +1773,6 @@ bool D3D12CommandProcessor::SetupContext() {
+ 
+ void D3D12CommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
+-  InvalidateAllVertexBufferResidency();
+   ShutdownGpuTimestampResources();
+   ShutdownOcclusionQueryResources();
+ 
+@@ -1978,7 +1947,6 @@ void D3D12CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+       texture_cache_->TextureFetchConstantWritten((index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) /
+                                                   6);
+     }
+-    InvalidateVertexBufferResidency((index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 2);
+   }
+ }
+ 
+@@ -2057,7 +2025,6 @@ void D3D12CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t
+     if (texture_cache_) {
+       texture_cache_->TextureFetchConstantsWritten(first_fetch_dword / 6, last_fetch_dword / 6);
+     }
+-    InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
+     return;
+   }
+ 
+@@ -2075,8 +2042,6 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
+ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                       uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
+-  vertex_buffers_in_sync_[0] = 0;
+-  vertex_buffers_in_sync_[1] = 0;
+ 
+   if (!graphics_system_)
+     return;
+@@ -2845,53 +2810,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   {
+     REX_D3D12_DRAW_STAGE_TIMER(kDrawStageVertexBuffersUs);
+ 
+-    // Ensure vertex buffers are resident.
+-    const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
+-    for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
+-      uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+-      uint32_t j;
+-      while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
+-        vfetch_bits_remaining &= ~(uint32_t(1) << j);
+-        uint32_t vfetch_index = i * 32 + j;
+-        uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
+-        if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+-          continue;
+-        }
+-        xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+-        switch (vfetch_constant.type) {
+-          case xenos::FetchConstantType::kVertex:
+-            break;
+-          case xenos::FetchConstantType::kInvalidVertex:
+-            if (REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
+-              break;
+-            }
+-            REXGPU_WARN(
+-                "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
+-                "This is incorrect behavior, but you can try bypassing this by "
+-                "launching Xenia with --gpu_allow_invalid_fetch_constants=true.",
+-                vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-            return false;
+-          default:
+-            REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
+-                        vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-            return false;
+-        }
+-        VertexBufferState& state = vertex_buffer_states_[vfetch_index];
+-        if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
+-          vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+-          continue;
+-        }
+-        if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+-          REXGPU_ERROR(
+-              "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
+-              "shared memory",
+-              vfetch_constant.address << 2, vfetch_constant.size << 2);
+-          return false;
+-        }
+-        state.address = vfetch_constant.address;
+-        state.size = vfetch_constant.size;
+-        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+-      }
++    if (!draw_util::RequestVertexBuffers(vertex_shader->constant_register_map(), regs,
++                                         *shared_memory_)) {
++      return false;
+     }
+ 
+     // Gather memexport ranges and ensure the heaps for them are resident, and
+@@ -3443,10 +3364,9 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+         s_seen_log_count = 0;
+       }
+       if (++s_seen_log_count <= 8) {
+-        REXLOG_INFO("readback-window: resolve dest=0x{:08X} len=0x{:X}{}",
+-                    written_address, written_length,
+-                    force_window_cpu_copy ? " -> CPU copy (kFull)"
+-                                          : " (above window cap - GPU only)");
++        REXLOG_INFO(
++            "readback-window: resolve dest=0x{:08X} len=0x{:X}{}", written_address, written_length,
++            force_window_cpu_copy ? " -> CPU copy (kFull)" : " (above window cap - GPU only)");
+       }
+     }
+     if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy) {
+@@ -3472,9 +3392,14 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
+             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
+       REXGPU_ERROR("Failed to create a {} MB readback buffer", size >> 20);
+-      return true;
++      return false;
+     }
+     if (rb.buffers[write_index]) {
++      if (!AwaitAllQueueOperationsCompletion()) {
++        REXGPU_ERROR("Failed to await completion before replacing a resolve readback buffer");
++        buffer->Release();
++        return false;
++      }
+       if (rb.mapped_data[write_index]) {
+         rb.buffers[write_index]->Unmap(0, nullptr);
+         rb.mapped_data[write_index] = nullptr;
+@@ -3483,15 +3408,22 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     }
+     rb.buffers[write_index] = buffer;
+     rb.sizes[write_index] = size;
++    rb.submission_written[write_index] = 0;
++    rb.written_size[write_index] = 0;
+     D3D12_RANGE read_range = {0, size};
+     if (FAILED(buffer->Map(0, &read_range, &rb.mapped_data[write_index]))) {
+       REXGPU_ERROR("Failed to persistently map resolve readback buffer");
++      buffer->Release();
++      rb.buffers[write_index] = nullptr;
+       rb.mapped_data[write_index] = nullptr;
++      rb.sizes[write_index] = 0;
++      return false;
+     }
+   }
+ 
+   if (!rb.buffers[write_index]) {
+-    return true;
++    REXGPU_ERROR("Resolve readback buffer is unavailable");
++    return false;
+   }
+ 
+   if (is_scaled) {
+@@ -3621,24 +3553,40 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     deferred_command_list_.D3DCopyBufferRegion(rb.buffers[write_index], 0, shared_memory_buffer,
+                                                written_address, written_length);
+   }
++  rb.submission_written[write_index] = submission_current_;
++  rb.written_size[write_index] = written_length;
+ 
+   bool use_delayed_sync =
+       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
+   uint32_t read_index = write_index;
++  bool is_cache_miss = false;
+   if (use_delayed_sync) {
+     read_index = 1 - write_index;
+-  } else if (!AwaitAllQueueOperationsCompletion()) {
+-    return true;
+-  }
+-
+-  bool is_cache_miss = false;
+-  if (use_delayed_sync && (!rb.buffers[read_index] || written_length > rb.sizes[read_index] ||
+-                           !rb.mapped_data[read_index])) {
+-    is_cache_miss = true;
+-    read_index = write_index;
+-    if (!AwaitAllQueueOperationsCompletion()) {
+-      return true;
++    if (readback_mode == ReadbackResolveMode::kFast) {
++      CheckSubmissionFence(0);
++      if (device_removed_) {
++        return false;
++      }
++    }
++    const rex::graphics::readback::SlotState previous{rb.buffers[read_index] != nullptr,
++                                                      rb.mapped_data[read_index] != nullptr,
++                                                      rb.sizes[read_index],
++                                                      rb.written_size[read_index],
++                                                      rb.submission_written[read_index],
++                                                      submission_completed_};
++    if (rex::graphics::readback::SelectDelayedReadback(
++            previous, written_length, readback_mode == ReadbackResolveMode::kFast) ==
++        rex::graphics::readback::DelayedReadbackAction::kWaitForCurrent) {
++      is_cache_miss = true;
++      read_index = write_index;
++      if (!AwaitAllQueueOperationsCompletion()) {
++        REXGPU_ERROR("Failed to await completion of resolve readback");
++        return false;
++      }
+     }
++  } else if (!AwaitAllQueueOperationsCompletion()) {
++    REXGPU_ERROR("Failed to await completion of resolve readback");
++    return false;
+   }
+ 
+   bool should_copy = (readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true;
+@@ -3667,26 +3615,37 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+     if (queue_operations_done_since_submission_signal_) {
+       UINT64 fence_value = ++queue_operations_since_submission_fence_last_;
+       ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
+-      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value) &&
+-                    SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
+-                        fence_value, fence_completion_event_)))) {
++      HRESULT queue_fence_result =
++          SignalQueueFenceAndArmEvent(direct_queue, queue_operations_since_submission_fence_,
++                                      fence_value, fence_completion_event_);
++      if (SUCCEEDED(queue_fence_result)) {
+         PROFILE_CMD_BUFFER_STALL();
+         rex::perf::ScopedCounterTimer wait_timer(rex::perf::CounterId::kCpuD3D12FenceWaitUs);
+         rex::perf::ScopedCounterTimer gpu_thread_wait_timer(
+             rex::perf::CounterId::kGpuThreadFenceWaitUs, true);
+         const std::chrono::steady_clock::time_point wait_start = std::chrono::steady_clock::now();
+-        WaitForSingleObject(fence_completion_event_, INFINITE);
++        const DWORD wait_result = WaitForSingleObject(fence_completion_event_, INFINITE);
++        const DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+         if (ui::Presenter* wait_presenter = graphics_system_->presenter()) {
+-          wait_presenter->AddGuestFrameWaitMicroseconds(uint64_t(
+-              std::chrono::duration_cast<std::chrono::microseconds>(
+-                  std::chrono::steady_clock::now() - wait_start)
+-                  .count()));
++          wait_presenter->AddGuestFrameWaitMicroseconds(
++              uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
++                           std::chrono::steady_clock::now() - wait_start)
++                           .count()));
++        }
++        if (wait_result != WAIT_OBJECT_0) {
++          REXGPU_ERROR(
++              "Failed to wait for the out-of-submission Direct3D 12 fence: "
++              "result 0x{:08X}, error {}",
++              wait_result, wait_error);
++          return;
+         }
+         queue_operations_done_since_submission_signal_ = false;
+       } else {
+         REXGPU_ERROR(
+             "Failed to await an out-of-submission queue operation completion "
+-            "Direct3D 12 fence");
++            "Direct3D 12 fence: 0x{:08X}",
++            uint32_t(queue_fence_result));
++        return;
+       }
+     }
+     // A submission won't be ended if it hasn't been started, or if ending
+@@ -3695,7 +3654,25 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+   }
+ 
+   uint64_t submission_completed_before = submission_completed_;
+-  submission_completed_ = submission_fence_->GetCompletedValue();
++  auto update_submission_completed = [this]() {
++    uint64_t completed = submission_fence_->GetCompletedValue();
++    if (completed != UINT64_MAX) {
++      submission_completed_ = completed;
++      return true;
++    }
++    if (!device_removed_) {
++      device_removed_ = true;
++      HRESULT reason = GetD3D12Provider().GetDevice()->GetDeviceRemovedReason();
++      LogDeviceRemovalDiagnostics(GetD3D12Provider().GetDevice(), reason);
++      if (graphics_system_) {
++        graphics_system_->OnHostGpuLossFromAnyThread(reason != DXGI_ERROR_DEVICE_REMOVED);
++      }
++    }
++    return false;
++  };
++  if (!update_submission_completed()) {
++    return;
++  }
+   if (submission_completed_ < await_submission) {
+     if (SUCCEEDED(
+             submission_fence_->SetEventOnCompletion(await_submission, fence_completion_event_))) {
+@@ -3706,14 +3683,24 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+       // Also reported through the presenter so the FPS overlay can show the
+       // blocked time in builds without perf counters.
+       const std::chrono::steady_clock::time_point wait_start = std::chrono::steady_clock::now();
+-      WaitForSingleObject(fence_completion_event_, INFINITE);
++      const DWORD wait_result = WaitForSingleObject(fence_completion_event_, INFINITE);
++      const DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+       if (ui::Presenter* wait_presenter = graphics_system_->presenter()) {
+-        wait_presenter->AddGuestFrameWaitMicroseconds(uint64_t(
+-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+-                                                                  wait_start)
+-                .count()));
++        wait_presenter->AddGuestFrameWaitMicroseconds(
++            uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
++                         std::chrono::steady_clock::now() - wait_start)
++                         .count()));
++      }
++      if (wait_result != WAIT_OBJECT_0) {
++        REXGPU_ERROR(
++            "Failed to wait for the Direct3D 12 submission fence: "
++            "result 0x{:08X}, error {}",
++            wait_result, wait_error);
++        return;
++      }
++      if (!update_submission_completed()) {
++        return;
+       }
+-      submission_completed_ = submission_fence_->GetCompletedValue();
+     }
+   }
+   if (submission_completed_ < await_submission) {
+@@ -5395,7 +5382,10 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
+     ReadbackBuffer& readback = it->second;
+     bool evict =
+         buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
+-    if (!evict) {
++    if (!evict || rex::graphics::readback::HasPendingSubmission(readback.submission_written[0],
++                                                                 submission_completed_) ||
++        rex::graphics::readback::HasPendingSubmission(readback.submission_written[1],
++                                                       submission_completed_)) {
+       ++it;
+       continue;
+     }
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 33a381e606db8c372fc8104c3a518f6a0f3b343b..92659cb7c48083e52ac21a6fc5ea1ea883bc5024 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -488,11 +488,6 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+   PERF_counter_inc(kTextureLoadsCommitted);
+   PERF_counter_add(kTextureLoadBytes, static_cast<int64_t>(load_bytes));
+ 
+-  // Mark the ranges as uploaded and watch them. This is needed for scaled
+-  // resolves as well to detect when the CPU wants to reuse the memory for a
+-  // regular texture or a vertex buffer, and thus the scaled resolve version is
+-  // not up to date anymore.
+-  texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+   texture.LogAction("Loaded");
+   DebugLogTeamProfileBackgroundTextureCandidate("loaded", UINT32_MAX, texture);
+ 
+@@ -647,34 +642,58 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+   PERF_counter_add(kTexturePendingBytes, static_cast<int64_t>(pending_shared_memory_bytes));
+ #endif
+ 
+-  bool batched_shared_memory_request_succeeded = true;
+-  std::array<std::pair<uint32_t, uint32_t>, xenos::kTextureFetchConstantCount * 4>
+-      pending_shared_memory_range_pairs;
+-  if (pending_shared_memory_range_count != 0) {
+-    for (size_t i = 0; i < pending_shared_memory_range_count; ++i) {
+-      const PendingSharedMemoryRange& pending_range = pending_shared_memory_ranges[i];
+-      pending_shared_memory_range_pairs[i] =
+-          std::make_pair(pending_range.start, pending_range.length);
+-    }
++  if (pending_texture_load_count != 0) {
++    // Install watches before taking the shared-memory snapshot so writes
++    // during the upload leave the affected components marked outdated.
+     {
+-      PROFILE_SCOPE_COUNTER(kTextureSharedMemoryRequestUs);
+-      batched_shared_memory_request_succeeded = shared_memory().RequestRanges(
+-          pending_shared_memory_range_pairs.data(), pending_shared_memory_range_count);
++      auto global_lock = global_critical_region_.Acquire();
++      for (size_t i = 0; i < pending_texture_load_count; ++i) {
++        const PendingTextureLoad& pending_load = pending_texture_loads[i];
++        pending_load.texture->MakeUpToDateAndWatch(global_lock, pending_load.load_base,
++                                                  pending_load.load_mips);
++      }
++    }
++    bool batched_shared_memory_request_succeeded = true;
++    std::array<std::pair<uint32_t, uint32_t>, xenos::kTextureFetchConstantCount * 4>
++        pending_shared_memory_range_pairs;
++    if (pending_shared_memory_range_count != 0) {
++      for (size_t i = 0; i < pending_shared_memory_range_count; ++i) {
++        const PendingSharedMemoryRange& pending_range = pending_shared_memory_ranges[i];
++        pending_shared_memory_range_pairs[i] =
++            std::make_pair(pending_range.start, pending_range.length);
++      }
++      {
++        PROFILE_SCOPE_COUNTER(kTextureSharedMemoryRequestUs);
++        batched_shared_memory_request_succeeded = shared_memory().RequestRanges(
++            pending_shared_memory_range_pairs.data(), pending_shared_memory_range_count);
++      }
+     }
+-  }
+ 
+-  if (batched_shared_memory_request_succeeded) {
+-    for (size_t i = 0; i < pending_texture_load_count; ++i) {
+-      if (pending_texture_loads[i].texture != nullptr) {
++    if (batched_shared_memory_request_succeeded) {
++      for (size_t i = 0; i < pending_texture_load_count; ++i) {
++        const PendingTextureLoad& pending_load = pending_texture_loads[i];
+         DebugLogTeamProfileBackgroundTextureCandidate("commit-load", UINT32_MAX,
+-                                                      *pending_texture_loads[i].texture);
++                                                      *pending_load.texture);
++        if (!CommitPreparedTextureLoad(pending_load)) {
++          REXGPU_ERROR("Texture cache: Failed to load texture at base {:08X}, mips {:08X}",
++                       pending_load.texture->key().base_page << 12,
++                       pending_load.texture->key().mip_page << 12);
++          auto global_lock = global_critical_region_.Acquire();
++          pending_load.texture->MarkAsOutdatedAndUnwatch(global_lock, pending_load.load_base,
++                                                        pending_load.load_mips);
++        }
+       }
+-      CommitPreparedTextureLoad(pending_texture_loads[i]);
+-    }
+-  } else {
+-    for (size_t i = 0; i < pending_texture_load_count; ++i) {
+-      const PendingTextureLoad& pending_load = pending_texture_loads[i];
+-      if (pending_load.texture != nullptr) {
++    } else {
++      {
++        auto global_lock = global_critical_region_.Acquire();
++        for (size_t i = 0; i < pending_texture_load_count; ++i) {
++          const PendingTextureLoad& pending_load = pending_texture_loads[i];
++          pending_load.texture->MarkAsOutdatedAndUnwatch(global_lock, pending_load.load_base,
++                                                        pending_load.load_mips);
++        }
++      }
++      for (size_t i = 0; i < pending_texture_load_count; ++i) {
++        const PendingTextureLoad& pending_load = pending_texture_loads[i];
+         LoadTextureData(*pending_load.texture);
+       }
+     }
+@@ -1210,16 +1229,17 @@ TextureCache::Texture::~Texture() {
+ }
+ 
+ void TextureCache::Texture::MakeUpToDateAndWatch(
+-    const std::unique_lock<std::recursive_mutex>& global_lock) {
++    const std::unique_lock<std::recursive_mutex>& global_lock, bool loaded_base, bool loaded_mips) {
++  assert_true(global_lock.owns_lock());
+   SharedMemory& shared_memory = texture_cache().shared_memory();
+-  if (base_outdated_) {
++  if (loaded_base && base_outdated_) {
+     assert_not_zero(GetGuestBaseSize());
+     base_outdated_ = false;
+     base_watch_handle_ = shared_memory.WatchMemoryRange(
+         key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
+     outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
+   }
+-  if (mips_outdated_) {
++  if (loaded_mips && mips_outdated_) {
+     assert_not_zero(GetGuestMipsSize());
+     mips_outdated_ = false;
+     mips_watch_handle_ = shared_memory.WatchMemoryRange(
+@@ -1228,6 +1248,31 @@ void TextureCache::Texture::MakeUpToDateAndWatch(
+   }
+ }
+ 
++void TextureCache::Texture::MarkAsOutdatedAndUnwatch(
++    const std::unique_lock<std::recursive_mutex>& global_lock, bool loaded_base, bool loaded_mips) {
++  assert_true(global_lock.owns_lock());
++  SharedMemory& shared_memory = texture_cache().shared_memory();
++  if (loaded_base) {
++    if (base_watch_handle_) {
++      shared_memory.UnwatchMemoryRange(base_watch_handle_);
++      base_watch_handle_ = nullptr;
++    }
++    base_outdated_ = true;
++    outdated_mask_.fetch_or(kOutdatedBitBase, std::memory_order_release);
++  }
++  if (loaded_mips) {
++    if (mips_watch_handle_) {
++      shared_memory.UnwatchMemoryRange(mips_watch_handle_);
++      mips_watch_handle_ = nullptr;
++    }
++    mips_outdated_ = true;
++    outdated_mask_.fetch_or(kOutdatedBitMips, std::memory_order_release);
++  }
++  if (loaded_base || loaded_mips) {
++    texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
++  }
++}
++
+ void TextureCache::Texture::MarkAsUsed() {
+   if (!in_usage_list_) {
+     return;
+@@ -1423,12 +1468,28 @@ bool TextureCache::LoadTextureData(Texture& texture) {
+   for (size_t i = 0; i < pending_range_count; ++i) {
+     pending_range_pairs[i] = std::make_pair(pending_ranges[i].start, pending_ranges[i].length);
+   }
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    texture.MakeUpToDateAndWatch(global_lock, pending_load.load_base, pending_load.load_mips);
++  }
+   if (!shared_memory().RequestRanges(pending_range_pairs, pending_range_count)) {
++    REXGPU_ERROR("Texture cache: Failed to request shared memory for texture at base {:08X}, "
++                 "mips {:08X}",
++                 texture.key().base_page << 12, texture.key().mip_page << 12);
++    auto global_lock = global_critical_region_.Acquire();
++    texture.MarkAsOutdatedAndUnwatch(global_lock, pending_load.load_base, pending_load.load_mips);
+     return false;
+   }
+ 
+   DebugLogTeamProfileBackgroundTextureCandidate("load", UINT32_MAX, texture);
+-  return CommitPreparedTextureLoad(pending_load);
++  if (!CommitPreparedTextureLoad(pending_load)) {
++    REXGPU_ERROR("Texture cache: Failed to load texture at base {:08X}, mips {:08X}",
++                 texture.key().base_page << 12, texture.key().mip_page << 12);
++    auto global_lock = global_critical_region_.Acquire();
++    texture.MarkAsOutdatedAndUnwatch(global_lock, pending_load.load_base, pending_load.load_mips);
++    return false;
++  }
++  return true;
+ }
+ 
+ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+index d29ef9b40d070398d4056de335edca99c14c9d89..c8b03d47f8c81f95e99abfc5e693a7f2cf5463bb 100644
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -22,6 +22,30 @@
+ 
+ namespace rex::graphics {
+ 
++namespace {
++template <typename F>
++void VisitPageMaskBlock(uint32_t block_index, uint64_t pages, uint32_t& range_start,
++                        F&& visit_range) {
++  uint64_t breaks = ~pages;
++  while (true) {
++    uint32_t relative_page;
++    if (!rex::bit_scan_forward(range_start == UINT32_MAX ? pages : breaks, &relative_page)) {
++      break;
++    }
++    uint32_t page = (block_index << 6) + relative_page;
++    if (range_start == UINT32_MAX) {
++      range_start = page;
++    } else {
++      visit_range(range_start, page - 1);
++      range_start = UINT32_MAX;
++    }
++    uint64_t mask = ~((uint64_t(1) << relative_page) - 1);
++    pages &= mask;
++    breaks &= mask;
++  }
++}
++}  // namespace
++
+ SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
+   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
+ }
+@@ -37,8 +61,6 @@ void SharedMemory::InitializeCommon() {
+   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
+   active_valid_flags_.store(valid_buffer_a_.data(), std::memory_order_relaxed);
+   staging_valid_flags_.store(valid_buffer_b_.data(), std::memory_order_relaxed);
+-  gpu_written_data_dirty_.store(false, std::memory_order_relaxed);
+-  dirty_blocks_.store(0, std::memory_order_relaxed);
+ 
+   memory_invalidation_callback_handle_ =
+       memory_.RegisterPhysicalMemoryInvalidationCallback(MemoryInvalidationCallbackThunk, this);
+@@ -98,8 +120,6 @@ void SharedMemory::ShutdownCommon() {
+   system_page_flags_valid_and_gpu_written_.clear();
+   system_page_flags_valid_and_gpu_written_.shrink_to_fit();
+   num_system_page_flags_ = 0;
+-  gpu_written_data_dirty_.store(false, std::memory_order_relaxed);
+-  dirty_blocks_.store(0, std::memory_order_relaxed);
+ }
+ 
+ void SharedMemory::InvalidateAllPages() {
+@@ -118,47 +138,42 @@ void SharedMemory::InvalidateAllPages() {
+                 num_system_page_flags_ * sizeof(uint64_t));
+   }
+ 
+-  // Force a refresh on the next frame-end sync.
+-  dirty_blocks_.store(UINT32_MAX, std::memory_order_relaxed);
+-  gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
+ }
+ 
+ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
+-  if (!gpu_written_data_dirty_.load(std::memory_order_relaxed)) {
+-    return;
+-  }
++  RefreshValidPageBlocks(true);
++}
+ 
+-  uint64_t* staging = staging_valid_flags_.load(std::memory_order_acquire);
++void SharedMemory::RefreshValidPageBlocks(bool notify_watches) {
++  auto global_lock = global_critical_region_.Acquire();
++  uint64_t* active = active_valid_flags_.load(std::memory_order_relaxed);
++  uint64_t* staging = staging_valid_flags_.load(std::memory_order_relaxed);
+   if (!staging || !num_system_page_flags_) {
+-    gpu_written_data_dirty_.store(false, std::memory_order_relaxed);
+-    dirty_blocks_.store(0, std::memory_order_relaxed);
+     return;
+   }
+ 
+-  uint32_t dirty_mask = dirty_blocks_.exchange(0, std::memory_order_relaxed);
+-  uint32_t dirty_count = rex::bit_count(dirty_mask);
+-  if (dirty_count == 0 || dirty_count > 16) {
+-    std::memcpy(staging, system_page_flags_valid_and_gpu_written_.data(),
+-                num_system_page_flags_ * sizeof(uint64_t));
+-  } else {
+-    while (dirty_mask) {
+-      uint32_t block_index;
+-      rex::bit_scan_forward(dirty_mask, &block_index);
+-      dirty_mask &= ~(uint32_t(1) << block_index);
+-      uint32_t entry_offset = block_index * 64;
+-      if (entry_offset >= num_system_page_flags_) {
+-        continue;
+-      }
+-      uint32_t entry_count = std::min(uint32_t(64), num_system_page_flags_ - entry_offset);
+-      std::memcpy(staging + entry_offset,
+-                  system_page_flags_valid_and_gpu_written_.data() + entry_offset,
+-                  entry_count * sizeof(uint64_t));
++  std::vector<std::pair<uint32_t, uint32_t>> invalidated_ranges;
++  if (notify_watches && active) {
++    uint32_t range_start = UINT32_MAX;
++    for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
++      VisitPageMaskBlock(i, active[i] & ~system_page_flags_valid_and_gpu_written_[i],
++                         range_start, [&](uint32_t first, uint32_t last) {
++                           invalidated_ranges.emplace_back(first, last);
++                         });
++    }
++    if (range_start != UINT32_MAX) {
++      invalidated_ranges.emplace_back(range_start, (kBufferSize >> page_size_log2_) - 1);
+     }
+   }
+ 
++  std::memcpy(staging, system_page_flags_valid_and_gpu_written_.data(),
++              num_system_page_flags_ * sizeof(uint64_t));
++
+   uint64_t* old_active = active_valid_flags_.exchange(staging, std::memory_order_acq_rel);
+   staging_valid_flags_.store(old_active, std::memory_order_release);
+-  gpu_written_data_dirty_.store(false, std::memory_order_relaxed);
++  for (const auto& range : invalidated_ranges) {
++    FireWatches(range.first, range.second, false);
++  }
+ }
+ 
+ void SharedMemory::ClearCache() {
+@@ -178,7 +193,7 @@ void SharedMemory::ClearCache() {
+     delete[] pool;
+   }
+   watch_range_pools_.clear();
+-  SetSystemPageBlocksValidWithGpuDataWritten();
++  RefreshValidPageBlocks(false);
+ }
+ 
+ SharedMemory::GlobalWatchHandle SharedMemory::RegisterGlobalWatch(GlobalWatchCallback callback,
+@@ -367,8 +382,6 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
+           written_by_gpu ? (old_gpu_written | valid_bits) : (old_gpu_written & ~valid_bits);
+       if (new_gpu_written != old_gpu_written) {
+         system_page_flags_valid_and_gpu_written_[i] = new_gpu_written;
+-        gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
+-        dirty_blocks_.fetch_or(uint32_t(1) << (i >> 6), std::memory_order_relaxed);
+       }
+     }
+   }
+@@ -457,43 +470,47 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+     }
+   }
+ 
+-  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_acquire);
+-  if (valid_flags) {
+-    bool all_valid = true;
+-    for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
+-      if (!range.second) {
+-        continue;
+-      }
+-      uint32_t page_first = range.first >> page_size_log2_;
+-      uint32_t page_last = (range.first + range.second - 1) >> page_size_log2_;
+-      uint32_t block_first = page_first >> 6;
+-      uint32_t block_last = page_last >> 6;
+-      for (uint32_t i = block_first; i <= block_last; ++i) {
+-        uint64_t block_valid = valid_flags[i];
+-        if (i == block_first) {
+-          uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
+-          block_valid |= block_before;
++  uint64_t* valid_flags;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
++    if (valid_flags) {
++      bool all_valid = true;
++      for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
++        if (!range.second) {
++          continue;
+         }
+-        if (i == block_last && (page_last & 63) != 63) {
+-          uint64_t block_inside = (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+-          block_valid |= ~block_inside;
++        uint32_t page_first = range.first >> page_size_log2_;
++        uint32_t page_last = (range.first + range.second - 1) >> page_size_log2_;
++        uint32_t block_first = page_first >> 6;
++        uint32_t block_last = page_last >> 6;
++        for (uint32_t i = block_first; i <= block_last; ++i) {
++          uint64_t block_valid = valid_flags[i];
++          if (i == block_first) {
++            uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
++            block_valid |= block_before;
++          }
++          if (i == block_last && (page_last & 63) != 63) {
++            uint64_t block_inside = (uint64_t(1) << ((page_last & 63) + 1)) - 1;
++            block_valid |= ~block_inside;
++          }
++          if (block_valid != UINT64_MAX) {
++            all_valid = false;
++            break;
++          }
+         }
+-        if (block_valid != UINT64_MAX) {
+-          all_valid = false;
++        if (!all_valid) {
+           break;
+         }
+       }
+-      if (!all_valid) {
+-        break;
++      if (all_valid) {
++        COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));
++        COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count",
++                          uint32_t(merged_ranges.size()));
++        COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count", 0);
++        return true;
+       }
+     }
+-    if (all_valid) {
+-      COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));
+-      COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count",
+-                        uint32_t(merged_ranges.size()));
+-      COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count", 0);
+-      return true;
+-    }
+   }
+ 
+   upload_ranges_.clear();
+@@ -596,30 +613,34 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
+   const uint32_t block_first = page_first >> 6;
+   const uint32_t block_last = page_last >> 6;
+ 
+-  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_acquire);
+-  if (valid_flags) {
+-    bool all_valid = true;
+-    for (uint32_t i = block_first; i <= block_last; ++i) {
+-      uint64_t block_valid = valid_flags[i];
+-      if (i == block_first) {
+-        uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
+-        block_valid |= block_before;
+-      }
+-      if (i == block_last && (page_last & 63) != 63) {
+-        uint64_t block_inside = (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+-        block_valid |= ~block_inside;
++  uint64_t* valid_flags;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
++    if (valid_flags) {
++      bool all_valid = true;
++      for (uint32_t i = block_first; i <= block_last; ++i) {
++        uint64_t block_valid = valid_flags[i];
++        if (i == block_first) {
++          uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
++          block_valid |= block_before;
++        }
++        if (i == block_last && (page_last & 63) != 63) {
++          uint64_t block_inside = (uint64_t(1) << ((page_last & 63) + 1)) - 1;
++          block_valid |= ~block_inside;
++        }
++        if (block_valid != UINT64_MAX) {
++          all_valid = false;
++          break;
++        }
+       }
+-      if (block_valid != UINT64_MAX) {
+-        all_valid = false;
+-        break;
++      if (all_valid) {
++        COUNT_profile_set("gpu/shared_memory/request_ranges_count", 1);
++        COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count", 1);
++        COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count", 0);
++        return true;
+       }
+     }
+-    if (all_valid) {
+-      COUNT_profile_set("gpu/shared_memory/request_ranges_count", 1);
+-      COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count", 1);
+-      COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count", 0);
+-      return true;
+-    }
+   }
+ 
+   upload_ranges_.clear();
+@@ -733,7 +754,6 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+     }
+   }
+ 
+-  uint32_t dirty_blocks_mask = 0;
+   uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
+   for (uint32_t i = block_first; i <= block_last; ++i) {
+     uint64_t invalidate_bits = UINT64_MAX;
+@@ -747,10 +767,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+       valid_flags[i] &= ~invalidate_bits;
+     }
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+-    dirty_blocks_mask |= uint32_t(1) << (i >> 6);
+   }
+-  gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
+-  dirty_blocks_.fetch_or(dirty_blocks_mask, std::memory_order_relaxed);
+ 
+   FireWatches(page_first, page_last, false);
+ 
+@@ -779,26 +796,10 @@ void SharedMemory::PrepareForTraceDownload() {
+     }
+ 
+     // Fire watches on the invalidated pages.
+-    uint64_t fire_watches_block = previously_valid_block & ~gpu_written_block;
+-    uint64_t fire_watches_break_block = ~fire_watches_block;
+-    while (true) {
+-      uint32_t fire_watches_block_page;
+-      if (!rex::bit_scan_forward(fire_watches_range_start == UINT32_MAX ? fire_watches_block
+-                                                                        : fire_watches_break_block,
+-                                 &fire_watches_block_page)) {
+-        break;
+-      }
+-      uint32_t fire_watches_page = (i << 6) + fire_watches_block_page;
+-      if (fire_watches_range_start == UINT32_MAX) {
+-        fire_watches_range_start = fire_watches_page;
+-      } else {
+-        FireWatches(fire_watches_range_start, fire_watches_page - 1, false);
+-        fire_watches_range_start = UINT32_MAX;
+-      }
+-      uint64_t fire_watches_block_mask = ~((uint64_t(1) << fire_watches_block_page) - 1);
+-      fire_watches_block &= fire_watches_block_mask;
+-      fire_watches_break_block &= fire_watches_block_mask;
+-    }
++    VisitPageMaskBlock(i, previously_valid_block & ~gpu_written_block, fire_watches_range_start,
++                       [this](uint32_t first, uint32_t last) {
++                         FireWatches(first, last, false);
++                       });
+ 
+     // Add to the GPU-written ranges.
+     uint64_t gpu_written_break_block = ~gpu_written_block;
+diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
+index ce30f6603782255aa29cc4e06eb385b1ec089ab6..258f92aac960c84188878e2dff2d8d411a1e7492 100644
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -19,6 +19,7 @@
+ #include <rex/graphics/pipeline/texture/info.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/registers.h>
++#include <rex/graphics/shared_memory.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/logging.h>
+@@ -49,6 +50,45 @@ REXCVAR_DEFINE_BOOL(resolve_resolution_scale_fill_half_pixel_offset, true, "GPU"
+ 
+ namespace rex::graphics::draw_util {
+ 
++bool RequestVertexBuffers(const Shader::ConstantRegisterMap& constant_map,
++                          const RegisterFile& registers, SharedMemory& shared_memory) {
++  for (uint32_t i = 0; i < rex::countof(constant_map.vertex_fetch_bitmap); ++i) {
++    uint32_t fetch_bits_remaining = constant_map.vertex_fetch_bitmap[i];
++    uint32_t bit;
++    while (rex::bit_scan_forward(fetch_bits_remaining, &bit)) {
++      fetch_bits_remaining &= ~(uint32_t(1) << bit);
++      uint32_t fetch_index = i * 32 + bit;
++      xenos::xe_gpu_vertex_fetch_t fetch = registers.GetVertexFetch(fetch_index);
++      switch (fetch.type) {
++        case xenos::FetchConstantType::kVertex:
++          break;
++        case xenos::FetchConstantType::kInvalidVertex:
++          if (REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
++            break;
++          }
++          REXGPU_WARN(
++              "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
++              "This is incorrect behavior, but you can try bypassing this by "
++              "launching with --gpu_allow_invalid_fetch_constants=true.",
++              fetch_index, fetch.dword_0, fetch.dword_1);
++          return false;
++        default:
++          REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
++                      fetch_index, fetch.dword_0, fetch.dword_1);
++          return false;
++      }
++
++      // Guest writes may invalidate the data without changing the fetch constant.
++      if (!shared_memory.RequestRange(fetch.address << 2, fetch.size << 2)) {
++        REXGPU_ERROR("Failed to request vertex buffer at 0x{:08X} (size {}) in shared memory",
++                     fetch.address << 2, fetch.size << 2);
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
+ bool IsRasterizationPotentiallyDone(const RegisterFile& regs, bool primitive_polygonal) {
+   // TODO(Triang3l): Investigate EdramMode::kNoOperation better, with respect to
+   // sample counting. Let's assume sample counting is a part of depth / stencil,
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 69863ce540be9fca75ec03319f50d82b194dd3f9..91bdc6def1bba6005b97582e129e3115cbb15f8d 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -40,6 +40,7 @@
+ #include <rex/graphics/gpu_clock_telemetry.h>
+ #include <rex/graphics/native_guest_renderer.h>
+ #include <rex/graphics/util/draw.h>
++#include <rex/graphics/util/readback.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/vulkan/native_rhi_vulkan.h>
+ #include <rex/graphics/pipeline/shader/shader.h>
+@@ -842,7 +843,6 @@ VulkanCommandProcessor::~VulkanCommandProcessor() = default;
+ 
+ void VulkanCommandProcessor::ClearCaches() {
+   CommandProcessor::ClearCaches();
+-  InvalidateAllVertexBufferResidency();
+   cache_clear_requested_ = true;
+ }
+ 
+@@ -852,36 +852,6 @@ void VulkanCommandProcessor::InvalidateGpuMemory() {
+   }
+ }
+ 
+-void VulkanCommandProcessor::InvalidateAllVertexBufferResidency() {
+-  vertex_buffers_in_sync_[0] = 0;
+-  vertex_buffers_in_sync_[1] = 0;
+-  for (VertexBufferState& state : vertex_buffer_states_) {
+-    state.address = UINT32_MAX;
+-    state.size = UINT32_MAX;
+-  }
+-}
+-
+-void VulkanCommandProcessor::InvalidateVertexBufferResidency(uint32_t vfetch_index) {
+-  if (vfetch_index >= vertex_buffer_states_.size()) {
+-    return;
+-  }
+-  vertex_buffers_in_sync_[vfetch_index >> 6] &= ~(uint64_t(1) << (vfetch_index & 63));
+-}
+-
+-void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first_vfetch,
+-                                                                  uint32_t last_vfetch) {
+-  if (first_vfetch > last_vfetch) {
+-    std::swap(first_vfetch, last_vfetch);
+-  }
+-  if (first_vfetch >= vertex_buffer_states_.size()) {
+-    return;
+-  }
+-  last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
+-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
+-    InvalidateVertexBufferResidency(vfetch_index);
+-  }
+-}
+-
+ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
+                                                      uint32_t title_id, bool blocking) {
+   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
+@@ -1071,8 +1041,6 @@ bool VulkanCommandProcessor::SetupContext() {
+     REXGPU_ERROR("Failed to initialize base command processor context");
+     return false;
+   }
+-  InvalidateAllVertexBufferResidency();
+-
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
+@@ -2214,7 +2182,6 @@ bool VulkanCommandProcessor::SetupContext() {
+ 
+ void VulkanCommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
+-  InvalidateAllVertexBufferResidency();
+   ShutdownGpuTimestampResources();
+   ShutdownOcclusionQueryResources();
+ 
+@@ -2478,7 +2445,6 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+       texture_cache_->TextureFetchConstantWritten((index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) /
+                                                   6);
+     }
+-    InvalidateVertexBufferResidency((index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 2);
+   }
+ }
+ 
+@@ -2561,7 +2527,6 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
+     if (texture_cache_) {
+       texture_cache_->TextureFetchConstantsWritten(first_fetch_dword / 6, last_fetch_dword / 6);
+     }
+-    InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
+     return;
+   }
+ 
+@@ -2594,8 +2559,6 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                        uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
+-  vertex_buffers_in_sync_[0] = 0;
+-  vertex_buffers_in_sync_[1] = 0;
+ 
+   if (!graphics_system_)
+     return;
+@@ -4745,53 +4708,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   // Ensure vertex buffers are resident.
+   {
+     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageVertexBuffersUs);
+-    const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
+-    for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
+-      uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+-      uint32_t j;
+-      while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
+-        vfetch_bits_remaining &= ~(uint32_t(1) << j);
+-        uint32_t vfetch_index = i * 32 + j;
+-        uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
+-        if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+-          continue;
+-        }
+-        xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+-        switch (vfetch_constant.type) {
+-          case xenos::FetchConstantType::kVertex:
+-            break;
+-          case xenos::FetchConstantType::kInvalidVertex:
+-            if (REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
+-              break;
+-            }
+-            REXGPU_WARN(
+-                "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
+-                "This "
+-                "is incorrect behavior, but you can try bypassing this by "
+-                "launching Xenia with --gpu_allow_invalid_fetch_constants=true.",
+-                vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-            return false;
+-          default:
+-            REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
+-                        vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-            return false;
+-        }
+-        VertexBufferState& state = vertex_buffer_states_[vfetch_index];
+-        if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
+-          vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+-          continue;
+-        }
+-        if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+-          REXGPU_ERROR(
+-              "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
+-              "memory",
+-              vfetch_constant.address << 2, vfetch_constant.size << 2);
+-          return false;
+-        }
+-        state.address = vfetch_constant.address;
+-        state.size = vfetch_constant.size;
+-        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+-      }
++    if (!draw_util::RequestVertexBuffers(vertex_shader->constant_register_map(), regs,
++                                         *shared_memory_)) {
++      return false;
+     }
+ 
+     // Synchronize the memory pages backing memory scatter export streams, and
+@@ -5380,6 +5299,8 @@ bool VulkanCommandProcessor::DownscaleScaledResolveToSharedMemory(uint32_t start
+       readback_buffer.memories[index] = new_memory;
+       readback_buffer.mapped_data[index] = new_mapping;
+       readback_buffer.sizes[index] = size;
++      readback_buffer.submission_written[index] = 0;
++      readback_buffer.written_size[index] = 0;
+       return true;
+     };
+ 
+@@ -5503,12 +5424,13 @@ bool VulkanCommandProcessor::DownscaleScaledResolveToSharedMemory(uint32_t start
+     readback_copy.srcOffset = 0;
+     readback_copy.dstOffset = 0;
+     readback_copy.size = length_unscaled;
+-    deferred_command_buffer_.CmdVkCopyBuffer(resolve_downscale_buffer_,
+-                                             readback->buffers[readback_write_index], 1,
+-                                             &readback_copy);
++    deferred_command_buffer_.CmdVkCopyBuffer(
++        resolve_downscale_buffer_, readback->buffers[readback_write_index], 1, &readback_copy);
+     PushBufferMemoryBarrier(readback->buffers[readback_write_index], 0, length_unscaled,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
++    readback->submission_written[readback_write_index] = GetCurrentSubmission();
++    readback->written_size[readback_write_index] = length_unscaled;
+   }
+ 
+   EndGpuTimestampedDraw(resolve_downscale_timestamp_start);
+@@ -5522,7 +5444,13 @@ bool VulkanCommandProcessor::DownscaleScaledResolveToSharedMemory(uint32_t start
+     readback_memory_range.memory = readback->memories[readback_write_index];
+     readback_memory_range.offset = 0;
+     readback_memory_range.size = VK_WHOLE_SIZE;
+-    dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
++    VkResult invalidate_result =
++        dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
++    if (invalidate_result != VK_SUCCESS) {
++      REXGPU_ERROR("Failed to invalidate Vulkan materialized resolve readback memory: {}",
++                   int(invalidate_result));
++      return false;
++    }
+ 
+     if (uint8_t* destination = memory_->TranslatePhysical(start_unscaled)) {
+       std::memcpy(destination, readback->mapped_data[readback_write_index], length_unscaled);
+@@ -5697,6 +5625,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+ 
+     if (readback.buffers[index] != VK_NULL_HANDLE || readback.memories[index] != VK_NULL_HANDLE) {
+       if (!AwaitAllQueueOperationsCompletion()) {
++        REXGPU_ERROR("Failed to await completion before replacing a resolve readback buffer");
+         dfn.vkUnmapMemory(device, new_memory);
+         dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+         dfn.vkFreeMemory(device, new_memory, nullptr);
+@@ -5717,6 +5646,8 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     readback.memories[index] = new_memory;
+     readback.mapped_data[index] = new_mapping;
+     readback.sizes[index] = size;
++    readback.submission_written[index] = 0;
++    readback.written_size[index] = 0;
+     return true;
+   };
+ 
+@@ -5726,7 +5657,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   uint32_t write_index = readback.current_index;
+   uint32_t readback_size = AlignReadbackBufferSize(written_length);
+   if (!ensure_readback_slot(readback, write_index, readback_size)) {
+-    return true;
++    return false;
+   }
+ 
+   if (is_scaled) {
+@@ -5917,30 +5848,46 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   PushBufferMemoryBarrier(readback.buffers[write_index], 0, written_length,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
++  readback.submission_written[write_index] = GetCurrentSubmission();
++  readback.written_size[write_index] = written_length;
+ 
+   bool use_delayed_sync =
+       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
+   uint32_t read_index = write_index;
++  bool is_cache_miss = false;
+   if (use_delayed_sync) {
+     read_index = 1 - write_index;
+-  } else if (!AwaitAllQueueOperationsCompletion()) {
+-    return true;
+-  }
+-
+-  bool is_cache_miss = false;
+-  if (use_delayed_sync && (readback.buffers[read_index] == VK_NULL_HANDLE ||
+-                           written_length > readback.sizes[read_index] ||
+-                           readback.mapped_data[read_index] == nullptr)) {
+-    is_cache_miss = true;
+-    read_index = write_index;
+-    if (!AwaitAllQueueOperationsCompletion()) {
+-      return true;
++    if (readback_mode == ReadbackResolveMode::kFast) {
++      CheckSubmissionFenceAndDeviceLoss(0);
++      if (device_lost_) {
++        return false;
++      }
++    }
++    const rex::graphics::readback::SlotState previous{
++        readback.buffers[read_index] != VK_NULL_HANDLE &&
++            readback.memories[read_index] != VK_NULL_HANDLE,
++        readback.mapped_data[read_index] != nullptr,
++        readback.sizes[read_index],
++        readback.written_size[read_index],
++        readback.submission_written[read_index],
++        submission_completed_};
++    if (rex::graphics::readback::SelectDelayedReadback(
++            previous, written_length, readback_mode == ReadbackResolveMode::kFast) ==
++        rex::graphics::readback::DelayedReadbackAction::kWaitForCurrent) {
++      is_cache_miss = true;
++      read_index = write_index;
++      if (!AwaitAllQueueOperationsCompletion()) {
++        REXGPU_ERROR("Failed to await completion of Vulkan resolve readback");
++        return false;
++      }
+     }
++  } else if (!AwaitAllQueueOperationsCompletion()) {
++    REXGPU_ERROR("Failed to await completion of Vulkan resolve readback");
++    return false;
+   }
+ 
+   bool should_copy =
+-      (!force_scaled_resolve_sync_only || force_scaled_resolve_cpu_copy ||
+-       force_window_cpu_copy) &&
++      (!force_scaled_resolve_sync_only || force_scaled_resolve_cpu_copy || force_window_cpu_copy) &&
+       ((readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true);
+   log_readback_decision(should_copy ? "copy-guest-memory" : "cache-hit-skip", readback_mode,
+                         is_cache_miss, should_copy, uint32_t(resolve_key));
+@@ -5951,7 +5898,13 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     readback_memory_range.memory = readback.memories[read_index];
+     readback_memory_range.offset = 0;
+     readback_memory_range.size = VK_WHOLE_SIZE;
+-    dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
++    VkResult invalidate_result =
++        dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
++    if (invalidate_result != VK_SUCCESS) {
++      REXGPU_ERROR("Failed to invalidate Vulkan resolve readback memory: {}",
++                   int(invalidate_result));
++      return false;
++    }
+ 
+     uint8_t* destination = memory_->TranslatePhysical(written_address);
+     if (destination) {
+@@ -6002,7 +5955,11 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
+     ReadbackBuffer& readback = it->second;
+     bool evict =
+         buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
+-    if (!evict) {
++    if (!evict ||
++        rex::graphics::readback::HasPendingSubmission(readback.submission_written[0],
++                                                      submission_completed_) ||
++        rex::graphics::readback::HasPendingSubmission(readback.submission_written[1],
++                                                      submission_completed_)) {
+       ++it;
+       continue;
+     }
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 0c542aa..5370ea4 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -1149,11 +1149,12 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
+   size = rex::align(size, alignment);
+   uint32_t page_count = get_page_count(size, page_size_, page_size_shift_);
+   uint32_t start_page_number = (base_address - heap_base_) >> page_size_shift_;
+-  uint32_t end_page_number = start_page_number + page_count - 1;
+-  if (start_page_number >= page_table_.size() || end_page_number > page_table_.size()) {
++  if (!page_count || start_page_number >= page_table_.size() ||
++      page_count > page_table_.size() - start_page_number) {
+     REXSYS_ERROR("BaseHeap::AllocFixed passed out of range address range");
+     return false;
+   }
++  uint32_t end_page_number = start_page_number + page_count - 1;
+ 
+   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+ 
+@@ -1706,6 +1707,7 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
+   size = rex::round_up(size, page_size_);
+   alignment = rex::round_up(alignment, page_size_);
+ 
++  auto global_lock = global_critical_region_.Acquire();
+   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+ 
+   // Allocate from parent heap (gets our physical address in 0-512mb).
+@@ -1727,6 +1729,7 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
+     return false;
+   }
+   *out_address = address;
++  FinishAllocation(global_lock, address, size, allocation_type, protect);
+   return true;
+ }
+ 
+@@ -1736,6 +1739,7 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
+   size = rex::round_up(size, page_size_);
+   alignment = rex::round_up(alignment, page_size_);
+ 
++  auto global_lock = global_critical_region_.Acquire();
+   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+ 
+   // Allocate from parent heap (gets our physical address in 0-512mb).
+@@ -1757,6 +1761,7 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
+     return false;
+   }
+ 
++  FinishAllocation(global_lock, address, size, allocation_type, protect);
+   return true;
+ }
+ 
+@@ -1769,6 +1774,7 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
+   size = rex::round_up(size, page_size_);
+   alignment = rex::round_up(alignment, page_size_);
+ 
++  auto global_lock = global_critical_region_.Acquire();
+   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+ 
+   // Allocate from parent heap (gets our physical address in 0-512mb).
+@@ -1792,6 +1798,7 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
+     return false;
+   }
+   *out_address = address;
++  FinishAllocation(global_lock, address, size, allocation_type, protect);
+   return true;
+ }
+ 
+@@ -1810,7 +1817,7 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
+   }
+ 
+   // Not caring about the contents anymore.
+-  TriggerCallbacks(std::move(global_lock), address, size, true, true);
++  TriggerCallbacksLocked(global_lock, address, size, true, true, true, false);
+ 
+   return BaseHeap::Decommit(address, size);
+ }
+@@ -1834,7 +1841,7 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+   // thus callback handlers will keep considering this range valid forever.
+   uint32_t region_size;
+   if (QuerySize(base_address, &region_size)) {
+-    TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true);
++    TriggerCallbacksLocked(global_lock, base_address, region_size, true, true, true, false);
+   }
+ 
+   return BaseHeap::Release(base_address, out_region_size);
+@@ -1846,8 +1853,8 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
+ 
+   // Only invalidate if making writable again, for simplicity - not when simply
+   // marking some range as immutable, for instance.
+-  if (protect & memory::kMemoryProtectWrite) {
+-    TriggerCallbacks(std::move(global_lock), address, size, true, true, false);
++  if (ToPageAccess(protect) == rex::memory::PageAccess::kReadWrite) {
++    TriggerCallbacksLocked(global_lock, address, size, true, true, false, false);
+   }
+ 
+   if (!parent_heap_->Protect(GetPhysicalAddress(address), size, protect, old_protect)) {
+@@ -1855,7 +1862,70 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
+     return false;
+   }
+ 
+-  return BaseHeap::Protect(address, size, protect);
++  if (!BaseHeap::Protect(address, size, protect)) {
++    return false;
++  }
++  RestoreAccessCallbacks(address, size);
++  return true;
++}
++
++void PhysicalHeap::FinishAllocation(const std::unique_lock<std::recursive_mutex>& global_lock,
++                                    uint32_t virtual_address, uint32_t length,
++                                    uint32_t allocation_type, uint32_t protect) {
++  if (!(allocation_type & memory::kMemoryAllocationCommit)) {
++    return;
++  }
++  if (REXCVAR_GET(scribble_heap) && (protect & memory::kMemoryProtectWrite)) {
++    TriggerCallbacksLocked(global_lock, virtual_address, length, true, true, true, true);
++  } else {
++    RestoreAccessCallbacks(virtual_address, length);
++  }
++}
++
++void PhysicalHeap::ProtectWatchRange(uint32_t first_system_page, uint32_t end_system_page,
++                                     rex::memory::PageAccess access) {
++  uint32_t relative_address = first_system_page * system_page_size_;
++  uint32_t length = (end_system_page - first_system_page) * system_page_size_;
++  if (!rex::memory::Protect(membase_ + heap_base_ + relative_address, length, access)) {
++    // Continuing would leave writable pages marked as watched.
++    REX_FATAL_CAT(::rex::log::sys(),
++                  "PhysicalHeap: failed to change watch protection at {:08X}+{:X}",
++                  heap_base_ + relative_address, length);
++  }
++}
++
++void PhysicalHeap::RestoreAccessCallbacks(uint32_t virtual_address, uint32_t length) {
++  if (!length) {
++    return;
++  }
++  uint32_t relative_address = virtual_address - heap_base_;
++  uint32_t page_first = (relative_address + host_address_offset()) / system_page_size_;
++  uint32_t page_last = (relative_address + length - 1 + host_address_offset()) / system_page_size_;
++  page_last = std::min(page_last, system_page_count_ - 1);
++  uint32_t range_first = UINT32_MAX;
++  for (uint32_t i = page_first; i <= page_last; ++i) {
++    SystemPageFlagsBlock& flags = system_page_flags_[i >> 6];
++    uint64_t bit = uint64_t(1) << (i & 63);
++    uint32_t guest_page_number =
++        rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
++    const auto& guest_page = page_table_[guest_page_number];
++    bool restore = ((flags.notify_on_invalidation | flags.pending_invalidation) & bit) &&
++                   (guest_page.state & memory::kMemoryAllocationCommit) &&
++                   ToPageAccess(guest_page.current_protect) == rex::memory::PageAccess::kReadWrite;
++    if (restore) {
++      flags.notify_on_invalidation |= bit;
++      flags.pending_invalidation &= ~bit;
++      if (range_first == UINT32_MAX) {
++        range_first = i;
++      }
++    } else if (range_first != UINT32_MAX) {
++      ProtectWatchRange(range_first, i, rex::memory::PageAccess::kReadOnly);
++      range_first = UINT32_MAX;
++    }
++  }
++  if (range_first != UINT32_MAX) {
++    ProtectWatchRange(range_first, page_last + 1, rex::memory::PageAccess::kReadOnly);
++  }
+ }
+ 
+ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
+@@ -1894,7 +1964,6 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
+   rex::memory::PageAccess protect_access = enable_data_providers
+                                                ? rex::memory::PageAccess::kNoAccess
+                                                : rex::memory::PageAccess::kReadOnly;
+-  uint8_t* protect_base = membase_ + heap_base_;
+   uint32_t protect_system_page_first = UINT32_MAX;
+   auto global_lock = global_critical_region_.Acquire();
+   for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
+@@ -1923,8 +1992,11 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
+     uint64_t page_flags_bit = uint64_t(1) << (i & 63);
+     uint32_t guest_page_number =
+         rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
++    const auto& guest_page = page_table_[guest_page_number];
+     rex::memory::PageAccess current_page_access =
+-        ToPageAccess(page_table_[guest_page_number].current_protect);
++        (guest_page.state & memory::kMemoryAllocationCommit)
++            ? ToPageAccess(guest_page.current_protect)
++            : rex::memory::PageAccess::kNoAccess;
+     bool protect_system_page = false;
+     // Don't do anything with inaccessible pages - don't protect, don't enable
+     // callbacks - because real access violations are needed there. And don't
+@@ -1943,28 +2015,41 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
+         }
+       }
+     }
++    if (enable_invalidation_notifications) {
++      if (current_page_access == rex::memory::PageAccess::kReadWrite) {
++        page_flags_block.pending_invalidation &= ~page_flags_bit;
++      } else {
++        page_flags_block.pending_invalidation |= page_flags_bit;
++      }
++    }
+     if (protect_system_page) {
+       if (protect_system_page_first == UINT32_MAX) {
+         protect_system_page_first = i;
+       }
+     } else {
+       if (protect_system_page_first != UINT32_MAX) {
+-        rex::memory::Protect(protect_base + protect_system_page_first * system_page_size_,
+-                             (i - protect_system_page_first) * system_page_size_, protect_access);
++        ProtectWatchRange(protect_system_page_first, i, protect_access);
+         protect_system_page_first = UINT32_MAX;
+       }
+     }
+   }
+   if (protect_system_page_first != UINT32_MAX) {
+-    rex::memory::Protect(protect_base + protect_system_page_first * system_page_size_,
+-                         (system_page_last + 1 - protect_system_page_first) * system_page_size_,
+-                         protect_access);
++    ProtectWatchRange(protect_system_page_first, system_page_last + 1, protect_access);
+   }
+ }
+ 
+ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
+                                     uint32_t virtual_address, uint32_t length, bool is_write,
+-                                    bool unwatch_exact_range, bool unprotect) {
++                                    bool unwatch_exact_range, bool unprotect,
++                                    bool include_pending) {
++  return TriggerCallbacksLocked(global_lock_locked_once, virtual_address, length, is_write,
++                                unwatch_exact_range, unprotect, include_pending);
++}
++
++bool PhysicalHeap::TriggerCallbacksLocked(
++    const std::unique_lock<std::recursive_mutex>& global_lock, uint32_t virtual_address,
++    uint32_t length, bool is_write, bool unwatch_exact_range, bool unprotect, bool include_pending) {
++  assert_true(global_lock.owns_lock());
+   // TODO(Triang3l): Support read watches.
+   assert_true(is_write);
+   if (!is_write) {
+@@ -1999,6 +2084,9 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
+   bool any_watched = false;
+   for (uint32_t i = block_index_first; i <= block_index_last; ++i) {
+     uint64_t block = system_page_flags_[i].notify_on_invalidation;
++    if (include_pending) {
++      block |= system_page_flags_[i].pending_invalidation;
++    }
+     if (i == block_index_first) {
+       block &= ~((uint64_t(1) << (system_page_first & 63)) - 1);
+     }
+@@ -2088,7 +2176,6 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
+ 
+   // Unprotect ranges that need unprotection.
+   if (unprotect) {
+-    uint8_t* protect_base = membase_ + heap_base_;
+     uint32_t unprotect_system_page_first = UINT32_MAX;
+     for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
+       // Check if need to allow writing to this page.
+@@ -2108,17 +2195,14 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
+         }
+       } else {
+         if (unprotect_system_page_first != UINT32_MAX) {
+-          rex::memory::Protect(protect_base + unprotect_system_page_first * system_page_size_,
+-                               (i - unprotect_system_page_first) * system_page_size_,
+-                               rex::memory::PageAccess::kReadWrite);
++          ProtectWatchRange(unprotect_system_page_first, i, rex::memory::PageAccess::kReadWrite);
+           unprotect_system_page_first = UINT32_MAX;
+         }
+       }
+     }
+     if (unprotect_system_page_first != UINT32_MAX) {
+-      rex::memory::Protect(protect_base + unprotect_system_page_first * system_page_size_,
+-                           (system_page_last + 1 - unprotect_system_page_first) * system_page_size_,
+-                           rex::memory::PageAccess::kReadWrite);
++      ProtectWatchRange(unprotect_system_page_first, system_page_last + 1,
++                        rex::memory::PageAccess::kReadWrite);
+     }
+   }
+ 
+@@ -2132,6 +2216,7 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
+       mask |= ~((uint64_t(1) << ((system_page_last & 63) + 1)) - 1);
+     }
+     system_page_flags_[i].notify_on_invalidation &= mask;
++    system_page_flags_[i].pending_invalidation &= mask;
+   }
+ 
+   return true;

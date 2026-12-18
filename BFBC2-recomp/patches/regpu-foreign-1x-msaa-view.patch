@@ -1,0 +1,26 @@
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index 75e248f..b9e4041 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -176,15 +176,19 @@ int ForeignNativeDepthMsaa()
+     const uint32_t native = NativeDepthSlot(key).load(std::memory_order_relaxed);
+     return native >> 2 == key && (native & 3) != ((surface >> 16) & 3) ? int(native & 3) : -1;
+ }
+-// The surface's MSAA layout when the current view is another one of an MSAA surface, else -1.
++// The surface's MSAA layout when the current view is another one of it, else -1. A 1x surface
++// counts when the view has MSAA on: BFBC2 clears its 640x360 half-resolution colour target
++// through a 4x view (320x176, plus an 8-row 1x strip); unscaled, the clear covered a quarter.
++// REGPU_NO_FOREIGN_1X=1: only MSAA surfaces, as before (A/B).
+ int ForeignNativeMsaa()
+ {
+     static LiveSwitch off("REGPU_NO_FOREIGN_MSAA"); // A/B
+     if (off)
+         return -1;
++    static LiveSwitch no1x("REGPU_NO_FOREIGN_1X");
+     const uint32_t surface = gpureg::Get(0x2000 /* RB_SURFACE_INFO */), key = LayoutKey(surface);
+     const uint32_t native = NativeSlot(key).load(std::memory_order_relaxed);
+-    return native >> 2 == key && (native & 3) != ((surface >> 16) & 3) && (native & 3) != 0 ? int(native & 3) : -1;
++    return native >> 2 == key && (native & 3) != ((surface >> 16) & 3) && ((native & 3) != 0 || !no1x) ? int(native & 3) : -1;
+ }
+ 
+ uint32_t BigPassSizeUncached()

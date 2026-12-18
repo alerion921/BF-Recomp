@@ -1,0 +1,171 @@
+diff --git a/include/rex/kernel/xam/input_injection.h b/include/rex/kernel/xam/input_injection.h
+index 5d97f6b..d295665 100644
+--- a/include/rex/kernel/xam/input_injection.h
++++ b/include/rex/kernel/xam/input_injection.h
+@@ -3,6 +3,10 @@
+ #include <cstddef>
+ #include <cstdint>
+ 
++namespace rex::input {
++struct X_INPUT_STATE;
++}
++
+ namespace rex::kernel::xam {
+ 
+ struct SyntheticInputStep {
+@@ -12,6 +16,9 @@ struct SyntheticInputStep {
+   uint8_t right_trigger = 0;
+ };
+ 
++using SyntheticInputToken = uint64_t;
++using SyntheticInputGuard = bool (*)(void*) noexcept;
++
+ void QueueSyntheticInput(uint16_t buttons, uint32_t poll_count);
+ void QueueSyntheticInput(uint16_t buttons, uint8_t left_trigger, uint8_t right_trigger,
+                          uint32_t poll_count);
+@@ -19,4 +26,12 @@ void QueueSyntheticInputSequence(const SyntheticInputStep* steps, size_t step_co
+ void SetSyntheticAutoTap(uint16_t buttons, bool enabled);
+ void ClearSyntheticInput();
+ 
++// Returns zero when the queue is busy or the sequence is invalid. The guard
++// must not call synthetic-input functions; it is checked under the queue lock.
++SyntheticInputToken TryQueueOwnedSyntheticInputSequence(
++    const SyntheticInputStep* steps, size_t step_count, uint32_t user_index,
++    SyntheticInputGuard guard, void* guard_context);
++bool CancelOwnedSyntheticInputSequence(SyntheticInputToken token);
++void ApplySyntheticInputForUser(rex::input::X_INPUT_STATE* input_state, uint32_t user_index);
++
+ }  // namespace rex::kernel::xam
+diff --git a/src/kernel/xam/xam_input.cpp b/src/kernel/xam/xam_input.cpp
+index caa3538..fcd79f8 100644
+--- a/src/kernel/xam/xam_input.cpp
++++ b/src/kernel/xam/xam_input.cpp
+@@ -52,8 +52,26 @@ size_t g_synthetic_input_step_index = 0;
+ uint32_t g_synthetic_input_step_remaining = 0;
+ uint16_t g_synthetic_auto_tap_buttons = 0;
+ bool g_synthetic_auto_tap_enabled = false;
++SyntheticInputToken g_synthetic_input_owner = 0;
++SyntheticInputToken g_next_synthetic_input_owner = 0;
++uint32_t g_synthetic_input_user_index = 0;
++SyntheticInputGuard g_synthetic_input_guard = nullptr;
++void* g_synthetic_input_guard_context = nullptr;
++
++void ClearSyntheticInputSequenceLocked() {
++  g_synthetic_input_step_count = 0;
++  g_synthetic_input_step_index = 0;
++  g_synthetic_input_step_remaining = 0;
++  g_synthetic_input_owner = 0;
++  g_synthetic_input_guard = nullptr;
++  g_synthetic_input_guard_context = nullptr;
++  g_synthetic_input_active.store(false, std::memory_order_relaxed);
++}
+ 
+ void QueueSyntheticInputSequenceLocked(const SyntheticInputStep* steps, size_t step_count) {
++  g_synthetic_input_owner = 0;
++  g_synthetic_input_guard = nullptr;
++  g_synthetic_input_guard_context = nullptr;
+   g_synthetic_input_step_count = std::min(step_count, kMaxSyntheticInputSteps);
+   g_synthetic_input_step_index = 0;
+   for (size_t i = 0; i < g_synthetic_input_step_count; ++i) {
+@@ -83,18 +101,26 @@ void EnsureSyntheticAutoTapLocked() {
+   QueueSyntheticInputSequenceLocked(auto_tap, std::size(auto_tap));
+ }
+ 
+-void ApplySyntheticInput(X_INPUT_STATE* input_state) {
++void ApplySyntheticInput(X_INPUT_STATE* input_state, uint32_t user_index) {
+   if (!input_state) {
+     return;
+   }
+ 
+   std::lock_guard lock(g_synthetic_input_mutex);
++  if (g_synthetic_input_owner &&
++      !g_synthetic_input_guard(g_synthetic_input_guard_context)) {
++    ClearSyntheticInputSequenceLocked();
++    return;
++  }
+   EnsureSyntheticAutoTapLocked();
+   if (!g_synthetic_input_active.load(std::memory_order_relaxed) ||
+       g_synthetic_input_step_index >= g_synthetic_input_step_count) {
+     g_synthetic_input_active.store(false, std::memory_order_relaxed);
+     return;
+   }
++  if (g_synthetic_input_owner && user_index != g_synthetic_input_user_index) {
++    return;
++  }
+ 
+   const auto& step = g_synthetic_input_steps[g_synthetic_input_step_index];
+   if (step.buttons != 0 || step.left_trigger != 0 || step.right_trigger != 0) {
+@@ -115,7 +141,7 @@ void ApplySyntheticInput(X_INPUT_STATE* input_state) {
+   while (g_synthetic_input_step_remaining == 0) {
+     ++g_synthetic_input_step_index;
+     if (g_synthetic_input_step_index >= g_synthetic_input_step_count) {
+-      g_synthetic_input_active.store(false, std::memory_order_relaxed);
++      ClearSyntheticInputSequenceLocked();
+       return;
+     }
+     g_synthetic_input_step_remaining =
+@@ -158,12 +184,51 @@ void SetSyntheticAutoTap(uint16_t buttons, bool enabled) {
+ 
+ void ClearSyntheticInput() {
+   std::lock_guard lock(g_synthetic_input_mutex);
+-  g_synthetic_input_step_count = 0;
+-  g_synthetic_input_step_index = 0;
+-  g_synthetic_input_step_remaining = 0;
++  ClearSyntheticInputSequenceLocked();
+   g_synthetic_auto_tap_buttons = 0;
+   g_synthetic_auto_tap_enabled = false;
+-  g_synthetic_input_active.store(false, std::memory_order_relaxed);
++}
++
++SyntheticInputToken TryQueueOwnedSyntheticInputSequence(
++    const SyntheticInputStep* steps, size_t step_count, uint32_t user_index,
++    SyntheticInputGuard guard, void* guard_context) {
++  if (!steps || step_count == 0 || step_count > kMaxSyntheticInputSteps ||
++      user_index >= 4 || !guard) {
++    return 0;
++  }
++  for (size_t i = 0; i < step_count; ++i) {
++    if (steps[i].poll_count == 0) {
++      return 0;
++    }
++  }
++
++  std::lock_guard lock(g_synthetic_input_mutex);
++  if (g_synthetic_input_active.load(std::memory_order_relaxed) ||
++      g_synthetic_auto_tap_enabled) {
++    return 0;
++  }
++  QueueSyntheticInputSequenceLocked(steps, step_count);
++  if (++g_next_synthetic_input_owner == 0) {
++    ++g_next_synthetic_input_owner;
++  }
++  g_synthetic_input_owner = g_next_synthetic_input_owner;
++  g_synthetic_input_user_index = user_index;
++  g_synthetic_input_guard = guard;
++  g_synthetic_input_guard_context = guard_context;
++  return g_synthetic_input_owner;
++}
++
++bool CancelOwnedSyntheticInputSequence(SyntheticInputToken token) {
++  std::lock_guard lock(g_synthetic_input_mutex);
++  if (!token || token != g_synthetic_input_owner) {
++    return false;
++  }
++  ClearSyntheticInputSequenceLocked();
++  return true;
++}
++
++void ApplySyntheticInputForUser(X_INPUT_STATE* input_state, uint32_t user_index) {
++  ApplySyntheticInput(input_state, user_index);
+ }
+ 
+ rex::input::InputSystem* input_system() {
+@@ -246,7 +311,7 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
+   auto* is = input_system();
+   const u32 result = is->GetState(actual_user_index, input_state);
+   if (result == X_ERROR_SUCCESS) {
+-    ApplySyntheticInput(input_state);
++    ApplySyntheticInputForUser(input_state, actual_user_index);
+   }
+   return result;
+ }

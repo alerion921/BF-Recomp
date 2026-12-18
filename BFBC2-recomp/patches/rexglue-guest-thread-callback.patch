@@ -1,0 +1,75 @@
+diff --git a/include/rex/system/xthread.h b/include/rex/system/xthread.h
+index 1b2e0c1..4592950 100644
+--- a/include/rex/system/xthread.h
++++ b/include/rex/system/xthread.h
+@@ -11,6 +11,8 @@
+  */
+ 
+ #include <condition_variable>
++#include <deque>
++#include <functional>
+ #include <mutex>
+ #include <string>
+ 
+@@ -347,6 +349,9 @@ class XThread : public XObject {
+   void UnlockApc(bool queue_delivery);
+   void EnqueueApc(uint32_t normal_routine, uint32_t normal_context, uint32_t arg1, uint32_t arg2);
+ 
++  void EnqueueGuestThreadCallback(std::function<void()> callback);
++  void DeliverGuestThreadCallbacks();
++
+   int32_t priority() const { return priority_; }
+   int32_t QueryPriority();
+   void SetPriority(int32_t increment);
+@@ -428,6 +433,9 @@ class XThread : public XObject {
+   rex::thread::global_critical_region global_critical_region_;
+   uint32_t apc_lock_old_irql_ = 0;
+ 
++  std::mutex guest_thread_callback_mutex_;
++  std::deque<std::function<void()>> guest_thread_callbacks_;
++
+   std::unique_ptr<rex::thread::Thread> thread_ = nullptr;
+   rex::thread::Fiber* main_fiber_ = nullptr;
+ };
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index ab2afbc..57e0514 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -374,6 +374,7 @@ u32 KeQueryPerformanceFrequency_entry() {
+ 
+ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 interval_ptr) {
+   XThread* thread = XThread::GetCurrentThread();
++  thread->DeliverGuestThreadCallbacks();
+ 
+   if (alertable) {
+     thread->DeliverAPCs();
+diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
+index e60111b..2ca5c8a 100644
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -699,6 +699,25 @@ void XThread::EnqueueApc(uint32_t normal_routine, uint32_t normal_context, uint3
+   thread_->QueueUserCallback([]() {});
+ }
+ 
++void XThread::EnqueueGuestThreadCallback(std::function<void()> callback) {
++  std::lock_guard lock(guest_thread_callback_mutex_);
++  guest_thread_callbacks_.push_back(std::move(callback));
++}
++
++void XThread::DeliverGuestThreadCallbacks() {
++  assert_true(XThread::GetCurrentThread() == this);
++
++  std::deque<std::function<void()>> callbacks;
++  {
++    std::lock_guard lock(guest_thread_callback_mutex_);
++    callbacks.swap(guest_thread_callbacks_);
++  }
++
++  for (auto& callback : callbacks) {
++    callback();
++  }
++}
++
+ void XThread::DeliverAPCs() {
+   auto mem = memory();
+   auto* ctx = thread_state_->context();

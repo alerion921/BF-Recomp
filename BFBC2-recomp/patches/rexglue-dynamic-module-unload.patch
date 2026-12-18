@@ -1,0 +1,58 @@
+diff --git a/include/rex/system/kernel_state.h b/include/rex/system/kernel_state.h
+index 55e30ac..605bbc5 100644
+--- a/include/rex/system/kernel_state.h
++++ b/include/rex/system/kernel_state.h
+@@ -369,6 +369,9 @@ class KernelState {
+   std::vector<TerminateNotification> terminate_notifications_;
+   std::vector<RecompiledModuleInfo> recompiled_modules_;
+   std::unordered_map<std::string, SharedLibrary> module_libraries_;
++  // Exact registry key selected when each user module was loaded. UserModule
++  // stores the resolved device path, which cannot be re-derived reliably.
++  std::unordered_map<uint32_t, std::string> loaded_recompiled_module_keys_;
+   // FreeLibrary deferred to teardown so guest threads still in unloaded code
+   // don't return into freed pages. Drained at the end of ~KernelState.
+   std::vector<SharedLibrary> deferred_unload_libraries_;
+diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+index eaf65e7..c213180 100644
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -726,6 +726,7 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
+           auto lib_it = module_libraries_.find(lib_key);
+           assert_true(lib_it != module_libraries_.end());
+           lib_it->second = std::move(library_local);
++          loaded_recompiled_module_keys_[module->handle()] = lib_key;
+           wired_recomp = true;
+         }
+       }
+@@ -786,9 +787,11 @@ void KernelState::UnloadUserModule(const object_ref<UserModule>& module, bool ca
+   {
+     auto global_lock = global_critical_region_.Acquire();
+ 
+-    auto recomp = FindRecompiledModule(module->path());
+-    if (recomp) {
+-      const std::string& key = recomp->guest_path;
++    auto key_it = loaded_recompiled_module_keys_.find(module->handle());
++    if (key_it != loaded_recompiled_module_keys_.end()) {
++      std::string key = std::move(key_it->second);
++      loaded_recompiled_module_keys_.erase(key_it);
++
+       auto cleared_range = function_dispatcher_->UnregisterModule(key);
+       if (cleared_range) {
+         for (auto& km : kernel_modules_) {
+@@ -796,12 +799,10 @@ void KernelState::UnloadUserModule(const object_ref<UserModule>& module, bool ca
+         }
+       }
+ 
+-      if (!recomp->shared_lib_name.empty()) {
+-        auto lib_it = module_libraries_.find(key);
+-        if (lib_it != module_libraries_.end()) {
+-          deferred_unload_libraries_.push_back(std::move(lib_it->second));
+-          module_libraries_.erase(lib_it);
+-        }
++      auto lib_it = module_libraries_.find(key);
++      if (lib_it != module_libraries_.end()) {
++        deferred_unload_libraries_.push_back(std::move(lib_it->second));
++        module_libraries_.erase(lib_it);
+       }
+     }
+ 

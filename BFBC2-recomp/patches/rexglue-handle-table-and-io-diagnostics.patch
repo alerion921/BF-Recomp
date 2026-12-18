@@ -1,0 +1,127 @@
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index 3f1a852..ade38a2 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -220,6 +220,20 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
+         io_status_block->status = result;
+         io_status_block->information = bytes_read;
+       }
++      if (file->path().find(".hpd") != std::string::npos) {
++        REXKRNL_INFO("[PathData] read pos={} offset={} len={} got={} status={:#x} path='{}'",
++                     static_cast<int64_t>(file->position()) - static_cast<int64_t>(bytes_read),
++                     byte_offset_ptr ? static_cast<int64_t>(static_cast<uint64_t>(*byte_offset_ptr))
++                                     : -1,
++                     static_cast<uint32_t>(buffer_length), bytes_read, result, file->path());
++      }
++      if (result != X_STATUS_SUCCESS || bytes_read != static_cast<uint32_t>(buffer_length)) {
++        REXKRNL_WARN(
++            "[NtReadFile] status={:#x} read={}/{} offset={} handle={:#x} path='{}'", result,
++            bytes_read, static_cast<uint32_t>(buffer_length),
++            byte_offset_ptr ? static_cast<int64_t>(static_cast<uint64_t>(*byte_offset_ptr)) : -1,
++            file_handle, file->path());
++      }
+ 
+       // Queue the APC callback. It must be delivered via the APC mechanism even
+       // though were are completing immediately.
+@@ -323,6 +337,13 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
+         io_status_block->status = result;
+         io_status_block->information = bytes_read;
+       }
++      if (result != X_STATUS_SUCCESS) {
++        REXKRNL_WARN(
++            "[NtReadFileScatter] status={:#x} read={}/{} offset={} handle={:#x} path='{}'", result,
++            bytes_read, length,
++            byte_offset_ptr ? static_cast<int64_t>(static_cast<uint64_t>(*byte_offset_ptr)) : -1,
++            file_handle, file->path());
++      }
+ 
+       // Queue the APC callback. It must be delivered via the APC mechanism even
+       // though were are completing immediately.
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io_info.cpp b/src/kernel/xboxkrnl/xboxkrnl_io_info.cpp
+index bd5de65..dd60701 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io_info.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io_info.cpp
+@@ -108,15 +108,18 @@ u32 NtQueryInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> i
+                                  mapped_void info_ptr, u32 info_length, u32 info_class) {
+   uint32_t minimum_length = GetQueryFileInfoMinimumLength(info_class);
+   if (!minimum_length) {
++    REXKRNL_WARN("[NtQueryInformationFile] INVALID_INFO_CLASS handle={:#x} class={}", file_handle, info_class);
+     return X_STATUS_INVALID_INFO_CLASS;
+   }
+ 
+   if (info_length < minimum_length) {
++    REXKRNL_WARN("[NtQueryInformationFile] LENGTH_MISMATCH handle={:#x} class={} len={} min={}", file_handle, info_class, info_length, minimum_length);
+     return X_STATUS_INFO_LENGTH_MISMATCH;
+   }
+ 
+   auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
+   if (!file) {
++    REXKRNL_WARN("[NtQueryInformationFile] INVALID_HANDLE handle={:#x} class={} other_type={} thread={}", file_handle, info_class, [&]{ auto o = REX_KERNEL_OBJECTS()->LookupObject<XObject>(file_handle); return o ? static_cast<int>(o->type()) : -1; }(), XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id() : 0);
+     return X_STATUS_INVALID_HANDLE;
+   }
+ 
+@@ -235,15 +238,18 @@ u32 NtSetInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_
+                                mapped_void info_ptr, u32 info_length, u32 info_class) {
+   uint32_t minimum_length = GetSetFileInfoMinimumLength(info_class);
+   if (!minimum_length) {
++    REXKRNL_WARN("[NtSetInformationFile] INVALID_INFO_CLASS handle={:#x} class={}", file_handle, info_class);
+     return X_STATUS_INVALID_INFO_CLASS;
+   }
+ 
+   if (info_length < minimum_length) {
++    REXKRNL_WARN("[NtSetInformationFile] LENGTH_MISMATCH handle={:#x} class={} len={} min={}", file_handle, info_class, info_length, minimum_length);
+     return X_STATUS_INFO_LENGTH_MISMATCH;
+   }
+ 
+   auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
+   if (!file) {
++    REXKRNL_WARN("[NtSetInformationFile] INVALID_HANDLE handle={:#x} class={}", file_handle, info_class);
+     return X_STATUS_INVALID_HANDLE;
+   }
+ 
+diff --git a/src/system/util/object_table.cpp b/src/system/util/object_table.cpp
+index 6fbabd2..fd4793d 100644
+--- a/src/system/util/object_table.cpp
++++ b/src/system/util/object_table.cpp
+@@ -112,6 +112,15 @@ X_STATUS ObjectTable::AddHandle(XObject* object, X_HANDLE* out_handle) {
+       entry.object = object;
+       entry.handle_ref_count = 1;
+       handle = XObject::kHandleBase + (slot << 2);
++
++      // Allocate round-robin instead of always reusing the lowest free slot.
++      // BFBC2 closes some file handles twice (a stale cleanup batch on another
++      // thread); with immediate reuse the duplicate close destroys a freshly
++      // opened file that received the same handle value.
++      last_free_entry_ = (slot + 1) % table_capacity_;
++      if (last_free_entry_ == 0) {
++        last_free_entry_ = 1;
++      }
+       object->handles().push_back(handle);
+ 
+       // Retain so long as the object is in the table.
+diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
+index b328244..2c5633b 100644
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -430,9 +430,20 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
+       case 22:  // InterruptObject
+       case 23:  // ProfileObject
+       case 24:  // ThreadedDpcObject
+-      default:
++      default: {
++        const auto* raw = reinterpret_cast<const uint8_t*>(native_ptr);
++        std::string hex;
++        for (int i = 0; i < 28; ++i) {
++          hex += fmt::format("{:02X}{}", raw[i], (i % 4 == 3) ? " " : "");
++        }
++        REXKRNL_ERROR(
++            "GetNativeObject: unsupported dispatch header type {} at guest 0x{:08X} "
++            "(thread {}): {}",
++            as_type, kernel_state->memory()->HostToGuestVirtual(native_ptr),
++            XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id() : 0, hex);
+         assert_always();
+         return NULL;
++      }
+     }
+ 
+     // Stash pointer in struct.

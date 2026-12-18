@@ -1,0 +1,84 @@
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index ba46b22..1b3c3fe 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -237,6 +237,11 @@ class BaseHeap {
+   void Initialize(memory::Memory* memory, uint8_t* membase, HeapType heap_type, uint32_t heap_base,
+                   uint32_t heap_size, uint32_t page_size, uint32_t host_address_offset = 0);
+ 
++  bool CheckProtectRangeLocked(uint32_t address, uint32_t size, uint32_t* out_start_page,
++                               uint32_t* out_end_page);
++
++  friend class PhysicalHeap;
++
+   memory::Memory* memory_;
+   uint8_t* membase_;
+   HeapType heap_type_;
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 5370ea4..ecec43a 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -1456,7 +1456,9 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+   return true;
+ }
+ 
+-bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32_t* old_protect) {
++bool BaseHeap::CheckProtectRangeLocked(uint32_t address, uint32_t size,
++                                       uint32_t* out_start_page,
++                                       uint32_t* out_end_page) {
+   if (!size) {
+     REXSYS_ERROR("BaseHeap::Protect failed due to zero size");
+     return false;
+@@ -1489,8 +1491,6 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
+     return false;
+   }
+ 
+-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+-
+   // Ensure all pages are in the same reserved region and all are committed.
+   uint32_t first_base_address = UINT_MAX;
+   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
+@@ -1507,6 +1507,20 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
+     }
+   }
+ 
++  *out_start_page = start_page_number;
++  *out_end_page = end_page_number;
++  return true;
++}
++
++bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32_t* old_protect) {
++  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
++
++  uint32_t start_page_number;
++  uint32_t end_page_number;
++  if (!CheckProtectRangeLocked(address, size, &start_page_number, &end_page_number)) {
++    return false;
++  }
++
+   // Attempt host change (hopefully won't fail).
+   // We can only do this if our size matches system page granularity.
+   uint32_t page_count = end_page_number - start_page_number + 1;
+@@ -1851,6 +1865,22 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
+                            uint32_t* old_protect) {
+   auto global_lock = global_critical_region_.Acquire();
+ 
++  uint32_t start_page_number;
++  uint32_t end_page_number;
++  {
++    std::lock_guard<std::recursive_mutex> parent_lock(parent_heap_->heap_mutex_);
++    if (!parent_heap_->CheckProtectRangeLocked(GetPhysicalAddress(address), size,
++                                               &start_page_number, &end_page_number)) {
++      return false;
++    }
++  }
++  {
++    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
++    if (!CheckProtectRangeLocked(address, size, &start_page_number, &end_page_number)) {
++      return false;
++    }
++  }
++
+   // Only invalidate if making writable again, for simplicity - not when simply
+   // marking some range as immutable, for instance.
+   if (ToPageAccess(protect) == rex::memory::PageAccess::kReadWrite) {

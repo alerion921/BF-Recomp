@@ -1,0 +1,120 @@
+diff --git a/include/rex/cvar.h b/include/rex/cvar.h
+index 2299e13..3360d82 100644
+--- a/include/rex/cvar.h
++++ b/include/rex/cvar.h
+@@ -110,9 +110,9 @@ void ApplyEnvironment();
+ void FinalizeInit();
+ bool IsFinalized();
+ void SaveConfig(const std::filesystem::path& config_path);
+-void SaveConfigValues(const std::filesystem::path& config_path,
++bool SaveConfigValues(const std::filesystem::path& config_path,
+                       std::initializer_list<std::string_view> names);
+-void SaveConfigValues(const std::filesystem::path& config_path,
++bool SaveConfigValues(const std::filesystem::path& config_path,
+                       const std::vector<std::string_view>& names);
+ 
+ //=============================================================================
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 0e7cfce..6f763e7 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -46,7 +46,8 @@ REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
+                      "Requested audio device buffer size in sample frames (0 = backend default). "
+                      "Larger values (e.g. 1024 or 2048) add latency but tolerate scheduling "
+                      "hiccups better - try this against crackling, especially on Linux.")
+-    .range(0, 8192);
++    .range(0, 8192)
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+ namespace {
+ 
+diff --git a/src/core/cvar.cpp b/src/core/cvar.cpp
+index 9d304be..9cbcfc5 100644
+--- a/src/core/cvar.cpp
++++ b/src/core/cvar.cpp
+@@ -20,9 +20,17 @@
+ 
+ #include <rex/cvar.h>
+ #include <rex/logging.h>
++#include <rex/platform.h>
+ 
+ #include <toml++/toml.hpp>
+ 
++#if REX_PLATFORM_WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <Windows.h>
++#endif
++
+ namespace rex::cvar {
+ 
+ namespace {
+@@ -177,6 +185,16 @@ bool WriteConfigFile(const std::filesystem::path& config_path, const toml::table
+       return false;
+     }
+   }
++#if REX_PLATFORM_WIN32
++  if (!MoveFileExW(temp_path.c_str(), config_path.c_str(),
++                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
++    REXLOG_ERROR("SaveConfig: failed to replace {}: Windows error {}", config_path.string(),
++                 GetLastError());
++    std::error_code remove_ec;
++    std::filesystem::remove(temp_path, remove_ec);
++    return false;
++  }
++#else
+   std::error_code ec;
+   std::filesystem::rename(temp_path, config_path, ec);
+   if (ec) {
+@@ -185,6 +203,7 @@ bool WriteConfigFile(const std::filesystem::path& config_path, const toml::table
+     std::filesystem::remove(temp_path, remove_ec);
+     return false;
+   }
++#endif
+   return true;
+ }
+ 
+@@ -670,12 +689,12 @@ void SaveConfig(const std::filesystem::path& config_path) {
+   }
+ }
+ 
+-void SaveConfigValues(const std::filesystem::path& config_path,
++bool SaveConfigValues(const std::filesystem::path& config_path,
+                       std::initializer_list<std::string_view> names) {
+-  SaveConfigValues(config_path, std::vector<std::string_view>(names));
++  return SaveConfigValues(config_path, std::vector<std::string_view>(names));
+ }
+ 
+-void SaveConfigValues(const std::filesystem::path& config_path,
++bool SaveConfigValues(const std::filesystem::path& config_path,
+                       const std::vector<std::string_view>& names) {
+   try {
+     // Merge into the existing file so keys saved by other callers survive. A
+@@ -712,10 +731,12 @@ void SaveConfigValues(const std::filesystem::path& config_path,
+ 
+     if (WriteConfigFile(config_path, config)) {
+       REXLOG_INFO("Saved config to {}", config_path.string());
++      return true;
+     }
+   } catch (const std::exception& e) {
+     REXLOG_ERROR("SaveConfig: {}", e.what());
+   }
++  return false;
+ }
+ 
+ namespace testing {
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index a1f41cc..4a087b9 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -42,7 +42,8 @@ constexpr const char* kDefaultInputBackend =
+ }  // namespace
+ 
+ REXCVAR_DEFINE_STRING(input_backend, kDefaultInputBackend, "Input", "Input backend: sdl, xinput")
+-    .allowed({"sdl", "xinput"});
++    .allowed({"sdl", "xinput"})
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
+ // Back+Start is deliberately not the default: Steam Input uses View+Menu

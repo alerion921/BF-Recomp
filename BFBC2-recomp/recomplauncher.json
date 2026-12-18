@@ -1,0 +1,202 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Battlefield: Bad Company 2 Recomp",
+  "repo": "Tzeentchnet/BFBC2-Recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your extracted Battlefield: Bad Company 2 for Xbox 360 (USA, Korea): the folder with default.xex. Disc images aren't read yet, so extract yours first with extract-xiso.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "default.xex", "ids": ["454108A8"] }
+    }
+  ],
+  "start": {
+    "program": ["bfbc2_recomp.exe"],
+    "args": [
+      "--normal_frontend_settings=true",
+      "--readback_resolve=fast",
+      "--user_data_root={data}",
+      "--log_flush_interval=1"
+    ]
+  },
+  "saves": ["{data}"],
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [{ "path": "{install}/bfbc2_recomp.toml" }],
+      "game_path": "game_data_root",
+      "new": {
+        "resolution": "\"720p\"",
+        "resolution_scale": "2",
+        "draw_resolution_scale_x": "2",
+        "draw_resolution_scale_y": "2",
+        "mnk_mode": "true",
+        "mnk_capture_mouse": "true"
+      }
+    }
+  ],
+  "folders": {
+    "data": [{ "path": "{data}" }],
+    "logs": [{ "path": "{install}/logs" }]
+  },
+  "groups": [{ "id": "Advanced", "advanced": true }],
+  "settings": [
+    {
+      "id": "window", "label": "Window", "group": "Display",
+      "help": "Fullscreen fills your screen. Windowed opens the game in a window.",
+      "choices": [
+        { "label": "Fullscreen", "set": { "fullscreen": "true" } },
+        { "label": "Windowed", "set": { "fullscreen": "false" } }
+      ],
+      "defaults": { "fullscreen": "true" }
+    },
+    {
+      "id": "resolution", "label": "Output resolution", "group": "Display",
+      "help": "The game's video mode and the size of its window. 720p is the console's own.",
+      "choices": [
+        { "label": "720p", "set": { "resolution": "\"720p\"" } },
+        { "label": "1080p", "set": { "resolution": "\"1080p\"" } },
+        { "label": "1440p", "set": { "resolution": "\"1440p\"" } },
+        { "label": "4K", "set": { "resolution": "\"4k\"" } }
+      ],
+      "defaults": { "resolution": "\"720p\"" }
+    },
+    {
+      "id": "render_scale", "label": "Render scale", "group": "Display",
+      "help": "Draws the 3D scene at a multiple of the console's resolution. 2x is sharp on most screens; 3x needs a fast graphics card.",
+      "choices": [
+        { "label": "1x (console)", "set": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" } },
+        { "label": "2x", "set": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" } },
+        { "label": "3x", "set": { "resolution_scale": "3", "draw_resolution_scale_x": "3", "draw_resolution_scale_y": "3" } }
+      ],
+      "defaults": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" }
+    },
+    {
+      "id": "vsync", "label": "V-Sync", "group": "Display",
+      "help": "Waits for your screen's refresh, so the picture doesn't tear.",
+      "choices": [
+        { "label": "Off", "set": { "vsync": "false" } },
+        { "label": "On", "set": { "vsync": "true" } }
+      ],
+      "defaults": { "vsync": "false" }
+    },
+    {
+      "id": "fps", "label": "Show FPS", "group": "Display",
+      "help": "The frame rate in a corner of the game.",
+      "choices": [
+        { "label": "Off", "set": { "show_fps_counter": "false" } },
+        { "label": "On", "set": { "show_fps_counter": "true" } }
+      ],
+      "defaults": { "show_fps_counter": "false" }
+    },
+    {
+      "id": "monitor", "label": "Monitor", "group": "Display",
+      "help": "The screen the game opens on.",
+      "advanced": true,
+      "choices": [
+        { "label": "Automatic", "set": { "monitor": "0" } },
+        { "label": "Monitor 1", "set": { "monitor": "1" } },
+        { "label": "Monitor 2", "set": { "monitor": "2" } },
+        { "label": "Monitor 3", "set": { "monitor": "3" } },
+        { "label": "Monitor 4", "set": { "monitor": "4" } }
+      ],
+      "defaults": { "monitor": "0" }
+    },
+    {
+      "id": "filtering", "label": "Texture filtering", "group": "Graphics",
+      "help": "Keeps ground and walls sharp at shallow angles. Costs very little.",
+      "choices": [
+        { "label": "Game's own", "set": { "anisotropic_override": "-1" } },
+        { "label": "Off", "set": { "anisotropic_override": "0" } },
+        { "label": "1x", "set": { "anisotropic_override": "1" } },
+        { "label": "2x", "set": { "anisotropic_override": "2" } },
+        { "label": "4x", "set": { "anisotropic_override": "3" } },
+        { "label": "8x", "set": { "anisotropic_override": "4" } },
+        { "label": "16x", "set": { "anisotropic_override": "5" } }
+      ],
+      "defaults": { "anisotropic_override": "-1" }
+    },
+    {
+      "id": "aa", "label": "Anti-aliasing", "group": "Graphics",
+      "help": "Smooths jagged edges on the finished picture.",
+      "choices": [
+        { "label": "Off", "set": { "swap_post_effect": "\"none\"" } },
+        { "label": "FXAA", "set": { "swap_post_effect": "\"fxaa\"" } },
+        { "label": "FXAA Extreme", "set": { "swap_post_effect": "\"fxaa_extreme\"" } }
+      ],
+      "defaults": { "swap_post_effect": "\"none\"" }
+    },
+    {
+      "id": "backend", "label": "Graphics API", "group": "Advanced",
+      "help": "Automatic picks Direct3D 12. Try Vulkan if the game doesn't start or looks wrong.",
+      "choices": [
+        { "label": "Automatic", "set": { "gpu_backend": "\"auto\"" } },
+        { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"" } },
+        { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"" } }
+      ],
+      "defaults": { "gpu_backend": "\"auto\"" }
+    },
+    {
+      "id": "msaa", "label": "Native 2x MSAA", "group": "Advanced",
+      "help": "Uses your graphics card for the console's 2x MSAA. Turn off only to look into MSAA rendering problems.",
+      "choices": [
+        { "label": "On", "set": { "native_2x_msaa": "true" } },
+        { "label": "Off", "set": { "native_2x_msaa": "false" } }
+      ],
+      "defaults": { "native_2x_msaa": "true" }
+    },
+    {
+      "id": "texture_overrides", "label": "Texture replacements", "group": "Advanced",
+      "help": "Loads replacement textures from mods/textures in the game's data folder. Direct3D 12 only.",
+      "choices": [
+        { "label": "On", "set": { "texture_overrides": "true" } },
+        { "label": "Off", "set": { "texture_overrides": "false" } }
+      ],
+      "defaults": { "texture_overrides": "true" }
+    },
+    {
+      "id": "mouse", "label": "Mouse and keyboard", "group": "Controls",
+      "help": "Plays with mouse and keyboard as well as a controller. Capture keeps the cursor in the game while you play.",
+      "choices": [
+        { "label": "On, capture mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "true" } },
+        { "label": "On, free mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "false" } },
+        { "label": "Controller only", "set": { "mnk_mode": "false", "mnk_capture_mouse": "false" } }
+      ],
+      "defaults": { "mnk_mode": "false", "mnk_capture_mouse": "false" }
+    },
+    {
+      "id": "sensitivity", "label": "Mouse sensitivity", "group": "Controls",
+      "help": "How fast the mouse turns the view.",
+      "slider": { "key": "mnk_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
+      "defaults": { "mnk_sensitivity": "1.0" },
+      "when": { "mnk_mode": "true" }
+    },
+    {
+      "id": "input_backend", "label": "Controller support", "group": "Controls",
+      "help": "XInput is the usual choice on Windows. SDL may help with controllers XInput doesn't see.",
+      "choices": [
+        { "label": "XInput", "set": { "input_backend": "\"xinput\"" } },
+        { "label": "SDL", "set": { "input_backend": "\"sdl\"" } }
+      ],
+      "defaults": { "input_backend": "\"xinput\"" }
+    },
+    {
+      "id": "audio_buffer", "label": "Audio buffer", "group": "Advanced",
+      "help": "Smaller can lower sound delay but may crackle. Larger is steadier. Automatic lets your sound driver choose.",
+      "choices": [
+        { "label": "Automatic", "set": { "audio_device_sample_frames": "0" } },
+        { "label": "512 (low latency)", "set": { "audio_device_sample_frames": "512" } },
+        { "label": "1024", "set": { "audio_device_sample_frames": "1024" } },
+        { "label": "2048", "set": { "audio_device_sample_frames": "2048" } }
+      ],
+      "defaults": { "audio_device_sample_frames": "0" }
+    }
+  ],
+  "actions": [
+    { "id": "data", "label": "Saves and data", "help": "Your profile, campaign saves and texture replacements.", "open": "data" },
+    { "id": "logs", "label": "Logs", "help": "The game's logs, to send with a bug report.", "open": "logs" },
+    { "id": "cache", "label": "Shader cache", "help": "Shaders the game has built, so later levels don't stutter. Clearing only helps if graphics look wrong after an update.", "clear": "data/cache" }
+  ]
+}

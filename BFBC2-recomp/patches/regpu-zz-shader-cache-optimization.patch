@@ -1,0 +1,1320 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e65d99a..e254884 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -70,7 +70,7 @@ target_compile_definitions(regpu PUBLIC ${REGPU_GUEST_DEFINES})
+ target_include_directories(regpu PRIVATE src "${REGPU_GENERATED}")
+ target_compile_definitions(regpu PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+ target_compile_options(regpu PRIVATE -msse4.1 -fno-strict-aliasing -gline-tables-only)
+-target_link_libraries(regpu PUBLIC d3d12 dxgi ws2_32 winmm synchronization onecore)
++target_link_libraries(regpu PUBLIC d3d12 dxgi ws2_32 winmm synchronization onecore cabinet)
+ if(REGPU_FSR3)
+     target_compile_definitions(regpu PRIVATE REGPU_FSR3=1)
+     target_include_directories(regpu PRIVATE "${REGPU_FFX}/api/include" "${REGPU_FFX}/upscalers/include")
+@@ -90,3 +90,7 @@ target_link_libraries(regpu_linkcheck PRIVATE regpu)
+ add_executable(regpu_dis EXCLUDE_FROM_ALL tools/xenos_dis.cpp)
+ target_include_directories(regpu_dis PRIVATE src)
+ target_link_libraries(regpu_dis PRIVATE regpu d3dcompiler)
++
++add_executable(regpu_cache_test EXCLUDE_FROM_ALL tests/cache_store.cpp)
++target_include_directories(regpu_cache_test PRIVATE src)
++target_link_libraries(regpu_cache_test PRIVATE regpu)
+diff --git a/src/gpu/cache_store.cpp b/src/gpu/cache_store.cpp
+new file mode 100644
+index 0000000..8beb0c3
+--- /dev/null
++++ b/src/gpu/cache_store.cpp
+@@ -0,0 +1,269 @@
++#include "gpu/cache_store.h"
++
++#include <array>
++#include <atomic>
++#include <cstring>
++#include <fstream>
++#include <limits>
++#include <system_error>
++
++#include <windows.h>
++#include <compressapi.h>
++
++namespace regpu::cache
++{
++namespace
++{
++#pragma pack(push, 1)
++struct Header
++{
++    std::array<char, 8> magic;
++    uint32_t version;
++    uint32_t kind;
++    uint32_t algorithm;
++    uint32_t headerSize;
++    uint64_t rawSize;
++    uint64_t storedSize;
++    uint64_t checksum;
++};
++#pragma pack(pop)
++
++static_assert(sizeof(Header) == 48);
++
++constexpr std::array<char, 8> kMagic{ 'R', 'E', 'G', 'P', 'U', 'C', '0', '1' };
++constexpr uint32_t kVersion = 1;
++constexpr uint64_t kMaxCacheBytes = 8ull * 1024 * 1024 * 1024;
++constexpr uint32_t kStoredRaw = 0;
++
++uint64_t Checksum(std::span<const uint8_t> data)
++{
++    uint64_t hash = 14695981039346656037ull;
++    for (const uint8_t byte : data)
++    {
++        hash ^= byte;
++        hash *= 1099511628211ull;
++    }
++    return hash;
++}
++
++std::string WindowsError(const char* action, DWORD code = GetLastError())
++{
++    return std::string(action) + ": " + std::system_category().message(int(code));
++}
++
++std::filesystem::path TempPath(const std::filesystem::path& path)
++{
++    static std::atomic<uint64_t> serial{ 0 };
++    auto temp = path;
++    temp += "." + std::to_string(GetCurrentProcessId()) + "." +
++        std::to_string(serial.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
++    return temp;
++}
++
++WriteResult Publish(const std::filesystem::path& path, std::span<const uint8_t> bytes)
++{
++    WriteResult result;
++    std::error_code ec;
++    std::filesystem::create_directories(path.parent_path(), ec);
++    if (ec)
++    {
++        result.error = "cannot create cache directory " + path.parent_path().string() + ": " + ec.message();
++        return result;
++    }
++
++    const auto temp = TempPath(path);
++    std::ofstream output(temp, std::ios::binary | std::ios::trunc);
++    output.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
++    output.close();
++    if (!output)
++    {
++        std::filesystem::remove(temp, ec);
++        result.error = "cannot write temporary cache file " + temp.string();
++        return result;
++    }
++    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
++    {
++        result.error = WindowsError(("cannot publish cache file " + path.string()).c_str());
++        std::filesystem::remove(temp, ec);
++        return result;
++    }
++    result.storedSize = bytes.size();
++    return result;
++}
++
++ReadResult ReadFile(const std::filesystem::path& path)
++{
++    ReadResult result;
++    std::ifstream input(path, std::ios::binary | std::ios::ate);
++    if (!input)
++        return result;
++    result.found = true;
++    const std::streampos end = input.tellg();
++    if (end < 0 || uint64_t(end) > kMaxCacheBytes)
++    {
++        result.error = "invalid cache file length";
++        return result;
++    }
++    result.data.resize(size_t(end));
++    input.seekg(0);
++    if (!result.data.empty() &&
++        !input.read(reinterpret_cast<char*>(result.data.data()), std::streamsize(result.data.size())))
++    {
++        result.data.clear();
++        result.error = "cannot read complete cache file";
++    }
++    return result;
++}
++}
++
++ReadResult ReadRaw(const std::filesystem::path& path)
++{
++    return ReadFile(path);
++}
++
++ReadResult ReadCompressed(const std::filesystem::path& path, Kind kind)
++{
++    ReadResult stored = ReadFile(path);
++    if (!stored || stored.data.size() < sizeof(Header))
++    {
++        if (stored.found && stored.error.empty())
++            stored.error = "compressed cache header is truncated";
++        return stored;
++    }
++
++    Header header{};
++    memcpy(&header, stored.data.data(), sizeof(header));
++    if (header.magic != kMagic || header.version != kVersion ||
++        header.kind != uint32_t(kind) || header.headerSize != sizeof(Header))
++    {
++        stored.data.clear();
++        stored.error = "compressed cache header is invalid or unsupported";
++        return stored;
++    }
++    if (header.rawSize > kMaxCacheBytes || header.storedSize > kMaxCacheBytes ||
++        header.storedSize != stored.data.size() - sizeof(Header))
++    {
++        stored.data.clear();
++        stored.error = "compressed cache lengths are invalid";
++        return stored;
++    }
++
++    const std::span<const uint8_t> payload(stored.data.data() + sizeof(Header), size_t(header.storedSize));
++    std::vector<uint8_t> raw(size_t(header.rawSize));
++    if (header.algorithm == kStoredRaw)
++    {
++        if (payload.size() != raw.size())
++        {
++            stored.data.clear();
++            stored.error = "raw cache payload length does not match its header";
++            return stored;
++        }
++        memcpy(raw.data(), payload.data(), raw.size());
++    }
++    else
++    {
++        if (header.algorithm != COMPRESS_ALGORITHM_XPRESS_HUFF &&
++            header.algorithm != COMPRESS_ALGORITHM_LZMS)
++        {
++            stored.data.clear();
++            stored.error = "compressed cache algorithm is unsupported";
++            return stored;
++        }
++        DECOMPRESSOR_HANDLE decompressor = nullptr;
++        if (!CreateDecompressor(header.algorithm, nullptr, &decompressor))
++        {
++            stored.data.clear();
++            stored.error = WindowsError("cannot create cache decompressor");
++            return stored;
++        }
++        SIZE_T written = 0;
++        const BOOL ok = Decompress(decompressor, payload.data(), payload.size(),
++            raw.data(), raw.size(), &written);
++        const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
++        CloseDecompressor(decompressor);
++        if (!ok || written != raw.size())
++        {
++            stored.data.clear();
++            stored.error = ok ? "decompressed cache length does not match its header" :
++                                WindowsError("cannot decompress cache payload", error);
++            return stored;
++        }
++    }
++    if (Checksum(raw) != header.checksum)
++    {
++        stored.data.clear();
++        stored.error = "decompressed cache checksum does not match";
++        return stored;
++    }
++    stored.data = std::move(raw);
++    return stored;
++}
++
++WriteResult WriteAtomic(const std::filesystem::path& path, std::span<const uint8_t> data,
++    Kind kind, bool compress, bool maximumCompression)
++{
++    if (!compress)
++        return Publish(path, data);
++    if (data.size() > kMaxCacheBytes)
++        return { 0, "cache input is larger than the supported limit" };
++
++    const DWORD algorithm = maximumCompression ? COMPRESS_ALGORITHM_LZMS :
++                                                 COMPRESS_ALGORITHM_XPRESS_HUFF;
++    COMPRESSOR_HANDLE compressor = nullptr;
++    if (!CreateCompressor(algorithm, nullptr, &compressor))
++        return { 0, WindowsError("cannot create cache compressor") };
++
++    SIZE_T required = 0;
++    const BOOL measured = Compress(compressor, data.data(), data.size(), nullptr, 0, &required);
++    const DWORD measureError = measured ? ERROR_SUCCESS : GetLastError();
++    if (!measured && measureError != ERROR_INSUFFICIENT_BUFFER)
++    {
++        CloseCompressor(compressor);
++        return { 0, WindowsError("cannot measure compressed cache payload", measureError) };
++    }
++
++    std::vector<uint8_t> payload(required);
++    SIZE_T written = 0;
++    const BOOL compressed = Compress(compressor, data.data(), data.size(),
++        payload.data(), payload.size(), &written);
++    const DWORD compressionError = compressed ? ERROR_SUCCESS : GetLastError();
++    CloseCompressor(compressor);
++    if (!compressed)
++        return { 0, WindowsError("cannot compress cache payload", compressionError) };
++    payload.resize(written);
++
++    uint32_t storedAlgorithm = algorithm;
++    if (payload.size() >= data.size())
++    {
++        payload.assign(data.begin(), data.end());
++        storedAlgorithm = kStoredRaw;
++    }
++    Header header{
++        kMagic,
++        kVersion,
++        uint32_t(kind),
++        storedAlgorithm,
++        uint32_t(sizeof(Header)),
++        uint64_t(data.size()),
++        uint64_t(payload.size()),
++        Checksum(data),
++    };
++    std::vector<uint8_t> file(sizeof(header) + payload.size());
++    memcpy(file.data(), &header, sizeof(header));
++    memcpy(file.data() + sizeof(header), payload.data(), payload.size());
++    return Publish(path, file);
++}
++
++bool Remove(const std::filesystem::path& path, std::string& error)
++{
++    std::error_code ec;
++    const bool removed = std::filesystem::remove(path, ec);
++    if (ec)
++    {
++        error = "cannot remove cache file " + path.string() + ": " + ec.message();
++        return false;
++    }
++    error.clear();
++    return removed;
++}
++}
+diff --git a/src/gpu/cache_store.h b/src/gpu/cache_store.h
+new file mode 100644
+index 0000000..7b1d9e9
+--- /dev/null
++++ b/src/gpu/cache_store.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <cstdint>
++#include <filesystem>
++#include <span>
++#include <string>
++#include <vector>
++
++namespace regpu::cache
++{
++enum class Kind : uint32_t
++{
++    ShaderBytecode = 1,
++    PipelineLibrary = 2,
++};
++
++struct ReadResult
++{
++    std::vector<uint8_t> data;
++    bool found = false;
++    std::string error;
++
++    explicit operator bool() const { return found && error.empty(); }
++};
++
++struct WriteResult
++{
++    uint64_t storedSize = 0;
++    std::string error;
++
++    explicit operator bool() const { return error.empty(); }
++};
++
++ReadResult ReadRaw(const std::filesystem::path& path);
++ReadResult ReadCompressed(const std::filesystem::path& path, Kind kind);
++WriteResult WriteAtomic(const std::filesystem::path& path, std::span<const uint8_t> data,
++    Kind kind, bool compress, bool maximumCompression = false);
++bool Remove(const std::filesystem::path& path, std::string& error);
++}
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index b53cea7..eb764e1 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -21,6 +21,7 @@
+ #include <mutex>
+ #include <thread>
+ #include <chrono>
++#include <cctype>
+ #include <cmath>
+ #include <map>
+ #include <tuple>
+@@ -36,6 +37,7 @@
+ #include <wrl/client.h>
+ 
+ #include "gpu/hlsl.h"
++#include "gpu/cache_store.h"
+ #include "gpu/dlss.h"
+ #include "gpu/fsr3.h"
+ #include "gpu/recorded_list.h"
+@@ -3322,51 +3324,144 @@ struct Manifest
+ // Shader compilation runs on worker threads so the command processor never
+ // stalls on fxc: a draw whose shaders are still compiling is skipped. The
+ // bytecode is cached on disk by HLSL hash, so later runs start warm.
+-// Compiles that something waits for skip fxc's optimiser (a large shader can take seconds with
+-// it). REGPU_OPTIMIZE_SHADERS=1 also builds each shader optimised on a background thread and
+-// stores it beside the unoptimised one (<key>.o.dxbc); later runs load that. The running
+-// session keeps the bytecode its pipelines were built from.
++enum class ShaderCacheProfile
++{
++    Off,
++    Balanced,
++    Maximum,
++};
++
++const char* ShaderCacheProfileName(ShaderCacheProfile profile)
++{
++    switch (profile)
++    {
++    case ShaderCacheProfile::Off: return "off";
++    case ShaderCacheProfile::Maximum: return "maximum";
++    default: return "balanced";
++    }
++}
++
++bool ParseShaderCacheProfile(std::string value, ShaderCacheProfile& profile)
++{
++    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
++        value.pop_back();
++    size_t first = 0;
++    while (first < value.size() && std::isspace(static_cast<unsigned char>(value[first])))
++        first++;
++    value.erase(0, first);
++    std::transform(value.begin(), value.end(), value.begin(),
++        [](unsigned char c) { return char(std::tolower(c)); });
++    if (value == "off")
++        profile = ShaderCacheProfile::Off;
++    else if (value == "balanced")
++        profile = ShaderCacheProfile::Balanced;
++    else if (value == "maximum")
++        profile = ShaderCacheProfile::Maximum;
++    else
++        return false;
++    return true;
++}
++
++ShaderCacheProfile GetShaderCacheProfile()
++{
++    static const ShaderCacheProfile profile = [] {
++        ShaderCacheProfile selected = ShaderCacheProfile::Balanced;
++        const char* configured = getenv("REGPU_SHADER_CACHE_PROFILE");
++        const auto marker = RegpuUserDir() / "shader-cache.profile";
++        if (configured)
++        {
++            if (!ParseShaderCacheProfile(configured, selected))
++            {
++                Log("renderer: invalid REGPU_SHADER_CACHE_PROFILE '%s'; using balanced", configured);
++                selected = ShaderCacheProfile::Balanced;
++            }
++            else
++            {
++                const std::string value = std::string(ShaderCacheProfileName(selected)) + "\n";
++                const auto write = regpu::cache::WriteAtomic(marker,
++                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(value.data()), value.size()),
++                    regpu::cache::Kind::ShaderBytecode, false);
++                if (!write)
++                    Log("renderer: shader cache optimization failed to persist profile: %s", write.error.c_str());
++            }
++        }
++        else
++        {
++            const auto stored = regpu::cache::ReadRaw(marker);
++            if (stored.found)
++            {
++                const std::string value(stored.data.begin(), stored.data.end());
++                if (!stored || !ParseShaderCacheProfile(value, selected))
++                {
++                    Log("renderer: invalid shader cache profile marker %s; using balanced",
++                        marker.string().c_str());
++                    selected = ShaderCacheProfile::Balanced;
++                }
++            }
++        }
++        Log("renderer: shader cache optimization profile %s", ShaderCacheProfileName(selected));
++        return selected;
++    }();
++    return profile;
++}
++
++// Compiles that something waits for normally skip fxc's optimiser (a large shader can take
++// seconds with it). The maximum cache profile pays that cost during prewarm and stores only
++// optimised bytecode. REGPU_OPTIMIZE_SHADERS=1 retains the old background optimiser.
+ const bool g_optimizeShaders = getenv("REGPU_OPTIMIZE_SHADERS") != nullptr;
+ 
+-std::filesystem::path ShaderCachePath(uint64_t key, bool optimized = false)
++std::filesystem::path ShaderCachePath(uint64_t key, bool optimized = false, bool compressed = false)
+ {
+     char name[40];
+     snprintf(name, sizeof(name), optimized ? "%016llx.o.dxbc" : "%016llx.dxbc", (unsigned long long)key);
+-    return RegpuUserDir() / "shadercache" / name;
++    auto path = RegpuUserDir() / "shadercache" / name;
++    if (compressed)
++        path += ".rgc";
++    return path;
++}
++
++bool ValidDxbc(std::span<const uint8_t> bytes)
++{
++    uint32_t declaredSize = 0;
++    if (bytes.size() >= 28)
++        memcpy(&declaredSize, bytes.data() + 24, sizeof(declaredSize));
++    return bytes.size() >= 32 && bytes.size() <= UINT32_MAX &&
++        declaredSize == bytes.size() && memcmp(bytes.data(), "DXBC", 4) == 0;
++}
++
++void RemoveCacheFile(const std::filesystem::path& path)
++{
++    std::string error;
++    regpu::cache::Remove(path, error);
++    if (!error.empty())
++        Log("renderer: shader cache optimization failed: %s", error.c_str());
+ }
+ 
+ bool StoreCachedBytecode(uint64_t key, bool optimized, ID3DBlob* code)
+ {
+     if (!code || !code->GetBufferSize())
+         return false;
+-    const auto path = ShaderCachePath(key, optimized);
+-    static std::atomic<uint64_t> serial{ 0 };
+-    auto tmp = path;
+-    tmp += "." + std::to_string(GetCurrentProcessId()) + "." +
+-        std::to_string(serial.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
+-    std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
+-    output.write(static_cast<const char*>(code->GetBufferPointer()), std::streamsize(code->GetBufferSize()));
+-    output.close();
+-    if (!output)
+-    {
+-        std::error_code ec;
+-        std::filesystem::remove(tmp, ec);
+-        Log("renderer: cannot write shader cache file %s", path.string().c_str());
++    const ShaderCacheProfile profile = GetShaderCacheProfile();
++    const bool compress = profile != ShaderCacheProfile::Off;
++    const auto path = ShaderCachePath(key, optimized, compress);
++    const std::span<const uint8_t> bytes(
++        static_cast<const uint8_t*>(code->GetBufferPointer()), code->GetBufferSize());
++    const auto write = regpu::cache::WriteAtomic(path, bytes,
++        regpu::cache::Kind::ShaderBytecode, compress,
++        profile == ShaderCacheProfile::Maximum);
++    if (!write)
++    {
++        Log("renderer: shader cache optimization failed for %s: %s",
++            path.string().c_str(), write.error.c_str());
+         return false;
+     }
+-    std::error_code ec;
+-    std::filesystem::rename(tmp, path, ec);
+-    if (!ec)
+-        return true;
+-    std::error_code existsError;
+-    if (std::filesystem::is_regular_file(path, existsError))
++    RemoveCacheFile(ShaderCachePath(key, optimized, !compress));
++    if (optimized && profile == ShaderCacheProfile::Maximum)
+     {
+-        std::filesystem::remove(tmp, existsError);
+-        return true; // another worker stored the same translated shader
++        RemoveCacheFile(ShaderCachePath(key, false, false));
++        RemoveCacheFile(ShaderCachePath(key, false, true));
+     }
+-    std::filesystem::remove(tmp, existsError);
+-    Log("renderer: cannot publish shader cache file %s: %s", path.string().c_str(), ec.message().c_str());
+-    return false;
++    return true;
+ }
+ 
+ // REGPU_OPTIMIZE_SHADERS: optimised builds, one at a time at the lowest priority.
+@@ -3429,39 +3524,87 @@ struct ShaderOptimizer
+     }
+ } g_optimizer;
+ 
+-// The stored bytecode for cs.cacheKey, optimised first; an unoptimised one is queued for its
+-// optimised build.
++bool LoadShaderCacheFile(uint64_t key, bool optimized, std::vector<uint8_t>& bytes)
++{
++    const ShaderCacheProfile profile = GetShaderCacheProfile();
++    const auto compressedPath = ShaderCachePath(key, optimized, true);
++    auto stored = regpu::cache::ReadCompressed(compressedPath,
++        regpu::cache::Kind::ShaderBytecode);
++    if (stored.found)
++    {
++        if (!stored || !ValidDxbc(stored.data))
++        {
++            Log("renderer: removed invalid compressed shader cache file %s: %s",
++                compressedPath.string().c_str(),
++                stored.error.empty() ? "invalid DXBC payload" : stored.error.c_str());
++            RemoveCacheFile(compressedPath);
++        }
++        else
++        {
++            bytes = std::move(stored.data);
++            if (profile == ShaderCacheProfile::Off)
++            {
++                const auto rawPath = ShaderCachePath(key, optimized, false);
++                const auto migrated = regpu::cache::WriteAtomic(rawPath, bytes,
++                    regpu::cache::Kind::ShaderBytecode, false);
++                if (!migrated)
++                    Log("renderer: shader cache optimization failed to migrate %s: %s",
++                        rawPath.string().c_str(), migrated.error.c_str());
++                else
++                    RemoveCacheFile(compressedPath);
++            }
++            else
++                RemoveCacheFile(ShaderCachePath(key, optimized, false));
++            return true;
++        }
++    }
++
++    const auto rawPath = ShaderCachePath(key, optimized, false);
++    stored = regpu::cache::ReadRaw(rawPath);
++    if (!stored.found)
++        return false;
++    if (!stored || !ValidDxbc(stored.data))
++    {
++        Log("renderer: removed invalid shader cache file %s: %s",
++            rawPath.string().c_str(),
++            stored.error.empty() ? "invalid DXBC payload" : stored.error.c_str());
++        RemoveCacheFile(rawPath);
++        return false;
++    }
++    bytes = std::move(stored.data);
++    if (profile != ShaderCacheProfile::Off)
++    {
++        const auto migrated = regpu::cache::WriteAtomic(compressedPath, bytes,
++            regpu::cache::Kind::ShaderBytecode, true,
++            profile == ShaderCacheProfile::Maximum);
++        if (!migrated)
++            Log("renderer: shader cache optimization failed to migrate %s: %s",
++                compressedPath.string().c_str(), migrated.error.c_str());
++        else
++            RemoveCacheFile(rawPath);
++    }
++    return true;
++}
++
++// The stored bytecode for cs.cacheKey, optimised first. Maximum mode deliberately
++// ignores unoptimised entries so prewarm replaces them rather than preserving both.
+ bool LoadCachedBytecode(CompiledShader& cs)
+ {
++    const ShaderCacheProfile profile = GetShaderCacheProfile();
+     for (const bool optimized : { true, false })
+     {
+-        if (optimized && !g_optimizeShaders)
++        if (!optimized && profile == ShaderCacheProfile::Maximum)
+             continue;
+-        const auto path = ShaderCachePath(cs.cacheKey, optimized);
+-        std::ifstream in{ path, std::ios::binary | std::ios::ate };
+-        if (!in)
++        std::vector<uint8_t> bytes;
++        if (!LoadShaderCacheFile(cs.cacheKey, optimized, bytes))
+             continue;
+-        const auto size = size_t(in.tellg());
+-        if (!size || FAILED(D3DCreateBlob(size, &cs.code)))
++        if (FAILED(D3DCreateBlob(bytes.size(), &cs.code)))
+             continue;
+-        in.seekg(0);
+-        if (!in.read(static_cast<char*>(cs.code->GetBufferPointer()), std::streamsize(size)))
++        memcpy(cs.code->GetBufferPointer(), bytes.data(), bytes.size());
++        if (optimized)
+         {
+-            cs.code.Reset();
+-            continue;
+-        }
+-        uint32_t declaredSize = 0;
+-        if (size >= 28)
+-            memcpy(&declaredSize, static_cast<const uint8_t*>(cs.code->GetBufferPointer()) + 24, sizeof(declaredSize));
+-        if (size < 32 || size > UINT32_MAX || declaredSize != size ||
+-            memcmp(cs.code->GetBufferPointer(), "DXBC", 4) != 0)
+-        {
+-            cs.code.Reset();
+-            in.close();
+-            std::error_code ec;
+-            std::filesystem::remove(path, ec);
+-            Log("renderer: removed invalid shader cache file %s", path.string().c_str());
+-            continue;
++            RemoveCacheFile(ShaderCachePath(cs.cacheKey, false, false));
++            RemoveCacheFile(ShaderCachePath(cs.cacheKey, false, true));
+         }
+         if (!optimized && g_optimizeShaders)
+             g_optimizer.Push(cs.cacheKey, cs.pixel, cs.info.hlsl);
+@@ -3470,6 +3613,246 @@ bool LoadCachedBytecode(CompiledShader& cs)
+     return false;
+ }
+ 
++std::mutex g_cacheInventoryMutex;
++std::unordered_set<uint64_t> g_manifestCacheKeys;
++std::unordered_set<uint64_t> g_staticCacheKeys;
++std::unordered_set<uint64_t> g_sessionCacheKeys;
++
++void TrackManifestCacheKey(uint64_t key)
++{
++    std::lock_guard lock(g_cacheInventoryMutex);
++    g_manifestCacheKeys.insert(key);
++}
++
++void TrackStaticCacheKey(uint64_t key)
++{
++    std::lock_guard lock(g_cacheInventoryMutex);
++    g_staticCacheKeys.insert(key);
++}
++
++void TrackSessionCacheKey(uint64_t key)
++{
++    std::lock_guard lock(g_cacheInventoryMutex);
++    g_sessionCacheKeys.insert(key);
++}
++
++std::string CacheInventoryGroup()
++{
++    static const std::string group = [] {
++        const char* configured = getenv("REGPU_SHADER_CACHE_GROUP");
++        if (!configured || !*configured)
++            return std::string{};
++        std::string value = configured;
++        if (!std::all_of(value.begin(), value.end(), [](unsigned char c) {
++                return std::isalnum(c) || c == '_' || c == '-';
++            }))
++        {
++            Log("renderer: invalid REGPU_SHADER_CACHE_GROUP '%s'; cache inventory disabled",
++                configured);
++            return std::string{};
++        }
++        std::transform(value.begin(), value.end(), value.begin(),
++            [](unsigned char c) { return char(std::tolower(c)); });
++        return value;
++    }();
++    return group;
++}
++
++std::filesystem::path CacheInventoryDirectory()
++{
++    return RegpuUserDir() / "shadercache" / "inventories";
++}
++
++bool WriteCacheInventory()
++{
++    const std::string group = CacheInventoryGroup();
++    if (group.empty())
++        return true;
++    std::vector<uint64_t> keys;
++    {
++        std::lock_guard lock(g_cacheInventoryMutex);
++        keys.assign(g_staticCacheKeys.begin(), g_staticCacheKeys.end());
++    }
++    if (keys.empty())
++    {
++        Log("renderer: shader cache inventory write failed for %s: no shader keys",
++            group.c_str());
++        return false;
++    }
++    std::sort(keys.begin(), keys.end());
++    std::string text;
++    text.reserve(keys.size() * 17);
++    char line[24];
++    for (uint64_t key : keys)
++    {
++        snprintf(line, sizeof(line), "%016llx\n", (unsigned long long)key);
++        text += line;
++    }
++    const auto path = CacheInventoryDirectory() / (group + ".txt");
++    const auto write = regpu::cache::WriteAtomic(path,
++        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()),
++        regpu::cache::Kind::ShaderBytecode, false);
++    if (!write)
++    {
++        Log("renderer: shader cache inventory write failed for %s: %s",
++            path.string().c_str(), write.error.c_str());
++        return false;
++    }
++    Log("renderer: shader cache inventory %s contains %zu entries", group.c_str(), keys.size());
++    return true;
++}
++
++bool ParseInventory(const std::filesystem::path& path, std::unordered_set<uint64_t>& keys)
++{
++    const auto stored = regpu::cache::ReadRaw(path);
++    if (!stored)
++    {
++        Log("renderer: cache pruning aborted: cannot read inventory %s: %s",
++            path.string().c_str(), stored.error.c_str());
++        return false;
++    }
++    if (stored.data.empty())
++    {
++        Log("renderer: cache pruning aborted: inventory %s is empty",
++            path.string().c_str());
++        return false;
++    }
++    const std::string text(stored.data.begin(), stored.data.end());
++    size_t start = 0;
++    while (start < text.size())
++    {
++        const size_t end = text.find('\n', start);
++        std::string line = text.substr(start,
++            end == std::string::npos ? std::string::npos : end - start);
++        if (!line.empty() && line.back() == '\r')
++            line.pop_back();
++        if (line.size() != 16 ||
++            !std::all_of(line.begin(), line.end(),
++                [](unsigned char c) { return std::isxdigit(c) != 0; }))
++        {
++            Log("renderer: cache pruning aborted: invalid inventory line in %s",
++                path.string().c_str());
++            return false;
++        }
++        char* parsedEnd = nullptr;
++        const uint64_t key = strtoull(line.c_str(), &parsedEnd, 16);
++        if (!parsedEnd || *parsedEnd)
++        {
++            Log("renderer: cache pruning aborted: invalid inventory key in %s",
++                path.string().c_str());
++            return false;
++        }
++        keys.insert(key);
++        if (end == std::string::npos)
++            break;
++        start = end + 1;
++    }
++    return true;
++}
++
++bool ParseShaderCacheFilename(const std::string& name, uint64_t& key)
++{
++    if (name.size() < 21)
++        return false;
++    const std::string prefix = name.substr(0, 16);
++    if (!std::all_of(prefix.begin(), prefix.end(),
++            [](unsigned char c) { return std::isxdigit(c) != 0; }))
++        return false;
++    const std::string suffix = name.substr(16);
++    if (suffix != ".dxbc" && suffix != ".dxbc.rgc" &&
++        suffix != ".o.dxbc" && suffix != ".o.dxbc.rgc")
++        return false;
++    char* parsedEnd = nullptr;
++    key = strtoull(prefix.c_str(), &parsedEnd, 16);
++    return parsedEnd && !*parsedEnd;
++}
++
++bool PruneShaderCache()
++{
++    if (!getenv("REGPU_SHADER_CACHE_PRUNE"))
++        return true;
++    if (CacheInventoryGroup().empty())
++    {
++        Log("renderer: cache pruning aborted: REGPU_SHADER_CACHE_GROUP is required");
++        return false;
++    }
++
++    std::unordered_set<uint64_t> keep;
++    {
++        std::lock_guard lock(g_cacheInventoryMutex);
++        keep = g_manifestCacheKeys;
++        keep.insert(g_staticCacheKeys.begin(), g_staticCacheKeys.end());
++        keep.insert(g_sessionCacheKeys.begin(), g_sessionCacheKeys.end());
++    }
++    std::error_code ec;
++    const auto inventories = CacheInventoryDirectory();
++    const bool inventoriesExist = std::filesystem::exists(inventories, ec);
++    if (ec)
++    {
++        Log("renderer: cache pruning aborted: cannot inspect inventories: %s",
++            ec.message().c_str());
++        return false;
++    }
++    if (inventoriesExist)
++    {
++        for (std::filesystem::directory_iterator it(inventories, ec), end;
++             !ec && it != end; it.increment(ec))
++        {
++            if (it->is_regular_file(ec) && it->path().extension() == ".txt" &&
++                !ParseInventory(it->path(), keep))
++                return false;
++        }
++        if (ec)
++        {
++            Log("renderer: cache pruning aborted: cannot enumerate inventories: %s",
++                ec.message().c_str());
++            return false;
++        }
++    }
++
++    size_t removedFiles = 0;
++    uint64_t removedBytes = 0;
++    const auto shaderDirectory = RegpuUserDir() / "shadercache";
++    for (std::filesystem::directory_iterator it(shaderDirectory, ec), end;
++         !ec && it != end; it.increment(ec))
++    {
++        if (!it->is_regular_file(ec))
++            continue;
++        uint64_t key = 0;
++        if (!ParseShaderCacheFilename(it->path().filename().string(), key) ||
++            keep.count(key))
++            continue;
++        const uint64_t bytes = it->file_size(ec);
++        if (ec)
++            break;
++        std::string error;
++        if (regpu::cache::Remove(it->path(), error))
++        {
++            removedFiles++;
++            removedBytes += bytes;
++        }
++        else if (!error.empty())
++        {
++            Log("renderer: cache pruning aborted: %s", error.c_str());
++            return false;
++        }
++    }
++    if (ec)
++    {
++        Log("renderer: cache pruning aborted: cannot enumerate shader cache: %s",
++            ec.message().c_str());
++        return false;
++    }
++    Log("renderer: shader cache pruned %zu orphan file(s), %.1f MiB; %zu keys retained",
++        removedFiles, removedBytes / 1048576.0, keep.size());
++    return true;
++}
++
++bool FinalizeShaderCacheOptimization()
++{
++    return WriteCacheInventory() && PruneShaderCache();
++}
++
+ struct ShaderCompiler
+ {
+     std::mutex mutex;
+@@ -3572,14 +3955,16 @@ struct ShaderCompiler
+     static void Compile(CompiledShader& cs)
+     {
+         ComPtr<ID3DBlob> errors;
+-        // Runtime compiles skip optimisation: fxc can take minutes on the
+-        // larger translated shaders.
++        const bool optimized = GetShaderCacheProfile() == ShaderCacheProfile::Maximum;
+         const auto start = std::chrono::steady_clock::now();
+         // The translated source picks its sampling form per stage (see hlsl.cpp: a vertex
+         // shader cannot sample with an implicit LOD).
+         const D3D_SHADER_MACRO vertexStage[] = { { "REGPU_VERTEX_STAGE", "1" }, { nullptr, nullptr } };
++        const UINT compileFlags = (optimized ? D3DCOMPILE_OPTIMIZATION_LEVEL1 :
++                                              D3DCOMPILE_SKIP_OPTIMIZATION) |
++            D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES;
+         const HRESULT hr = D3DCompile(cs.info.hlsl.data(), cs.info.hlsl.size(), nullptr, cs.pixel ? nullptr : vertexStage, nullptr, "main",
+-            cs.pixel ? "ps_5_1" : "vs_5_1", D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, 0, &cs.code, &errors);
++            cs.pixel ? "ps_5_1" : "vs_5_1", compileFlags, 0, &cs.code, &errors);
+         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+         if (FAILED(hr))
+         {
+@@ -3591,8 +3976,8 @@ struct ShaderCompiler
+         g_stats.shadersBuilt++;
+         if (ms > 200)
+             Log("renderer: %s %016llx compiled in %.0f ms (background)", cs.pixel ? "ps" : "vs", (unsigned long long)cs.hash, ms);
+-        StoreCachedBytecode(cs.cacheKey, false, cs.code.Get());
+-        if (g_optimizeShaders)
++        StoreCachedBytecode(cs.cacheKey, optimized, cs.code.Get());
++        if (g_optimizeShaders && !optimized)
+             g_optimizer.Push(cs.cacheKey, cs.pixel, cs.info.hlsl);
+         cs.state.store(CompiledShader::Ready, std::memory_order_release);
+     }
+@@ -3900,6 +4285,7 @@ const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>
+         }
+     }
+     cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), pixel ? 1 : 2);
++    TrackSessionCacheKey(cs.cacheKey);
+     if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
+     {
+         cs.code = b->second;
+@@ -4096,6 +4482,7 @@ struct PipelineLibrary
+ {
+     ComPtr<ID3D12PipelineLibrary> library;
+     std::atomic<int> stored{ 0 };
++    bool persistenceDisabled = false;
+     std::mutex saveMutex;
+     // Stores and loads share the library; serializing takes it alone. Serialize running
+     // during a StorePipeline is not something the runtime promises to handle, and a cold
+@@ -4110,27 +4497,141 @@ struct PipelineLibrary
+     ComPtr<ID3D12PipelineLibrary> fresh;
+     std::atomic<size_t> freshCount{ 0 };
+ 
+-    static std::filesystem::path Path() { return RegpuUserDir() / "pipelines.bin"; }
++    static std::filesystem::path Path(bool compressed = false)
++    {
++        auto path = RegpuUserDir() / "pipelines.bin";
++        if (compressed)
++            path += ".rgc";
++        return path;
++    }
++
++    static uint64_t Limit()
++    {
++        static const uint64_t bytes = [] {
++            const char* configured = getenv("REGPU_PIPELINE_CACHE_MAX_MB");
++            if (!configured)
++                return 256ull * 1024 * 1024;
++            char* end = nullptr;
++            const unsigned long long mb = strtoull(configured, &end, 10);
++            if (!end || *end || mb > 8192)
++            {
++                Log("renderer: invalid REGPU_PIPELINE_CACHE_MAX_MB '%s'; using 256", configured);
++                return 256ull * 1024 * 1024;
++            }
++            return uint64_t(mb) * 1024 * 1024;
++        }();
++        return bytes;
++    }
++
++    static void RemoveFile(const std::filesystem::path& path)
++    {
++        std::string error;
++        regpu::cache::Remove(path, error);
++        if (!error.empty())
++            Log("renderer: pipeline cache optimization failed: %s", error.c_str());
++    }
+ 
+     void Init(ID3D12Device* device)
+     {
++        const ShaderCacheProfile profile = GetShaderCacheProfile();
++        if (profile == ShaderCacheProfile::Maximum)
++        {
++            RemoveFile(Path(false));
++            RemoveFile(Path(true));
++            persistenceDisabled = true;
++            Log("renderer: persistent pipeline library disabled by maximum shader cache profile");
++            return;
++        }
+         ComPtr<ID3D12Device1> d1;
+         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d1))))
+             return;
+-        if (std::ifstream in{ Path(), std::ios::binary | std::ios::ate })
++
++        bool loadedCompressed = false;
++        const uint64_t limit = Limit();
++        std::error_code fileError;
++        if (profile == ShaderCacheProfile::Balanced && limit &&
++            std::filesystem::file_size(Path(true), fileError) > limit && !fileError)
++        {
++            Log("renderer: compressed pipeline cache exceeded the %llu MiB cap and was removed",
++                (unsigned long long)(limit / (1024 * 1024)));
++            RemoveFile(Path(true));
++        }
++        auto cacheFile = regpu::cache::ReadCompressed(Path(true),
++            regpu::cache::Kind::PipelineLibrary);
++        if (cacheFile.found)
++        {
++            if (cacheFile)
++            {
++                loaded.assign(cacheFile.data.begin(), cacheFile.data.end());
++                loadedCompressed = true;
++            }
++            else
++            {
++                Log("renderer: removed invalid compressed pipeline cache %s: %s",
++                    Path(true).string().c_str(), cacheFile.error.c_str());
++                RemoveFile(Path(true));
++            }
++        }
++        if (loaded.empty())
+         {
+-            loaded.resize(size_t(in.tellg()));
+-            in.seekg(0);
+-            in.read(loaded.data(), std::streamsize(loaded.size()));
++            cacheFile = regpu::cache::ReadRaw(Path(false));
++            if (cacheFile)
++                loaded.assign(cacheFile.data.begin(), cacheFile.data.end());
++            else if (cacheFile.found)
++            {
++                Log("renderer: removed invalid pipeline cache %s: %s",
++                    Path(false).string().c_str(), cacheFile.error.c_str());
++                RemoveFile(Path(false));
++            }
+         }
+         if (FAILED(d1->CreatePipelineLibrary(loaded.data(), loaded.size(), IID_PPV_ARGS(&library))))
+         {
++            if (!loaded.empty())
++            {
++                Log("renderer: removed driver-incompatible pipeline cache");
++                RemoveFile(Path(loadedCompressed));
++            }
+             loaded.clear();
+             if (FAILED(d1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&library))))
+                 library.Reset();
+         }
++        else if (!loaded.empty())
++        {
++            const bool wantCompressed = profile == ShaderCacheProfile::Balanced;
++            if (loadedCompressed != wantCompressed)
++            {
++                const std::span<const uint8_t> bytes(
++                    reinterpret_cast<const uint8_t*>(loaded.data()), loaded.size());
++                const auto migrated = regpu::cache::WriteAtomic(Path(wantCompressed), bytes,
++                    regpu::cache::Kind::PipelineLibrary, wantCompressed);
++                if (!migrated)
++                    Log("renderer: pipeline cache optimization failed to migrate %s: %s",
++                        Path(wantCompressed).string().c_str(), migrated.error.c_str());
++                else if (wantCompressed && limit && migrated.storedSize > limit)
++                {
++                    RemoveFile(Path(false));
++                    RemoveFile(Path(true));
++                    persistenceDisabled = true;
++                    Log("renderer: compressed pipeline cache was %llu MiB, exceeded the %llu MiB cap, and was removed",
++                        (unsigned long long)(migrated.storedSize / (1024 * 1024)),
++                        (unsigned long long)(limit / (1024 * 1024)));
++                }
++                else
++                {
++                    RemoveFile(Path(!wantCompressed));
++                    loadedCompressed = wantCompressed;
++                    Log("renderer: pipeline cache migrated to %s storage (%llu MiB on disk)",
++                        wantCompressed ? "compressed" : "uncompressed",
++                        (unsigned long long)(migrated.storedSize / (1024 * 1024)));
++                }
++            }
++            else
++                RemoveFile(Path(!wantCompressed));
++        }
+         Log("renderer: pipeline library %s (%zu bytes loaded)", library ? "ready" : "unavailable", loaded.size());
+-        if (library && !loaded.empty() && !getenv("REGPU_NO_LIBRARY_COMPACT") && FAILED(d1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&fresh))))
++        if (library && !persistenceDisabled && !loaded.empty() &&
++            !getenv("REGPU_NO_LIBRARY_COMPACT") &&
++            FAILED(d1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&fresh))))
+             fresh.Reset();
+     }
+ 
+@@ -4244,7 +4745,7 @@ struct PipelineLibrary
+ 
+     void MaybeSave(bool force = false)
+     {
+-        if (!library || !stored.load())
++        if (!library || persistenceDisabled || !stored.load())
+             return;
+         if (force)
+         {
+@@ -4281,14 +4782,32 @@ struct PipelineLibrary
+             }
+         }
+         const auto serialized = std::chrono::steady_clock::now();
+-        const auto tmp = Path().string() + ".tmp";
+-        { std::ofstream(tmp, std::ios::binary).write(blob.data(), std::streamsize(blob.size())); }
+-        std::error_code ec;
+-        std::filesystem::rename(tmp, Path(), ec);
+-        if (ec)
+-            std::filesystem::remove(tmp, ec);
++        const ShaderCacheProfile profile = GetShaderCacheProfile();
++        const bool compress = profile != ShaderCacheProfile::Off;
++        const std::span<const uint8_t> bytes(
++            reinterpret_cast<const uint8_t*>(blob.data()), blob.size());
++        const auto write = regpu::cache::WriteAtomic(Path(compress), bytes,
++            regpu::cache::Kind::PipelineLibrary, compress);
++        if (!write)
++        {
++            stored += pending;
++            Log("renderer: pipeline cache optimization failed to save %s: %s",
++                Path(compress).string().c_str(), write.error.c_str());
++            return;
++        }
++        RemoveFile(Path(!compress));
++        const uint64_t limit = compress ? Limit() : 0;
++        if (limit && write.storedSize > limit)
++        {
++            RemoveFile(Path(compress));
++            persistenceDisabled = true;
++            Log("renderer: compressed pipeline cache was %llu MiB, exceeded the %llu MiB cap, and was removed",
++                (unsigned long long)(write.storedSize / (1024 * 1024)),
++                (unsigned long long)(limit / (1024 * 1024)));
++        }
+         if (getenv("REGPU_PERF"))
+-            Log("perf: pipeline library saved in the background (%.0f MB): serialize %.0f ms, write %.0f ms", blob.size() / 1048576.0,
++            Log("perf: pipeline library saved in the background (%.0f MB raw, %.0f MB stored): serialize %.0f ms, write %.0f ms",
++                blob.size() / 1048576.0, write.storedSize / 1048576.0,
+                 std::chrono::duration<double, std::milli>(serialized - start).count(),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - serialized).count());
+     }
+@@ -11028,12 +11547,16 @@ void PrecompileAll()
+         for (int batch = 0; batch < 64 && nextShader < shaders.size(); batch++, nextShader++)
+         {
+             const auto [pixel, hash] = shaders[nextShader];
+-            if (g_r.shaders.count(hash))
++            if (auto existing = g_r.shaders.find(hash); existing != g_r.shaders.end())
++            {
++                TrackManifestCacheKey(existing->second->cacheKey);
+                 continue;
++            }
+             std::vector<uint32_t> code;
+             if (Manifest::LoadShader(pixel, hash, code))
+             {
+-                GetShader(hash, code, pixel);
++                const CompiledShader& shader = GetShader(hash, code, pixel);
++                TrackManifestCacheKey(shader.cacheKey);
+                 shadersInstalled++;
+             }
+         }
+@@ -11139,10 +11662,14 @@ void PrecompileAll()
+         const uint64_t hash = Fnv(s.code.data(), s.code.size() * 4) ^ (s.pixel ? 1 : 0);
+         if (!s.pixel)
+             VertexPatch::AddShipped(hash, s.code);
+-        if (g_r.shaders.count(hash))
++        if (auto existing = g_r.shaders.find(hash); existing != g_r.shaders.end())
++        {
++            TrackStaticCacheKey(existing->second->cacheKey);
+             continue;
++        }
+         g_scanKnown.insert(hash);
+         const CompiledShader& cs = GetShader(hash, s.code, s.pixel, true);
++        TrackStaticCacheKey(cs.cacheKey);
+         if (cs.state.load() == CompiledShader::Pending)
+             compiling.push_back(&cs);
+         queued++;
+@@ -11163,9 +11690,13 @@ void PrecompileAll()
+             if (!VertexPatch::Rebuild(line.c_str(), hash, code))
+                 continue;
+             fitting++;
+-            if (g_r.shaders.count(hash))
++            if (auto existing = g_r.shaders.find(hash); existing != g_r.shaders.end())
++            {
++                TrackStaticCacheKey(existing->second->cacheKey);
+                 continue;
++            }
+             const CompiledShader& cs = GetShader(hash, code, false, true);
++            TrackStaticCacheKey(cs.cacheKey);
+             if (cs.state.load() == CompiledShader::Pending)
+                 compiling.push_back(&cs);
+             queued++;
+@@ -11178,10 +11709,17 @@ void PrecompileAll()
+     // boot waits here with the overlay up; later boots find the bytecode cached and
+     // queue nothing.
+     const int toCompile = int(compiling.size());
+-    Log("static shaders: %zu new, %d to compile (prepared in %.1f s)", queued, toCompile,
+-        std::chrono::duration<double>(std::chrono::steady_clock::now() - staticStart).count());
++    const double preparedSeconds =
++        std::chrono::duration<double>(std::chrono::steady_clock::now() - staticStart).count();
+     if (!toCompile)
++    {
++        FinalizeShaderCacheOptimization();
++        Log("static shaders: %zu new, 0 to compile (prepared in %.1f s)", queued,
++            preparedSeconds);
+         return;
++    }
++    Log("static shaders: %zu new, %d to compile (prepared in %.1f s)", queued,
++        toCompile, preparedSeconds);
+     g_stats.staticTotal = uint32_t(toCompile);
+     g_stats.staticDone = 0;
+     const auto compileStart = std::chrono::steady_clock::now();
+@@ -11201,6 +11739,8 @@ void PrecompileAll()
+             ShaderScanNow(2);
+             const size_t before = compiling.size();
+             DrainScan(0, &compiling);
++            for (size_t i = before; i < compiling.size(); ++i)
++                TrackStaticCacheKey(compiling[i]->cacheKey);
+             g_stats.staticTotal += uint32_t(compiling.size() - before);
+         }
+         if (now - lastShown > std::chrono::milliseconds(100))
+@@ -11221,6 +11761,7 @@ void PrecompileAll()
+     g_hold.active = false;
+     g_stats.staticTotal = 0;
+     g_lastLongHold = std::chrono::steady_clock::now();
++    FinalizeShaderCacheOptimization();
+     Log("static shaders: %zu compiled in %.1f s (%zu found in memory meanwhile)", compiling.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - compileStart).count(), compiling.size() - size_t(toCompile));
+ }
+ 
+diff --git a/tests/cache_store.cpp b/tests/cache_store.cpp
+new file mode 100644
+index 0000000..dd9fbb4
+--- /dev/null
++++ b/tests/cache_store.cpp
+@@ -0,0 +1,87 @@
++#include "gpu/cache_store.h"
++
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++
++#include <windows.h>
++
++namespace
++{
++bool Check(bool condition, const char* message)
++{
++    if (!condition)
++        std::cerr << "cache_store_test: " << message << '\n';
++    return condition;
++}
++}
++
++int main()
++{
++    namespace cache = regpu::cache;
++    const auto root = std::filesystem::temp_directory_path() /
++        ("regpu-cache-store-" + std::to_string(GetCurrentProcessId()));
++    std::error_code ec;
++    std::filesystem::remove_all(root, ec);
++    std::filesystem::create_directories(root);
++
++    bool passed = true;
++    std::vector<uint8_t> source(512 * 1024);
++    for (size_t i = 0; i < source.size(); ++i)
++        source[i] = uint8_t((i / 4096) & 7);
++
++    const auto compressedPath = root / "shader.dxbc.rgc";
++    auto written = cache::WriteAtomic(compressedPath, source,
++        cache::Kind::ShaderBytecode, true);
++    passed &= Check(bool(written), "balanced compressed write failed");
++    passed &= Check(written.storedSize < source.size() / 2, "balanced data did not compress");
++    auto read = cache::ReadCompressed(compressedPath, cache::Kind::ShaderBytecode);
++    passed &= Check(bool(read) && read.data == source, "balanced round trip failed");
++
++    std::vector<uint8_t> replacement(128 * 1024, 0x5a);
++    written = cache::WriteAtomic(compressedPath, replacement,
++        cache::Kind::ShaderBytecode, true, true);
++    read = cache::ReadCompressed(compressedPath, cache::Kind::ShaderBytecode);
++    passed &= Check(bool(written) && bool(read) && read.data == replacement,
++        "maximum compressed atomic replacement failed");
++
++    const auto rawPath = root / "shader.dxbc";
++    written = cache::WriteAtomic(rawPath, source,
++        cache::Kind::ShaderBytecode, false);
++    read = cache::ReadRaw(rawPath);
++    passed &= Check(bool(written) && bool(read) && read.data == source,
++        "raw round trip failed");
++
++    read = cache::ReadCompressed(compressedPath, cache::Kind::PipelineLibrary);
++    passed &= Check(read.found && !read && !read.error.empty(), "cache kind mismatch was accepted");
++
++    const auto originalSize = std::filesystem::file_size(compressedPath);
++    std::filesystem::resize_file(compressedPath, originalSize - 1);
++    read = cache::ReadCompressed(compressedPath, cache::Kind::ShaderBytecode);
++    passed &= Check(read.found && !read && !read.error.empty(), "truncated cache was accepted");
++
++    written = cache::WriteAtomic(compressedPath, source,
++        cache::Kind::ShaderBytecode, true);
++    {
++        std::fstream file(compressedPath, std::ios::binary | std::ios::in | std::ios::out);
++        file.seekg(40, std::ios::beg);
++        char byte = 0;
++        file.read(&byte, 1);
++        byte ^= char(0xff);
++        file.clear();
++        file.seekp(40, std::ios::beg);
++        file.write(&byte, 1);
++    }
++    read = cache::ReadCompressed(compressedPath, cache::Kind::ShaderBytecode);
++    passed &= Check(bool(written) && read.found && !read && !read.error.empty(),
++        "corrupt cache was accepted");
++
++    std::string error;
++    passed &= Check(cache::Remove(rawPath, error) && error.empty(), "cache removal failed");
++    passed &= Check(!cache::ReadRaw(rawPath).found, "removed cache still exists");
++
++    std::filesystem::remove_all(root, ec);
++    if (passed)
++        std::cout << "cache_store_test: passed\n";
++    return passed ? 0 : 1;
++}

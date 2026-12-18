@@ -1,0 +1,882 @@
+diff --git a/include/rex/input/mnk/mnk_input_driver.h b/include/rex/input/mnk/mnk_input_driver.h
+index 2432d01..ee512d5 100644
+--- a/include/rex/input/mnk/mnk_input_driver.h
++++ b/include/rex/input/mnk/mnk_input_driver.h
+@@ -13,6 +13,7 @@
+ #include <rex/input/input_driver.h>
+ #include <rex/ui/window_listener.h>
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <mutex>
+ #include <queue>
+@@ -42,6 +43,8 @@ class MnkInputDriver final : public InputDriver,
+                         X_INPUT_KEYSTROKE* out_keystroke) override;
+ 
+   void OnWindowAvailable(rex::ui::Window* window) override;
++  void SetMouseLookActive(bool active);
++  bool IsMouseLookActive() const;
+ 
+   // WindowInputListener
+   void OnKeyDown(rex::ui::KeyEvent& e) override;
+@@ -58,8 +61,11 @@ class MnkInputDriver final : public InputDriver,
+  private:
+   uint32_t UserIndex() const;
+   bool IsEnabled() const;
+-  void CenterCursor();
+-  void UpdateMouseCapture();
++  void QueueMouseCaptureUpdate(bool capture);
++  void ApplyMouseCapture();
++  void ReleaseMouseCapture();
++  void RecenterCursor();
++  void DetachFromWindow();
+   void SetKeyState(uint16_t vk, bool down);
+   void EnqueueKeystroke(uint16_t vk_pad, bool down);
+   void ClearStateLocked();
+@@ -68,14 +74,24 @@ class MnkInputDriver final : public InputDriver,
+ 
+   std::mutex state_mutex_;
+   bool key_down_[256] = {};
++  std::atomic<bool> mouse_look_active_{true};
+ 
+   // Mouse delta tracking
+-  int32_t mouse_dx_ = 0;
+-  int32_t mouse_dy_ = 0;
++  float mouse_dx_ = 0.0f;
++  float mouse_dy_ = 0.0f;
+   int32_t prev_mouse_x_ = 0;
+   int32_t prev_mouse_y_ = 0;
++  bool mouse_position_valid_ = false;
++
++  std::atomic<bool> has_focus_{true};
++  std::atomic<bool> detaching_{false};
++  std::atomic<bool> mouse_capture_requested_{false};
++  std::atomic<bool> mouse_capture_applied_{false};
++  std::atomic<bool> mouse_capture_update_queued_{false};
+   bool mouse_captured_ = false;
+-  bool has_focus_ = true;
++  bool relative_mouse_mode_ = false;
++  rex::ui::Window::CursorVisibility pre_capture_cursor_visibility_ =
++      rex::ui::Window::CursorVisibility::kVisible;
+ 
+   // Keystroke queue
+   std::queue<X_INPUT_KEYSTROKE> keystroke_queue_;
+diff --git a/include/rex/ui/ui_event.h b/include/rex/ui/ui_event.h
+index 99dea21..d018d0b 100644
+--- a/include/rex/ui/ui_event.h
++++ b/include/rex/ui/ui_event.h
+@@ -126,8 +126,15 @@ class MouseEvent : public UIEvent {
+   static constexpr uint32_t kScrollPerDetent = 120;
+ 
+   explicit MouseEvent(Window* target, Button button, int32_t x, int32_t y, int32_t scroll_x = 0,
+-                      int32_t scroll_y = 0)
+-      : UIEvent(target), button_(button), x_(x), y_(y), scroll_x_(scroll_x), scroll_y_(scroll_y) {}
++                      int32_t scroll_y = 0, float dx = 0.0f, float dy = 0.0f)
++      : UIEvent(target),
++        button_(button),
++        x_(x),
++        y_(y),
++        scroll_x_(scroll_x),
++        scroll_y_(scroll_y),
++        dx_(dx),
++        dy_(dy) {}
+   ~MouseEvent() override = default;
+ 
+   bool is_handled() const { return handled_; }
+@@ -138,6 +145,8 @@ class MouseEvent : public UIEvent {
+   int32_t y() const { return y_; }
+   int32_t scroll_x() const { return scroll_x_; }
+   int32_t scroll_y() const { return scroll_y_; }
++  float dx() const { return dx_; }
++  float dy() const { return dy_; }
+ 
+  private:
+   bool handled_ = false;
+@@ -147,6 +156,8 @@ class MouseEvent : public UIEvent {
+   int32_t scroll_x_ = 0;
+   // Positive is up (away from the user), negative is down (towards the user).
+   int32_t scroll_y_ = 0;
++  float dx_ = 0.0f;
++  float dy_ = 0.0f;
+ };
+ 
+ class TouchEvent : public UIEvent {
+diff --git a/include/rex/ui/window.h b/include/rex/ui/window.h
+index 7810986..7e87a60 100644
+--- a/include/rex/ui/window.h
++++ b/include/rex/ui/window.h
+@@ -325,6 +325,22 @@ class Window {
+   // the cursor instantly.
+   void SetCursorVisibility(CursorVisibility new_cursor_visibility);
+ 
++  // Enables platform-provided relative mouse motion if available. Returns the
++  // resulting state. The default implementation reports unsupported.
++  virtual bool SetRelativeMouseMode(bool enable) {
++    (void)enable;
++    return false;
++  }
++
++  // Moves the pointer to the center of the client area and reports the verified
++  // physical client coordinates. Used when native relative motion is
++  // unavailable.
++  virtual bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) {
++    (void)x_out;
++    (void)y_out;
++    return false;
++  }
++
+   // Enables or disables platform text input (character event delivery / IME)
+   // while a text widget is active. Characters are delivered to input listeners
+   // via OnKeyChar. On some platforms character events are always delivered
+diff --git a/include/rex/ui/window_sdl.h b/include/rex/ui/window_sdl.h
+index 644fb47..32ffa50 100644
+--- a/include/rex/ui/window_sdl.h
++++ b/include/rex/ui/window_sdl.h
+@@ -26,6 +26,8 @@ class SDLWindow final : public Window {
+   static void HandleSDLEvent(const SDL_Event& event);
+ 
+   void SetTextInputActive(bool active) override;
++  bool SetRelativeMouseMode(bool enable) override;
++  bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) override;
+ 
+  protected:
+   uint32_t GetLatestDpiImpl() const override;
+@@ -60,6 +62,7 @@ class SDLWindow final : public Window {
+   void SetCursorAutoHideTimer();
+   void RemoveCursorAutoHideTimer();
+   void WindowPointToPhysical(float x, float y, int32_t& physical_x, int32_t& physical_y) const;
++  void WindowDeltaToPhysical(float dx, float dy, float& physical_dx, float& physical_dy) const;
+   uint32_t QueryDpi() const;
+ 
+   SDL_Window* window_ = nullptr;
+diff --git a/include/rex/ui/window_win.h b/include/rex/ui/window_win.h
+index c429a97..38fae73 100644
+--- a/include/rex/ui/window_win.h
++++ b/include/rex/ui/window_win.h
+@@ -45,6 +45,8 @@ class Win32Window : public Window {
+   void* GetNativeWindowHandle() const override { return reinterpret_cast<void*>(hwnd_); }
+ 
+   uint32_t GetMediumDpi() const override;
++  bool SetRelativeMouseMode(bool enable) override;
++  bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) override;
+ 
+  protected:
+   bool OpenImpl() override;
+@@ -90,6 +92,8 @@ class Win32Window : public Window {
+ 
+   bool HandleMouse(UINT message, WPARAM wParam, LPARAM lParam,
+                    WindowDestructionReceiver& destruction_receiver);
++  void HandleRawMouseInput(HRAWINPUT raw_input,
++                           WindowDestructionReceiver& destruction_receiver);
+   bool HandleKeyboard(UINT message, WPARAM wParam, LPARAM lParam,
+                       WindowDestructionReceiver& destruction_receiver);
+ 
+@@ -115,6 +119,7 @@ class Win32Window : public Window {
+   uint32_t batched_size_update_depth_ = 0;
+   bool batched_size_update_contained_wm_size_ = false;
+   bool batched_size_update_contained_wm_paint_ = false;
++  bool relative_mouse_mode_ = false;
+ 
+   uint32_t pre_fullscreen_dpi_;
+   WINDOWPLACEMENT pre_fullscreen_placement_;
+diff --git a/src/input/mnk/mnk_input_driver.cpp b/src/input/mnk/mnk_input_driver.cpp
+index 2bca444..b0127f4 100644
+--- a/src/input/mnk/mnk_input_driver.cpp
++++ b/src/input/mnk/mnk_input_driver.cpp
+@@ -16,13 +16,14 @@
+ #include <rex/ui/keybinds.h>
+ #include <rex/ui/virtual_key.h>
+ #include <rex/ui/window.h>
++#include <rex/ui/windowed_app_context.h>
+ 
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <string_view>
+ 
+ #if REX_PLATFORM_WIN32
+-#include <rex/ui/window_win.h>
+ #include <Windows.h>
+ #endif
+ 
+@@ -63,14 +64,7 @@ using rex::ui::VirtualKey;
+ MnkInputDriver::MnkInputDriver(rex::ui::Window* window, size_t window_z_order)
+     : InputDriver(window, window_z_order) {}
+ 
+-MnkInputDriver::~MnkInputDriver() {
+-  // Detach handled by OnClosing; if window outlives the driver, clean up here.
+-  if (attached_window_) {
+-    attached_window_->RemoveInputListener(this);
+-    attached_window_->RemoveListener(this);
+-    attached_window_ = nullptr;
+-  }
+-}
++MnkInputDriver::~MnkInputDriver() { DetachFromWindow(); }
+ 
+ X_STATUS MnkInputDriver::Setup() {
+   REXLOG_INFO("MnK input driver initialized");
+@@ -79,21 +73,30 @@ X_STATUS MnkInputDriver::Setup() {
+ 
+ void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+   if (window) {
+-    attached_window_ = window;
++    detaching_.store(false, std::memory_order_relaxed);
++    {
++      std::lock_guard lock(state_mutex_);
++      attached_window_ = window;
++    }
+     window->AddInputListener(this, window_z_order());
+     window->AddListener(this);
+   }
+ }
+ 
+ void MnkInputDriver::OnClosing(rex::ui::UIEvent&) {
+-  if (attached_window_) {
+-    if (mouse_captured_) {
+-      mouse_captured_ = false;
+-      attached_window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kVisible);
+-      attached_window_->ReleaseMouse();
+-    }
+-    attached_window_->RemoveInputListener(this);
+-    attached_window_->RemoveListener(this);
++  detaching_.store(true, std::memory_order_relaxed);
++  rex::ui::Window* window = nullptr;
++  {
++    std::lock_guard lock(state_mutex_);
++    window = attached_window_;
++  }
++  if (window) {
++    mouse_capture_requested_.store(false, std::memory_order_relaxed);
++    window->app_context().ExecutePendingFunctionsFromUIThread();
++    ReleaseMouseCapture();
++    window->RemoveInputListener(this);
++    window->RemoveListener(this);
++    std::lock_guard lock(state_mutex_);
+     attached_window_ = nullptr;
+   }
+ }
+@@ -106,18 +109,53 @@ bool MnkInputDriver::IsEnabled() const {
+   return REXCVAR_GET(mnk_mode);
+ }
+ 
++void MnkInputDriver::SetMouseLookActive(bool active) {
++  mouse_look_active_.store(active, std::memory_order_relaxed);
++  if (!active) {
++    {
++      std::lock_guard lock(state_mutex_);
++      mouse_dx_ = 0.0f;
++      mouse_dy_ = 0.0f;
++      mouse_position_valid_ = false;
++    }
++    QueueMouseCaptureUpdate(false);
++  }
++}
++
++bool MnkInputDriver::IsMouseLookActive() const {
++  return mouse_look_active_.load(std::memory_order_relaxed);
++}
++
+ void MnkInputDriver::ClearStateLocked() {
+   std::memset(key_down_, 0, sizeof(key_down_));
+-  mouse_dx_ = 0;
+-  mouse_dy_ = 0;
++  mouse_dx_ = 0.0f;
++  mouse_dy_ = 0.0f;
++  mouse_position_valid_ = false;
+ }
+ 
+ static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_val) {
+-  VirtualKey vk = rex::ui::ParseVirtualKey(cvar_val);
+-  if (vk == VirtualKey::kNone)
+-    return false;
+-  uint16_t idx = static_cast<uint16_t>(vk);
+-  return idx < 256 && key_down[idx];
++  std::string_view remaining(cvar_val);
++  while (!remaining.empty()) {
++    const size_t comma = remaining.find(',');
++    std::string_view token = remaining.substr(0, comma);
++    if (comma == std::string_view::npos) {
++      remaining = {};
++    } else {
++      remaining.remove_prefix(comma + 1);
++    }
++    while (!token.empty() && token.front() == ' ') {
++      token.remove_prefix(1);
++    }
++    while (!token.empty() && token.back() == ' ') {
++      token.remove_suffix(1);
++    }
++    const VirtualKey vk = rex::ui::ParseVirtualKey(token);
++    const uint16_t idx = static_cast<uint16_t>(vk);
++    if (vk != VirtualKey::kNone && idx < 256 && key_down[idx]) {
++      return true;
++    }
++  }
++  return false;
+ }
+ 
+ X_RESULT MnkInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
+@@ -145,6 +183,7 @@ X_RESULT MnkInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
+ 
+ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   if (!IsEnabled()) {
++    QueueMouseCaptureUpdate(false);
+     std::lock_guard lock(state_mutex_);
+     ClearStateLocked();
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+@@ -153,9 +192,13 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+ 
+-  UpdateMouseCapture();
++  const bool active = is_active();
++  const bool mouse_look_active = IsMouseLookActive();
++  QueueMouseCaptureUpdate(active && mouse_look_active &&
++                          has_focus_.load(std::memory_order_relaxed) &&
++                          REXCVAR_GET(mnk_capture_mouse));
+ 
+-  if (!is_active() || !has_focus_) {
++  if (!active || !has_focus_.load(std::memory_order_relaxed)) {
+     std::lock_guard lock(state_mutex_);
+     ClearStateLocked();
+     if (out_state) {
+@@ -185,6 +228,8 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
+     reconcile(VirtualKey::kLButton, swapped ? VK_RBUTTON : VK_LBUTTON);
+     reconcile(VirtualKey::kRButton, swapped ? VK_LBUTTON : VK_RBUTTON);
+     reconcile(VirtualKey::kMButton, VK_MBUTTON);
++    reconcile(VirtualKey::kXButton1, VK_XBUTTON1);
++    reconcile(VirtualKey::kXButton2, VK_XBUTTON2);
+   }
+ #endif
+ 
+@@ -236,10 +281,14 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
+ 
+   double sensitivity = REXCVAR_GET(mnk_sensitivity);
+   constexpr double kBaseScale = 200.0;
+-  int32_t rx = static_cast<int32_t>(mouse_dx_ * sensitivity * kBaseScale);
+-  int32_t ry = static_cast<int32_t>(-mouse_dy_ * sensitivity * kBaseScale);
+-  mouse_dx_ = 0;
+-  mouse_dy_ = 0;
++  int32_t rx = mouse_look_active
++                   ? static_cast<int32_t>(mouse_dx_ * sensitivity * kBaseScale)
++                   : 0;
++  int32_t ry = mouse_look_active
++                   ? static_cast<int32_t>(-mouse_dy_ * sensitivity * kBaseScale)
++                   : 0;
++  mouse_dx_ = 0.0f;
++  mouse_dy_ = 0.0f;
+ 
+   auto clamp16 = [](int32_t v) -> int16_t {
+     return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
+@@ -281,7 +330,7 @@ X_RESULT MnkInputDriver::GetKeystroke(uint32_t user_index, uint32_t flags,
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+   std::lock_guard lock(state_mutex_);
+-  if (!is_active() || !has_focus_) {
++  if (!is_active() || !has_focus_.load(std::memory_order_relaxed)) {
+     ClearStateLocked();
+     while (!keystroke_queue_.empty()) {
+       keystroke_queue_.pop();
+@@ -308,46 +357,134 @@ void MnkInputDriver::EnqueueKeystroke(uint16_t vk_pad, bool down) {
+   keystroke_queue_.push(ks);
+ }
+ 
+-void MnkInputDriver::CenterCursor() {
+-  if (!attached_window_)
++void MnkInputDriver::QueueMouseCaptureUpdate(bool capture) {
++  mouse_capture_requested_.store(capture, std::memory_order_relaxed);
++  if (detaching_.load(std::memory_order_relaxed)) {
+     return;
+-  int32_t cx = static_cast<int32_t>(attached_window_->GetActualLogicalWidth() / 2);
+-  int32_t cy = static_cast<int32_t>(attached_window_->GetActualLogicalHeight() / 2);
+-  prev_mouse_x_ = cx;
+-  prev_mouse_y_ = cy;
+-#if REX_PLATFORM_WIN32
+-  auto* win32_window = dynamic_cast<rex::ui::Win32Window*>(attached_window_);
+-  if (win32_window && win32_window->hwnd()) {
+-    POINT pt = {static_cast<LONG>(cx), static_cast<LONG>(cy)};
+-    ClientToScreen(win32_window->hwnd(), &pt);
+-    SetCursorPos(pt.x, pt.y);
+   }
+-#endif
++  if (mouse_capture_applied_.load(std::memory_order_relaxed) == capture &&
++      !mouse_capture_update_queued_.load(std::memory_order_relaxed)) {
++    return;
++  }
++  if (mouse_capture_update_queued_.exchange(true, std::memory_order_relaxed)) {
++    return;
++  }
++
++  std::lock_guard lock(state_mutex_);
++  if (detaching_.load(std::memory_order_relaxed) || !attached_window_ ||
++      !attached_window_->app_context().CallInUIThreadDeferred([this]() {
++        mouse_capture_update_queued_.store(false, std::memory_order_relaxed);
++        const bool capture =
++            mouse_capture_requested_.load(std::memory_order_relaxed) &&
++            !detaching_.load(std::memory_order_relaxed) &&
++            has_focus_.load(std::memory_order_relaxed) &&
++            IsMouseLookActive() && IsEnabled() && is_active() &&
++            REXCVAR_GET(mnk_capture_mouse);
++        if (capture) {
++          ApplyMouseCapture();
++        } else {
++          mouse_capture_requested_.store(false, std::memory_order_relaxed);
++          ReleaseMouseCapture();
++        }
++      })) {
++    mouse_capture_update_queued_.store(false, std::memory_order_relaxed);
++  }
++}
++
++void MnkInputDriver::ApplyMouseCapture() {
++  rex::ui::Window* window = nullptr;
++  {
++    std::lock_guard lock(state_mutex_);
++    window = attached_window_;
++  }
++  if (!window || mouse_captured_) {
++    return;
++  }
++
++  pre_capture_cursor_visibility_ = window->GetCursorVisibility();
++  relative_mouse_mode_ = window->SetRelativeMouseMode(true);
++  window->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
++  window->CaptureMouse();
++  mouse_captured_ = true;
++  mouse_capture_applied_.store(true, std::memory_order_relaxed);
++  {
++    std::lock_guard lock(state_mutex_);
++    mouse_dx_ = 0.0f;
++    mouse_dy_ = 0.0f;
++    mouse_position_valid_ = false;
++  }
++  if (!relative_mouse_mode_) {
++    RecenterCursor();
++  }
+ }
+ 
+-void MnkInputDriver::UpdateMouseCapture() {
+-  if (!attached_window_)
++void MnkInputDriver::ReleaseMouseCapture() {
++  rex::ui::Window* window = nullptr;
++  {
++    std::lock_guard lock(state_mutex_);
++    window = attached_window_;
++  }
++  if (!window || !mouse_captured_) {
++    mouse_capture_applied_.store(false, std::memory_order_relaxed);
+     return;
++  }
+ 
+-  bool should_capture = IsEnabled() && has_focus_ && is_active() && REXCVAR_GET(mnk_capture_mouse);
++  if (relative_mouse_mode_) {
++    window->SetRelativeMouseMode(false);
++  }
++  window->ReleaseMouse();
++  window->SetCursorVisibility(pre_capture_cursor_visibility_);
++  relative_mouse_mode_ = false;
++  mouse_captured_ = false;
++  mouse_capture_applied_.store(false, std::memory_order_relaxed);
++  std::lock_guard lock(state_mutex_);
++  mouse_dx_ = 0.0f;
++  mouse_dy_ = 0.0f;
++  mouse_position_valid_ = false;
++}
+ 
+-  if (should_capture && !mouse_captured_) {
+-    mouse_captured_ = true;
+-    attached_window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
+-    attached_window_->CaptureMouse();
+-    // Reset deltas to avoid a spike on capture start
+-    mouse_dx_ = 0;
+-    mouse_dy_ = 0;
+-  } else if (!should_capture && mouse_captured_) {
+-    mouse_captured_ = false;
+-    attached_window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kVisible);
+-    attached_window_->ReleaseMouse();
++void MnkInputDriver::RecenterCursor() {
++  rex::ui::Window* window = nullptr;
++  {
++    std::lock_guard lock(state_mutex_);
++    window = attached_window_;
++  }
++  if (!window) {
++    return;
+   }
+ 
+-  // Re-center cursor each frame while captured to prevent edge clamping
+-  if (mouse_captured_) {
+-    CenterCursor();
++  int32_t center_x = 0;
++  int32_t center_y = 0;
++  if (!window->WarpMouseToCenter(center_x, center_y)) {
++    return;
+   }
++  std::lock_guard lock(state_mutex_);
++  prev_mouse_x_ = center_x;
++  prev_mouse_y_ = center_y;
++  mouse_position_valid_ = true;
++}
++
++void MnkInputDriver::DetachFromWindow() {
++  detaching_.store(true, std::memory_order_relaxed);
++  rex::ui::Window* window = nullptr;
++  {
++    std::lock_guard lock(state_mutex_);
++    window = attached_window_;
++  }
++  if (!window) {
++    return;
++  }
++
++  window->app_context().CallInUIThreadSynchronous([this, window]() {
++    window->app_context().ExecutePendingFunctionsFromUIThread();
++    ReleaseMouseCapture();
++    window->RemoveInputListener(this);
++    window->RemoveListener(this);
++    std::lock_guard lock(state_mutex_);
++    if (attached_window_ == window) {
++      attached_window_ = nullptr;
++    }
++  });
+ }
+ 
+ void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
+@@ -357,7 +494,8 @@ void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
+ }
+ 
+ void MnkInputDriver::OnKeyDown(rex::ui::KeyEvent& e) {
+-  if (!IsEnabled() || !has_focus_ || !is_active()) {
++  if (!IsEnabled() || !has_focus_.load(std::memory_order_relaxed) ||
++      !is_active()) {
+     return;
+   }
+   std::lock_guard lock(state_mutex_);
+@@ -374,7 +512,8 @@ void MnkInputDriver::OnKeyUp(rex::ui::KeyEvent& e) {
+ }
+ 
+ void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {
+-  if (!IsEnabled() || !has_focus_ || !is_active())
++  if (!IsEnabled() || !has_focus_.load(std::memory_order_relaxed) ||
++      !is_active())
+     return;
+   std::lock_guard lock(state_mutex_);
+   switch (e.button()) {
+@@ -387,6 +526,12 @@ void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {
+     case rex::ui::MouseEvent::Button::kMiddle:
+       SetKeyState(static_cast<uint16_t>(VirtualKey::kMButton), true);
+       break;
++    case rex::ui::MouseEvent::Button::kX1:
++      SetKeyState(static_cast<uint16_t>(VirtualKey::kXButton1), true);
++      break;
++    case rex::ui::MouseEvent::Button::kX2:
++      SetKeyState(static_cast<uint16_t>(VirtualKey::kXButton2), true);
++      break;
+     default:
+       break;
+   }
+@@ -406,37 +551,61 @@ void MnkInputDriver::OnMouseUp(rex::ui::MouseEvent& e) {
+     case rex::ui::MouseEvent::Button::kMiddle:
+       SetKeyState(static_cast<uint16_t>(VirtualKey::kMButton), false);
+       break;
++    case rex::ui::MouseEvent::Button::kX1:
++      SetKeyState(static_cast<uint16_t>(VirtualKey::kXButton1), false);
++      break;
++    case rex::ui::MouseEvent::Button::kX2:
++      SetKeyState(static_cast<uint16_t>(VirtualKey::kXButton2), false);
++      break;
+     default:
+       break;
+   }
+ }
+ 
+ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
+-  if (!IsEnabled() || !has_focus_ || !is_active())
++  if (!IsEnabled() || !has_focus_.load(std::memory_order_relaxed) ||
++      !is_active() || !IsMouseLookActive()) {
+     return;
+-  std::lock_guard lock(state_mutex_);
+-  int32_t x = e.x();
+-  int32_t y = e.y();
+-  mouse_dx_ += x - prev_mouse_x_;
+-  mouse_dy_ += y - prev_mouse_y_;
+-  prev_mouse_x_ = x;
+-  prev_mouse_y_ = y;
++  }
++
++  bool recenter = false;
++  {
++    std::lock_guard lock(state_mutex_);
++    if (relative_mouse_mode_) {
++      mouse_dx_ += e.dx();
++      mouse_dy_ += e.dy();
++    } else {
++      const int32_t x = e.x();
++      const int32_t y = e.y();
++      if (mouse_position_valid_) {
++        mouse_dx_ += float(x - prev_mouse_x_);
++        mouse_dy_ += float(y - prev_mouse_y_);
++      }
++      prev_mouse_x_ = x;
++      prev_mouse_y_ = y;
++      mouse_position_valid_ = true;
++      recenter = mouse_captured_;
++    }
++  }
++  if (recenter) {
++    RecenterCursor();
++  }
+ }
+ 
+ void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
+-  std::lock_guard lock(state_mutex_);
+-  has_focus_ = false;
+-  ClearStateLocked();
+-  if (mouse_captured_ && attached_window_) {
+-    mouse_captured_ = false;
+-    attached_window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kVisible);
+-    attached_window_->ReleaseMouse();
++  has_focus_.store(false, std::memory_order_relaxed);
++  mouse_capture_requested_.store(false, std::memory_order_relaxed);
++  ReleaseMouseCapture();
++  {
++    std::lock_guard lock(state_mutex_);
++    ClearStateLocked();
+   }
+ }
+ 
+ void MnkInputDriver::OnGotFocus(rex::ui::UISetupEvent&) {
+   std::lock_guard lock(state_mutex_);
+-  has_focus_ = true;
++  has_focus_.store(true, std::memory_order_relaxed);
++  mouse_position_valid_ = false;
+ }
+ 
+ }  // namespace rex::input::mnk
+diff --git a/src/ui/keybinds.cpp b/src/ui/keybinds.cpp
+index 8a473e7..a37a711 100644
+--- a/src/ui/keybinds.cpp
++++ b/src/ui/keybinds.cpp
+@@ -147,6 +147,8 @@ static const std::unordered_map<std::string, VirtualKey> kKeyNames = {
+     {"LMB", VirtualKey::kLButton},
+     {"RMB", VirtualKey::kRButton},
+     {"MMB", VirtualKey::kMButton},
++    {"Mouse4", VirtualKey::kXButton1},
++    {"Mouse5", VirtualKey::kXButton2},
+ };
+ 
+ VirtualKey ParseVirtualKey(std::string_view name) {
+diff --git a/src/ui/overlay/settings_overlay.cpp b/src/ui/overlay/settings_overlay.cpp
+index 4abe3eb..9275b12 100644
+--- a/src/ui/overlay/settings_overlay.cpp
++++ b/src/ui/overlay/settings_overlay.cpp
+@@ -366,9 +366,9 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
+               break;
+             }
+           }
+-          for (int mb = 0; mb < 3; ++mb) {
++          for (int mb = 0; mb < 5; ++mb) {
+             if (ImGui::IsMouseClicked(mb)) {
+-              const char* names[] = {"LMB", "RMB", "MMB"};
++              const char* names[] = {"LMB", "RMB", "MMB", "Mouse4", "Mouse5"};
+               rex::cvar::SetFlagByName(entry.name, names[mb]);
+               capturing_bind_name_.clear();
+               break;
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 5a0f46f..ef49d79 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -681,7 +681,11 @@ void SDLWindow::HandleMouseMotion(const SDL_MouseMotionEvent& event,
+   int32_t physical_x = 0;
+   int32_t physical_y = 0;
+   WindowPointToPhysical(event.x, event.y, physical_x, physical_y);
+-  MouseEvent e(this, MouseEvent::Button::kNone, physical_x, physical_y);
++  float physical_dx = 0.0f;
++  float physical_dy = 0.0f;
++  WindowDeltaToPhysical(event.xrel, event.yrel, physical_dx, physical_dy);
++  MouseEvent e(this, MouseEvent::Button::kNone, physical_x, physical_y, 0, 0,
++               physical_dx, physical_dy);
+   OnMouseMove(e, destruction_receiver);
+ }
+ 
+@@ -747,6 +751,43 @@ void SDLWindow::SetTextInputActive(bool active) {
+   }
+ }
+ 
++bool SDLWindow::SetRelativeMouseMode(bool enable) {
++  if (!window_) {
++    return false;
++  }
++  if (!SDL_SetWindowRelativeMouseMode(window_, enable)) {
++    REXLOG_WARN("SDL_SetWindowRelativeMouseMode failed: {}", SDL_GetError());
++    return SDL_GetWindowRelativeMouseMode(window_);
++  }
++  return enable;
++}
++
++bool SDLWindow::WarpMouseToCenter(int32_t& x_out, int32_t& y_out) {
++  if (!window_) {
++    return false;
++  }
++
++  int logical_width = 0;
++  int logical_height = 0;
++  if (!SDL_GetWindowSize(window_, &logical_width, &logical_height) ||
++      logical_width <= 0 || logical_height <= 0) {
++    return false;
++  }
++  const float center_x = float(logical_width) * 0.5f;
++  const float center_y = float(logical_height) * 0.5f;
++  SDL_WarpMouseInWindow(window_, center_x, center_y);
++
++  float actual_x = 0.0f;
++  float actual_y = 0.0f;
++  SDL_GetMouseState(&actual_x, &actual_y);
++  if (std::abs(actual_x - center_x) > 1.0f ||
++      std::abs(actual_y - center_y) > 1.0f) {
++    return false;
++  }
++  WindowPointToPhysical(actual_x, actual_y, x_out, y_out);
++  return true;
++}
++
+ void SDLWindow::HandleMouseWheel(const SDL_MouseWheelEvent& event,
+                                  WindowDestructionReceiver& destruction_receiver) {
+   RevealAutoHiddenCursor();
+@@ -806,6 +847,25 @@ void SDLWindow::WindowPointToPhysical(float x, float y, int32_t& physical_x,
+   physical_y = int32_t(std::lround(y));
+ }
+ 
++void SDLWindow::WindowDeltaToPhysical(float dx, float dy, float& physical_dx,
++                                      float& physical_dy) const {
++  int logical_width = 0;
++  int logical_height = 0;
++  int physical_width = 0;
++  int physical_height = 0;
++  if (window_ && SDL_GetWindowSize(window_, &logical_width, &logical_height) &&
++      SDL_GetWindowSizeInPixels(window_, &physical_width, &physical_height) &&
++      logical_width > 0 && logical_height > 0 && physical_width > 0 &&
++      physical_height > 0) {
++    physical_dx = dx * float(physical_width) / float(logical_width);
++    physical_dy = dy * float(physical_height) / float(logical_height);
++    return;
++  }
++
++  physical_dx = dx;
++  physical_dy = dy;
++}
++
+ uint32_t SDLWindow::QueryDpi() const {
+   if (!window_) {
+     return kDefaultDpi;
+diff --git a/src/ui/window_win.cpp b/src/ui/window_win.cpp
+index f67ae6a..4ce54fe 100644
+--- a/src/ui/window_win.cpp
++++ b/src/ui/window_win.cpp
+@@ -136,6 +136,57 @@ uint32_t Win32Window::GetMediumDpi() const {
+   return USER_DEFAULT_SCREEN_DPI;
+ }
+ 
++bool Win32Window::SetRelativeMouseMode(bool enable) {
++  if (relative_mouse_mode_ == enable) {
++    return relative_mouse_mode_;
++  }
++  if (!hwnd_) {
++    return false;
++  }
++
++  RAWINPUTDEVICE device{};
++  device.usUsagePage = 0x01;
++  device.usUsage = 0x02;
++  device.dwFlags = enable ? 0 : RIDEV_REMOVE;
++  device.hwndTarget = enable ? hwnd_ : nullptr;
++  if (!RegisterRawInputDevices(&device, 1, sizeof(device))) {
++    REXLOG_WARN("RegisterRawInputDevices failed: {}", GetLastError());
++    return relative_mouse_mode_;
++  }
++
++  relative_mouse_mode_ = enable;
++  return relative_mouse_mode_;
++}
++
++bool Win32Window::WarpMouseToCenter(int32_t& x_out, int32_t& y_out) {
++  if (!hwnd_) {
++    return false;
++  }
++
++  RECT client_rect{};
++  if (!GetClientRect(hwnd_, &client_rect)) {
++    return false;
++  }
++  POINT center{
++      (client_rect.left + client_rect.right) / 2,
++      (client_rect.top + client_rect.bottom) / 2,
++  };
++  POINT screen_center = center;
++  if (!ClientToScreen(hwnd_, &screen_center) ||
++      !SetCursorPos(screen_center.x, screen_center.y)) {
++    return false;
++  }
++
++  POINT actual{};
++  if (!GetCursorPos(&actual) || !ScreenToClient(hwnd_, &actual) ||
++      std::abs(actual.x - center.x) > 1 || std::abs(actual.y - center.y) > 1) {
++    return false;
++  }
++  x_out = actual.x;
++  y_out = actual.y;
++  return true;
++}
++
+ bool Win32Window::OpenImpl() {
+   const Win32WindowedAppContext& win32_app_context =
+       static_cast<const Win32WindowedAppContext&>(app_context());
+@@ -881,6 +932,28 @@ void Win32Window::EndBatchedSizeUpdate(WindowDestructionReceiver& destruction_re
+   }
+ }
+ 
++void Win32Window::HandleRawMouseInput(
++    HRAWINPUT raw_input, WindowDestructionReceiver& destruction_receiver) {
++  RAWINPUT input{};
++  UINT input_size = sizeof(input);
++  if (GetRawInputData(raw_input, RID_INPUT, &input, &input_size,
++                      sizeof(RAWINPUTHEADER)) == UINT(-1) ||
++      input.header.dwType != RIM_TYPEMOUSE ||
++      (input.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0 ||
++      (input.data.mouse.lLastX == 0 && input.data.mouse.lLastY == 0)) {
++    return;
++  }
++
++  POINT client_pos{};
++  if (!GetCursorPos(&client_pos) || !ScreenToClient(hwnd_, &client_pos)) {
++    client_pos = {};
++  }
++  MouseEvent event(this, MouseEvent::Button::kNone, client_pos.x, client_pos.y,
++                   0, 0, static_cast<float>(input.data.mouse.lLastX),
++                   static_cast<float>(input.data.mouse.lLastY));
++  OnMouseMove(event, destruction_receiver);
++}
++
+ bool Win32Window::HandleMouse(UINT message, WPARAM wParam, LPARAM lParam,
+                               WindowDestructionReceiver& destruction_receiver) {
+   // Mouse messages usually contain the position in the client area in lParam,
+@@ -1054,6 +1127,11 @@ void Win32Window::AutoHideCursorTimerCallback(void* parameter, BOOLEAN timer_or_
+ }
+ 
+ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
++  if (message == WM_INPUT && relative_mouse_mode_) {
++    WindowDestructionReceiver destruction_receiver(this);
++    HandleRawMouseInput(reinterpret_cast<HRAWINPUT>(lParam), destruction_receiver);
++    return DefWindowProcW(hWnd, message, wParam, lParam);
++  }
+   if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) {
+     WindowDestructionReceiver destruction_receiver(this);
+     // Returning immediately anyway - no need to check
+@@ -1087,6 +1165,7 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
+           break;
+         }
+       }
++      SetRelativeMouseMode(false);
+       // Set hwnd_ to null to ignore events from now on since this Win32Window
+       // is entering an indeterminate state - this should be done at some point
+       // in closing anyway.

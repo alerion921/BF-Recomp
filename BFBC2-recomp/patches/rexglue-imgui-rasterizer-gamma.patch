@@ -1,0 +1,74 @@
+diff --git a/imgui.h b/imgui.h
+index 372598501..4c2e1ac0e 100644
+--- a/imgui.h
++++ b/imgui.h
+@@ -3762,6 +3762,7 @@ struct ImFontConfig
+     unsigned int    FontLoaderFlags;        // 0        // Settings for custom font builder. THIS IS BUILDER IMPLEMENTATION DEPENDENT. Leave as zero if unsure.
+     //unsigned int  FontBuilderFlags;       // --       // [Renamed in 1.92] Use FontLoaderFlags.
+     float           RasterizerMultiply;     // 1.0f     // Linearly brighten (>1.0f) or darken (<1.0f) font output. Brightening small fonts may be a good workaround to make them more readable. This is a silly thing we may remove in the future.
++    float           RasterizerGamma;        // 1.0f     // Apply a power curve to glyph coverage. Values below 1.0f make light-on-dark text heavier.
+     float           RasterizerDensity;      // 1.0f     // [LEGACY: this only makes sense when ImGuiBackendFlags_RendererHasTextures is not supported] DPI scale multiplier for rasterization. Not altering other font metrics: makes it easy to swap between e.g. a 100% and a 400% fonts for a zooming display, or handle Retina screen. IMPORTANT: If you change this it is expected that you increase/decrease font scale roughly to the inverse of this, otherwise quality may look lowered.
+     float           ExtraSizeScale;         // 1.0f     // Extra rasterizer scale over SizePixels.
+ 
+diff --git a/imgui_draw.cpp b/imgui_draw.cpp
+index e478f4be2..a9fbde49e 100644
+--- a/imgui_draw.cpp
++++ b/imgui_draw.cpp
+@@ -2450,6 +2450,7 @@ ImFontConfig::ImFontConfig()
+     ExtraSizeScale = 1.0f;
+     GlyphMaxAdvanceX = FLT_MAX;
+     RasterizerMultiply = 1.0f;
++    RasterizerGamma = 1.0f;
+     RasterizerDensity = 1.0f;
+     EllipsisChar = 0;
+ }
+@@ -2925,10 +2926,49 @@ void ImFontAtlasTextureBlockConvert(const unsigned char* src_pixels, ImTextureFo
+     }
+ }
+ 
++static void ImFontAtlasTextureBlockPostProcessGamma(ImFontAtlasPostProcessData* data, float gamma)
++{
++    IM_ASSERT(gamma > 0.0f);
++    ImU8 gamma_lut[256];
++    for (int i = 0; i < IM_ARRAYSIZE(gamma_lut); i++)
++        gamma_lut[i] = (ImU8)(ImPow(i / 255.0f, gamma) * 255.0f + 0.5f);
++
++    unsigned char* pixels = (unsigned char*)data->Pixels;
++    int pitch = data->Pitch;
++    if (data->Format == ImTextureFormat_Alpha8)
++    {
++        for (int ny = data->Height; ny > 0; ny--, pixels += pitch)
++        {
++            ImU8* p = (ImU8*)pixels;
++            for (int nx = data->Width; nx > 0; nx--, p++)
++                *p = gamma_lut[*p];
++        }
++    }
++    else if (data->Format == ImTextureFormat_RGBA32)
++    {
++        for (int ny = data->Height; ny > 0; ny--, pixels += pitch)
++        {
++            ImU32* p = (ImU32*)(void*)pixels;
++            for (int nx = data->Width; nx > 0; nx--, p++)
++            {
++                unsigned int a = gamma_lut[(*p >> IM_COL32_A_SHIFT) & 0xFF];
++                *p = IM_COL32((*p >> IM_COL32_R_SHIFT) & 0xFF, (*p >> IM_COL32_G_SHIFT) & 0xFF, (*p >> IM_COL32_B_SHIFT) & 0xFF, a);
++            }
++        }
++    }
++    else
++    {
++        IM_ASSERT(0);
++    }
++}
++
+ // Source buffer may be written to (used for in-place mods).
+ // Post-process hooks may eventually be added here.
+ void ImFontAtlasTextureBlockPostProcess(ImFontAtlasPostProcessData* data)
+ {
++    if (data->FontSrc->RasterizerGamma != 1.0f)
++        ImFontAtlasTextureBlockPostProcessGamma(data, data->FontSrc->RasterizerGamma);
++
+     // Multiply operator (legacy)
+     if (data->FontSrc->RasterizerMultiply != 1.0f)
+         ImFontAtlasTextureBlockPostProcessMultiply(data, data->FontSrc->RasterizerMultiply);

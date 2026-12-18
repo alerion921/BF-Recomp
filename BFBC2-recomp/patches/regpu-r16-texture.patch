@@ -1,0 +1,119 @@
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index 9423aa6..9961e53 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -5393,9 +5393,11 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
+                 return chain;
+         return resolvedTexture->resource.Get();
+     }
+-    if (fetch.Type() != 2 || fetch.Dimension() != 1 || !TextureFormatSupported(fetch.Format()))
++    static LiveSwitch noR16("REGPU_NO_R16_TEXTURES");
++    const bool r16Disabled = fetch.Format() == 24 && noR16;
++    if (fetch.Type() != 2 || fetch.Dimension() != 1 || !TextureFormatSupported(fetch.Format()) || r16Disabled)
+     {
+-        NoteTextureFailure("not a supported 2D texture", fetch);
++        NoteTextureFailure(r16Disabled ? "R16 texture disabled" : "not a supported 2D texture", fetch);
+         return nullptr;
+     }
+     const uint32_t w = fetch.Width(), h = fetch.Height();
+@@ -5441,11 +5443,11 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
+         return cached.resource.Get();
+     }
+     cached.checkedFrame = g_r.frame;
+-    // DXT formats stay compressed on the GPU (BC1-BC4): no decode, a quarter to an eighth of
+-    // the upload. D3D12 needs block-aligned sizes; others are decoded to RGBA8.
++    // DXT formats stay compressed on the GPU (BC1-BC5), and R16/half-float data stays native.
++    // D3D12 needs block-aligned sizes for BC; other formats are decoded to RGBA8.
+     LiveSwitch &noNativeBC = g_sw_REGPU_NO_NATIVE_BC;
+     const uint32_t kind = TextureBCKind(fetch.Format());
+-    const uint32_t bc = !noNativeBC && ((w % 4 == 0 && h % 4 == 0) || kind == 6) && !forceDecode ? kind : 0;
++    const uint32_t bc = !noNativeBC && ((w % 4 == 0 && h % 4 == 0) || kind >= 6) && !forceDecode ? kind : 0;
+     const uint8_t* source;
+     size_t sourceBytes, hashStride;
+     TextureHashSpan(fetch, w, h, source, sourceBytes, hashStride);
+@@ -5497,10 +5499,10 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
+     if (bc)
+     {
+         static const DXGI_FORMAT bcFormats[] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM,
+-            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT };
++            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_UNORM };
+         const DXGI_FORMAT bcFormat = bcFormats[bc];
+-        // Kind 6 (16_16_16_16_FLOAT) is uncompressed: blocks of one texel, 8 bytes.
+-        const uint32_t blockBytes = bc == 1 || bc == 4 || bc == 6 ? 8 : 16, bs = bc == 6 ? 1 : 4;
++        // Kinds 6 and 7 are uncompressed: one-texel blocks of 8 or 2 bytes.
++        const uint32_t blockBytes = bc == 7 ? 2 : bc == 1 || bc == 4 || bc == 6 ? 8 : 16, bs = bc >= 6 ? 1 : 4;
+         D3D12_RESOURCE_BARRIER b{};
+         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+diff --git a/src/gpu/texture.cpp b/src/gpu/texture.cpp
+index 92c52dd..88b12de 100644
+--- a/src/gpu/texture.cpp
++++ b/src/gpu/texture.cpp
+@@ -23,7 +23,7 @@ enum Format : uint32_t
+     k_DXT1 = 18,
+     k_DXT2_3 = 19,
+     k_DXT4_5 = 20,
+-    k_16 = 24, // one channel, 8-bit fallback (FH1's headlight falloff table)
++    k_16 = 24, // one channel; native R16 upload, rounded 8-bit fallback
+     k_16_16_16_16_FLOAT = 32, // half floats; uploaded as they are (lookup tables, HDR data)
+     k_DXN = 49,   // two interpolated channels (BC5): normal maps
+     k_DXT5A = 59, // one interpolated channel (BC4-like), 8-byte blocks
+@@ -227,12 +227,16 @@ void DecodeTexel(uint32_t format, const uint8_t* t, uint8_t* out)
+             out[c] = (h & 0x8000) ? 0 : uint8_t(std::min(f, 1.0f) * 255.0f + 0.5f);
+         }
+         break;
+-    case k_8:
+-        out[0] = out[1] = out[2] = t[0];
++    case k_16:
++    {
++        const uint16_t value = uint16_t(t[0] | (t[1] << 8));
++        const uint8_t normalized = uint8_t((uint32_t(value) * 255 + 32767) / 65535);
++        out[0] = out[1] = out[2] = normalized;
+         out[3] = 255;
+         break;
+-    case k_16:
+-        out[0] = out[1] = out[2] = t[1]; // the high byte (little-endian after the swap)
++    }
++    case k_8:
++        out[0] = out[1] = out[2] = t[0];
+         out[3] = 255;
+         break;
+     case k_8_8:
+@@ -321,9 +325,9 @@ const char* TextureFormatName(uint32_t format)
+     case k_5_6_5: return "565";
+     case k_8_8_8_8: return "8888";
+     case k_8_8: return "88";
+-    case k_16: return "16";
+     case k_4_4_4_4: return "4444";
+     case k_DXT1: return "DXT1";
++    case k_16: return "16";
+     case k_DXT2_3: return "DXT3";
+     case k_DXT4_5: return "DXT5";
+     case k_DXT5A: return "DXT5A";
+@@ -538,6 +542,7 @@ uint32_t TextureBCKind(uint32_t format)
+     case k_DXT5A: return 4;
+     case k_DXN: return 5;
+     case k_16_16_16_16_FLOAT: return 6; // not compressed: 1x1 "blocks" of 8 bytes
++    case k_16: return 7; // not compressed: 1x1 "blocks" of 2 bytes
+     default: return 0;
+     }
+ }
+diff --git a/src/gpu/texture.h b/src/gpu/texture.h
+index 6aa22ea..3f72a5f 100644
+--- a/src/gpu/texture.h
++++ b/src/gpu/texture.h
+@@ -50,10 +50,12 @@ bool DecodeTexture(const TextureFetch& fetch, const uint8_t* source, std::vector
+ bool DecodeTexture3D(const TextureFetch& fetch, std::vector<uint8_t>& rgba);
+ 
+ // Block-compressed formats the GPU samples natively: 1-4 for BC1-BC4 (DXT1, DXT3, DXT5,
+-// DXT5A), 0 for formats that are decoded to RGBA8.
++// DXT5A), 5 for BC5, and native uncompressed formats 6 for RGBA16F and 7 for R16 UNORM.
++// Zero means the format is decoded to RGBA8.
+ uint32_t TextureBCKind(uint32_t format);
+ // Copies mip 0 of a block-compressed texture as linear BC blocks (untiled, endian-swapped)
+-// to dst, rows of blocks dstRowPitch bytes apart. No swizzle is applied (the GPU does it).
++// or a native uncompressed texture as linear texels (untiled, endian-swapped) to dst, rows
++// of blocks dstRowPitch bytes apart. No swizzle is applied (the GPU does it).
+ bool CopyTextureBlocks(const TextureFetch& fetch, uint8_t* dst, uint32_t dstRowPitch);
+ 
+ // The fetch constant of mip level `level` (its address, size and pitch), for tiled

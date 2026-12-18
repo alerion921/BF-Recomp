@@ -1,0 +1,24 @@
+diff --git a/src/video/miniz.h b/src/video/miniz.h
+index 0cb0b338b..416fde923 100644
+--- a/src/video/miniz.h
++++ b/src/video/miniz.h
+@@ -176,7 +176,9 @@
+ //#define MINIZ_NO_DEFLATE_APIS
+ 
+ // Define MINIZ_NO_INFLATE_APIS to disable all decompression API's.
++#if !defined(MINIZ_ENABLE_INFLATE_APIS)
+ #define MINIZ_NO_INFLATE_APIS
++#endif
+ 
+ // Define MINIZ_NO_ARCHIVE_APIS to disable all ZIP archive API's.
+ #define MINIZ_NO_ARCHIVE_APIS
+@@ -195,7 +197,9 @@
+ // callbacks to the zlib and archive API's, and a few stand-alone helper API's which don't provide custom user
+ // functions (such as tdefl_compress_mem_to_heap() and tinfl_decompress_mem_to_heap()) won't work.
+ //#define MINIZ_NO_MALLOC
++#if !defined(MINIZ_USE_SYSTEM_MALLOC)
+ #define MINIZ_SDL_MALLOC
++#endif
+ 
+ #ifdef MINIZ_NO_INFLATE_APIS
+ #define MINIZ_NO_ARCHIVE_APIS

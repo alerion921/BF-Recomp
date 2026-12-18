@@ -1,0 +1,124 @@
+diff --git a/src/codegen/function_scanner.cpp b/src/codegen/function_scanner.cpp
+index e72b476..ec9c769 100644
+--- a/src/codegen/function_scanner.cpp
++++ b/src/codegen/function_scanner.cpp
+@@ -1902,7 +1902,8 @@ BlockDiscoveryResult discoverBlocks(DecodedBinary& decoded, uint32_t entryPoint,
+           // blr - end of function path
+           block.size = addr - blockStart + 4;
+           break;
+-        } else if (insn->opcode == rex::codegen::ppc::Opcode::bcctr) {
++        } else if (insn->opcode == rex::codegen::ppc::Opcode::bcctr &&
++                   !isConditional(*insn)) {
+           // bctr - try to detect jump table
+           REXCODEGEN_TRACE("discoverBlocks: bctr at 0x{:08X} in func 0x{:08X}, funcEnd=0x{:08X}",
+                            addr, entryPoint, funcEnd);
+diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+index 4425ce5..eaf65e7 100644
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -9,7 +9,9 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <cstring>
++#include <limits>
+ #include <string>
+ 
+ #include <rex/platform.h>
+@@ -704,14 +706,23 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
+         REXSYS_ERROR("ReXModule_Register not found in '{}'", recomp->shared_lib_name);
+       } else {
+         auto* xex = module->xex_module();
+-        auto* text = xex->GetPESection(".text");
+-        if (!text) {
+-          REXSYS_ERROR("Module '{}' has no .text section", recomp->pe_name);
++        uint32_t code_base = std::numeric_limits<uint32_t>::max();
++        uint32_t code_end = 0;
++        for (const auto& section : xex->binary_sections()) {
++          if (!section.executable || section.virtual_size == 0) {
++            continue;
++          }
++          code_base = std::min(code_base, section.virtual_address);
++          code_end = std::max(code_end, section.virtual_address + section.virtual_size);
++        }
++
++        if (code_end <= code_base) {
++          REXSYS_ERROR("Module '{}' has no executable sections", recomp->pe_name);
+         } else if (!function_dispatcher_->InitializeFunctionTable(
+-                       text->address, text->size, xex->base_address(), xex->image_size())) {
++                       code_base, code_end - code_base, xex->base_address(), xex->image_size())) {
+           REXSYS_ERROR("InitializeFunctionTable failed for module '{}'", recomp->pe_name);
+         } else {
+-          function_dispatcher_->RegisterModule(lib_key, text->address, register_func);
++          function_dispatcher_->RegisterModule(lib_key, code_base, register_func);
+           auto global_lock = global_critical_region_.Acquire();
+           auto lib_it = module_libraries_.find(lib_key);
+           assert_true(lib_it != module_libraries_.end());
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 65d5944..71b9939 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -10,6 +10,7 @@ add_executable(unit_tests
+     core/byte_order_test.cpp
+     core/chrono_test.cpp
+     codegen/config_test.cpp
++    codegen/function_scanner_test.cpp
+     codegen/template_registry_test.cpp
+     ppc/import_function_test.cpp
+     ppc/stack_test.cpp
+diff --git a/tests/unit/codegen/function_scanner_test.cpp b/tests/unit/codegen/function_scanner_test.cpp
+new file mode 100644
+index 0000000..459ced4
+--- /dev/null
++++ b/tests/unit/codegen/function_scanner_test.cpp
+@@ -0,0 +1,49 @@
++/**
++ * @file        tests/unit/codegen/function_scanner_test.cpp
++ * @brief       Unit tests for function control-flow discovery
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ * @license     BSD 3-Clause License
++ */
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <rex/codegen/binary_view.h>
++#include <rex/codegen/function_scanner.h>
++#include <rex/codegen/test_support.h>
++
++#include "codegen/decoded_binary.h"
++
++#include <array>
++#include <unordered_set>
++
++TEST_CASE("FunctionScanner: conditional CTR branch preserves fallthrough",
++          "[codegen][function-scanner]") {
++  constexpr uint32_t kBase = 0x82010000;
++  constexpr std::array<uint8_t, 20> kCode = {
++      0x2C, 0x00, 0x00, 0x00,  // cmpwi r0, 0
++      0x7C, 0x09, 0x03, 0xA6,  // mtctr r0
++      0x4C, 0x82, 0x04, 0x20,  // bnectr
++      0x38, 0x60, 0x00, 0x00,  // li r3, 0
++      0x4E, 0x80, 0x00, 0x20,  // blr
++  };
++
++  rex::codegen::TestModule module;
++  module.Load(kBase, kCode.data(), kCode.size());
++
++  auto binary = rex::codegen::BinaryView::fromModule(module);
++  rex::codegen::DecodedBinary decoded(binary);
++  decoded.decode();
++
++  const auto* region = decoded.regionContaining(kBase);
++  REQUIRE(region != nullptr);
++
++  const std::unordered_set<uint32_t> known_functions{kBase};
++  auto result =
++      rex::codegen::discoverBlocks(decoded, kBase, *region, known_functions);
++
++  REQUIRE(result.instructions.size() == 5);
++  CHECK(result.instructions[3]->address == kBase + 12);
++  CHECK(result.instructions[4]->address == kBase + 16);
++  CHECK(result.labels.contains(kBase + 12));
++}

@@ -1,0 +1,63 @@
+diff --git a/src/gpu/gpu.cpp b/src/gpu/gpu.cpp
+index b1bab97..f863277 100644
+--- a/src/gpu/gpu.cpp
++++ b/src/gpu/gpu.cpp
+@@ -69,6 +69,9 @@ struct Gpu
+     std::mutex ringMutex;
+     uint32_t ringGeneration = 0;
+ 
++    // Advanced after a guest write-pointer update so an empty command processor can block.
++    std::atomic<uint64_t> ringDoorbell{ 0 };
++
+     bool interruptThread = false;
+     std::mutex interruptMutex;
+     std::condition_variable interruptCv;
+@@ -1453,10 +1456,9 @@ void CommandProcessorLoop(PPCContext& ctx)
+             Sleep(1);
+             continue;
+         }
++        const uint64_t ringDoorbell = g_gpu.ringDoorbell.load(std::memory_order_acquire);
+         const uint32_t wptr = Reg(CP_RB_WPTR) % size;
+-        // REGPU_PERF: how long the CP waits on an empty ring for the title rather than working. It
+-        // spins, so its CPU use reads 100% either way; a CP that is idle part of each frame is not
+-        // what limits the frame rate.
++        // REGPU_PERF: how long the CP waits on an empty ring for the title rather than working.
+         static bool perf = getenv("REGPU_PERF") != nullptr;
+         static std::chrono::steady_clock::time_point idleSince, logSince = std::chrono::steady_clock::now();
+         static double idleSeconds = 0;
+@@ -1469,7 +1471,13 @@ void CommandProcessorLoop(PPCContext& ctx)
+                 idle = true;
+                 idleSince = std::chrono::steady_clock::now();
+             }
+-            Sleep(0);
++            // The doorbell is sampled before WPTR so a write between either load and this wait
++            // changes its value and returns immediately. REGPU_NO_CP_WAIT=1 restores polling.
++            static LiveSwitch noWait("REGPU_NO_CP_WAIT");
++            if (noWait)
++                Sleep(0);
++            else
++                g_gpu.ringDoorbell.wait(ringDoorbell, std::memory_order_acquire);
+             continue;
+         }
+         if (perf)
+@@ -1724,6 +1732,8 @@ void regpu::driver::InitializeRingBuffer(uint32_t ptr, uint32_t sizeLog2)
+         SetReg(CP_RB_WPTR, 0);
+         SetReg(CP_RB_RPTR, 0);
+     }
++    g_gpu.ringDoorbell.fetch_add(1, std::memory_order_release);
++    g_gpu.ringDoorbell.notify_one();
+     Log("gpu: ring buffer at %08X, %u dwords", g_gpu.ringBase.load(), g_gpu.ringDwords.load());
+ }
+ 
+@@ -1752,6 +1762,11 @@ void regpu::driver::WriteRegister(uint32_t index, uint32_t value)
+ {
+     index &= 0x7FFF;
+     SetReg(index, value);
++    if (index == CP_RB_WPTR)
++    {
++        g_gpu.ringDoorbell.fetch_add(1, std::memory_order_release);
++        g_gpu.ringDoorbell.notify_one();
++    }
+     // The display's gamma table, which a title can write directly (FH1 does, after its brightness
+     // calibration): without it the presenter showed the identity ramp and the image's tones were
+     // off against the console's. (The rest of WriteRegister records into the command stream: not

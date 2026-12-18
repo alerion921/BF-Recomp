@@ -1,0 +1,17 @@
+diff --git a/src/gpu/texture.cpp b/src/gpu/texture.cpp
+--- a/src/gpu/texture.cpp
++++ b/src/gpu/texture.cpp
+@@ -255,8 +255,13 @@ void DecodeTexel(uint32_t format, const uint8_t* t, uint8_t* out)
+         out[2] = 0;
+         out[3] = 255;
+         break;
+     case k_5_6_5:
+         Rgb565(uint16_t(t[0] | (t[1] << 8)), out);
++        // Xenos stores R in the low five bits, unlike the BC color endpoints decoded by
++        // Rgb565. REGPU_565_R_HIGH=1 restores the old channel order for A/B testing.
++        static const bool rHigh = getenv("REGPU_565_R_HIGH") != nullptr;
++        if (!rHigh)
++            std::swap(out[0], out[2]);
+         break;
+     case k_1_5_5_5:
+     {

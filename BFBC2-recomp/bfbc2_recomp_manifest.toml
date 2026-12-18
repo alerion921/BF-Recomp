@@ -1,0 +1,35 @@
+[project]
+name = "bfbc2_recomp"
+sdk_version = "0.8.2.94"
+game_root = "game"
+
+[entrypoint]
+file_path = "game/Default.xex"
+out_directory_path = "generated/default"
+includes = []
+
+[[modules]]
+guest_path = "game:/game.xex"
+file_path = "game/Game.xex"
+out_directory_path = "generated/game"
+includes = [
+    "config/game_functions.toml",
+]
+
+[[modules]]
+guest_path = "game:/splash.xex"
+file_path = "game/Splash.xex"
+out_directory_path = "generated/splash"
+includes = [
+    "config/splash_functions.toml",
+]
+
+# BEGIN launcher DLC module (written by BF Recomp Launcher's DLC support step)
+[[modules]]
+guest_path = "game:/game.xex#83200e28"
+file_path = "game/recomp-dlc/GameDlc.xex"
+out_directory_path = "generated/gamedlc"
+includes = [
+    "config/dlc/83200e28.toml",
+]
+# END launcher DLC module

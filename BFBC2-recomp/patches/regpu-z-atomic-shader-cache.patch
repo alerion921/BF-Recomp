@@ -1,0 +1,111 @@
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index 1f9008b..b53cea7 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -3335,6 +3335,40 @@ std::filesystem::path ShaderCachePath(uint64_t key, bool optimized = false)
+     return RegpuUserDir() / "shadercache" / name;
+ }
+ 
++bool StoreCachedBytecode(uint64_t key, bool optimized, ID3DBlob* code)
++{
++    if (!code || !code->GetBufferSize())
++        return false;
++    const auto path = ShaderCachePath(key, optimized);
++    static std::atomic<uint64_t> serial{ 0 };
++    auto tmp = path;
++    tmp += "." + std::to_string(GetCurrentProcessId()) + "." +
++        std::to_string(serial.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
++    std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
++    output.write(static_cast<const char*>(code->GetBufferPointer()), std::streamsize(code->GetBufferSize()));
++    output.close();
++    if (!output)
++    {
++        std::error_code ec;
++        std::filesystem::remove(tmp, ec);
++        Log("renderer: cannot write shader cache file %s", path.string().c_str());
++        return false;
++    }
++    std::error_code ec;
++    std::filesystem::rename(tmp, path, ec);
++    if (!ec)
++        return true;
++    std::error_code existsError;
++    if (std::filesystem::is_regular_file(path, existsError))
++    {
++        std::filesystem::remove(tmp, existsError);
++        return true; // another worker stored the same translated shader
++    }
++    std::filesystem::remove(tmp, existsError);
++    Log("renderer: cannot publish shader cache file %s: %s", path.string().c_str(), ec.message().c_str());
++    return false;
++}
++
+ // REGPU_OPTIMIZE_SHADERS: optimised builds, one at a time at the lowest priority.
+ struct ShaderOptimizer
+ {
+@@ -3386,15 +3420,11 @@ struct ShaderOptimizer
+                     job.pixel ? "ps_5_1" : "vs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, 0,
+                     &code, &errors)))
+                 continue; // the unoptimised build stays
+-            // Written under a temporary name: a run that reads it never sees half a file.
+-            const auto path = ShaderCachePath(job.key, true);
+-            auto tmp = path;
+-            tmp += ".tmp";
+-            std::ofstream(tmp, std::ios::binary).write(static_cast<const char*>(code->GetBufferPointer()), std::streamsize(code->GetBufferSize()));
+-            std::error_code ec;
+-            std::filesystem::rename(tmp, path, ec);
+-            if (const uint32_t n = ++built; n == 1 || n % 100 == 0)
+-                Log("renderer: %u shaders optimised in the background", n);
++            if (StoreCachedBytecode(job.key, true, code.Get()))
++            {
++                if (const uint32_t n = ++built; n == 1 || n % 100 == 0)
++                    Log("renderer: %u shaders optimised in the background", n);
++            }
+         }
+     }
+ } g_optimizer;
+@@ -3407,14 +3437,32 @@ bool LoadCachedBytecode(CompiledShader& cs)
+     {
+         if (optimized && !g_optimizeShaders)
+             continue;
+-        std::ifstream in{ ShaderCachePath(cs.cacheKey, optimized), std::ios::binary | std::ios::ate };
++        const auto path = ShaderCachePath(cs.cacheKey, optimized);
++        std::ifstream in{ path, std::ios::binary | std::ios::ate };
+         if (!in)
+             continue;
+         const auto size = size_t(in.tellg());
+         if (!size || FAILED(D3DCreateBlob(size, &cs.code)))
+             continue;
+         in.seekg(0);
+-        in.read(static_cast<char*>(cs.code->GetBufferPointer()), std::streamsize(size));
++        if (!in.read(static_cast<char*>(cs.code->GetBufferPointer()), std::streamsize(size)))
++        {
++            cs.code.Reset();
++            continue;
++        }
++        uint32_t declaredSize = 0;
++        if (size >= 28)
++            memcpy(&declaredSize, static_cast<const uint8_t*>(cs.code->GetBufferPointer()) + 24, sizeof(declaredSize));
++        if (size < 32 || size > UINT32_MAX || declaredSize != size ||
++            memcmp(cs.code->GetBufferPointer(), "DXBC", 4) != 0)
++        {
++            cs.code.Reset();
++            in.close();
++            std::error_code ec;
++            std::filesystem::remove(path, ec);
++            Log("renderer: removed invalid shader cache file %s", path.string().c_str());
++            continue;
++        }
+         if (!optimized && g_optimizeShaders)
+             g_optimizer.Push(cs.cacheKey, cs.pixel, cs.info.hlsl);
+         return true;
+@@ -3543,8 +3591,7 @@ struct ShaderCompiler
+         g_stats.shadersBuilt++;
+         if (ms > 200)
+             Log("renderer: %s %016llx compiled in %.0f ms (background)", cs.pixel ? "ps" : "vs", (unsigned long long)cs.hash, ms);
+-        std::ofstream(ShaderCachePath(cs.cacheKey), std::ios::binary)
+-            .write(static_cast<const char*>(cs.code->GetBufferPointer()), std::streamsize(cs.code->GetBufferSize()));
++        StoreCachedBytecode(cs.cacheKey, false, cs.code.Get());
+         if (g_optimizeShaders)
+             g_optimizer.Push(cs.cacheKey, cs.pixel, cs.info.hlsl);
+         cs.state.store(CompiledShader::Ready, std::memory_order_release);

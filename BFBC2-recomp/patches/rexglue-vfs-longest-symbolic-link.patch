@@ -1,0 +1,57 @@
+diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
+--- a/src/filesystem/virtual_file_system.cpp
++++ b/src/filesystem/virtual_file_system.cpp
+@@ -14,6 +14,7 @@
+ #include <mutex>
+ #include <string>
+ #include <string_view>
++#include <unordered_map>
+ 
+ #include <rex/filesystem/vfs.h>
+ #include <rex/logging.h>
+@@ -176,6 +177,23 @@ bool ConsumeTeamProfileBackgroundLogBudget() {
+   return true;
+ }
+ 
++using SymbolicLinkMap = std::unordered_map<std::string, std::string>;
++
++SymbolicLinkMap::const_iterator FindLongestMatchingSymbolicLink(
++    const SymbolicLinkMap& symlinks, std::string_view path) {
++  auto match = symlinks.cend();
++  for (auto it = symlinks.cbegin(); it != symlinks.cend(); ++it) {
++    if (!rex::string::utf8_starts_with_case(path, it->first)) {
++      continue;
++    }
++    if (match == symlinks.cend() || it->first.size() > match->first.size() ||
++        (it->first.size() == match->first.size() && it->first < match->first)) {
++      match = it;
++    }
++  }
++  return match;
++}
++
+ }  // namespace
+ 
+ VirtualFileSystem::VirtualFileSystem() {}
+@@ -229,9 +247,7 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
+ }
+ 
+ bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
+-  auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
+-    return rex::string::utf8_starts_with_case(path, s.first);
+-  });
++  auto it = FindLongestMatchingSymbolicLink(symlinks_, path);
+   if (it == symlinks_.cend()) {
+     return false;
+   }
+@@ -243,9 +259,7 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
+   result = path;
+   bool was_resolved = false;
+   while (true) {
+-    auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
+-      return rex::string::utf8_starts_with_case(result, s.first);
+-    });
++    auto it = FindLongestMatchingSymbolicLink(symlinks_, result);
+     if (it == symlinks_.cend()) {
+       break;
+     }

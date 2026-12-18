@@ -1,0 +1,51 @@
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index b9e4041..742acfd 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -617,6 +617,20 @@ struct Renderer
+ Renderer g_r;
+ std::atomic<uint32_t> g_lastFrameDraws{ 0 }; // the debug server's status
+ 
++// Draws whose vertex shader writes eA/eM (a memory export, whose writes are dropped), for a host's
++// export census. Logged every 600 frames, zero included, so a run without exports says so.
++std::atomic<uint64_t> g_memExportDraws{ 0 };
++std::mutex g_memExportMutex;
++std::unordered_set<uint64_t> g_memExportShaders;
++
++void CountMemExportDraw(uint64_t vsHash)
++{
++    if (g_memExportDraws.fetch_add(1, std::memory_order_relaxed) == 0)
++        Log("memexport: first draw with a memory-exporting vertex shader, vs %016llx (its writes are dropped)", (unsigned long long)vsHash);
++    std::lock_guard lock(g_memExportMutex);
++    g_memExportShaders.insert(vsHash);
++}
++
+ // REGPU_LEAN_FETCH's sampler table (Init): the eight samplers in banks. A change of texture filtering
+ // (regpu::SetAnisotropy) is written into the next bank and the draws switch to it, so frames still in
+ // flight keep reading the one they were recorded with.
+@@ -9284,6 +9298,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
+         ~PsAlias() { C().psHash = real; C().vsHash = realVs; }
+     } psAlias;
+     const CompiledShader& vs = GetShader(C().vsHash, C().vsCode, false);
++    if (vs.info.memExport)
++        CountMemExportDraw(psAlias.realVs);
+     if (g_drawStats.load(std::memory_order_relaxed) == 2) // the debug server's drawstats: every draw of a frame
+     {
+         std::lock_guard lock(g_drawStatsMutex);
+@@ -11252,6 +11268,16 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
+         }
+     }
+     ++g_r.frame;
++    if (g_r.frame % 600 == 0)
++    {
++        size_t shaders;
++        {
++            std::lock_guard lock(g_memExportMutex);
++            shaders = g_memExportShaders.size();
++        }
++        Log("memexport: %llu draws with a memory-exporting vertex shader (%zu shaders) in %llu frames",
++            (unsigned long long)g_memExportDraws.load(std::memory_order_relaxed), shaders, (unsigned long long)g_r.frame);
++    }
+     prehash::StartFrame();
+     DebugOnSwap(g_r.frame);
+     if (int st = g_drawStats.load(); st) // drawstats: arm at one swap, stop at the next

@@ -1,0 +1,40 @@
+diff --git a/include/rex/system/xtypes.h b/include/rex/system/xtypes.h
+--- a/include/rex/system/xtypes.h
++++ b/include/rex/system/xtypes.h
+@@ -54,6 +54,7 @@ typedef uint32_t X_STATUS;
+ #define X_STATUS_OBJECT_NAME_INVALID ((X_STATUS)0xC0000033L)
+ #define X_STATUS_OBJECT_NAME_NOT_FOUND ((X_STATUS)0xC0000034L)
+ #define X_STATUS_OBJECT_NAME_COLLISION ((X_STATUS)0xC0000035L)
++#define X_STATUS_OBJECT_PATH_NOT_FOUND ((X_STATUS)0xC000003AL)
+ #define X_STATUS_INVALID_PAGE_PROTECTION ((X_STATUS)0xC0000045L)
+ #define X_STATUS_MUTANT_NOT_OWNED ((X_STATUS)0xC0000046L)
+ #define X_STATUS_THREAD_IS_TERMINATING ((X_STATUS)0xC000004BL)
+diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
+--- a/src/filesystem/virtual_file_system.cpp
++++ b/src/filesystem/virtual_file_system.cpp
+@@ -376,10 +376,10 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+     parent_entry = !root_entry ? ResolvePath(base_path) : root_entry->ResolvePath(base_path);
+     if (!parent_entry) {
+       *out_action = FileAction::kDoesNotExist;
+-      LogSkate3ChanCenterStreamFileOpen("missing-parent", path, {}, X_STATUS_NO_SUCH_FILE,
++      LogSkate3ChanCenterStreamFileOpen("missing-parent", path, {}, X_STATUS_OBJECT_PATH_NOT_FOUND,
+                                         static_cast<uint32_t>(*out_action), desired_access,
+                                         static_cast<uint32_t>(creation_disposition));
+-      return X_STATUS_NO_SUCH_FILE;
++      return X_STATUS_OBJECT_PATH_NOT_FOUND;
+     }
+ 
+     auto file_name = rex::string::utf8_find_name_from_guest_path(path);
+@@ -426,10 +426,10 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+       // Must exist.
+       if (!entry) {
+         *out_action = FileAction::kDoesNotExist;
+-        LogSkate3ChanCenterStreamFileOpen("missing-entry", path, {}, X_STATUS_NO_SUCH_FILE,
++        LogSkate3ChanCenterStreamFileOpen("missing-entry", path, {}, X_STATUS_OBJECT_NAME_NOT_FOUND,
+                                           static_cast<uint32_t>(*out_action), desired_access,
+                                           static_cast<uint32_t>(creation_disposition));
+-        return X_STATUS_NO_SUCH_FILE;
++        return X_STATUS_OBJECT_NAME_NOT_FOUND;
+       }
+       break;
+     case FileDisposition::kCreate:

@@ -1,0 +1,589 @@
+diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
+index bbb81dc..86876a5 100644
+--- a/include/rex/graphics/command_processor.h
++++ b/include/rex/graphics/command_processor.h
+@@ -22,6 +22,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include <rex/graphics/memexport_census.h>
+ #include <rex/graphics/register_file.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/trace_writer.h>
+@@ -241,6 +242,12 @@ class CommandProcessor {
+                                const IndexBufferInfo* index_buffer_info);
+   virtual bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
+                          IndexBufferInfo* index_buffer_info, bool major_mode_explicit) = 0;
++  // Records a draw in the memory-export census when --memexport_census is
++  // set. Backends call it after shader analysis, with the pixel shader that
++  // will run, before any later point that may drop the draw.
++  void RecordMemExportCensusDraw(xenos::PrimitiveType prim_type, const Shader& vertex_shader,
++                                 const Shader* pixel_shader,
++                                 const IndexBufferInfo* index_buffer_info);
+   virtual bool IssueCopy() = 0;
+ 
+   // "Actual" is for the command processor thread, to be read by the
+@@ -300,6 +307,7 @@ class CommandProcessor {
+   uint64_t bin_mask_ = 0xFFFFFFFFull;
+ 
+   Shader* active_vertex_shader_ = nullptr;
++  std::unique_ptr<MemExportCensus> memexport_census_;
+   Shader* active_pixel_shader_ = nullptr;
+ 
+   bool paused_ = false;
+diff --git a/include/rex/graphics/memexport_census.h b/include/rex/graphics/memexport_census.h
+new file mode 100644
+index 0000000..6f6582e
+--- /dev/null
++++ b/include/rex/graphics/memexport_census.h
+@@ -0,0 +1,112 @@
++/**
++ * ReXGlue native graphics - memory-export census
++ *
++ * Diagnostic only, enabled by --memexport_census. Records every draw whose
++ * vertex or pixel shader writes eM (a memory export), the destination ranges
++ * from its stream constants, and every later draw that fetches vertices,
++ * indices, or textures from an exported range.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <map>
++#include <tuple>
++#include <unordered_set>
++#include <vector>
++
++namespace rex::graphics {
++
++class RegisterFile;
++class Shader;
++
++class MemExportCensus {
++ public:
++  // Called for every draw that reaches shader analysis. pixel_shader is the
++  // one that will run (null if none). index_length is 0 for auto-indexed
++  // draws.
++  void OnDraw(const RegisterFile& regs, uint32_t primitive_type, const Shader& vertex_shader,
++              const Shader* pixel_shader, uint32_t index_address, uint32_t index_length);
++  // Called once per guest swap packet.
++  void OnSwap();
++  // Logs the cumulative producer and consumer tables.
++  void LogSummary(const char* reason) const;
++
++ private:
++  enum class ConsumerKind : uint8_t { kVertexFetch, kIndexBuffer, kTextureFetch };
++
++  // (vertex shader hash, pixel shader hash or 0).
++  using ShaderPair = std::pair<uint64_t, uint64_t>;
++
++  struct Destination {
++    uint32_t address = 0;
++    uint32_t length = 0;
++    uint32_t format = 0;
++    uint64_t draws = 0;
++  };
++
++  struct Producer {
++    uint64_t draws = 0;
++    // Draws whose stream constants gave no valid destination.
++    uint64_t unresolved_draws = 0;
++    uint64_t first_swap = 0;
++    uint64_t last_swap = 0;
++    uint8_t vertex_eM = 0;
++    uint8_t pixel_eM = 0;
++    uint32_t primitive_type = 0;
++    // Keyed by (address, length, format); capped at kMaxDestinations.
++    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint64_t> destinations;
++    uint64_t dropped_destinations = 0;
++  };
++
++  struct LiveRange {
++    uint32_t start = 0;
++    uint32_t end = 0;
++    ShaderPair producer;
++    uint64_t swap = 0;
++    uint64_t draw = 0;
++  };
++
++  // (consumer shader hash, kind, fetch constant, producer pair).
++  using ConsumerKey = std::tuple<uint64_t, ConsumerKind, uint32_t, ShaderPair>;
++
++  struct Consumer {
++    uint64_t draws = 0;
++    uint64_t first_swap = 0;
++    uint64_t last_swap = 0;
++    uint64_t min_draws_after = UINT64_MAX;
++    uint64_t min_swaps_after = UINT64_MAX;
++    uint32_t address = 0;
++    uint32_t length = 0;
++  };
++
++  static constexpr size_t kMaxDestinations = 16;
++  static constexpr size_t kMaxLiveRanges = 4096;
++  static constexpr uint64_t kWindowSwaps = 600;
++  static constexpr uint64_t kSummarySwaps = 3000;
++
++  static const char* KindName(ConsumerKind kind);
++
++  void CheckConsumer(uint64_t shader_hash, ConsumerKind kind, uint32_t fetch_constant,
++                     uint32_t address, uint32_t length);
++  void RecordExports(const RegisterFile& regs, const Shader& shader, Producer& producer,
++                     std::vector<Destination>& destinations);
++
++  uint64_t swap_ = 0;
++  uint64_t draw_ = 0;
++  uint64_t window_start_swap_ = 0;
++  uint64_t window_draws_ = 0;
++  uint64_t window_export_draws_ = 0;
++  uint64_t window_consumer_draws_ = 0;
++  uint64_t total_export_draws_ = 0;
++  uint64_t total_consumer_draws_ = 0;
++  uint64_t evicted_live_ranges_ = 0;
++  std::map<ShaderPair, Producer> producers_;
++  std::vector<LiveRange> live_ranges_;
++  std::map<ConsumerKey, Consumer> consumers_;
++  // Distinct shaders analysed, for coverage.
++  std::unordered_set<uint64_t> vertex_shaders_;
++  std::unordered_set<uint64_t> pixel_shaders_;
++};
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index e796b5e..5d7e02e 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -148,6 +148,13 @@ class TextureCache {
+   bool DebugGetActiveTextureBinding(uint32_t fetch_constant_index,
+                                     DebugActiveTextureBinding& binding_out) const;
+ 
++  // Guest physical ranges of the base level and mips that a texture fetch
++  // constant reads, for diagnostics. Returns false for an invalid fetch
++  // constant; a range with no data has length 0.
++  static bool GetFetchConstantGuestRanges(const xenos::xe_gpu_texture_fetch_t& fetch,
++                                          uint32_t& base_address_out, uint32_t& base_length_out,
++                                          uint32_t& mip_address_out, uint32_t& mip_length_out);
++
+   // "ActiveTexture" means as of the latest RequestTextures call.
+ 
+   uint32_t GetActiveTextureHostSwizzle(uint32_t fetch_constant_index) const {
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index e11f529..f793059 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -20,6 +20,7 @@ set(REXGRAPHICS_SYSTEM_SOURCES
+     gpu_clock_telemetry.cpp
+     nvidia_app_profile.cpp
+     command_processor.cpp
++    memexport_census.cpp
+     trace_writer.cpp
+     pipeline/texture/extent.cpp
+     pipeline/texture/util.cpp
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index 77b8c76..f26c24a 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -107,6 +107,11 @@ REXCVAR_DEFINE_BOOL(readback_memexport, false, "GPU",
+                     "coherency (can reduce correctness issues, but may add GPU/CPU sync cost)")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_BOOL(memexport_census, false, "GPU",
++                    "Log every draw whose shaders write memory exports (eM), their "
++                    "destination ranges, and later draws that fetch vertices, indices, or "
++                    "textures from those ranges. Diagnostic only.");
++
+ REXCVAR_DEFINE_BOOL(readback_memexport_fast, true, "GPU",
+                     "Use fast double-buffered memexport readback when possible, with "
+                     "automatic fallback to full synchronous readback")
+@@ -208,6 +213,11 @@ void CommandProcessor::Shutdown() {
+   write_ptr_index_event_->Set();
+   worker_thread_->Wait(0, 0, 0, nullptr);
+   worker_thread_.reset();
++
++  // After the join: the census is updated only on the worker thread.
++  if (memexport_census_) {
++    memexport_census_->LogSummary("shutdown");
++  }
+ }
+ 
+ void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
+@@ -1228,6 +1238,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
+   swap_observation.frontbuffer_width = frontbuffer_width;
+   swap_observation.frontbuffer_height = frontbuffer_height;
+   NotifyGuestCommandSwap(swap_observation);
++  if (memexport_census_) {
++    memexport_census_->OnSwap();
++  }
+ 
+   {
+     PROFILE_SCOPE_COUNTER(kCpuSwapUs);
+@@ -1654,6 +1667,22 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
+   return true;
+ }
+ 
++void CommandProcessor::RecordMemExportCensusDraw(xenos::PrimitiveType prim_type,
++                                                 const Shader& vertex_shader,
++                                                 const Shader* pixel_shader,
++                                                 const IndexBufferInfo* index_buffer_info) {
++  if (!REXCVAR_GET(memexport_census)) {
++    return;
++  }
++  if (!memexport_census_) {
++    memexport_census_ = std::make_unique<MemExportCensus>();
++    REXGPU_INFO("memexport census: enabled");
++  }
++  memexport_census_->OnDraw(*register_file_, uint32_t(prim_type), vertex_shader, pixel_shader,
++                            index_buffer_info ? index_buffer_info->guest_base : 0,
++                            index_buffer_info ? uint32_t(index_buffer_info->length) : 0);
++}
++
+ void CommandProcessor::NotifyGuestDrawObserver(xenos::PrimitiveType prim_type,
+                                                uint32_t index_count,
+                                                const IndexBufferInfo* index_buffer_info) {
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index d96b100..8507755 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -2590,6 +2590,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   }
+   bool memexport_used_pixel = pixel_shader && (pixel_shader->memexport_eM_written() != 0);
+   bool memexport_used = memexport_used_vertex || memexport_used_pixel;
++  RecordMemExportCensusDraw(primitive_type, *vertex_shader, pixel_shader, index_buffer_info);
+ 
+   // Native guest-output renderer active: the emulated frame is never shown,
+   // so skip the draw entirely (pipeline setup, texture cache, render target
+diff --git a/src/graphics/memexport_census.cpp b/src/graphics/memexport_census.cpp
+new file mode 100644
+index 0000000..52eb98f
+--- /dev/null
++++ b/src/graphics/memexport_census.cpp
+@@ -0,0 +1,280 @@
++/**
++ * ReXGlue native graphics - memory-export census
++ */
++
++#include <rex/graphics/memexport_census.h>
++
++#include <algorithm>
++#include <string>
++
++#include <fmt/format.h>
++
++#include <rex/graphics/pipeline/shader/shader.h>
++#include <rex/graphics/pipeline/texture/cache.h>
++#include <rex/graphics/pipeline/texture/info.h>
++#include <rex/graphics/register_file.h>
++#include <rex/graphics/registers.h>
++#include <rex/graphics/xenos.h>
++#include <rex/logging.h>
++
++namespace rex::graphics {
++
++namespace {
++
++// Guest physical addresses are compared without the A/C/E range prefix.
++constexpr uint32_t kPhysicalMask = 0x1FFFFFFF;
++
++bool Overlaps(uint32_t a_start, uint32_t a_end, uint32_t b_start, uint32_t b_end) {
++  return a_start < b_end && b_start < a_end;
++}
++
++}  // namespace
++
++const char* MemExportCensus::KindName(ConsumerKind kind) {
++  switch (kind) {
++    case ConsumerKind::kVertexFetch:
++      return "vertex_fetch";
++    case ConsumerKind::kIndexBuffer:
++      return "index_buffer";
++    case ConsumerKind::kTextureFetch:
++      return "texture_fetch";
++  }
++  return "unknown";
++}
++
++void MemExportCensus::RecordExports(const RegisterFile& regs, const Shader& shader,
++                                    Producer& producer, std::vector<Destination>& destinations) {
++  // Same stream validation as draw_util::AddMemExportRanges, keeping the
++  // format for the census.
++  uint32_t float_constants_base = shader.type() == xenos::ShaderType::kVertex
++                                      ? regs.Get<reg::SQ_VS_CONST>().base
++                                      : regs.Get<reg::SQ_PS_CONST>().base;
++  for (uint32_t constant_index : shader.memexport_stream_constants()) {
++    xenos::xe_gpu_memexport_stream_t stream =
++        regs.GetMemExportStream(float_constants_base + constant_index);
++    if (stream.const_0x1 != 0x1 || stream.const_0x4b0 != 0x4B0 || stream.const_0x96 != 0x96 ||
++        !stream.index_count) {
++      continue;
++    }
++    const FormatInfo* format_info = FormatInfo::Get(xenos::TextureFormat(stream.format));
++    uint32_t bytes_per_element = format_info ? format_info->bits_per_pixel >> 3 : 0;
++    Destination destination;
++    destination.address = (uint32_t(stream.base_address) << 2) & kPhysicalMask;
++    destination.length = stream.index_count * std::max(bytes_per_element, uint32_t(1));
++    destination.format = uint32_t(stream.format);
++    destinations.push_back(destination);
++
++    auto key = std::make_tuple(destination.address, destination.length, destination.format);
++    auto it = producer.destinations.find(key);
++    if (it != producer.destinations.end()) {
++      ++it->second;
++    } else if (producer.destinations.size() < kMaxDestinations) {
++      producer.destinations.emplace(key, 1);
++    } else {
++      ++producer.dropped_destinations;
++    }
++  }
++}
++
++void MemExportCensus::CheckConsumer(uint64_t shader_hash, ConsumerKind kind,
++                                    uint32_t fetch_constant, uint32_t address, uint32_t length) {
++  if (!length || live_ranges_.empty()) {
++    return;
++  }
++  uint32_t start = address & kPhysicalMask;
++  uint32_t end = start + length;
++  for (const LiveRange& range : live_ranges_) {
++    if (!Overlaps(start, end, range.start, range.end)) {
++      continue;
++    }
++    ConsumerKey key = std::make_tuple(shader_hash, kind, fetch_constant, range.producer);
++    auto [it, inserted] = consumers_.try_emplace(key);
++    Consumer& consumer = it->second;
++    ++consumer.draws;
++    consumer.last_swap = swap_;
++    consumer.min_draws_after = std::min(consumer.min_draws_after, draw_ - range.draw);
++    consumer.min_swaps_after = std::min(consumer.min_swaps_after, swap_ - range.swap);
++    if (inserted) {
++      consumer.first_swap = swap_;
++      consumer.address = start;
++      consumer.length = length;
++      REXGPU_INFO(
++          "memexport census: new consumer {} shader {:016X} fetch {} reads {:08X}+{:X}, "
++          "overlapping {:08X}-{:08X} exported by vs {:016X} ps {:016X} at swap {} "
++          "({} draws, {} swaps earlier)",
++          KindName(kind), shader_hash, fetch_constant, start, length, range.start, range.end,
++          range.producer.first, range.producer.second, range.swap, draw_ - range.draw,
++          swap_ - range.swap);
++    }
++    ++window_consumer_draws_;
++    ++total_consumer_draws_;
++    // One record per fetch is enough; ranges from the same producer overlap.
++    return;
++  }
++}
++
++void MemExportCensus::OnDraw(const RegisterFile& regs, uint32_t primitive_type,
++                             const Shader& vertex_shader, const Shader* pixel_shader,
++                             uint32_t index_address, uint32_t index_length) {
++  ++draw_;
++  ++window_draws_;
++
++  // Consumers first: a draw that reads a range it also exports reads the
++  // previous export, not its own.
++  uint64_t vs_hash = vertex_shader.ucode_data_hash();
++  vertex_shaders_.insert(vs_hash);
++  if (pixel_shader) {
++    pixel_shaders_.insert(pixel_shader->ucode_data_hash());
++  }
++  if (!live_ranges_.empty()) {
++    for (const Shader::VertexBinding& binding : vertex_shader.vertex_bindings()) {
++      xenos::xe_gpu_vertex_fetch_t fetch = regs.GetVertexFetch(binding.fetch_constant);
++      if (fetch.type != xenos::FetchConstantType::kVertex) {
++        continue;
++      }
++      CheckConsumer(vs_hash, ConsumerKind::kVertexFetch, binding.fetch_constant,
++                    uint32_t(fetch.address) << 2, uint32_t(fetch.size) << 2);
++    }
++    CheckConsumer(vs_hash, ConsumerKind::kIndexBuffer, 0, index_address, index_length);
++    const Shader* shaders[] = {&vertex_shader, pixel_shader};
++    for (const Shader* shader : shaders) {
++      if (!shader) {
++        continue;
++      }
++      for (const Shader::TextureBinding& binding : shader->texture_bindings()) {
++        uint32_t base_address, base_length, mip_address, mip_length;
++        if (!TextureCache::GetFetchConstantGuestRanges(regs.GetTextureFetch(binding.fetch_constant),
++                                                       base_address, base_length, mip_address,
++                                                       mip_length)) {
++          continue;
++        }
++        CheckConsumer(shader->ucode_data_hash(), ConsumerKind::kTextureFetch,
++                      binding.fetch_constant, base_address, base_length);
++        CheckConsumer(shader->ucode_data_hash(), ConsumerKind::kTextureFetch,
++                      binding.fetch_constant, mip_address, mip_length);
++      }
++    }
++  }
++
++  uint8_t vertex_eM = vertex_shader.memexport_eM_written();
++  uint8_t pixel_eM = pixel_shader ? pixel_shader->memexport_eM_written() : 0;
++  if (!vertex_eM && !pixel_eM) {
++    return;
++  }
++
++  ShaderPair pair(vs_hash, pixel_shader ? pixel_shader->ucode_data_hash() : 0);
++  auto [it, inserted] = producers_.try_emplace(pair);
++  Producer& producer = it->second;
++  std::vector<Destination> destinations;
++  if (vertex_eM) {
++    RecordExports(regs, vertex_shader, producer, destinations);
++  }
++  if (pixel_eM) {
++    RecordExports(regs, *pixel_shader, producer, destinations);
++  }
++  ++producer.draws;
++  producer.last_swap = swap_;
++  producer.vertex_eM = vertex_eM;
++  producer.pixel_eM = pixel_eM;
++  producer.primitive_type = primitive_type;
++  if (destinations.empty()) {
++    ++producer.unresolved_draws;
++  }
++  ++window_export_draws_;
++  ++total_export_draws_;
++
++  if (inserted) {
++    producer.first_swap = swap_;
++    std::string ranges;
++    for (const Destination& destination : destinations) {
++      const FormatInfo* format_info = FormatInfo::Get(xenos::TextureFormat(destination.format));
++      ranges += fmt::format(" {:08X}+{:X} ({})", destination.address, destination.length,
++                            format_info ? format_info->name : "?");
++    }
++    REXGPU_INFO(
++        "memexport census: new exporter vs {:016X} (eM {:02X}) ps {:016X} (eM {:02X}) "
++        "primitive {} at swap {}, draw {}; destinations:{}",
++        pair.first, vertex_eM, pair.second, pixel_eM, producer.primitive_type, swap_, draw_,
++        ranges.empty() ? std::string(" none valid") : ranges);
++  }
++
++  for (const Destination& destination : destinations) {
++    uint32_t start = destination.address;
++    uint32_t end = start + destination.length;
++    auto live = std::find_if(live_ranges_.begin(), live_ranges_.end(), [&](const LiveRange& r) {
++      return r.start == start && r.producer == pair;
++    });
++    if (live == live_ranges_.end()) {
++      if (live_ranges_.size() >= kMaxLiveRanges) {
++        // Evict the oldest export.
++        auto oldest = std::min_element(
++            live_ranges_.begin(), live_ranges_.end(),
++            [](const LiveRange& a, const LiveRange& b) { return a.draw < b.draw; });
++        live_ranges_.erase(oldest);
++        ++evicted_live_ranges_;
++      }
++      live_ranges_.push_back({start, end, pair, swap_, draw_});
++    } else {
++      live->end = std::max(live->end, end);
++      live->swap = swap_;
++      live->draw = draw_;
++    }
++  }
++}
++
++void MemExportCensus::OnSwap() {
++  ++swap_;
++  if (swap_ - window_start_swap_ >= kWindowSwaps) {
++    REXGPU_INFO(
++        "memexport census window: swaps {}-{}, {} draws, {} exporting draws, {} consumer "
++        "fetches; totals: {} vertex + {} pixel shaders seen, {} exporters, {} exporting "
++        "draws, {} consumers, {} consumer fetches, {} live ranges",
++        window_start_swap_, swap_, window_draws_, window_export_draws_, window_consumer_draws_,
++        vertex_shaders_.size(), pixel_shaders_.size(), producers_.size(), total_export_draws_,
++        consumers_.size(), total_consumer_draws_, live_ranges_.size());
++    window_start_swap_ = swap_;
++    window_draws_ = 0;
++    window_export_draws_ = 0;
++    window_consumer_draws_ = 0;
++  }
++  if (swap_ % kSummarySwaps == 0) {
++    LogSummary("periodic");
++  }
++}
++
++void MemExportCensus::LogSummary(const char* reason) const {
++  REXGPU_INFO(
++      "memexport census summary ({}): swap {}, {} draws, {} vertex + {} pixel shaders seen, "
++      "{} exporters, {} exporting draws, {} consumers, {} consumer fetches, {} evicted ranges",
++      reason, swap_, draw_, vertex_shaders_.size(), pixel_shaders_.size(), producers_.size(),
++      total_export_draws_, consumers_.size(), total_consumer_draws_, evicted_live_ranges_);
++  for (const auto& [pair, producer] : producers_) {
++    std::string ranges;
++    for (const auto& [key, draws] : producer.destinations) {
++      const FormatInfo* format_info = FormatInfo::Get(xenos::TextureFormat(std::get<2>(key)));
++      ranges += fmt::format(" {:08X}+{:X} ({}) x{}", std::get<0>(key), std::get<1>(key),
++                            format_info ? format_info->name : "?", draws);
++    }
++    REXGPU_INFO(
++        "memexport census exporter: vs {:016X} (eM {:02X}) ps {:016X} (eM {:02X}) "
++        "primitive {}: {} draws ({} unresolved), swaps {}-{}; destinations:{}{}",
++        pair.first, producer.vertex_eM, pair.second, producer.pixel_eM, producer.primitive_type,
++        producer.draws, producer.unresolved_draws, producer.first_swap, producer.last_swap,
++        ranges.empty() ? std::string(" none valid") : ranges,
++        producer.dropped_destinations
++            ? fmt::format(" (+{} not listed)", producer.dropped_destinations)
++            : std::string());
++  }
++  for (const auto& [key, consumer] : consumers_) {
++    const ShaderPair& producer = std::get<3>(key);
++    REXGPU_INFO(
++        "memexport census consumer: {} shader {:016X} fetch {} reads {:08X}+{:X} from vs "
++        "{:016X} ps {:016X}: {} draws, swaps {}-{}, at least {} draws / {} swaps after the "
++        "export",
++        KindName(std::get<1>(key)), std::get<0>(key), std::get<2>(key), consumer.address,
++        consumer.length, producer.first, producer.second, consumer.draws, consumer.first_swap,
++        consumer.last_swap, consumer.min_draws_after, consumer.min_swaps_after);
++  }
++}
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index ae97831..fdc6465 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -1494,6 +1494,32 @@ bool TextureCache::LoadTextureData(Texture& texture) {
+   return true;
+ }
+ 
++bool TextureCache::GetFetchConstantGuestRanges(const xenos::xe_gpu_texture_fetch_t& fetch,
++                                               uint32_t& base_address_out,
++                                               uint32_t& base_length_out,
++                                               uint32_t& mip_address_out,
++                                               uint32_t& mip_length_out) {
++  base_address_out = 0;
++  base_length_out = 0;
++  mip_address_out = 0;
++  mip_length_out = 0;
++  TextureKey key;
++  BindingInfoFromFetchConstant(fetch, key, nullptr);
++  if (!key.is_valid) {
++    return false;
++  }
++  texture_util::TextureGuestLayout layout = key.GetGuestLayout();
++  if (key.base_page) {
++    base_address_out = key.base_page << 12;
++    base_length_out = layout.base.level_data_extent_bytes;
++  }
++  if (key.mip_page) {
++    mip_address_out = key.mip_page << 12;
++    mip_length_out = layout.mips_total_extent_bytes;
++  }
++  return true;
++}
++
+ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
+                                                 TextureKey& key_out, uint8_t* swizzled_signs_out) {
+   // Reset the key and the signedness.
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index b838192..db46c94 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -4197,6 +4197,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     }
+     draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+   }
++  RecordMemExportCensusDraw(prim_type, *vertex_shader, pixel_shader, index_buffer_info);
+   reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
+ 
+   uint32_t ps_param_gen_pos = UINT32_MAX;

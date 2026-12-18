@@ -1,0 +1,82 @@
+diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
+index f08e31e..98528a2 100644
+--- a/src/kernel/xam/xam_ui.cpp
++++ b/src/kernel/xam/xam_ui.cpp
+@@ -15,6 +15,7 @@
+ #include <rex/string/util.h>
+ #include <rex/system/flags.h>
+ #include <rex/system/kernel_state.h>
++#include <rex/system/xthread.h>
+ 
+ #include <imgui.h>
+ 
+@@ -526,6 +527,28 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
+   REXKRNL_ERROR("XamShowDirtyDiscErrorUI called! user_index={}", uint32_t(user_index));
+   REXKRNL_ERROR("This indicates a disc/file read error - check that all game files exist");
+ 
++  XThread* thread = XThread::GetCurrentThread();
++  if (thread && thread->thread_state() && thread->thread_state()->context()) {
++    const PPCContext* context = thread->thread_state()->context();
++    uint32_t frame_stack = context->r1.u32;
++    uint32_t callers[4] = {};
++    for (uint32_t& caller : callers) {
++      const uint32_t caller_stack =
++          *REX_KERNEL_MEMORY()->TranslateVirtual<rex::be<uint32_t>*>(frame_stack);
++      if (caller_stack <= frame_stack || caller_stack - frame_stack > 1024 * 1024 ||
++          caller_stack < sizeof(uint32_t) * 2) {
++        break;
++      }
++      caller = *REX_KERNEL_MEMORY()->TranslateVirtual<rex::be<uint32_t>*>(caller_stack - 8);
++      frame_stack = caller_stack;
++    }
++    REXKRNL_ERROR(
++        "Dirty-disc guest context: thread={} lr=0x{:08X} r1=0x{:08X} "
++        "callers=[0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}]",
++        thread->thread_id(), context->lr, context->r1.u32, callers[0], callers[1], callers[2],
++        callers[3]);
++  }
++
+   const Runtime* emulator = REX_KERNEL_STATE()->emulator();
+   ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
+   if (imgui_drawer) {
+diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+index 67f7070..d702ff5 100644
+--- a/src/system/function_dispatcher.cpp
++++ b/src/system/function_dispatcher.cpp
+@@ -13,6 +13,8 @@
+  *              role as a function dispatch table rather than a CPU emulator.
+  */
+ 
++#include <cstring>
++#include <string>
+ #include <rex/assert.h>
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+@@ -34,9 +36,24 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
+ 
+ }  // namespace
+ 
+-static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
+-  REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
+-            ctx.last_indirect_target);
++static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
++  {
++    // Dump the raw (big-endian) instruction words at the missing target so it
++    // can be disassembled and seeded into the codegen config.
++    std::string words;
++    const uint32_t target = ctx.last_indirect_target;
++    for (uint32_t i = 0; i < 0x60; i += 4) {
++      uint32_t w = 0;
++      std::memcpy(&w, base + target + i, 4);
++      w = __builtin_bswap32(w);
++      words += fmt::format("{:08X} ", w);
++    }
++    REXLOG_ERROR("Missing function 0x{:08X} words: {}", target, words);
++  }
++  REX_FATAL(
++      "Call to invalid or unregistered function at guest address 0x{:08X} "
++      "(lr=0x{:08X}, r1=0x{:08X}, thread={})",
++      ctx.last_indirect_target, ctx.lr, ctx.r1.u32, ThreadState::GetThreadID());
+ }
+ 
+ PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {

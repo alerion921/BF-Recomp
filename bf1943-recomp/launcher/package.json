@@ -1,0 +1,90 @@
+{
+  "name": "bf1943-launcher",
+  "productName": "BF1943 Launcher",
+  "version": "0.4.5",
+  "description": "Launcher for the Battlefield 1943 PC recompilation",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-packager . BF1943Launcher --platform=win32 --arch=x64 --out=dist --overwrite --asar --ignore=^/dist",
+    "dist": "electron-builder --win portable --publish never",
+    "dist:linux": "electron-builder --linux AppImage --publish never",
+    "dist:mac": "electron-builder --mac dmg --x64 --arm64 --publish never"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.6",
+    "electron": "^33.2.1",
+    "electron-builder": "^26.18.0"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true
+  },
+  "build": {
+    "appId": "io.github.papand7.battlefield.launcher",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "papand7",
+        "repo": "Battlefield-Recompilation-Project"
+      }
+    ],
+    "productName": "BF1943 Launcher",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "setup.js",
+      "setup_linux.js",
+      "buildlog.js",
+      "update.js",
+      "renderer.js",
+      "nav.js",
+      "index.html",
+      "assets/**/*",
+      "styles.css",
+      "package.json",
+      "icon.png",
+      "icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "../build/release_sources",
+        "to": "source"
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "icon.ico"
+    },
+    "portable": {
+      "artifactName": "BattlefieldLauncher-${version}.exe"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Game",
+      "executableName": "battlefield-launcher",
+      "icon": "icon.png"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.games",
+      "identity": null,
+      "icon": "icon.png"
+    },
+    "dmg": {
+      "artifactName": "BattlefieldLauncher-${version}-${arch}.dmg"
+    },
+    "appImage": {
+      "artifactName": "BattlefieldLauncher-${version}-x86_64.AppImage"
+    }
+  }
+}

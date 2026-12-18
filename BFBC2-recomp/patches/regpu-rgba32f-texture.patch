@@ -1,0 +1,100 @@
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index 9961e53..e9cd293 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -5395,9 +5395,14 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
+     }
+     static LiveSwitch noR16("REGPU_NO_R16_TEXTURES");
+     const bool r16Disabled = fetch.Format() == 24 && noR16;
+-    if (fetch.Type() != 2 || fetch.Dimension() != 1 || !TextureFormatSupported(fetch.Format()) || r16Disabled)
+-    {
+-        NoteTextureFailure(r16Disabled ? "R16 texture disabled" : "not a supported 2D texture", fetch);
++    static LiveSwitch noRGBA32F("REGPU_NO_RGBA32F_TEXTURES");
++    const bool rgba32fDisabled = fetch.Format() == 38 && noRGBA32F;
++    if (fetch.Type() != 2 || fetch.Dimension() != 1 || !TextureFormatSupported(fetch.Format()) || r16Disabled || rgba32fDisabled)
++    {
++        const char* reason = r16Disabled ? "R16 texture disabled"
++            : rgba32fDisabled ? "RGBA32F texture disabled"
++                              : "not a supported 2D texture";
++        NoteTextureFailure(reason, fetch);
+         return nullptr;
+     }
+     const uint32_t w = fetch.Width(), h = fetch.Height();
+@@ -5499,9 +5504,10 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
+     if (bc)
+     {
+         static const DXGI_FORMAT bcFormats[] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM,
+-            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_UNORM };
++            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_UNORM,
++            DXGI_FORMAT_R32G32B32A32_FLOAT };
+         const DXGI_FORMAT bcFormat = bcFormats[bc];
+-        // Kinds 6 and 7 are uncompressed: one-texel blocks of 8 or 2 bytes.
++        // Kinds 6-8 are uncompressed: one-texel blocks of 8, 2 or 16 bytes.
+         const uint32_t blockBytes = bc == 7 ? 2 : bc == 1 || bc == 4 || bc == 6 ? 8 : 16, bs = bc >= 6 ? 1 : 4;
+         D3D12_RESOURCE_BARRIER b{};
+         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+diff --git a/src/gpu/texture.cpp b/src/gpu/texture.cpp
+index 88b12de..804a3d2 100644
+--- a/src/gpu/texture.cpp
++++ b/src/gpu/texture.cpp
+@@ -25,6 +25,7 @@ enum Format : uint32_t
+     k_DXT4_5 = 20,
+     k_16 = 24, // one channel; native R16 upload, rounded 8-bit fallback
+     k_16_16_16_16_FLOAT = 32, // half floats; uploaded as they are (lookup tables, HDR data)
++    k_32_32_32_32_FLOAT = 38,
+     k_DXN = 49,   // two interpolated channels (BC5): normal maps
+     k_DXT5A = 59, // one interpolated channel (BC4-like), 8-byte blocks
+ };
+@@ -52,6 +53,7 @@ bool Info(uint32_t format, FormatInfo& out)
+     case k_DXT5A: out = { 4, 3 }; return true;
+     case k_DXN: out = { 4, 4 }; return true;
+     case k_16_16_16_16_FLOAT: out = { 1, 3 }; return true;
++    case k_32_32_32_32_FLOAT: out = { 1, 4 }; return true;
+     default: return false;
+     }
+ }
+@@ -227,6 +229,14 @@ void DecodeTexel(uint32_t format, const uint8_t* t, uint8_t* out)
+             out[c] = (h & 0x8000) ? 0 : uint8_t(std::min(f, 1.0f) * 255.0f + 0.5f);
+         }
+         break;
++    case k_32_32_32_32_FLOAT:
++        for (int c = 0; c < 4; c++)
++        {
++            float value;
++            memcpy(&value, t + c * 4, sizeof(value));
++            out[c] = uint8_t(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
++        }
++        break;
+     case k_16:
+     {
+         const uint16_t value = uint16_t(t[0] | (t[1] << 8));
+@@ -333,6 +343,7 @@ const char* TextureFormatName(uint32_t format)
+     case k_DXT5A: return "DXT5A";
+     case k_DXN: return "DXN";
+     case k_16_16_16_16_FLOAT: return "16161616F";
++    case k_32_32_32_32_FLOAT: return "32323232F";
+     default:
+     {
+         static thread_local char name[8];
+@@ -543,6 +554,7 @@ uint32_t TextureBCKind(uint32_t format)
+     case k_DXN: return 5;
+     case k_16_16_16_16_FLOAT: return 6; // not compressed: 1x1 "blocks" of 8 bytes
+     case k_16: return 7; // not compressed: 1x1 "blocks" of 2 bytes
++    case k_32_32_32_32_FLOAT: return 8; // not compressed: 1x1 "blocks" of 16 bytes
+     default: return 0;
+     }
+ }
+diff --git a/src/gpu/texture.h b/src/gpu/texture.h
+index 3f72a5f..1bf6362 100644
+--- a/src/gpu/texture.h
++++ b/src/gpu/texture.h
+@@ -50,7 +50,8 @@ bool DecodeTexture(const TextureFetch& fetch, const uint8_t* source, std::vector
+ bool DecodeTexture3D(const TextureFetch& fetch, std::vector<uint8_t>& rgba);
+ 
+ // Block-compressed formats the GPU samples natively: 1-4 for BC1-BC4 (DXT1, DXT3, DXT5,
+-// DXT5A), 5 for BC5, and native uncompressed formats 6 for RGBA16F and 7 for R16 UNORM.
++// DXT5A), 5 for BC5, and native uncompressed formats 6 for RGBA16F, 7 for R16 UNORM and
++// 8 for RGBA32F.
+ // Zero means the format is decoded to RGBA8.
+ uint32_t TextureBCKind(uint32_t format);
+ // Copies mip 0 of a block-compressed texture as linear BC blocks (untiled, endian-swapped)

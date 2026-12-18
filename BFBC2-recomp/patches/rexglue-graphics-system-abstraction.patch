@@ -1,0 +1,328 @@
+diff --git a/include/rex/graphics/graphics_system.h b/include/rex/graphics/graphics_system.h
+index dcf4203..d858c5f 100644
+--- a/include/rex/graphics/graphics_system.h
++++ b/include/rex/graphics/graphics_system.h
+@@ -55,8 +55,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
+   memory::Memory* memory() const { return memory_; }
+   runtime::FunctionDispatcher* function_dispatcher() const { return function_dispatcher_; }
+   system::KernelState* kernel_state() const { return kernel_state_; }
+-  ::rex::ui::GraphicsProvider* provider() const { return provider_.get(); }
+-  ::rex::ui::Presenter* presenter() const { return presenter_.get(); }
++  ::rex::ui::GraphicsProvider* provider() const override { return provider_.get(); }
++  ::rex::ui::Presenter* presenter() const override { return presenter_.get(); }
+ 
+   X_STATUS SetupPresentation(::rex::ui::WindowedAppContext* app_context) override;
+   X_STATUS SetupGuestGpu(runtime::FunctionDispatcher* function_dispatcher,
+@@ -71,17 +71,17 @@ class GraphicsSystem : public system::IGraphicsSystem {
+   RegisterFile* register_file() { return &register_file_; }
+   CommandProcessor* command_processor() const { return command_processor_.get(); }
+ 
+-  virtual void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
+-  virtual void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);
++  void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) override;
++  void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2) override;
+ 
+-  virtual void SetInterruptCallback(uint32_t callback, uint32_t user_data);
++  void SetInterruptCallback(uint32_t callback, uint32_t user_data) override;
+   void DispatchInterruptCallback(uint32_t source, uint32_t cpu);
+ 
+   virtual void ClearCaches();
+   virtual void InvalidateGpuMemory();
+ 
+   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
+-                               bool blocking);
++                               bool blocking) override;
+ 
+   void RequestFrameTrace();
+   void BeginTracing();
+diff --git a/include/rex/system/interfaces/graphics.h b/include/rex/system/interfaces/graphics.h
+index a0ed931..2377787 100644
+--- a/include/rex/system/interfaces/graphics.h
++++ b/include/rex/system/interfaces/graphics.h
+@@ -11,6 +11,9 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++#include <filesystem>
++
+ #include <rex/system/xtypes.h>
+ 
+ // Forward declarations
+@@ -18,6 +21,8 @@ namespace rex::runtime {
+ class FunctionDispatcher;
+ }
+ namespace rex::ui {
++class GraphicsProvider;
++class Presenter;
+ class WindowedAppContext;
+ }
+ namespace rex::system {
+@@ -43,8 +48,29 @@ class IGraphicsSystem {
+   virtual X_STATUS SetupGuestGpu(runtime::FunctionDispatcher* function_dispatcher,
+                                  KernelState* kernel_state) = 0;
+ 
++  // True once SetupPresentation has succeeded. A system may present to the
++  // host window without a ReXGlue provider or presenter; then provider() and
++  // presenter() return null and ReXApp attaches no overlays. ReXApp creates
++  // the host window after SetupPresentation and before SetupGuestGpu, so such
++  // a system binds to the window in SetupGuestGpu.
+   virtual bool has_presentation() const = 0;
+ 
++  // ReXGlue presentation objects, or null when the system has none.
++  virtual ui::GraphicsProvider* provider() const { return nullptr; }
++  virtual ui::Presenter* presenter() const { return nullptr; }
++
++  // Guest video exports: VdInitializeRingBuffer,
++  // VdEnableRingBufferRPtrWriteBack, and VdSetGraphicsInterruptCallback.
++  // Addresses are guest addresses.
++  virtual void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) = 0;
++  virtual void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2) = 0;
++  virtual void SetInterruptCallback(uint32_t callback, uint32_t user_data) = 0;
++
++  // Called at module launch once the title ID is known. A system without
++  // persistent shader storage may ignore it.
++  virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
++                                       bool blocking) = 0;
++
+   // One-shot convenience for callers that don't care about the split.
+   X_STATUS Setup(runtime::FunctionDispatcher* function_dispatcher, KernelState* kernel_state,
+                  ui::WindowedAppContext* app_context, bool with_presentation) {
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+index a2083dd..67bc58f 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+@@ -321,8 +321,7 @@ void VdSetGraphicsInterruptCallback_entry(u32 callback, mapped_void user_data) {
+   // callback takes 2 params
+   // r3 = bool 0/1 - 0 is normal interrupt, 1 is some acquire/lock mumble
+   // r4 = user_data (r4 of VdSetGraphicsInterruptCallback)
+-  auto* graphics_system =
+-      static_cast<graphics::GraphicsSystem*>(REX_KERNEL_STATE()->emulator()->graphics_system());
++  auto* graphics_system = REX_KERNEL_STATE()->emulator()->graphics_system();
+   if (!graphics_system)
+     return;
+   graphics_system->SetInterruptCallback(callback, user_data.guest_address());
+@@ -332,8 +331,7 @@ void VdInitializeRingBuffer_entry(mapped_void ptr, i32 size_log2) {
+   // r3 = result of MmGetPhysicalAddress
+   // r4 = log2(size)
+   // Buffer pointers are from MmAllocatePhysicalMemory with WRITE_COMBINE.
+-  auto* graphics_system =
+-      static_cast<graphics::GraphicsSystem*>(REX_KERNEL_STATE()->emulator()->graphics_system());
++  auto* graphics_system = REX_KERNEL_STATE()->emulator()->graphics_system();
+   if (!graphics_system)
+     return;
+   graphics_system->InitializeRingBuffer(ptr.guest_address(), size_log2);
+@@ -341,8 +339,7 @@ void VdInitializeRingBuffer_entry(mapped_void ptr, i32 size_log2) {
+ 
+ void VdEnableRingBufferRPtrWriteBack_entry(mapped_void ptr, i32 block_size_log2) {
+   // r4 = log2(block size), 6, usually --- <=19
+-  auto* graphics_system =
+-      static_cast<graphics::GraphicsSystem*>(REX_KERNEL_STATE()->emulator()->graphics_system());
++  auto* graphics_system = REX_KERNEL_STATE()->emulator()->graphics_system();
+   if (!graphics_system)
+     return;
+   graphics_system->EnableReadPointerWriteBack(ptr.guest_address(), block_size_log2);
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index 30ac56f..96944e8 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -656,7 +656,7 @@ bool ReXApp::SetupPresentation() {
+   }
+   window_->Open();
+ 
+-  auto* graphics_system = static_cast<rex::graphics::GraphicsSystem*>(config_.graphics.get());
++  auto* graphics_system = config_.graphics.get();
+   if (graphics_system && graphics_system->presenter()) {
+     auto* presenter = graphics_system->presenter();
+     auto* provider = graphics_system->provider();
+@@ -721,7 +721,7 @@ bool ReXApp::SetupPresentation() {
+             debug_overlay_ = std::make_unique<ui::DebugOverlayDialog>(
+                 imgui_drawer_.get(), frame_stats_provider_, GetBuildStamp());
+           }
+-          auto* graphics_system = static_cast<rex::graphics::GraphicsSystem*>(config_.graphics.get());
++          auto* graphics_system = config_.graphics.get();
+           if (graphics_system && graphics_system->presenter()) {
+             graphics_system->presenter()->SetGuestFrameStatsEnabled(
+                 fps_overlay_ != nullptr || debug_overlay_ != nullptr);
+@@ -770,8 +770,7 @@ void ReXApp::LaunchModule() {
+     main_thread_ = main_thread;
+ #endif
+ 
+-    auto* graphics_system =
+-        static_cast<rex::graphics::GraphicsSystem*>(runtime_->graphics_system());
++    auto* graphics_system = runtime_->graphics_system();
+     if (graphics_system && !runtime_->cache_root().empty()) {
+       uint32_t title_id = runtime_->kernel_state()->title_id();
+       if (title_id != 0) {
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 71b9939..8a46dbc 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -16,6 +16,7 @@ add_executable(unit_tests
+     ppc/stack_test.cpp
+     system/guest_path_test.cpp
+     system/function_dispatcher_test.cpp
++    system/graphics_interface_test.cpp
+     codegen/manifest_test.cpp
+     rexglue/migration_scan_test.cpp
+     rexglue/ui_test.cpp
+diff --git a/tests/unit/system/graphics_interface_test.cpp b/tests/unit/system/graphics_interface_test.cpp
+new file mode 100644
+index 0000000..f81dfc3
+--- /dev/null
++++ b/tests/unit/system/graphics_interface_test.cpp
+@@ -0,0 +1,154 @@
++/**
++ * @file        tests/unit/system/graphics_interface_test.cpp
++ * @brief       Unit tests for injecting a graphics system that is not a
++ *              ReXGlue GraphicsSystem
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <filesystem>
++#include <memory>
++
++#include <rex/system/interfaces/graphics.h>
++
++namespace {
++
++using rex::X_STATUS;
++
++// Presents without a ReXGlue provider or presenter and records every call.
++class FakeGraphicsSystem final : public rex::system::IGraphicsSystem {
++ public:
++  X_STATUS SetupPresentation(rex::ui::WindowedAppContext*) override {
++    ++presentation_calls;
++    if (XFAILED(presentation_status)) {
++      return presentation_status;
++    }
++    presenting = true;
++    return X_STATUS_SUCCESS;
++  }
++
++  X_STATUS SetupGuestGpu(rex::runtime::FunctionDispatcher*,
++                         rex::system::KernelState*) override {
++    ++guest_gpu_calls;
++    return X_STATUS_SUCCESS;
++  }
++
++  bool has_presentation() const override { return presenting; }
++
++  void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) override {
++    ring_ptr = ptr;
++    ring_size_log2 = size_log2;
++  }
++
++  void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2) override {
++    writeback_ptr = ptr;
++    writeback_block_size_log2 = block_size_log2;
++  }
++
++  void SetInterruptCallback(uint32_t callback, uint32_t user_data) override {
++    interrupt_callback = callback;
++    interrupt_user_data = user_data;
++  }
++
++  void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
++                               bool blocking) override {
++    storage_root = cache_root;
++    storage_title_id = title_id;
++    storage_blocking = blocking;
++  }
++
++  void Shutdown() override { ++shutdown_calls; }
++
++  X_STATUS presentation_status = X_STATUS_SUCCESS;
++  bool presenting = false;
++  int presentation_calls = 0;
++  int guest_gpu_calls = 0;
++  int shutdown_calls = 0;
++  uint32_t ring_ptr = 0;
++  uint32_t ring_size_log2 = 0;
++  uint32_t writeback_ptr = 0;
++  uint32_t writeback_block_size_log2 = 0;
++  uint32_t interrupt_callback = 0;
++  uint32_t interrupt_user_data = 0;
++  std::filesystem::path storage_root;
++  uint32_t storage_title_id = 0;
++  bool storage_blocking = false;
++};
++
++}  // namespace
++
++TEST_CASE("IGraphicsSystem: a system without provider or presenter can present",
++          "[system][graphics]") {
++  auto fake = std::make_unique<FakeGraphicsSystem>();
++  rex::system::IGraphicsSystem* graphics = fake.get();
++
++  CHECK(graphics->provider() == nullptr);
++  CHECK(graphics->presenter() == nullptr);
++  CHECK_FALSE(graphics->has_presentation());
++
++  REQUIRE(graphics->SetupPresentation(nullptr) == X_STATUS_SUCCESS);
++  CHECK(graphics->has_presentation());
++  CHECK(graphics->provider() == nullptr);
++  CHECK(graphics->presenter() == nullptr);
++}
++
++TEST_CASE("IGraphicsSystem: Setup skips presentation already set up",
++          "[system][graphics]") {
++  FakeGraphicsSystem fake;
++  rex::system::IGraphicsSystem& graphics = fake;
++
++  REQUIRE(graphics.SetupPresentation(nullptr) == X_STATUS_SUCCESS);
++  REQUIRE(graphics.Setup(nullptr, nullptr, nullptr, true) == X_STATUS_SUCCESS);
++  CHECK(fake.presentation_calls == 1);
++  CHECK(fake.guest_gpu_calls == 1);
++}
++
++TEST_CASE("IGraphicsSystem: Setup sets up presentation only when asked",
++          "[system][graphics]") {
++  SECTION("with presentation") {
++    FakeGraphicsSystem fake;
++    REQUIRE(fake.Setup(nullptr, nullptr, nullptr, true) == X_STATUS_SUCCESS);
++    CHECK(fake.presentation_calls == 1);
++    CHECK(fake.guest_gpu_calls == 1);
++    CHECK(fake.has_presentation());
++  }
++  SECTION("headless") {
++    FakeGraphicsSystem fake;
++    REQUIRE(fake.Setup(nullptr, nullptr, nullptr, false) == X_STATUS_SUCCESS);
++    CHECK(fake.presentation_calls == 0);
++    CHECK(fake.guest_gpu_calls == 1);
++    CHECK_FALSE(fake.has_presentation());
++  }
++  SECTION("presentation failure stops guest GPU setup") {
++    FakeGraphicsSystem fake;
++    fake.presentation_status = X_STATUS_UNSUCCESSFUL;
++    CHECK(fake.Setup(nullptr, nullptr, nullptr, true) == X_STATUS_UNSUCCESSFUL);
++    CHECK(fake.guest_gpu_calls == 0);
++  }
++}
++
++TEST_CASE("IGraphicsSystem: guest video exports and shader storage dispatch through the interface",
++          "[system][graphics]") {
++  FakeGraphicsSystem fake;
++  rex::system::IGraphicsSystem& graphics = fake;
++
++  graphics.InitializeRingBuffer(0x1FE00000u, 15);
++  graphics.EnableReadPointerWriteBack(0x1FE10000u, 6);
++  graphics.SetInterruptCallback(0x82123450u, 0x40001000u);
++  graphics.InitializeShaderStorage("cache", 0x454108D5u, false);
++  graphics.Shutdown();
++
++  CHECK(fake.ring_ptr == 0x1FE00000u);
++  CHECK(fake.ring_size_log2 == 15);
++  CHECK(fake.writeback_ptr == 0x1FE10000u);
++  CHECK(fake.writeback_block_size_log2 == 6);
++  CHECK(fake.interrupt_callback == 0x82123450u);
++  CHECK(fake.interrupt_user_data == 0x40001000u);
++  CHECK(fake.storage_root == std::filesystem::path("cache"));
++  CHECK(fake.storage_title_id == 0x454108D5u);
++  CHECK_FALSE(fake.storage_blocking);
++  CHECK(fake.shutdown_calls == 1);
++}

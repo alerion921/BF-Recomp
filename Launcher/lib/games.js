@@ -1,0 +1,668 @@
+// The three games: where their files go, how each one is built and started.
+// Battlefield 1943 and Bad Company share bf1943-recomp's XenonRecomp pipeline
+// (clang-cl); Bad Company 2 is a ReXGlue project (clang, the SDK from git).
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { run, rmrf, readJson, writeJson, slash } = require('./util');
+const toolchain = require('./toolchain');
+const { GAMES, checkSource, checkXex } = require('./identify');
+const { extractIso } = require('./xiso');
+const dlc = require('./dlc');
+
+// <root>\Games\<id>: files (unpacked game), app (the built game), userdata, logs.
+function layout(root, id) {
+  const dir = path.join(root, 'Games', id);
+  return {
+    dir, files: path.join(dir, 'files'), app: path.join(dir, 'app'), user: path.join(dir, 'userdata'),
+    logs: path.join(dir, 'logs'), stateFile: path.join(dir, 'state.json'),
+  };
+}
+const loadState = (root, id) => readJson(layout(root, id).stateFile, {});
+function saveState(root, id, patch) {
+  const s = { ...loadState(root, id), ...patch };
+  writeJson(layout(root, id).stateFile, s);
+  return s;
+}
+
+const exists = (p) => { try { fs.accessSync(p); return true; } catch { return false; } };
+const findCi = (dir, name) => {
+  try { const n = fs.readdirSync(dir).find((f) => f.toLowerCase() === name.toLowerCase()); return n ? path.join(dir, n) : null; }
+  catch { return null; }
+};
+
+// ---- Running the build tools ----
+
+function py(job, root, args, opts = {}, onLine) {
+  return run(job, toolchain.paths(root).python, args, { env: toolchain.buildEnv(root), ...opts }, onLine);
+}
+
+// Ninja's "[n/m] ..." lines become progress; errors go to the screen, the rest to the log.
+function buildOutput(job, label) {
+  let shown = 0;
+  return (line) => {
+    const m = /^\[(\d+)\/(\d+)\]\s*(.*)/.exec(line);
+    if (m) {
+      const n = Number(m[1]), t = Number(m[2]);
+      job.progress(t ? n / t : null, `${label}: ${n} of ${t}`);
+      job.quiet(line);
+      if (++shown % 50 === 0) job.log(line.length > 180 ? line.slice(0, 180) + '…' : line);
+      return;
+    }
+    if (/\berror\b|FAILED:|fatal|CMake Error/i.test(line)) job.log(line);
+    else job.quiet(line);
+  };
+}
+
+function cmake(job, root, args, opts = {}, label = 'Building') {
+  return run(job, toolchain.paths(root).cmake, args, { env: toolchain.buildEnv(root), ...opts }, buildOutput(job, label));
+}
+
+// ---- The player's game files ----
+
+// Unpacks or points at the game files the player picked; returns the folder with default.xex.
+async function prepareFiles(job, root, rec, source) {
+  const L = layout(root, rec.id);
+  const st = loadState(root, rec.id);
+  if (!source) {
+    if (st.data && rec.checkData(st.data) === null) { job.log(`Game files: ${st.data}`); return st.data; }
+    throw new Error('Choose your game files first.');
+  }
+  const r = checkSource(rec.id, source);
+  if (r.error) throw new Error(r.error);
+  if (r.warning) job.log(r.warning);
+  let data;
+  if (r.kind === 'folder') data = source;
+  else if (r.kind === 'xex') data = path.dirname(source);
+  else {
+    if (st.data === L.files && st.source === source && rec.checkData(L.files) === null) {
+      job.log('The game files are already unpacked.');
+      return L.files;
+    }
+    if (r.kind === 'iso') {
+      job.log(`Unpacking the disc image ${source} into ${L.files}`);
+      await extractIso(job, source, L.files);
+    } else {
+      job.log(`Unpacking the game package ${source} into ${L.files}`);
+      job.progress(null, 'Unpacking the game package…');
+      await py(job, root, ['-I', path.join(root, 'bf1943-recomp', 'tools', 'stfs_extract.py'), source, L.files], {}, (l) => job.quiet(l));
+    }
+    data = L.files;
+  }
+  const why = rec.checkData(data);
+  if (why) throw new Error(why);
+  saveState(root, rec.id, { data, source });
+  job.log(`Game files: ${data}`);
+  return data;
+}
+
+function checkXexIn(id, dir, also = []) {
+  const xex = findCi(dir, 'default.xex');
+  if (!xex) return `There is no default.xex in ${dir}.`;
+  const why = checkXex(id, fs.readFileSync(xex));
+  if (why) return why;
+  for (const f of also) if (!findCi(dir, f)) return `${f} is missing from the game files in ${dir}.`;
+  return null;
+}
+
+// ---- Battlefield 1943 and Battlefield: Bad Company (bf1943-recomp's pipeline) ----
+
+function xenonGame(o) {
+  const rec = {
+    id: o.id,
+    title: GAMES[o.id].title,
+    short: o.short,
+    year: o.year,
+    blurb: o.blurb,
+    tree: o.tree,
+    trees: [...new Set(['bf1943-recomp', o.tree])],
+    tools: ['llvm', 'cmake', 'ninja', 'python', 'vulkan', 'msvc', 'winsdk'],
+    source: o.source,
+    steps: [
+      ['tools', 'Build tools'], ['files', 'Game files'], ['recomp', 'Recompiler'], ['shaders', 'GPU shaders'],
+      ['code', 'Recompile game code'], ['build', 'Build the game'], ['install', 'Install'],
+    ],
+    checkData: (dir) => checkXexIn(o.id, dir),
+  };
+  const src = (root) => path.join(root, 'bf1943-recomp');
+  const tree = (root) => path.join(root, o.tree);
+
+  rec.status = (root) => {
+    const L = layout(root, o.id);
+    const st = loadState(root, o.id);
+    const exe = path.join(L.app, o.exe);
+    return {
+      source: rec.trees.every((t) => exists(path.join(root, t))),
+      data: st.data || null,
+      dataOk: !!st.data && exists(path.join(st.data, 'default.xex')),
+      installed: exists(exe),
+      builtAt: st.builtAt || null,
+      app: L.app,
+    };
+  };
+
+  rec.install = async (root, job, step, opts) => {
+    const S = src(root), T = tree(root);
+    if (!rec.status(root).source) throw new Error(`The ${rec.trees.join(' and ')} folder is missing from ${root}.`);
+    await step('tools', () => toolchain.ensure(job, root, rec.tools));
+    const data = await step('files', () => prepareFiles(job, root, rec, opts.source));
+    const tc = toolchain.cmakeToolArgs(root, { cl: true });
+    const jobs = String(toolchain.buildJobs(opts.jobs));
+
+    const RT = path.join(S, 'build', 'recomp-tools');
+    const recompExe = path.join(RT, 'XenonRecomp', 'XenonRecomp', 'XenonRecomp.exe');
+    const analyseExe = path.join(RT, 'XenonRecomp', 'XenonAnalyse', 'XenonAnalyse.exe');
+    const dumpExe = path.join(RT, 'xex_dump.exe');
+    await step('recomp', async () => {
+      if ([recompExe, analyseExe, dumpExe].every(exists)) return 'skip';
+      job.log('Building XenonRecomp, XenonAnalyse and xex_dump…');
+      // XenonRecomp sets the static runtime only in its own directory; xex_dump links its libraries, so it must match.
+      await cmake(job, root, ['-S', path.join(S, 'tools', 'xex_dump'), '-B', RT, '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', ...tc], {}, 'Configuring');
+      await cmake(job, root, ['--build', RT, '-j', jobs, '--target', 'XenonAnalyse', 'XenonRecomp', 'xex_dump'], {}, 'Recompiler');
+      return null;
+    });
+
+    const shaders = path.join(S, 'build', 'xenia_shaders');
+    await step('shaders', async () => {
+      if (exists(path.join(shaders, '.bfr-ok'))) return 'skip';
+      job.progress(null, 'Compiling the GPU shaders…');
+      await py(job, root, ['-I', path.join(S, 'tools', 'build_xenia_shaders.py'), path.join(S, 'thirdparty', 'xenia', 'src'), shaders], {},
+        (l) => job.quiet(l));
+      fs.writeFileSync(path.join(shaders, '.bfr-ok'), new Date().toISOString());
+      return null;
+    });
+
+    const gen = path.join(T, 'generated');
+    const cfg = path.join(gen, `${o.cfg}.toml`);
+    const ctx = path.join(S, 'thirdparty', 'XenonRecomp', 'XenonUtils', 'ppc_context.h');
+    const xex = findCi(data, 'default.xex');
+    await step('code', async () => {
+      fs.mkdirSync(gen, { recursive: true });
+      const st = loadState(root, o.id);
+      if (exists(path.join(gen, 'ppc', 'ppc_recomp_shared.h')) && st.codeFor === xex && exists(cfg)) return 'skip';
+      if (!exists(cfg)) {
+        job.log('Making the recompiler config from your default.xex (a few minutes)…');
+        try {
+          await py(job, root, ['-I', path.join(S, 'tools', 'make_recomp_config.py'), '--title', o.id, '--xex', xex, '--gen', gen,
+            '--analyse', analyseExe, '--recomp', recompExe, '--xex-dump', dumpExe, '--ppc-context', ctx], {}, (l) => {
+            const m = /^progress config (\d+) (\d+)/.exec(l);
+            if (m) job.progress(Number(m[1]) / Number(m[2]), `Analysing the game code: ${m[1]} of ${m[2]}`);
+            else job.quiet(l);
+          });
+        } catch (e) {
+          fs.rmSync(cfg, { force: true });
+          throw e;
+        }
+      } else {
+        // The config that is there, with this PC's path to default.xex.
+        const local = path.join(gen, `${o.cfg}.local.toml`);
+        await py(job, root, ['-I', path.join(S, 'tools', 'server_config.py'), cfg, local, xex], {}, (l) => job.quiet(l));
+        fs.mkdirSync(path.join(gen, 'ppc'), { recursive: true });
+        job.progress(null, 'Recompiling the game code (a few minutes)…');
+        // Relative, '/'-separated: XenonRecomp crashes on an absolute Windows path.
+        await run(job, recompExe, [path.basename(local), slash(path.relative(gen, ctx))], { cwd: gen, env: toolchain.buildEnv(root) },
+          (l) => job.quiet(l));
+      }
+      if (!exists(path.join(gen, 'ppc', 'ppc_recomp_shared.h'))) throw new Error('The recompiler made no code (generated/ppc is empty).');
+      saveState(root, o.id, { codeFor: xex });
+      return null;
+    });
+
+    const B = path.join(T, 'build', 'game');
+    await step('build', async () => {
+      const args = ['-S', path.join(T, 'game'), '-B', B, '-DCMAKE_BUILD_TYPE=Release', '-DBF_LTO=OFF', ...tc];
+      if (T !== S) args.push(`-DROOT=${slash(S)}`);
+      job.log('Configuring the game build (also fetches the FSR 3 and DLSS libraries)…');
+      await cmake(job, root, args, {}, 'Configuring');
+      job.log(`Compiling with ${jobs} parallel jobs. The first build takes a while (20-60 minutes).`);
+      await cmake(job, root, ['--build', B, '-j', jobs], {}, 'Compiling');
+      if (!exists(path.join(B, o.exe))) throw new Error(`The build made no ${o.exe}.`);
+      return null;
+    });
+
+    await step('install', async () => {
+      const L = layout(root, o.id);
+      fs.mkdirSync(L.app, { recursive: true });
+      for (const f of [o.exe, 'pbr_shaders.txt', 'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll',
+        'amd_fidelityfx_framegeneration_vk.dll', 'nvngx_dlss.dll']) {
+        if (exists(path.join(B, f))) fs.copyFileSync(path.join(B, f), path.join(L.app, f));
+      }
+      for (const d of ['fonts', 'bot_knowledge']) {
+        if (exists(path.join(B, d))) fs.cpSync(path.join(B, d), path.join(L.app, d), { recursive: true, force: true });
+      }
+      // The bots' navigation tool: maps' routes are made with it on this PC.
+      try {
+        const NB = path.join(S, 'build', 'navgen');
+        job.progress(null, 'Building the bots\' navigation tool…');
+        await cmake(job, root, ['-S', path.join(S, 'tools', 'navgen'), '-B', NB, '-DCMAKE_BUILD_TYPE=Release', ...tc], {}, 'Configuring');
+        await cmake(job, root, ['--build', NB, '-j', jobs], {}, 'navgen');
+        fs.copyFileSync(path.join(NB, 'navgen.exe'), path.join(L.app, 'navgen.exe'));
+      } catch (e) {
+        if (e.cancelled) throw e;
+        job.log(`The bots' navigation tool did not build (the game still runs, its bots without routes): ${e.message}`);
+      }
+      saveState(root, o.id, { builtAt: new Date().toISOString() });
+      return null;
+    });
+  };
+
+  // The game reads its settings from %APPDATA%\BF1943Launcher\settings.json too.
+  rec.play = async (root, s, ctx) => {
+    const L = layout(root, o.id);
+    const st = loadState(root, o.id);
+    const exe = path.join(L.app, o.exe);
+    if (!exists(exe)) throw new Error(`${rec.title} is not built yet.`);
+    if (!st.data || !exists(path.join(st.data, 'default.xex'))) throw new Error('The game files are missing: choose them again and rebuild.');
+    fs.mkdirSync(L.user, { recursive: true });
+    const env = { ...process.env, BF_PYTHON: toolchain.paths(root).python, BF_MAKE_NAVS: path.join(src(root), 'tools', 'make_navs.py') };
+    if (o.id === 'bfbc1') {
+      const out = path.join(L.user, 'override', 'dist', 'xenon', 'menu', 'main', 'mainmenu-00.fbrb');
+      if (!exists(out)) {
+        try {
+          await run(ctx.job, toolchain.paths(root).python, ['-I', path.join(tree(root), 'tools', 'bc_menu_patch.py'), '--game', st.data, '--user', L.user],
+            { env }, () => {});
+        } catch (e) { console.warn('bc_menu_patch:', e.message); }
+      }
+    }
+    const args = ['--game', st.data, '--user', L.user, '--gamertag', s.name || 'Player',
+      '--res-scale', s.resolution, '--sharpen', s.upscaling, '--preset', s.preset, '--max-fps', s.frameRate,
+      '--window', s.window, '--display', s.display || 'windowed', '--upscale-quality', s.upscaleQuality || 'off'];
+    if (s.frameGen === 'on') args.push('--frame-gen');
+    if (s.fov && s.fov !== '0') args.push('--fov', s.fov);
+    if (s.blood) args.push('--blood');
+    if (s.hdr) args.push('--hdr');
+    const shadows = { low: ['960', '150'], medium: ['1280', '220'], ultra: ['1600', '450'] }[s.shadowDetail];
+    if (shadows && s.preset !== 'stock') args.push('--shadowmap', shadows[0], '--shadow-distance', shadows[1]);
+    return { exe, args, cwd: L.app, env };
+  };
+  rec.folders = (root) => {
+    const L = layout(root, o.id);
+    return { app: L.app, data: loadState(root, o.id).data, user: L.user, logs: L.logs, source: tree(root) };
+  };
+  return rec;
+}
+
+const bf1943 = xenonGame({
+  id: 'bf1943', short: 'BF1943', year: 2009, tree: 'bf1943-recomp', cfg: 'bf1943_config', exe: 'bf1943.exe',
+  blurb: 'Wake Island, Coral Sea and Iwo Jima: 24-player Pacific war, recompiled for Windows.',
+  source: { label: 'Game package', help: 'Your Battlefield 1943 Xbox 360 package (version 1.06), or default.xex in an unpacked folder.',
+    filters: [{ name: 'Game package or default.xex', extensions: ['*'] }] },
+});
+const bfbc1 = xenonGame({
+  id: 'bfbc1', short: 'Bad Company', year: 2008, tree: 'bfbc1-recomp', cfg: 'bfbc1_config', exe: 'bfbc1.exe',
+  blurb: 'Haggard, Sweetwater, Redford and Marlowe. Destruction, gold and B-Company\'s war.',
+  source: { label: 'Disc image', help: 'Your Battlefield: Bad Company disc image (.iso), or default.xex in an unpacked folder.',
+    filters: [{ name: 'Disc image or default.xex', extensions: ['iso', 'xex'] }, { name: 'All files', extensions: ['*'] }] },
+});
+
+// ---- Battlefield: Bad Company 2 (ReXGlue) ----
+
+const REX = {
+  repo: 'https://github.com/mchughalex/rexglue-skate3.git',
+  commit: '7eb0faf7787f5e01333c228b8e3f03c32f7295ea',
+  imgui: { repo: 'https://github.com/ocornut/imgui.git', branch: 'docking', commit: '93bd4f0adb7bb9c18c397cdc3e7abbf5c4744dc1' },
+};
+
+// The SDK patches, in scripts/Initialize-Sdk.ps1's order.
+function sdkPatches(tree) {
+  const ps = fs.readFileSync(path.join(tree, 'scripts', 'Initialize-Sdk.ps1'), 'utf8');
+  const names = [];
+  const re = /patches[\\/]([\w.-]+\.patch)/g;
+  let m;
+  while ((m = re.exec(ps))) if (!names.includes(m[1])) names.push(m[1]);
+  return names;
+}
+
+function patchesHash(tree) {
+  const h = crypto.createHash('sha256');
+  h.update(REX.commit);
+  const dir = path.join(tree, 'patches');
+  for (const n of sdkPatches(tree)) {
+    const f = path.join(dir, n);
+    h.update(n);
+    if (exists(f)) h.update(fs.readFileSync(f));
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+const bfbc2 = (() => {
+  const id = 'bfbc2';
+  const rec = {
+    id, title: GAMES.bfbc2.title, short: 'Bad Company 2', year: 2010,
+    blurb: 'Arica Harbor, Valparaiso and Port Valdez. Frostbite 1.5 destruction, on the ReXGlue runtime.',
+    tree: 'BFBC2-recomp', trees: ['BFBC2-recomp'],
+    tools: ['llvm', 'cmake', 'ninja', 'git', 'python', 'msvc', 'winsdk'],
+    source: { label: 'Disc image', help: 'Your Battlefield: Bad Company 2 disc image (.iso): USA/Korea or Europe (Limited Edition), or default.xex in an unpacked folder.',
+      filters: [{ name: 'Disc image or default.xex', extensions: ['iso', 'xex'] }, { name: 'All files', extensions: ['*'] }] },
+    steps: [
+      ['tools', 'Build tools'], ['files', 'Game files'], ['sdk', 'ReXGlue SDK'], ['dlc', 'DLC support'], ['code', 'Generate game code'],
+      ['build', 'Build the game'], ['install', 'Install'],
+    ],
+    checkData: (dir) => checkXexIn(id, dir, ['Game.xex', 'Splash.xex']),
+  };
+  const tree = (root) => path.join(root, 'BFBC2-recomp');
+  const sdk = (root) => path.join(root, 'SDK', 'rexglue-sdk');
+  const outDir = (root) => path.join(tree(root), 'out', 'build', 'win-amd64-release');
+  const configFile = (root) => path.join(layout(root, id).app, 'bfbc2_recomp.toml');
+
+  rec.status = (root) => {
+    const L = layout(root, id);
+    const st = loadState(root, id);
+    return {
+      source: exists(tree(root)),
+      data: st.data || null,
+      dataOk: !!st.data && exists(path.join(st.data, 'default.xex')),
+      installed: exists(path.join(L.app, 'bfbc2_recomp.exe')),
+      builtAt: st.builtAt || null,
+      app: L.app,
+    };
+  };
+
+  const git = (job, root, args, cwd, okCodes) => run(job, toolchain.paths(root).git, args, { cwd, env: toolchain.buildEnv(root), okCodes },
+    (l) => job.quiet(l));
+  async function tryGit(job, root, args, cwd) {
+    try { await git(job, root, args, cwd); return true; } catch (e) { if (e.cancelled) throw e; return false; }
+  }
+
+  // Applies a patch unless it is already in (as Initialize-Sdk.ps1).
+  async function applyPatch(job, root, repo, patch) {
+    if (await tryGit(job, root, ['apply', '--check', '--ignore-space-change', patch], repo)) {
+      await git(job, root, ['apply', '--ignore-space-change', patch], repo);
+      job.log(`Applied ${path.basename(patch)}`);
+    } else if (await tryGit(job, root, ['apply', '--check', '--reverse', '--ignore-space-change', patch], repo)) {
+      job.quiet(`Already applied: ${path.basename(patch)}`);
+    } else {
+      throw new Error(`The SDK patch ${path.basename(patch)} does not apply. Delete ${sdk(root)} and try again.`);
+    }
+  }
+
+  async function ensureSdk(job, root, jobs) {
+    const T = tree(root), D = sdk(root);
+    const stampFile = path.join(D, '.bfr-sdk.json');
+    const want = patchesHash(T);
+    if (readJson(stampFile, {}).hash === want) return 'skip';
+    if (!exists(path.join(D, '.git'))) {
+      rmrf(D);
+      job.log(`Downloading the ReXGlue SDK (${REX.repo})…`);
+      job.progress(null, 'Cloning the ReXGlue SDK…');
+      await git(job, root, ['clone', '--no-checkout', REX.repo, D], root);
+    }
+    if (!(await tryGit(job, root, ['cat-file', '-e', `${REX.commit}^{commit}`], D))) await git(job, root, ['fetch', 'origin'], D);
+    // A changed patch set starts from the pinned commit again.
+    await git(job, root, ['checkout', '--force', '--detach', REX.commit], D);
+    await git(job, root, ['clean', '-fdq', '-e', 'thirdparty/'], D);
+    const P = path.join(T, 'patches');
+    for (const n of sdkPatches(T)) {
+      if (/^rexglue-(sdl-miniz-apis|imgui-rasterizer-gamma)\.patch$/.test(n)) continue;
+      job.check();
+      await applyPatch(job, root, D, path.join(P, n));
+    }
+    job.log('Downloading the SDK\'s libraries (git submodules)…');
+    job.progress(null, 'Downloading the SDK\'s libraries…');
+    let list = '';
+    await run(job, toolchain.paths(root).git, ['config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
+      { cwd: D, env: toolchain.buildEnv(root) }, (l) => { list += l + '\n'; });
+    const subs = list.split('\n').map((l) => l.trim().split(/\s+/)[1]).filter((p) => p && p !== 'thirdparty/imgui');
+    let n = 0;
+    for (const s of subs) {
+      job.progress(n++ / subs.length, `Library ${n} of ${subs.length}: ${s}`);
+      await git(job, root, ['submodule', 'update', '--init', '--recursive', '--jobs', String(jobs), '--', s], D);
+    }
+    const sdl = path.join(D, 'thirdparty', 'sdl3');
+    if (exists(path.join(P, 'rexglue-sdl-miniz-apis.patch')) && exists(sdl)) await applyPatch(job, root, sdl, path.join(P, 'rexglue-sdl-miniz-apis.patch'));
+    const imgui = path.join(D, 'thirdparty', 'imgui');
+    if (!exists(path.join(imgui, '.git'))) {
+      rmrf(imgui);
+      job.progress(null, 'Downloading Dear ImGui (docking)…');
+      await git(job, root, ['clone', '--branch', REX.imgui.branch, REX.imgui.repo, imgui], D);
+      await tryGit(job, root, ['submodule', 'absorbgitdirs', 'thirdparty/imgui'], D);
+    }
+    if (!(await tryGit(job, root, ['cat-file', '-e', `${REX.imgui.commit}^{commit}`], imgui))) await git(job, root, ['fetch', 'origin', REX.imgui.branch], imgui);
+    await git(job, root, ['checkout', '--force', '--detach', REX.imgui.commit], imgui);
+    if (exists(path.join(P, 'rexglue-imgui-rasterizer-gamma.patch'))) await applyPatch(job, root, imgui, path.join(P, 'rexglue-imgui-rasterizer-gamma.patch'));
+    writeJson(stampFile, { hash: want, commit: REX.commit, at: new Date().toISOString() });
+    return null;
+  }
+
+  // BFBC2-recomp\game: the manifest reads game/Default.xex etc. A junction to the game files.
+  function linkGame(root, data) {
+    const link = path.join(tree(root), 'game');
+    let st = null;
+    try { st = fs.lstatSync(link); } catch { /* none */ }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        let cur = null;
+        try { cur = fs.realpathSync(link); } catch { /* broken */ }
+        if (cur && path.resolve(cur).toLowerCase() === path.resolve(data).toLowerCase()) return;
+        fs.unlinkSync(link);
+      } else if (path.resolve(link).toLowerCase() === path.resolve(data).toLowerCase()) {
+        return;
+      } else if (fs.readdirSync(link).length === 0) {
+        fs.rmdirSync(link);
+      } else {
+        throw new Error(`${link} already has other game files in it. Move it away, or choose that folder as your game files.`);
+      }
+    }
+    fs.symlinkSync(path.resolve(data), link, 'junction');
+  }
+
+  function codegenHash(root, data) {
+    const T = tree(root);
+    const h = crypto.createHash('sha256');
+    h.update(patchesHash(T));
+    const files = [path.join(T, 'bfbc2_recomp_manifest.toml')];
+    for (const d of ['config', path.join('config', 'dlc')]) {
+      try { for (const f of fs.readdirSync(path.join(T, d)).sort()) files.push(path.join(T, d, f)); } catch { /* */ }
+    }
+    for (const f of files) { try { h.update(fs.readFileSync(f)); } catch { /* */ } }
+    for (const x of ['Default.xex', 'Game.xex', 'Splash.xex']) {
+      const f = findCi(data, x);
+      if (f) h.update(`${x}:${fs.statSync(f).size}`);
+    }
+    const dx = dlc.xexSha(path.join(T, DLC_XEX));
+    if (dx) h.update(`dlc:${dx}`);
+    return h.digest('hex').slice(0, 16);
+  }
+
+  // Bad Company 2's downloadable content brings its own game.xex, which Default.xex runs in
+  // place of the disc's one when the pack is on. "DLC support" translates the newest pack's
+  // program as a second game.xex module (told apart by its entry point, game.xex#<entry>),
+  // using the function hints in config\dlc\<entry>.toml.
+  // The code generator only loads modules from inside the game folder (the "game" junction).
+  const DLC_XEX = path.join('game', 'recomp-dlc', 'GameDlc.xex');
+  const DLC_BEGIN = '# BEGIN launcher DLC module';
+  const DLC_END = '# END launcher DLC module';
+
+  function xexEntry(file) {
+    const b = fs.readFileSync(file);
+    if (b.toString('latin1', 0, 4) !== 'XEX2') throw new Error(`${file} is not an Xbox 360 program.`);
+    const n = b.readUInt32BE(0x14);
+    for (let i = 0; i < n; i++) {
+      const o = 0x18 + i * 8;
+      if (b.readUInt32BE(o) === 0x00010100) return b.readUInt32BE(o + 4);
+    }
+    throw new Error(`${file} has no entry point.`);
+  }
+
+  function setDlcModule(root, entry) {
+    const T = tree(root);
+    const mf = path.join(T, 'bfbc2_recomp_manifest.toml');
+    let text = fs.readFileSync(mf, 'utf8').replace(/\r\n/g, '\n');
+    const a = text.indexOf(DLC_BEGIN), z = text.indexOf(DLC_END);
+    if (a >= 0 && z > a) text = text.slice(0, a).replace(/\n+$/, '\n') + text.slice(z + DLC_END.length).replace(/^\n+/, '');
+    text = text.replace(/\n+$/, '\n');
+    if (entry != null) {
+      const e = entry.toString(16).padStart(8, '0');
+      text += `\n${DLC_BEGIN} (written by BF Recomp Launcher's DLC support step)\n[[modules]]\n`
+        + `guest_path = "game:/game.xex#${e}"\nfile_path = "${DLC_XEX.replace(/\\/g, '/')}"\n`
+        + `out_directory_path = "generated/gamedlc"\nincludes = [\n    "config/dlc/${e}.toml",\n]\n${DLC_END}\n`;
+    }
+    fs.writeFileSync(mf, text);
+  }
+
+  // Returns the SHA-256 of the pack program the build will support, or null for none.
+  function prepareDlc(job, root) {
+    const T = tree(root);
+    const n = dlc.newestXex(root, id);
+    rmrf(path.join(T, 'dlc'));
+    const off = (why) => {
+      if (why) job.log(why);
+      setDlcModule(root, null);
+      rmrf(path.join(T, DLC_XEX));
+      rmrf(path.join(T, 'generated', 'gamedlc'));
+      return null;
+    };
+    if (!n) return off('No downloadable content with its own program is installed; building the disc game only.');
+    const entry = xexEntry(n.xex);
+    const e = entry.toString(16).padStart(8, '0');
+    if (!exists(path.join(T, 'config', 'dlc', `${e}.toml`))) {
+      return off(`${n.pack.name}'s program (entry point 0x${e.toUpperCase()}) has no translation hints in BFBC2-recomp\\config\\dlc yet, so the game is built without it and the pack stays off.`);
+    }
+    const sha = dlc.xexSha(n.xex);
+    const dest = path.join(T, DLC_XEX);
+    if (dlc.xexSha(dest) !== sha) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(n.xex, dest);
+    }
+    setDlcModule(root, entry);
+    job.log(`Adding ${n.pack.name} (update ${n.pack.update}, game.xex#${e}) to the build.`);
+    return sha;
+  }
+
+  rec.install = async (root, job, step, opts) => {
+    const T = tree(root), B = outDir(root);
+    if (!exists(T)) throw new Error(`The BFBC2-recomp folder is missing from ${root}.`);
+    const jobs = toolchain.buildJobs(opts.jobs);
+    await step('tools', () => toolchain.ensure(job, root, rec.tools));
+    const data = await step('files', () => prepareFiles(job, root, rec, opts.source));
+    await step('sdk', () => ensureSdk(job, root, Math.min(jobs, 8)));
+    linkGame(root, data);
+    const dlcSha = await step('dlc', () => prepareDlc(job, root));
+
+    const tc = toolchain.cmakeToolArgs(root, { cl: false });
+    const configure = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
+      '-DBFBC2_ENABLE_REGPU=OFF', ...tc], { cwd: T }, label);
+
+    await step('code', async () => {
+      const hash = codegenHash(root, data);
+      const stamp = path.join(T, 'generated', '.bfr-codegen.json');
+      if (readJson(stamp, {}).hash === hash && exists(path.join(T, 'generated', 'default', 'sources.cmake'))) return 'skip';
+      job.log('Configuring the ReXGlue SDK…');
+      await configure('Configuring');
+      job.log('Building the code generator (rexglue)…');
+      await cmake(job, root, ['--build', B, '-j', String(jobs), '--target', 'rexglue'], { cwd: T }, 'Code generator');
+      const progs = `Default.xex, Game.xex, Splash.xex${dlcSha ? ' and the DLC\'s game.xex' : ''}`;
+      job.log(`Generating the game's code from ${progs} (${dlcSha ? '15-30' : '5-15'} minutes; it shows no progress until it's done)…`);
+      // rexglue prints nothing while it works, so show the time spent instead.
+      const t0 = Date.now();
+      const tick = () => {
+        const s = Math.floor((Date.now() - t0) / 1000);
+        job.progress(null, `Generating the game code (${progs})… ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} elapsed`);
+      };
+      tick();
+      const timer = setInterval(tick, 1000);
+      try {
+        await cmake(job, root, ['--build', B, '--target', 'bfbc2_recomp_codegen'], { cwd: T }, 'Generating');
+      } finally {
+        clearInterval(timer);
+      }
+      if (!exists(path.join(T, 'generated', 'default', 'sources.cmake'))) throw new Error('Code generation made no generated/default/sources.cmake.');
+      writeJson(stamp, { hash, at: new Date().toISOString() });
+      return null;
+    });
+
+    await step('build', async () => {
+      job.log('Configuring the game build…');
+      await configure('Configuring');
+      job.log(`Compiling with ${jobs} parallel jobs. The first build takes a while (30-90 minutes).`);
+      await cmake(job, root, ['--build', B, '-j', String(jobs)], { cwd: T }, 'Compiling');
+      if (!exists(path.join(B, 'bfbc2_recomp.exe'))) throw new Error('The build made no bfbc2_recomp.exe.');
+      return null;
+    });
+
+    await step('install', async () => {
+      const L = layout(root, id);
+      fs.mkdirSync(L.app, { recursive: true });
+      for (const f of fs.readdirSync(B)) {
+        if (/\.(exe|dll)$/i.test(f) || f === 'recomplauncher.json') fs.copyFileSync(path.join(B, f), path.join(L.app, f));
+      }
+      for (const f of ['recomplauncher.json', 'THIRD_PARTY_NOTICES.txt']) {
+        if (exists(path.join(T, f))) fs.copyFileSync(path.join(T, f), path.join(L.app, f));
+      }
+      writeToml(root, {});
+      saveState(root, id, { builtAt: new Date().toISOString(), dlcXex: dlcSha || null });
+      // The build now runs the newest pack's program: switch that pack on (and anything it can't run off).
+      dlc.enableBuilt(root, id);
+      return null;
+    });
+  };
+
+  // recomplauncher.json: the game's own description of its settings.
+  rec.manifest = (root) => readJson(path.join(tree(root), 'recomplauncher.json'), null)
+    || readJson(path.join(layout(root, id).app, 'recomplauncher.json'), null);
+
+  // bfbc2_recomp.toml: flat "key = value"; values kept as TOML text.
+  function readToml(root) {
+    const out = {};
+    try {
+      for (const line of fs.readFileSync(configFile(root), 'utf8').split(/\r?\n/)) {
+        if (/^\s*\[/.test(line)) break;
+        const m = /^\s*([A-Za-z0-9_.-]+)\s*=\s*(.*?)\s*$/.exec(line);
+        if (m) out[m[1]] = m[2];
+      }
+    } catch { /* none yet */ }
+    return out;
+  }
+  function tomlString(s) { return `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`; }
+  function writeToml(root, values) {
+    const file = configFile(root);
+    const m = rec.manifest(root) || {};
+    const cfg = (m.config || [])[0] || {};
+    let lines = [];
+    try { lines = fs.readFileSync(file, 'utf8').split(/\r?\n/); } catch { /* new */ }
+    const fresh = !lines.length;
+    const set = { ...(fresh ? cfg.new || {} : {}), ...values };
+    const st = loadState(root, id);
+    if (st.data) set[cfg.game_path || 'game_data_root'] = tomlString(path.resolve(st.data));
+    let end = lines.findIndex((l) => /^\s*\[/.test(l));
+    if (end < 0) end = lines.length;
+    for (const [k, v] of Object.entries(set)) {
+      const i = lines.slice(0, end).findIndex((l) => new RegExp(`^\\s*${k.replace(/[.]/g, '\\.')}\\s*=`).test(l));
+      if (i >= 0) lines[i] = `${k} = ${v}`;
+      else { lines.splice(end, 0, `${k} = ${v}`); end++; }
+    }
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+  }
+  rec.readSettings = (root) => readToml(root);
+  rec.writeSettings = (root, values) => writeToml(root, values);
+
+  rec.play = async (root) => {
+    const L = layout(root, id);
+    const exe = path.join(L.app, 'bfbc2_recomp.exe');
+    if (!exists(exe)) throw new Error('Bad Company 2 is not built yet.');
+    const st = loadState(root, id);
+    if (!st.data || !exists(path.join(st.data, 'default.xex'))) throw new Error('The game files are missing: choose them again.');
+    dlc.checkPlayable(root, id);
+    writeToml(root, {});
+    fs.mkdirSync(L.user, { recursive: true });
+    const m = rec.manifest(root) || {};
+    const fill = (a) => a.replace(/\{data\}/g, L.user).replace(/\{install\}/g, L.app);
+    const args = ((m.start && m.start.args) || ['--normal_frontend_settings=true', '--readback_resolve=fast', '--user_data_root={data}',
+      '--log_flush_interval=1']).map(fill);
+    return { exe, args, cwd: L.app, env: process.env };
+  };
+  rec.folders = (root) => {
+    const L = layout(root, id);
+    return { app: L.app, data: loadState(root, id).data, user: L.user, logs: path.join(L.app, 'logs'), source: tree(root) };
+  };
+  rec.clearCache = (root) => rmrf(path.join(layout(root, id).user, 'cache'));
+  return rec;
+})();
+
+const list = [bf1943, bfbc1, bfbc2];
+const byId = Object.fromEntries(list.map((g) => [g.id, g]));
+
+module.exports = { list, byId, layout, loadState, saveState };

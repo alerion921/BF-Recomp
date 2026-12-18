@@ -1,0 +1,228 @@
+// bf1943 looks (bf_look.xesli) on apply_gamma_output.rgb, inside the gamma
+// pass's pixel shader (pixel_index, xe_apply_gamma_source).
+{
+  float3_xe look_color = apply_gamma_output.rgb;
+  float2_xe look_pixel = float2_xe(pixel_index) + 0.5f;
+  float2_xe look_uv = look_pixel * push_const_xe(bf_size).zw;
+  float look_mode = push_const_xe(bf_look).x;
+  // +16: the scene went through the filmic curve (HDR10 below undoes it).
+  bool look_filmic = look_mode > 15.5f;
+  if (look_filmic) look_mode -= 16.0f;
+  float grade = push_const_xe(bf_adjust).z;
+  if (look_mode < 0.5f && grade > 0.0f) {
+    // Enhanced: a cinematic grade over the game's flat, hazy tone map.
+    // Local contrast first (the frame minus a blur 2 pixels each way, so
+    // planks, rivets and leaves stand out), then an S curve around the
+    // midtones, vibrance (dull colours raised the most, skin kept), warm
+    // highlights and slightly cool shadows.
+    int2_xe size_max = int2_xe(push_const_xe(bf_size).xy) - 1;
+    int2_xe p = int2_xe(pixel_index);
+    float3_xe blur = float3_xe(0.0f, 0.0f, 0.0f);
+    for (int k = -2; k <= 2; k += 4) {
+      blur += texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(k, 0), int2_xe(0, 0), size_max), 0).rgb +
+              texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(0, k), int2_xe(0, 0), size_max), 0).rgb;
+    }
+    blur *= 0.25f;
+    float3_xe c = saturate_xe(look_color + (look_color - blur) * (0.3f * grade));
+    float luma = BfLuma(c);
+    // S curve: deeper shadows, the midtones held; the highlights rolled off
+    // rather than pushed up (sunlit planks and paint went to white).
+    float3_xe curve = c * c * (3.0f - 2.0f * c);
+    c = c + (curve - c) * (0.3f * grade);
+    float3_xe over = max(c - 0.72f, float3_xe(0.0f, 0.0f, 0.0f));
+    c -= over * (0.45f * grade);
+    c = saturate_xe((c - 0.02f * grade) / (1.0f - 0.02f * grade));
+    // A slightly warmer white balance (the game's sunlight reads cold and
+    // the weathered deck teal).
+    c *= float3_xe(1.0f, 1.0f, 1.0f) + grade * float3_xe(0.03f, 0.005f, -0.035f);
+    // Vibrance, but not on teal and cyan (the deck's weathered paint and the
+    // sky's haze went neon), and less on what is already strong.
+    luma = BfLuma(c);
+    float sat = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+    float cyan = saturate_xe((min(c.g, c.b) - c.r) * 6.0f) * (1.0f - saturate_xe(abs(c.g - c.b) * 8.0f));
+    float boost = 1.0f + grade * (0.12f + 0.25f * (1.0f - saturate_xe(sat * 2.5f))) * (1.0f - 0.8f * cyan);
+    float3_xe grey = float3_xe(luma, luma, luma);
+    c = saturate_xe(grey + (c - grey) * boost);
+    // Warm sun in the highlights, a touch of blue in the shadows.
+    float hi = smoothstep(0.45f, 1.0f, luma), lo = 1.0f - smoothstep(0.0f, 0.35f, luma);
+    c *= float3_xe(1.0f, 1.0f, 1.0f) + grade * (float3_xe(0.05f, 0.02f, -0.04f) * hi +
+                                                   float3_xe(-0.02f, 0.0f, 0.03f) * lo);
+    look_color = saturate_xe(c);
+  } else if (look_mode > 0.5f && look_mode < 1.5f) {
+    // Toon: flat colour bands with the hue kept, and dark outlines where the
+    // brightness changes sharply.
+    float luma = BfLuma(look_color);
+    // Four bands with short soft steps between them.
+    float steps = luma * 4.0f;
+    float band = (floor(steps) + smoothstep(0.4f, 0.6f, steps - floor(steps))) / 4.0f;
+    band = max(band, 0.08f);
+    float3_xe flat_color = look_color * (band / max(luma, 0.02f));
+    float3_xe grey = float3_xe(band, band, band);
+    // A bit more saturated, like painted.
+    flat_color = saturate_xe(grey + (flat_color - grey) * 1.35f);
+    int2_xe size_max = int2_xe(push_const_xe(bf_size).xy) - 1;
+    int2_xe p = int2_xe(pixel_index);
+    float l_l = BfLuma(texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(-1, 0), int2_xe(0, 0), size_max), 0).rgb);
+    float l_r = BfLuma(texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(1, 0), int2_xe(0, 0), size_max), 0).rgb);
+    float l_u = BfLuma(texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(0, -1), int2_xe(0, 0), size_max), 0).rgb);
+    float l_d = BfLuma(texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(0, 1), int2_xe(0, 0), size_max), 0).rgb);
+    float edge = abs(l_r - l_l) + abs(l_d - l_u);
+    float line_amount = smoothstep(0.12f, 0.3f, edge);
+    look_color = flat_color * (1.0f - 0.85f * line_amount);
+  } else if (look_mode > 3.5f) {
+    // Vivid: bright and colourful (bf1943's sunny look on any game). The
+    // film grain smoothed away where the picture is flat (edges kept), the
+    // midtones lifted, dull colours made stronger more than already strong
+    // ones (vibrance), a grey sky turned blue, a gentle S curve for punch,
+    // highlights a touch warm.
+    // The neighbourhood's average (the grain smoothed out): the sky is found
+    // and coloured from it, so grain cannot flicker in and out of it.
+    float3_xe look_smooth = look_color;
+    {
+      int2_xe size_max = int2_xe(push_const_xe(bf_size).xy) - 1;
+      int2_xe p = int2_xe(pixel_index);
+      float3_xe c0 = texel_fetch_2d_xe(xe_apply_gamma_source, p, 0).rgb;
+      // A cross 2 pixels each way (the grain is coarser than a pixel at the
+      // game's scaled resolutions).
+      float3_xe n = c0;
+      for (int k = 1; k <= 2; ++k) {
+        n += texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(-k, 0), int2_xe(0, 0), size_max), 0).rgb +
+             texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(k, 0), int2_xe(0, 0), size_max), 0).rgb +
+             texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(0, -k), int2_xe(0, 0), size_max), 0).rgb +
+             texel_fetch_2d_xe(xe_apply_gamma_source, clamp(p + int2_xe(0, k), int2_xe(0, 0), size_max), 0).rgb;
+      }
+      float3_xe avg = n / 9.0f;
+      look_smooth = saturate_xe(look_color + (avg - c0));
+      // Small differences are grain; large ones are edges and detail.
+      float diff = abs(BfLuma(c0) - BfLuma(avg));
+      look_color += (avg - c0) * (1.0f - smoothstep(0.04f, 0.12f, diff));
+    }
+    float3_xe c = pow(saturate_xe(look_color), float3_xe(0.82f, 0.82f, 0.82f));
+    {
+      // The sky: bright, low in colour (grey haze and overcast) or already
+      // bluish, in the upper part of the picture. Towards a clear blue that
+      // keeps the clouds' shading; the brightest (cloud tops) stay white.
+      float3_xe sm = pow(look_smooth, float3_xe(0.82f, 0.82f, 0.82f));
+      float l = BfLuma(sm);
+      float s = max(max(sm.r, sm.g), sm.b) - min(min(sm.r, sm.g), sm.b);
+      float bluish = saturate_xe((sm.b - sm.r) * 6.0f);
+      float sky = (1.0f - smoothstep(0.3f, 0.62f, look_uv.y)) * smoothstep(0.2f, 0.36f, l) *
+                  max(1.0f - smoothstep(0.08f, 0.2f, s), bluish);
+      float cloud = smoothstep(0.78f, 0.95f, l);
+      // Deeper blue up high, paler towards the horizon.
+      float3_xe pale = float3_xe(0.62f, 0.78f, 0.98f), deep = float3_xe(0.36f, 0.58f, 0.95f);
+      float3_xe blue = pale + (deep - pale) * saturate_xe(1.0f - look_uv.y * 2.2f);
+      // Dark, overcast skies brightened most.
+      float3_xe clear = blue * (0.85f + 0.35f * l);
+      float3_xe white = float3_xe(1.0f, 1.0f, 1.0f) * min(1.0f, l * 1.12f);
+      float3_xe sky_color = clear + (white - clear) * cloud;
+      c += (sky_color - c) * (sky * 0.75f);
+    }
+    float luma = BfLuma(c);
+    float sat = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+    float boost = 1.25f + 0.45f * (1.0f - saturate_xe(sat * 2.0f));
+    float3_xe grey = float3_xe(luma, luma, luma);
+    c = saturate_xe(grey + (c - grey) * boost);
+    float3_xe curve = c * c * (3.0f - 2.0f * c);
+    c = c + (curve - c) * 0.3f;
+    c *= float3_xe(1.0f, 1.0f, 1.0f) + float3_xe(0.03f, 0.01f, -0.02f) * smoothstep(0.4f, 1.0f, luma);
+    look_color = saturate_xe(c);
+  } else if (look_mode > 2.5f) {
+    // WW2: 1940s colour newsreel film. Muted warm colour (reds and skin kept,
+    // greens and blues faded), soft contrast with lifted blacks and rolled-off
+    // whites, and per film frame (24 a second) grain, a slight flicker, now
+    // and then a scratch, and a vignette.
+    float seconds = push_const_xe(bf_look).z;
+    float film_frame = floor(seconds * 24.0f);
+    float luma = BfLuma(look_color);
+    float3_xe grey = float3_xe(luma, luma, luma);
+    // Blues (the sky, the sea) faded the most: the warm tint below turns a
+    // half-faded blue teal.
+    float blue = saturate_xe((look_color.b - max(look_color.r, look_color.g)) * 4.0f);
+    float3_xe muted = grey + (look_color - grey) * (0.55f - 0.4f * blue);
+    // Warm sepia stock: red up, green a little and blue more down (equal
+    // red and green reads olive), the shadows browner.
+    muted *= float3_xe(1.1f, 0.98f, 0.78f);
+    muted += float3_xe(0.012f, 0.0f, -0.01f) * (1.0f - luma);
+    // Soft S curve between a lifted black and a dim white.
+    float3_xe curve = muted * muted * (3.0f - 2.0f * muted);
+    float3_xe film = saturate_xe(0.06f + (muted + (curve - muted) * 0.5f) * 0.88f);
+    // Grain in 2x2 clumps, stronger in the mid-tones.
+    float grain = BfHash(floor(look_pixel * 0.5f) + film_frame * 31.0f) - 0.5f;
+    film += grain * (0.05f + 0.06f * luma * (1.0f - luma));
+    // Flicker.
+    film *= 1.0f + (BfHash(float2_xe(film_frame, 7.0f)) - 0.5f) * 0.05f;
+    // A thin pale scratch in about one film frame in eight.
+    float scratch_x = BfHash(float2_xe(film_frame, 3.0f));
+    if (BfHash(float2_xe(film_frame, 11.0f)) > 0.875f) {
+      float width = 1.5f * push_const_xe(bf_size).z;
+      film += 0.12f * (1.0f - smoothstep(0.0f, width, abs(look_uv.x - scratch_x))) *
+              BfNoise(float2_xe(look_uv.y * 40.0f, film_frame));
+    }
+    float2_xe from_center = look_uv - 0.5f;
+    film *= 1.0f - 0.7f * dot(from_center, from_center);
+    look_color = saturate_xe(film);
+  } else if (look_mode > 1.5f) {
+    // Noir: hard black and white, only strong reds stay (deep red).
+    float luma = BfLuma(look_color);
+    // Pure reds only: skin and orange wood have too much green.
+    float other = max(look_color.g, look_color.b) / max(look_color.r, 0.001f);
+    float red_amount = (1.0f - smoothstep(0.25f, 0.42f, other)) *
+                       smoothstep(0.18f, 0.35f, look_color.r);
+    float g = saturate_xe((luma - 0.45f) * 1.45f + 0.5f);
+    // Film grain and a dark vignette.
+    g += (BfHash(look_pixel + floor(push_const_xe(bf_look).z * 24.0f) * 17.0f) - 0.5f) * 0.07f;
+    float2_xe from_center = look_uv - 0.5f;
+    float vignette = 1.0f - 0.9f * dot(from_center, from_center);
+    float3_xe grey = float3_xe(g, g, g) * vignette;
+    float3_xe red = float3_xe(saturate_xe(0.22f + luma * 1.7f), 0.02f, 0.03f) * vignette;
+    look_color = saturate_xe(grey + (red - grey) * red_amount);
+  }
+  // BRIGHTNESS and GAMMA (bf_look.h): the midtones bent by the gamma, then
+  // the whole frame lifted or darkened (more in the shadows when lifted).
+  {
+    float bright = push_const_xe(bf_adjust).x, gamma = push_const_xe(bf_adjust).y;
+    if (gamma > 0.0f && abs(gamma - 1.0f) > 0.001f)
+      look_color = pow(saturate_xe(look_color), float3_xe(1.0f, 1.0f, 1.0f) / gamma);
+    if (abs(bright) > 0.001f)
+      look_color = saturate_xe(look_color * (1.0f + 0.5f * bright) + float3_xe(0.08f, 0.08f, 0.08f) * bright);
+  }
+  // HDR10 output (xenia/ui/vulkan/bf_hdr.h): y the game's white in nits (0 when
+  // the swapchain is SDR), w the peak. The frame is taken as gamma 2.2, its
+  // top end (brightest component above 0.55 linear) stretched smoothly up to
+  // the peak, then BT.709 to BT.2020 and the PQ curve.
+  float hdr_white = push_const_xe(bf_look).y;
+  if (hdr_white > 0.0f) {
+    float3_xe lin = pow(max(look_color, float3_xe(0.0f, 0.0f, 0.0f)),
+                        float3_xe(2.2f, 2.2f, 2.2f));
+    float top = max(max(lin.r, lin.g), lin.b);
+    float hdr_peak = push_const_xe(bf_look).w / hdr_white;
+    if (look_filmic && hdr_peak > 1.0f) {
+      // The filmic curve's shoulder (the ACES fit y = x (2.51 x + 0.03) /
+      // (x (2.43 x + 0.59) + 0.14)) undone for the brightest component: the
+      // scene's real highlight. Up to y = 0.5 the SDR frame as it is; above,
+      // towards the scene value (slope matched at 0.5), up to the peak.
+      float y = min(top, 0.99f);
+      float qa = 2.51f - 2.43f * y, qb = 0.03f - 0.59f * y;
+      float x = (-qb + sqrt(qb * qb + 4.0f * qa * 0.14f * y)) / (2.0f * qa);
+      float hdr_l = min(x * 1.404f, hdr_peak);
+      float t = saturate_xe((top - 0.5f) / 0.45f);
+      t = t * t * (3.0f - 2.0f * t);
+      float target = top + (hdr_l - top) * t;
+      lin *= top > 1e-4f ? max(target / top, 1.0f) : 1.0f;
+    } else {
+      float t = saturate_xe((top - 0.55f) / 0.45f);
+      float stretch = 1.0f + (hdr_peak - 1.0f) * (t * t * t);
+      lin *= max(stretch, 1.0f);
+    }
+    float3_xe wide = float3_xe(
+        dot(lin, float3_xe(0.6274f, 0.3293f, 0.0433f)),
+        dot(lin, float3_xe(0.0691f, 0.9195f, 0.0114f)),
+        dot(lin, float3_xe(0.0164f, 0.0880f, 0.8956f)));
+    float3_xe y_m1 = pow(max(wide * (hdr_white / 10000.0f), float3_xe(0.0f, 0.0f, 0.0f)),
+                         float3_xe(0.1593017578125f, 0.1593017578125f, 0.1593017578125f));
+    look_color = pow((0.8359375f + 18.8515625f * y_m1) / (1.0f + 18.6875f * y_m1),
+                     float3_xe(78.84375f, 78.84375f, 78.84375f));
+  }
+  apply_gamma_output.rgb = look_color;
+}

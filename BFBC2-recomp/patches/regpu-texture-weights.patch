@@ -1,0 +1,29 @@
+diff --git a/src/gpu/hlsl.cpp b/src/gpu/hlsl.cpp
+index 4ee67db..ff427f0 100644
+--- a/src/gpu/hlsl.cpp
++++ b/src/gpu/hlsl.cpp
+@@ -788,6 +788,24 @@ struct Emitter
+             body = "{ float4 t = float4(ddx(" + a + "), ddy(" + a + "), ddx(" + b + "), ddy(" + b + ")); " +
+                 DestSwizzleWrite(f.dest, f.destSwizzle, "t") + "}";
+         }
++        else if (f.opcode == 19 && (f.dimension == 0 || f.dimension == 1) && !getenv("REGPU_NO_TEXTURE_WEIGHTS"))
++        {
++            static const char comp[] = "xyzw";
++            const std::string reg = "r[" + std::to_string(f.src) + "].";
++            const std::string x = reg + comp[f.srcSwizzle & 3];
++            const std::string y = reg + comp[(f.srcSwizzle >> 2) & 3];
++            constexpr float roundingOffset = 1.5f / 1024.0f - 0.5f;
++            char weights[320];
++            if (f.dimension == 0)
++                snprintf(weights, sizeof(weights), "float4(frac(%s%s + %.9g), 0, 0, 0)", x.c_str(),
++                    f.denormalized ? "" : (" * tinfo[" + std::to_string(f.constIndex) + "].y").c_str(), f.offsetX + roundingOffset);
++            else
++                snprintf(weights, sizeof(weights), "float4(frac(float2(%s, %s)%s + float2(%.9g, %.9g)), 0, 0)", x.c_str(), y.c_str(),
++                    f.denormalized ? "" : (" * float2(tinfo[" + std::to_string(f.constIndex) + "].yz)").c_str(),
++                    f.offsetX + roundingOffset, f.offsetY + roundingOffset);
++            body = "{ float4 t = " + std::string(weights) + "; " + DestSwizzleWrite(f.dest, f.destSwizzle, "t") + "}";
++            result.usedTextureSlots |= 1u << f.constIndex;
++        }
+         else
+             body = DestSwizzleWrite(f.dest, f.destSwizzle, "float4(0, 0, 0, 0)"); // other texture queries
+         if (f.predicated)

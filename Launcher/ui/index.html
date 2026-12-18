@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>BF Recomp</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="titlebar">
+    <div class="brand"><img src="art/icon.png" alt=""><span>BF <b>RECOMP</b></span></div>
+    <div class="titlebar-fill"></div>
+    <div class="winbtns">
+      <button data-win="min" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button>
+      <button data-win="max" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7"/></svg></button>
+      <button data-win="close" class="close" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidebar">
+      <div class="nav-label">Library</div>
+      <div id="library"></div>
+      <div class="nav-spacer"></div>
+      <div class="nav-label">Launcher</div>
+      <button class="nav-item" data-page="tools">
+        <svg viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/></svg>
+        <span>Build tools</span><i id="tools-dot" class="dot"></i>
+      </button>
+      <button class="nav-item" data-page="prefs">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        <span>Preferences</span>
+      </button>
+    </nav>
+
+    <main id="main">
+      <!-- Game page -->
+      <section id="page-game" class="page">
+        <div class="hero">
+          <div class="hero-art" id="hero-art"></div>
+          <div class="hero-shade"></div>
+          <div class="hero-body">
+            <div class="hero-tags" id="hero-tags"></div>
+            <h1 id="hero-title"></h1>
+            <p id="hero-blurb"></p>
+            <div class="hero-actions">
+              <button id="primary" class="btn primary big"></button>
+              <button id="secondary" class="btn ghost big hidden"></button>
+              <div class="hero-meta" id="hero-meta"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tabs" id="tabs">
+          <button data-tab="setup" class="on">Setup</button>
+          <button data-tab="settings">Settings</button>
+          <button data-tab="folders">Folders</button>
+          <button data-tab="dlc" id="tab-btn-dlc" class="hidden">DLC</button>
+          <button data-tab="servers">Servers</button>
+        </div>
+
+        <div class="tab" id="tab-setup">
+          <div class="grid">
+            <div class="card" id="files-card">
+              <div class="card-head"><h3>Game files</h3><span class="muted" id="files-kind"></span></div>
+              <p class="muted small" id="files-help"></p>
+              <div class="drop" id="drop">
+                <div class="drop-path" id="files-path">Drop your game file or folder here</div>
+                <div class="drop-note" id="files-note"></div>
+              </div>
+              <div class="row-btns">
+                <button class="btn" id="pick-file">Choose file…</button>
+                <button class="btn" id="pick-folder">Choose folder…</button>
+              </div>
+            </div>
+
+            <div class="card" id="steps-card">
+              <div class="card-head"><h3>Install &amp; build</h3><span class="muted" id="steps-note"></span></div>
+              <ol class="steps" id="steps"></ol>
+              <div class="progress hidden" id="progress">
+                <div class="progress-top"><span id="progress-detail"></span><span id="progress-pct"></span></div>
+                <div class="bar"><i id="progress-bar"></i></div>
+              </div>
+              <div class="alert hidden" id="job-alert"></div>
+            </div>
+          </div>
+
+          <div class="card console-card">
+            <div class="card-head clickable" id="console-toggle">
+              <h3>Output</h3>
+              <div class="card-tools">
+                <button class="btn small" id="open-log">Open build log</button>
+                <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+              </div>
+            </div>
+            <pre class="console" id="console"></pre>
+          </div>
+        </div>
+
+        <div class="tab hidden" id="tab-settings">
+          <div id="settings-body"></div>
+        </div>
+
+        <div class="tab hidden" id="tab-folders">
+          <div class="card">
+            <div class="list" id="folders"></div>
+          </div>
+        </div>
+
+        <div class="tab hidden" id="tab-dlc">
+          <div class="card" id="dlc-add-card">
+            <div class="card-head"><h3>Add downloadable content</h3><span class="muted small" id="dlc-tool"></span></div>
+            <div class="drop dlc-drop" id="dlc-drop">
+              <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+              <div class="dlc-drop-title">Drop map packs here</div>
+              <div class="muted small">Xbox 360 LIVE packages, folders of them, already unpacked packs, or <b>.zip</b>, <b>.7z</b> and <b>.rar</b> archives. Several at once is fine.</div>
+            </div>
+            <div class="progress hidden" id="dlc-progress">
+              <div class="progress-top"><span id="dlc-detail"></span><span id="dlc-pct"></span></div>
+              <div class="bar"><i id="dlc-bar"></i></div>
+            </div>
+            <div class="alert hidden" id="dlc-result"></div>
+            <div class="row-btns">
+              <button class="btn" id="dlc-add-file">Add files…</button>
+              <button class="btn" id="dlc-add-folder">Add folder…</button>
+              <button class="btn ghost" id="dlc-cancel">Cancel</button>
+              <button class="btn ghost" id="dlc-open">Open DLC folder</button>
+            </div>
+          </div>
+
+          <div class="card" id="dlc-card">
+            <div class="card-head"><h3>Installed</h3><span class="muted" id="dlc-note"></span></div>
+            <div class="dlc-list" id="dlc-list"></div>
+            <div class="alert hidden" id="dlc-alert"></div>
+          </div>
+
+          <div class="card console-card" id="dlc-console-card">
+            <div class="card-head clickable" id="dlc-console-toggle">
+              <h3>Output</h3>
+              <div class="card-tools">
+                <button class="btn small" id="dlc-open-log">Open log</button>
+                <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+              </div>
+            </div>
+            <pre class="console" id="dlc-console"></pre>
+          </div>
+        </div>
+
+        <div class="tab hidden" id="tab-servers"></div>
+      </section>
+
+      <!-- Tools page -->
+      <section id="page-tools" class="page hidden">
+        <div class="page-head">
+          <h1>Build tools</h1>
+          <p class="muted">Everything the games are built with, downloaded once into <code>Tools</code> and <code>SDK</code> next to the launcher and shared by all three games. Nothing is installed into Windows.</p>
+        </div>
+        <div class="card">
+          <div class="list" id="tools-list"></div>
+          <div class="row-btns end">
+            <button class="btn" id="tools-open">Open folder</button>
+            <button class="btn primary" id="tools-install">Install all</button>
+          </div>
+        </div>
+        <div class="card console-card open">
+          <div class="card-head"><h3>Output</h3></div>
+          <div class="progress hidden" id="tools-progress">
+            <div class="progress-top"><span id="tools-detail"></span><span id="tools-pct"></span></div>
+            <div class="bar"><i id="tools-bar"></i></div>
+          </div>
+          <pre class="console" id="tools-console"></pre>
+        </div>
+      </section>
+
+      <!-- Preferences -->
+      <section id="page-prefs" class="page hidden">
+        <div class="page-head">
+          <h1>Preferences</h1>
+          <p class="muted">Shared by all the games.</p>
+        </div>
+        <div class="card">
+          <div class="setting">
+            <div><div class="s-label">Player name</div><div class="s-help">Your gamertag in Battlefield 1943 and Bad Company.</div></div>
+            <input id="pref-name" type="text" maxlength="15" spellcheck="false">
+          </div>
+          <div class="setting">
+            <div><div class="s-label">Build jobs</div><div class="s-help">How many files are compiled at once. Fewer uses less memory; each job can need 1-2 GB.</div></div>
+            <div class="seg" id="pref-jobs"></div>
+          </div>
+          <div class="setting">
+            <div><div class="s-label">Master server</div><div class="s-help">Lists internet servers and publishes yours. Use the dankelsoft one, the address of your own (its api.php), or leave it empty for your network only.</div></div>
+            <div class="pref-master"><input id="pref-master" type="text" spellcheck="false" placeholder="Network only"><button class="btn" id="pref-master-test">Test</button></div>
+          </div>
+          <div class="setting">
+            <div><div class="s-label">Launcher folder</div><div class="s-help" id="pref-root"></div></div>
+            <button class="btn" id="pref-open-root">Open</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toasts"></div>
+  <script src="app.js"></script>
+  <script src="servers.js"></script>
+</body>
+</html>

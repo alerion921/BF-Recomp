@@ -1,0 +1,101 @@
+diff --git a/src/audio/audio_system.cpp b/src/audio/audio_system.cpp
+index 19d46ad..2aa2b85 100644
+--- a/src/audio/audio_system.cpp
++++ b/src/audio/audio_system.cpp
+@@ -10,6 +10,10 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ 
+ #include <rex/assert.h>
+ #include <rex/audio/audio_driver.h>
+@@ -45,16 +49,63 @@ namespace {
+ class SilentAudioDriver final : public rex::audio::AudioDriver {
+  public:
+   SilentAudioDriver(rex::memory::Memory* memory, rex::thread::Semaphore* semaphore)
+-      : AudioDriver(memory), semaphore_(semaphore) {}
++      : AudioDriver(memory), semaphore_(semaphore), consumer_([this]() { ConsumerMain(); }) {}
++
++  ~SilentAudioDriver() override {
++    {
++      std::lock_guard lock(mutex_);
++      running_ = false;
++    }
++    wake_.notify_one();
++    consumer_.join();
++  }
+ 
+   void SubmitFrame(uint32_t /*samples_ptr*/) override {
+-    if (semaphore_) {
+-      semaphore_->Release(1, nullptr);
++    {
++      std::lock_guard lock(mutex_);
++      ++queued_frames_;
+     }
++    wake_.notify_one();
+   }
+ 
+  private:
++  void ConsumerMain() {
++    constexpr auto kFrameDuration = std::chrono::nanoseconds(5'333'333);
++    auto next_release = std::chrono::steady_clock::time_point{};
++    std::unique_lock lock(mutex_);
++    while (running_) {
++      wake_.wait(lock, [this]() { return !running_ || queued_frames_ != 0; });
++      if (!running_) {
++        break;
++      }
++
++      const auto now = std::chrono::steady_clock::now();
++      if (next_release == std::chrono::steady_clock::time_point{} ||
++          now - next_release > kFrameDuration * 4) {
++        next_release = now;
++      }
++      next_release += kFrameDuration;
++      wake_.wait_until(lock, next_release, [this]() { return !running_; });
++      if (!running_) {
++        break;
++      }
++
++      --queued_frames_;
++      lock.unlock();
++      if (semaphore_) {
++        const bool released = semaphore_->Release(1, nullptr);
++        assert_true(released);
++      }
++      lock.lock();
++    }
++  }
++
+   rex::thread::Semaphore* semaphore_;
++  std::mutex mutex_;
++  std::condition_variable wake_;
++  size_t queued_frames_ = 0;
++  bool running_ = true;
++  std::thread consumer_;
+ };
+ 
+ int32_t AudioWorkerNativePriority() {
+diff --git a/src/audio/sdl/sdl_audio_system.cpp b/src/audio/sdl/sdl_audio_system.cpp
+index 68da0cf..9789d55 100644
+--- a/src/audio/sdl/sdl_audio_system.cpp
++++ b/src/audio/sdl/sdl_audio_system.cpp
+@@ -45,10 +45,10 @@ X_STATUS SDLAudioSystem::CreateDriver([[maybe_unused]] size_t index,
+ 
+ void SDLAudioSystem::DestroyDriver(AudioDriver* driver) {
+   assert_not_null(driver);
+-  auto sdldriver = dynamic_cast<SDLAudioDriver*>(driver);
+-  assert_not_null(sdldriver);
+-  sdldriver->Shutdown();
+-  delete sdldriver;
++  if (auto* sdl_driver = dynamic_cast<SDLAudioDriver*>(driver)) {
++    sdl_driver->Shutdown();
++  }
++  delete driver;
+ }
+ 
+ }  // namespace rex::audio::sdl

@@ -1,0 +1,1642 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e254884..1b78d34 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -86,6 +86,9 @@ endif()
+ add_executable(regpu_linkcheck EXCLUDE_FROM_ALL tests/linkcheck.cpp)
+ target_link_libraries(regpu_linkcheck PRIVATE regpu)
+ 
++add_executable(regpu_lifecycle_test EXCLUDE_FROM_ALL tests/lifecycle.cpp)
++target_link_libraries(regpu_lifecycle_test PRIVATE regpu)
++
+ # Xenos shader disassembler / translator check (xenos_dis --hlsl <ucode files>).
+ add_executable(regpu_dis EXCLUDE_FROM_ALL tools/xenos_dis.cpp)
+ target_include_directories(regpu_dis PRIVATE src)
+diff --git a/include/regpu/regpu.h b/include/regpu/regpu.h
+index a6f52b1..a695f32 100644
+--- a/include/regpu/regpu.h
++++ b/include/regpu/regpu.h
+@@ -90,6 +90,9 @@ struct Host
+     uint32_t (*alloc)(bool physical, uint32_t size, uint32_t align) = nullptr;
+     // Runs body on a new thread that can call guest code (a host-created guest thread).
+     void (*createThread)(const char* name, void (*body)(PPCContext&)) = nullptr;
++    // Waits for and releases every thread created through createThread. Stop calls this after
++    // asking those threads to exit and before releasing renderer state.
++    void (*joinThreads)() = nullptr;
+     // The calling guest thread's processor control region (KPCR) guest address.
+     uint32_t (*currentPcr)() = nullptr;
+     // Calls guest code at address with ctx's registers (the graphics interrupt callback).
+@@ -147,6 +150,9 @@ Host& GetHost();
+ // Opens the window and the D3D12 device, and starts the command processor. Call once, after filling
+ // in Config and Host, before the game calls VdInitializeRingBuffer.
+ void Start();
++// Stops accepting GPU work, wakes and joins every ReGPU-owned and host-created guest thread,
++// saves caches, and releases presentation resources. Idempotent; Start cannot be called again.
++void Stop();
+ // The debug server's controller (REGPU_DEBUG=1; tools/regpuctl.py press/hold/stick/trigger): the game
+ // merges it into player 1's pad where it reads XInput (XInputGetState / XamInputGetState). False when
+ // nothing is held. Buttons use the XInput bits.
+@@ -173,7 +179,7 @@ void LogCrashContext();
+ // The game draws its 3D view wider than 16:9 itself (a widescreen patch): ReGPU then leaves its
+ // field of view alone instead of widening it (Hor+) at wide resolutions.
+ void SetGameWidescreen(bool on);
+-// Call when the game has stopped drawing (the window is closing): flushes the shader and pipeline caches.
++// Flushes the shader and pipeline caches without stopping ReGPU.
+ void SaveCaches();
+ // The output (drawing) resolution while the game runs: Config's width and height at start. Taken at
+ // the start of the next frame (the host GPU idle; surfaces, upscaler and swap chain rebuilt). The
+diff --git a/src/debug.cpp b/src/debug.cpp
+index fe5922a..d515d49 100644
+--- a/src/debug.cpp
++++ b/src/debug.cpp
+@@ -20,8 +20,11 @@
+ #include <string>
+ #include <string_view>
+ #include <thread>
++#include <unordered_set>
++#include <utility>
+ #include <vector>
+ 
++#include "lifecycle.h"
+ #include "live_switch.h"
+ #include "log.h"
+ #include "memory.h"
+@@ -51,6 +54,11 @@ uint64_t g_swaps = 0; // swaps seen, for the waits
+ std::deque<Clock::time_point> g_swapTimes; // the last second's swaps (fps)
+ std::vector<float> g_frameMs; // frame times (ms) since the last "frametimes"
+ Clock::time_point g_lastSwap{};
++std::mutex g_serverMutex;
++SOCKET g_listener = INVALID_SOCKET;
++std::unordered_set<SOCKET> g_clients;
++std::thread g_serverThread;
++std::vector<std::thread> g_clientThreads;
+ 
+ // Input: buttons held until released, and timed presses/sticks/triggers.
+ struct Timed
+@@ -113,7 +121,9 @@ uint64_t WaitFrames(uint64_t n, double timeoutSeconds)
+ {
+     std::unique_lock lock(g_mutex);
+     const uint64_t target = g_swaps + n;
+-    g_swapped.wait_for(lock, std::chrono::duration<double>(timeoutSeconds), [&] { return g_swaps >= target; });
++    g_swapped.wait_for(lock, std::chrono::duration<double>(timeoutSeconds), [&] {
++        return ReGpuStopping() || g_swaps >= target;
++    });
+     return g_frame;
+ }
+ 
+@@ -268,7 +278,9 @@ std::string Handle(const std::string& line)
+         std::unique_lock lock(g_mutex);
+         const uint64_t before = g_shotsDone;
+         g_shotPath = path;
+-        if (!g_swapped.wait_for(lock, std::chrono::seconds(15), [&] { return g_shotsDone != before; }))
++        if (!g_swapped.wait_for(lock, std::chrono::seconds(15), [&] {
++                return ReGpuStopping() || g_shotsDone != before;
++            }) || ReGpuStopping())
+         {
+             g_shotPath.clear();
+             return Error("no frame came (the game may be loading or paused)");
+@@ -299,7 +311,9 @@ std::string Handle(const std::string& line)
+         g_burstExt = raw ? ".raw" : ".png";
+         g_burstTotal = g_burstLeft = n;
+         g_shotPath = dir + "/s0" + g_burstExt;
+-        if (!g_swapped.wait_for(lock, std::chrono::seconds(60), [&] { return g_shotsDone - before >= n; }))
++        if (!g_swapped.wait_for(lock, std::chrono::seconds(60), [&] {
++                return ReGpuStopping() || g_shotsDone - before >= n;
++            }) || ReGpuStopping())
+         {
+             g_shotPath.clear();
+             g_burstLeft = 0;
+@@ -546,6 +560,10 @@ void Serve(SOCKET client)
+             send(client, reply.data(), int(reply.size()), 0);
+         }
+     }
++    {
++        std::lock_guard lock(g_serverMutex);
++        g_clients.erase(client);
++    }
+     closesocket(client);
+ }
+ }
+@@ -556,11 +574,16 @@ void DebugServerStart()
+     if (!on || !*on || *on == '0')
+         return;
+     const int port = getenv("REGPU_DEBUG_PORT") ? atoi(getenv("REGPU_DEBUG_PORT")) : 7341;
+-    std::thread([port] {
++    g_serverThread = std::thread([port] {
+         SetThreadDescription(GetCurrentThread(), L"debug server");
+         WSADATA wsa;
+-        WSAStartup(MAKEWORD(2, 2), &wsa);
++        if (WSAStartup(MAKEWORD(2, 2), &wsa))
++            return;
+         SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++        {
++            std::lock_guard lock(g_serverMutex);
++            g_listener = listener;
++        }
+         sockaddr_in addr{};
+         addr.sin_family = AF_INET;
+         addr.sin_port = htons(uint16_t(port));
+@@ -568,17 +591,71 @@ void DebugServerStart()
+         if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) || listen(listener, 4))
+         {
+             Log("debug: can't listen on 127.0.0.1:%d", port);
++            bool closeListener = false;
++            {
++                std::lock_guard lock(g_serverMutex);
++                if (g_listener == listener)
++                {
++                    g_listener = INVALID_SOCKET;
++                    closeListener = true;
++                }
++            }
++            if (closeListener)
++                closesocket(listener);
++            WSACleanup();
+             return;
+         }
+         Log("debug: listening on 127.0.0.1:%d (tools/regpuctl.py)", port);
+-        for (;;)
++        while (!ReGpuStopping())
+         {
+             SOCKET client = accept(listener, nullptr, nullptr);
+             if (client == INVALID_SOCKET)
+                 break;
+-            std::thread(Serve, client).detach();
++            std::lock_guard lock(g_serverMutex);
++            if (ReGpuStopping())
++            {
++                closesocket(client);
++                break;
++            }
++            g_clients.insert(client);
++            g_clientThreads.emplace_back(Serve, client);
++        }
++        bool closeListener = false;
++        {
++            std::lock_guard lock(g_serverMutex);
++            if (g_listener == listener)
++            {
++                g_listener = INVALID_SOCKET;
++                closeListener = true;
++            }
+         }
+-    }).detach();
++        if (closeListener)
++            closesocket(listener);
++        WSACleanup();
++    });
++}
++
++void DebugServerStop()
++{
++    SOCKET listener = INVALID_SOCKET;
++    {
++        std::lock_guard lock(g_serverMutex);
++        listener = std::exchange(g_listener, INVALID_SOCKET);
++    }
++    if (listener != INVALID_SOCKET)
++        closesocket(listener);
++    if (g_serverThread.joinable())
++        g_serverThread.join();
++    {
++        std::lock_guard lock(g_serverMutex);
++        for (SOCKET client : g_clients)
++            shutdown(client, SD_BOTH);
++    }
++    g_swapped.notify_all();
++    for (auto& thread : g_clientThreads)
++        if (thread.joinable())
++            thread.join();
++    g_clientThreads.clear();
+ }
+ 
+ bool regpu::DebugPadState(DebugPad& pad)
+diff --git a/src/debug.h b/src/debug.h
+index d037073..cb31f6d 100644
+--- a/src/debug.h
++++ b/src/debug.h
+@@ -5,6 +5,7 @@
+ #include <string>
+ 
+ void DebugServerStart();
++void DebugServerStop();
+ 
+ #include "regpu/regpu.h"
+ 
+diff --git a/src/gpu/frame.cpp b/src/gpu/frame.cpp
+index fda76ab..5c3ab3d 100644
+--- a/src/gpu/frame.cpp
++++ b/src/gpu/frame.cpp
+@@ -123,6 +123,8 @@ std::mutex g_mutex;
+ std::condition_variable g_cv;
+ std::vector<TextureFetch> g_pending;
+ bool g_hasPending = false;
++bool g_stopping = false;
++std::thread g_compositorThread;
+ 
+ constexpr uint32_t kCanvasW = 1280, kCanvasH = 720;
+ 
+@@ -154,7 +156,9 @@ void CompositorLoop()
+         std::vector<TextureFetch> textures;
+         {
+             std::unique_lock lock(g_mutex);
+-            g_cv.wait(lock, [] { return g_hasPending; });
++            g_cv.wait(lock, [] { return g_stopping || g_hasPending; });
++            if (g_stopping)
++                return;
+             textures.swap(g_pending);
+             g_hasPending = false;
+         }
+@@ -282,7 +286,7 @@ void FrameOnSwap(uint64_t frame, uint32_t frontBuffer)
+         return;
+     }
+     static std::once_flag started;
+-    std::call_once(started, [] { std::thread(CompositorLoop).detach(); });
++    std::call_once(started, [] { g_compositorThread = std::thread(CompositorLoop); });
+     {
+         std::lock_guard lock(g_mutex);
+         g_pending.clear();
+@@ -296,3 +300,16 @@ void FrameOnSwap(uint64_t frame, uint32_t frontBuffer)
+     g_frameTextures.clear();
+     g_frameDraws = 0;
+ }
++
++void FrameStop()
++{
++    {
++        std::lock_guard lock(g_mutex);
++        g_stopping = true;
++        g_pending.clear();
++        g_hasPending = false;
++    }
++    g_cv.notify_all();
++    if (g_compositorThread.joinable())
++        g_compositorThread.join();
++}
+diff --git a/src/gpu/gpu.cpp b/src/gpu/gpu.cpp
+index ba7ad94..322469b 100644
+--- a/src/gpu/gpu.cpp
++++ b/src/gpu/gpu.cpp
+@@ -13,11 +13,13 @@
+ #include <deque>
+ #include <chrono>
+ #include <thread>
++#include <utility>
+ 
+ #include <intrin.h>
+ #include <windows.h>
+ 
+ #include "render/presenter.h"
++#include "lifecycle.h"
+ #include "live_switch.h"
+ #include "settings.h"
+ #include "kernel/imports.h"
+@@ -120,9 +122,17 @@ struct Gpu
+ 
+ Gpu g_gpu;
+ bool g_trace = getenv("REGPU_GPUTRACE") != nullptr;
++std::thread g_vblankThread;
++std::thread g_drawThread;
++std::thread g_drawPerfThread;
++std::thread g_watchdogThread;
++std::mutex g_watchdogMutex;
++HANDLE g_drawWorkerHandle = nullptr;
+ 
+ void RaiseInterrupt(uint32_t source, uint32_t cpu)
+ {
++    if (ReGpuStopping())
++        return;
+     {
+         std::lock_guard lock(g_gpu.interruptMutex);
+         g_gpu.pendingInterrupts.push_back({ source, cpu });
+@@ -151,6 +161,7 @@ std::vector<uint8_t> g_file(0x8000 * 4);       // the worker's register file (re
+ // Read when the command processor starts (a host may set REGPU_DRAW_THREAD before regpu::Start).
+ bool g_enabled = false;
+ std::atomic<bool> g_started{ false };
++std::atomic<bool> g_stop{ false };
+ 
+ // Space for a record of `words` payload words; returns where to write it.
+ uint32_t* Begin(uint32_t type, uint32_t words)
+@@ -532,8 +543,11 @@ void WorkerLoop()
+     {
+         uint64_t tail = work::g_tail.load(std::memory_order_relaxed);
+         uint64_t head;
+-        while ((head = work::g_head.load(std::memory_order_acquire)) == tail)
++        while ((head = work::g_head.load(std::memory_order_acquire)) == tail &&
++               !work::g_stop.load(std::memory_order_acquire))
+             work::g_head.wait(head, std::memory_order_acquire);
++        if (head == tail && work::g_stop.load(std::memory_order_acquire))
++            break;
+         // Everything published so far, then let the command processor know.
+         while (tail != head)
+         {
+@@ -606,7 +620,14 @@ void InterruptLoop(PPCContext& ctx)
+         std::vector<std::pair<uint32_t, uint32_t>> sources;
+         {
+             std::unique_lock lock(g_gpu.interruptMutex);
+-            g_gpu.interruptCv.wait(lock, [] { return !g_gpu.pendingInterrupts.empty(); });
++            g_gpu.interruptCv.wait(lock, [] {
++                return ReGpuStopping() || !g_gpu.pendingInterrupts.empty();
++            });
++            if (ReGpuStopping())
++            {
++                g_gpu.pendingInterrupts.clear();
++                return;
++            }
+             sources.swap(g_gpu.pendingInterrupts);
+         }
+         for (auto [source, cpu] : sources)
+@@ -645,6 +666,9 @@ struct Write
+ std::mutex g_mutex;
+ std::condition_variable g_cv, g_done;
+ std::deque<Write> g_queue;
++bool g_started = false;
++bool g_stopping = false;
++std::thread g_thread;
+ 
+ void Main()
+ {
+@@ -652,7 +676,9 @@ void Main()
+     std::unique_lock lock(g_mutex);
+     for (;;)
+     {
+-        g_cv.wait(lock, [] { return !g_queue.empty(); });
++        g_cv.wait(lock, [] { return g_stopping || !g_queue.empty(); });
++        if (g_stopping && g_queue.empty())
++            break;
+         const Write w = g_queue.front();
+         lock.unlock();
+         RendererFenceWait(w.fence, event);
+@@ -665,6 +691,7 @@ void Main()
+         g_queue.pop_front(); // after the write: Add sees it pending until then, keeping the order
+         g_done.notify_all();
+     }
++    CloseHandle(event);
+ }
+ 
+ void Add(uint64_t fence, uint32_t address, uint32_t value, bool raw)
+@@ -678,8 +705,11 @@ void Add(uint64_t fence, uint32_t address, uint32_t value, bool raw)
+             WriteBackNow(address, value);
+         return;
+     }
+-    static std::once_flag started;
+-    std::call_once(started, [] { std::thread(Main).detach(); });
++    if (!g_started)
++    {
++        g_started = true;
++        g_thread = std::thread(Main);
++    }
+     if (!fence)
+         fence = g_queue.back().fence;
+     g_queue.push_back({ fence, address, value, raw });
+@@ -692,6 +722,18 @@ void Drain()
+     std::unique_lock lock(g_mutex);
+     g_done.wait(lock, [] { return g_queue.empty(); });
+ }
++
++void Stop()
++{
++    Drain();
++    {
++        std::lock_guard lock(g_mutex);
++        g_stopping = true;
++    }
++    g_cv.notify_all();
++    if (g_thread.joinable())
++        g_thread.join();
++}
+ }
+ 
+ // Completion signals other than fence writes keep their order behind the fence writes still waiting
+@@ -1099,6 +1141,8 @@ uint32_t ExecutePacket(uint32_t ptr)
+         static const int spinMs = getenv("REGPU_CP_SPIN_MS") ? atoi(getenv("REGPU_CP_SPIN_MS")) : 100;
+         for (int tries = 0;; tries++)
+         {
++            if (ReGpuStopping())
++                break;
+             const uint32_t value = (info & 0x10) ? ReadBack(arg(1)) : Reg(arg(1));
+             if (WaitCompare(info & 7, value & arg(3), arg(2)))
+                 break;
+@@ -1418,31 +1462,28 @@ void CommandProcessorLoop(PPCContext& ctx)
+     if (work::g_enabled)
+     {
+         memcpy(work::g_file.data(), gpureg::LiveFile(), work::g_file.size());
+-        std::thread worker(WorkerLoop);
+-        static HANDLE workerHandle = nullptr;
+-        DuplicateHandle(GetCurrentProcess(), worker.native_handle(), GetCurrentProcess(), &workerHandle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+-        worker.detach();
++        g_drawThread = std::thread(WorkerLoop);
++        DuplicateHandle(GetCurrentProcess(), g_drawThread.native_handle(), GetCurrentProcess(), &g_drawWorkerHandle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+         work::g_started.store(true, std::memory_order_release);
+         Log("gpu: draw worker thread started");
+-        std::thread([] {
+-            for (;;)
++        g_drawPerfThread = std::thread([] {
++            while (!ReGpuWaitForStop(std::chrono::milliseconds(2000)))
+             {
+-                Sleep(2000);
+                 if (getenv("REGPU_PERF"))
+                 {
+                     static uint64_t lastBusy = 0;
+                     FILETIME c, e, k, u;
+                     uint64_t busy = 0;
+-                    if (workerHandle && GetThreadTimes(workerHandle, &c, &e, &k, &u))
++                    if (g_drawWorkerHandle && GetThreadTimes(g_drawWorkerHandle, &c, &e, &k, &u))
+                         busy = (uint64_t(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (uint64_t(u.dwHighDateTime) << 32 | u.dwLowDateTime);
+                     Log("perf: draw worker: %.0f%% busy, %llu drains (%llu waited) in 2 s", (busy - lastBusy) / 1e7 / 2.0 * 100.0,
+                         (unsigned long long)work::g_drains.exchange(0), (unsigned long long)work::g_drainWaits.exchange(0));
+                     lastBusy = busy;
+                 }
+             }
+-        }).detach();
++        });
+     }
+-    for (;;)
++    while (!ReGpuStopping())
+     {
+         uint32_t base, size, generation;
+         {
+@@ -1453,7 +1494,7 @@ void CommandProcessorLoop(PPCContext& ctx)
+         }
+         if (!base || !size)
+         {
+-            Sleep(1);
++            ReGpuWaitForStop(std::chrono::milliseconds(1));
+             continue;
+         }
+         const uint64_t ringDoorbell = g_gpu.ringDoorbell.load(std::memory_order_acquire);
+@@ -1474,6 +1515,8 @@ void CommandProcessorLoop(PPCContext& ctx)
+             // The doorbell is sampled before WPTR so a write between either load and this wait
+             // changes its value and returns immediately. REGPU_NO_CP_WAIT=1 restores polling.
+             static LiveSwitch noWait("REGPU_NO_CP_WAIT");
++            if (ReGpuStopping())
++                break;
+             if (noWait)
+                 Sleep(0);
+             else
+@@ -1494,7 +1537,7 @@ void CommandProcessorLoop(PPCContext& ctx)
+             }
+         }
+         bool replaced = false;
+-        while (!replaced && g_gpu.rptr != wptr)
++        while (!ReGpuStopping() && !replaced && g_gpu.rptr != wptr)
+         {
+ 
+             // A packet may wrap past the end of the ring: run it from a
+@@ -1559,7 +1602,7 @@ void VblankLoop()
+ {
+     SetThreadDescription(GetCurrentThread(), L"gpu vblank");
+     auto next = Clock::now();
+-    for (;;)
++    while (!ReGpuStopping())
+     {
+         // The title presents on vblanks: every one in gameplay, often every second one in menus. It
+         // keeps game time by the clock, not by frames, so vblanks run at twice the frame cap
+@@ -1575,6 +1618,8 @@ void VblankLoop()
+             std::this_thread::sleep_until(next);
+         else
+             PreciseSleepUntil(next, 200);
++        if (ReGpuStopping())
++            break;
+         RaiseInterrupt(0, 2);
+     }
+ }
+@@ -1590,18 +1635,64 @@ void GpuInit()
+     SetReg(0x194C, 0x000002D0); // D1MODE_V_COUNTER
+     SetReg(0x1961, 0x050002D0); // D1MODE_VIEWPORT_SIZE 1280x720
+     SetReg(0x0F01, 0x0000200E); // RB_BC_CONTROL
+-    std::thread(VblankLoop).detach();
++    g_vblankThread = std::thread(VblankLoop);
+ }
+ 
+ void GpuStartInterruptThread()
+ {
+-    if (g_gpu.interruptThread)
++    if (g_gpu.interruptThread || ReGpuStopping())
+         return;
+     g_gpu.interruptThread = true;
+     regpu::GetHost().createThread("gpu vblank irq", InterruptLoop);
+     regpu::GetHost().createThread("gpu command processor", CommandProcessorLoop);
+ }
+ 
++void GpuStop()
++{
++    g_gpu.ringDoorbell.fetch_add(1, std::memory_order_release);
++    g_gpu.ringDoorbell.notify_all();
++    g_gpu.interruptCv.notify_all();
++    work::g_head.notify_all();
++    work::g_tail.notify_all();
++
++    if (regpu::GetHost().joinThreads)
++        regpu::GetHost().joinThreads();
++    else if (g_gpu.interruptThread)
++        Log("lifecycle: host did not provide joinThreads; guest GPU threads cannot be joined");
++
++    work::g_stop.store(true, std::memory_order_release);
++    const uint64_t head = work::g_head.load(std::memory_order_acquire);
++    if (work::g_tail.load(std::memory_order_acquire) == head)
++    {
++        work::g_ring[head % work::kWords] = 0;
++        work::g_head.store(head + 1, std::memory_order_release);
++    }
++    work::g_head.notify_all();
++    work::g_tail.notify_all();
++    if (g_drawThread.joinable())
++        g_drawThread.join();
++    work::g_started.store(false, std::memory_order_release);
++
++    PendingWrites::Stop();
++
++    if (g_vblankThread.joinable())
++        g_vblankThread.join();
++    std::thread watchdog;
++    {
++        std::lock_guard lock(g_watchdogMutex);
++        watchdog = std::move(g_watchdogThread);
++    }
++    if (watchdog.joinable())
++        watchdog.join();
++    if (g_drawPerfThread.joinable())
++        g_drawPerfThread.join();
++    if (g_drawWorkerHandle)
++    {
++        CloseHandle(g_drawWorkerHandle);
++        g_drawWorkerHandle = nullptr;
++    }
++}
++
+ uint64_t GpuSwapCount() { return g_gpu.swaps; }
+ 
+ void GpuLogState()
+@@ -1657,13 +1748,15 @@ void PaceSwap(uint64_t frame)
+     lastSwap.store(frame, std::memory_order_relaxed);
+     static std::once_flag watchdog;
+     std::call_once(watchdog, [] {
+-        std::thread([] {
++        std::lock_guard lock(g_watchdogMutex);
++        if (ReGpuStopping())
++            return;
++        g_watchdogThread = std::thread([] {
+             uint64_t seen = 0;
+             int still = 0;
+             bool logged = false;
+-            for (;;)
++            while (!ReGpuWaitForStop(std::chrono::milliseconds(1000)))
+             {
+-                Sleep(1000);
+                 const uint64_t now = lastSwap.load(std::memory_order_relaxed);
+                 still = now == seen ? still + 1 : 0;
+                 if (now != seen)
+@@ -1678,7 +1771,7 @@ void PaceSwap(uint64_t frame)
+                     regpu::GetHost().logThreadStacks("no swap for 10 s");
+                 }
+             }
+-        }).detach();
++        });
+     });
+     // Frame limiter (settings: max FPS, the display's refresh with vsync): the title's render
+     // thread waits for its next frame slot. Vblanks run faster than the cap, so menus (which
+diff --git a/src/gpu/recorded_list.h b/src/gpu/recorded_list.h
+index 716eace..a791a49 100644
+--- a/src/gpu/recorded_list.h
++++ b/src/gpu/recorded_list.h
+@@ -50,13 +50,30 @@ inline void (*g_barrierSites)(void* caller, UINT n, const D3D12_RESOURCE_BARRIER
+ class RecordedList
+ {
+ public:
++    ~RecordedList() { Stop(); }
++
+     // direct: call the list right away (draw workers, which run in parallel themselves).
+     void Init(ID3D12GraphicsCommandList* real, bool direct = false)
+     {
+         m_real = real;
+         m_direct = direct || getenv("REGPU_NO_RECORD_THREAD") != nullptr;
+         if (!m_direct)
+-            std::thread([this] { Worker(); }).detach();
++            m_thread = std::thread([this] { Worker(); });
++    }
++
++    void Stop()
++    {
++        if (m_direct)
++            return;
++        Drain();
++        {
++            std::lock_guard lock(m_mutex);
++            m_stopping = true;
++        }
++        m_work.notify_all();
++        if (m_thread.joinable())
++            m_thread.join();
++        m_direct = true;
+     }
+ 
+     // Records into another list from now on (after replaying everything so far).
+@@ -184,6 +201,8 @@ private:
+     std::condition_variable m_work, m_idle;
+     std::deque<RecordBytes> m_queue, m_spare;
+     bool m_busy = false;
++    bool m_stopping = false;
++    std::thread m_thread;
+ 
+     void Put(Op op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0)
+     {
+@@ -243,7 +262,9 @@ private:
+             RecordBytes chunk;
+             {
+                 std::unique_lock lock(m_mutex);
+-                m_work.wait(lock, [this] { return !m_queue.empty(); });
++                m_work.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
++                if (m_stopping && m_queue.empty())
++                    break;
+                 chunk = std::move(m_queue.front());
+                 m_queue.pop_front();
+                 m_busy = true;
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index eb764e1..c9f5210 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -19,6 +19,7 @@
+ #include <fstream>
+ #include <memory>
+ #include <mutex>
++#include <new>
+ #include <thread>
+ #include <chrono>
+ #include <cctype>
+@@ -1333,6 +1334,8 @@ std::atomic<uint32_t> g_cursor{ 0 }, g_busy{ 0 };
+ std::atomic<uint64_t> g_generation{ 0 };
+ std::mutex g_mutex;
+ std::condition_variable g_cv;
++bool g_stopping = false;
++std::vector<std::thread> g_workers;
+ 
+ uint64_t Spots(const uint8_t* data, size_t bytes)
+ {
+@@ -1365,7 +1368,9 @@ void Worker()
+     {
+         {
+             std::unique_lock lock(g_mutex);
+-            g_cv.wait(lock, [&] { return g_generation.load() != seen; });
++            g_cv.wait(lock, [&] { return g_stopping || g_generation.load() != seen; });
++            if (g_stopping)
++                return;
+             seen = g_generation.load();
+             g_busy++;
+         }
+@@ -1387,7 +1392,7 @@ void StartFrame()
+     static std::once_flag started;
+     std::call_once(started, [] {
+         for (int i = 0; i < 3; i++)
+-            std::thread(Worker).detach();
++            g_workers.emplace_back(Worker);
+     });
+     // The workers stop taking jobs and finish the one in hand before the jobs are replaced.
+     g_cursor.store(~0u >> 1);
+@@ -1414,6 +1419,19 @@ void StartFrame()
+     g_cv.notify_all();
+ }
+ 
++void Stop()
++{
++    {
++        std::lock_guard lock(g_mutex);
++        g_stopping = true;
++    }
++    g_cv.notify_all();
++    for (auto& worker : g_workers)
++        if (worker.joinable())
++            worker.join();
++    g_workers.clear();
++}
++
+ LiveSwitch g_noAhead("REGPU_NO_TEXTURE_AHEAD");
+ 
+ // A texture that skips its check this frame and is due next frame, queued for the workers. Hash
+@@ -3109,19 +3127,29 @@ struct DiskWriter
+     std::condition_variable cv, idle;
+     std::deque<std::function<void()>> queue;
+     bool busy = false;
++    bool started = false;
++    bool stopping = false;
++    std::thread worker;
+ 
+     void Push(std::function<void()> job)
+     {
+-        static std::once_flag started;
+-        std::call_once(started, [this] {
+-            std::thread([this] {
++        {
++            std::lock_guard lock(mutex);
++            if (stopping)
++                return;
++            if (!started)
++            {
++                started = true;
++                worker = std::thread([this] {
+                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                 for (;;)
+                 {
+                     std::function<void()> next;
+                     {
+                         std::unique_lock lock(mutex);
+-                        cv.wait(lock, [this] { return !queue.empty(); });
++                        cv.wait(lock, [this] { return stopping || !queue.empty(); });
++                        if (stopping && queue.empty())
++                            return;
+                         next = std::move(queue.front());
+                         queue.pop_front();
+                         busy = true;
+@@ -3132,10 +3160,8 @@ struct DiskWriter
+                     if (queue.empty())
+                         idle.notify_all();
+                 }
+-            }).detach();
+-        });
+-        {
+-            std::lock_guard lock(mutex);
++                });
++            }
+             queue.push_back(std::move(job));
+         }
+         cv.notify_one();
+@@ -3146,6 +3172,17 @@ struct DiskWriter
+         std::unique_lock lock(mutex);
+         idle.wait_for(lock, std::chrono::seconds(5), [this] { return queue.empty() && !busy; });
+     }
++
++    void Stop()
++    {
++        {
++            std::lock_guard lock(mutex);
++            stopping = true;
++        }
++        cv.notify_all();
++        if (worker.joinable())
++            worker.join();
++    }
+ } g_diskWriter;
+ 
+ // Vertex shaders as the title binds them: the D3D layer patches each shipped vertex shader's fetch
+@@ -3478,22 +3515,25 @@ struct ShaderOptimizer
+     std::deque<Job> jobs;
+     std::unordered_set<uint64_t> queued;
+     std::atomic<uint32_t> built{ 0 };
++    bool started = false;
++    bool stopping = false;
++    std::vector<std::thread> workers;
+ 
+     void Push(uint64_t key, bool pixel, const std::string& hlsl)
+     {
+         {
+             std::lock_guard lock(mutex);
+-            if (!queued.insert(key).second)
++            if (stopping || !queued.insert(key).second)
+                 return;
+             jobs.push_back({ key, pixel, hlsl });
++            if (!started)
++            {
++                started = true;
++                const int n = getenv("REGPU_OPTIMIZE_THREADS") ? std::clamp(atoi(getenv("REGPU_OPTIMIZE_THREADS")), 1, 16) : 1;
++                for (int i = 0; i < n; i++)
++                    workers.emplace_back([this] { Run(); });
++            }
+         }
+-        static std::once_flag started;
+-        // REGPU_OPTIMIZE_THREADS=n: n builders (default 1, at the lowest priority).
+-        std::call_once(started, [this] {
+-            const int n = getenv("REGPU_OPTIMIZE_THREADS") ? std::clamp(atoi(getenv("REGPU_OPTIMIZE_THREADS")), 1, 16) : 1;
+-            for (int i = 0; i < n; i++)
+-                std::thread([this] { Run(); }).detach();
+-        });
+         cv.notify_one();
+     }
+ 
+@@ -3505,7 +3545,9 @@ struct ShaderOptimizer
+             Job job;
+             {
+                 std::unique_lock lock(mutex);
+-                cv.wait(lock, [this] { return !jobs.empty(); });
++                cv.wait(lock, [this] { return stopping || !jobs.empty(); });
++                if (stopping && jobs.empty())
++                    return;
+                 job = std::move(jobs.front());
+                 jobs.pop_front();
+             }
+@@ -3522,6 +3564,21 @@ struct ShaderOptimizer
+             }
+         }
+     }
++
++    void Stop()
++    {
++        {
++            std::lock_guard lock(mutex);
++            stopping = true;
++            jobs.clear();
++            queued.clear();
++        }
++        cv.notify_all();
++        for (auto& worker : workers)
++            if (worker.joinable())
++                worker.join();
++        workers.clear();
++    }
+ } g_optimizer;
+ 
+ bool LoadShaderCacheFile(uint64_t key, bool optimized, std::vector<uint8_t>& bytes)
+@@ -3866,6 +3923,7 @@ struct ShaderCompiler
+     // game never draws) are parked instead: translated, compiled only if a draw promotes them.
+     std::atomic<bool> park{ false };
+     std::unordered_set<const CompiledShader*> parked;
++    bool stopping = false;
+ 
+     void Start()
+     {
+@@ -3874,14 +3932,14 @@ struct ShaderCompiler
+         const unsigned n = std::max(2u, std::thread::hardware_concurrency() - 1);
+         for (unsigned i = 0; i < n; i++)
+             workers.emplace_back([this] { Run(); });
+-        for (auto& w : workers)
+-            w.detach();
+     }
+ 
+     void Push(CompiledShader* cs, bool later = false)
+     {
+         {
+             std::lock_guard lock(mutex);
++            if (stopping)
++                return;
+             if (later)
+             {
+                 waiting++;
+@@ -3902,7 +3960,7 @@ struct ShaderCompiler
+     // Moves a background shader something now needs to the front of the urgent queue.
+     void Promote(const CompiledShader& cs)
+     {
+-        if (cs.state.load(std::memory_order_relaxed) != CompiledShader::Pending || !waiting.load(std::memory_order_relaxed))
++        if (stopping || cs.state.load(std::memory_order_relaxed) != CompiledShader::Pending || !waiting.load(std::memory_order_relaxed))
+             return;
+         std::lock_guard lock(mutex);
+         bool found = false;
+@@ -3930,7 +3988,9 @@ struct ShaderCompiler
+             bool urgent;
+             {
+                 std::unique_lock lock(mutex);
+-                cv.wait(lock, [this] { return !queue.empty() || !background.empty(); });
++                cv.wait(lock, [this] { return stopping || !queue.empty() || !background.empty(); });
++                if (stopping && queue.empty() && background.empty())
++                    return;
+                 urgent = !queue.empty();
+                 auto& from = urgent ? queue : background;
+                 cs = from.front();
+@@ -3952,6 +4012,24 @@ struct ShaderCompiler
+         }
+     }
+ 
++    void Stop()
++    {
++        {
++            std::lock_guard lock(mutex);
++            stopping = true;
++            queue.clear();
++            background.clear();
++            parked.clear();
++        }
++        cv.notify_all();
++        for (auto& worker : workers)
++            if (worker.joinable())
++                worker.join();
++        workers.clear();
++        jobs = 0;
++        waiting = 0;
++    }
++
+     static void Compile(CompiledShader& cs)
+     {
+         ComPtr<ID3DBlob> errors;
+@@ -4742,26 +4820,34 @@ struct PipelineLibrary
+     // there stalled the command processor for one frame every 10 s of gameplay. force (exit)
+     // writes synchronously.
+     std::atomic<bool> saving{ false };
++    std::thread saver;
+ 
+     void MaybeSave(bool force = false)
+     {
+-        if (!library || persistenceDisabled || !stored.load())
+-            return;
+         if (force)
+         {
++            if (saver.joinable())
++                saver.join();
++            saving = false;
++            if (!library || persistenceDisabled || !stored.load())
++                return;
+             SaveNow();
+             return;
+         }
++        if (!library || persistenceDisabled || !stored.load())
++            return;
+         if (std::chrono::steady_clock::now() - lastSave < std::chrono::seconds(10) || saving.exchange(true))
+             return;
+         lastSave = std::chrono::steady_clock::now();
+-        std::thread([this] {
++        if (saver.joinable())
++            saver.join();
++        saver = std::thread([this] {
+             // Not lower: it holds the library alone while serializing, and starving it then
+             // would stall every pipeline build.
+             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+             SaveNow();
+             saving = false;
+-        }).detach();
++        });
+     }
+ 
+     void SaveNow()
+@@ -4811,6 +4897,15 @@ struct PipelineLibrary
+                 std::chrono::duration<double, std::milli>(serialized - start).count(),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - serialized).count());
+     }
++
++    void Shutdown()
++    {
++        MaybeSave(true);
++        std::unique_lock lock(access);
++        fresh.Reset();
++        library.Reset();
++        loaded.clear();
++    }
+ } g_pipelineLibrary;
+ 
+ void InitPipelineLibrary(ID3D12Device* device)
+@@ -4825,17 +4920,21 @@ struct PipelinePool
+     std::mutex mutex;
+     std::condition_variable cv;
+     std::deque<std::function<void()>> queue;
++    std::vector<std::thread> workers;
++    bool stopping = false;
+ 
+     PipelinePool()
+     {
+         const unsigned n = std::clamp(std::thread::hardware_concurrency() * 3 / 4, 2u, 12u);
+         for (unsigned i = 0; i < n; i++)
+-            std::thread([this] { Run(); }).detach();
++            workers.emplace_back([this] { Run(); });
+     }
+     void Push(std::function<void()> job)
+     {
+         {
+             std::lock_guard lock(mutex);
++            if (stopping)
++                return;
+             queue.push_back(std::move(job));
+         }
+         cv.notify_one();
+@@ -4848,15 +4947,33 @@ struct PipelinePool
+             std::function<void()> job;
+             {
+                 std::unique_lock lock(mutex);
+-                cv.wait(lock, [this] { return !queue.empty(); });
++                cv.wait(lock, [this] { return stopping || !queue.empty(); });
++                if (stopping && queue.empty())
++                    return;
+                 job = std::move(queue.front());
+                 queue.pop_front();
+             }
+             job();
+         }
+     }
++
++    void Stop()
++    {
++        {
++            std::lock_guard lock(mutex);
++            stopping = true;
++            queue.clear();
++        }
++        cv.notify_all();
++        for (auto& worker : workers)
++            if (worker.joinable())
++                worker.join();
++        workers.clear();
++    }
+ };
+ 
++std::unique_ptr<PipelinePool> g_pipelinePool;
++
+ std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const CompiledShader& ps, const PipelineKey& key)
+ {
+     if (auto it = g_r.pipelines.find(key); it != g_r.pipelines.end())
+@@ -4960,7 +5077,8 @@ std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const Co
+         g_manifest.RecordShader(true, key.ps, ps.ucodeBE);
+         g_manifest.RecordPipeline(key);
+     }
+-    static PipelinePool pool;
++    if (!g_pipelinePool)
++        g_pipelinePool = std::make_unique<PipelinePool>();
+     char label[64];
+     snprintf(label, sizeof(label), "pipeline %08llx/%08llx", (unsigned long long)(key.vs >> 32), (unsigned long long)(key.ps >> 32));
+     g_stats.Begin(label);
+@@ -4979,7 +5097,7 @@ std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const Co
+         entry->state.store(FAILED(hr) ? 2 : 1, std::memory_order_release);
+         g_stats.End(!hit);
+     };
+-    pool.Push([entry] { entry->Build(); });
++    g_pipelinePool->Push([entry] { entry->Build(); });
+     g_pipelinesCreated++;
+     g_frameEvents.pipelines++;
+     return entry;
+@@ -9016,6 +9134,8 @@ struct Workers
+     std::vector<ID3D12GraphicsCommandList*> lists;
+     std::vector<uint64_t> pieceNs; // REGPU_TRACE_PIECES
+     std::vector<uint32_t> pieceThread;
++    std::vector<HANDLE> threads;
++    bool stopping = false;
+ } g_workers;
+ 
+ // One piece on this thread, with a worker context of its own.
+@@ -9060,7 +9180,11 @@ void WorkerMain()
+     {
+         {
+             std::unique_lock lock(g_workers.mutex);
+-            g_workers.start.wait(lock, [&] { return g_workers.generation != seen; });
++            g_workers.start.wait(lock, [&] {
++                return g_workers.stopping || g_workers.generation != seen;
++            });
++            if (g_workers.stopping)
++                return;
+             seen = g_workers.generation;
+         }
+         for (uint32_t i; (i = g_workers.next.fetch_add(1)) < g_workers.count;)
+@@ -9106,6 +9230,21 @@ uint32_t RendererDrawWorkers()
+     return n;
+ }
+ 
++void StopDrawWorkers()
++{
++    {
++        std::lock_guard lock(g_workers.mutex);
++        g_workers.stopping = true;
++    }
++    g_workers.start.notify_all();
++    for (HANDLE thread : g_workers.threads)
++    {
++        WaitForSingleObject(thread, INFINITE);
++        CloseHandle(thread);
++    }
++    g_workers.threads.clear();
++}
++
+ bool RendererParallelReady()
+ {
+     // REGPU_NO_DRAW_WORKERS: the pool stays, draws go serial (A/B live, "switch REGPU_NO_DRAW_WORKERS 1")
+@@ -9530,7 +9669,7 @@ void RendererRunPieces(uint32_t n, const std::function<void(uint32_t)>& translat
+             // compiler can run on these threads, and they need far more than 1 MB.
+             for (uint32_t i = 0; i < RendererDrawWorkers(); i++)
+                 if (HANDLE h = CreateThread(nullptr, 16u << 20, [](void*) -> DWORD { WorkerMain(); return 0; }, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr))
+-                    CloseHandle(h);
++                    g_workers.threads.push_back(h);
+         }
+         g_workers.job = &translate;
+         g_workers.count = n;
+@@ -12257,4 +12396,39 @@ std::string RendererDrawStats()
+     return out;
+ }
+ 
++void RendererStop()
++{
++    StopDrawWorkers();
++    prehash::Stop();
++    g_compiler.Stop();
++    if (g_pipelinePool)
++    {
++        g_pipelinePool->Stop();
++        g_pipelinePool.reset();
++    }
++    g_optimizer.Stop();
++    g_diskWriter.Stop();
++    g_pipelineLibrary.MaybeSave(true);
++
++    if (g_r.ok)
++        WaitForQueueIdle();
++    g_r.recorder.Stop();
++    if (g_r.fenceEvent)
++    {
++        CloseHandle(g_r.fenceEvent);
++        g_r.fenceEvent = nullptr;
++    }
++    g_r.ok = false;
++    g_mainContext.list = nullptr;
++    g_pipelineLibrary.Shutdown();
++    g_r.~Renderer();
++    new (&g_r) Renderer();
++
++    if (g_profiledWorker)
++    {
++        CloseHandle(g_profiledWorker);
++        g_profiledWorker = nullptr;
++    }
++}
++
+ void regpu::SetGameWidescreen(bool on) { g_gameWidescreen.store(on, std::memory_order_relaxed); }
+diff --git a/src/gpu/renderer.h b/src/gpu/renderer.h
+index 1d579ff..8c3debc 100644
+--- a/src/gpu/renderer.h
++++ b/src/gpu/renderer.h
+@@ -18,6 +18,9 @@ void RendererPredictDraw(uint32_t initiator);
+ bool RendererCompileIdle();
+ // Flushes the pipeline library to disk (called when the tour finishes).
+ void RendererSaveCaches();
++// Stops renderer workers after callers have stopped submitting GPU work, saves caches, and
++// waits for the D3D12 queue to become idle.
++void RendererStop();
+ // From the port's crash handler: a crash inside the driver's pipeline compiler is logged and that pipeline is
+ // refused from the next start on (regpu-bad-pipelines.txt).
+ void RendererLogCrashContext();
+diff --git a/src/gpu/shader_scan.cpp b/src/gpu/shader_scan.cpp
+index a44b093..9d4c8d8 100644
+--- a/src/gpu/shader_scan.cpp
++++ b/src/gpu/shader_scan.cpp
+@@ -18,6 +18,7 @@
+ #include <windows.h>
+ 
+ #include "gpu/ucode.h"
++#include "lifecycle.h"
+ #include "live_switch.h"
+ #include "log.h"
+ #include "memory.h"
+@@ -31,6 +32,7 @@ std::mutex g_mutex;
+ std::unordered_set<uint64_t> g_seen;
+ std::vector<ScannedShader> g_found;
+ std::atomic<uint64_t> g_totalFound{ 0 };
++std::thread g_scanThread;
+ 
+ uint64_t Fnv(const uint32_t* p, size_t n)
+ {
+@@ -138,14 +140,21 @@ void ShaderScanStart()
+     static LiveSwitch off("REGPU_NO_SHADER_SCAN");
+     if (off)
+         return;
+-    std::thread([] {
++    g_scanThread = std::thread([] {
+         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+-        for (;;)
++        while (!ReGpuStopping())
+         {
+-            Sleep(1500);
++            if (ReGpuWaitForStop(std::chrono::milliseconds(1500)))
++                break;
+             ShaderScanNow(1);
+         }
+-    }).detach();
++    });
++}
++
++void ShaderScanStop()
++{
++    if (g_scanThread.joinable())
++        g_scanThread.join();
+ }
+ 
+ bool ShaderScanTake(std::vector<ScannedShader>& out, size_t maxCount)
+diff --git a/src/gpu/shader_scan.h b/src/gpu/shader_scan.h
+index 68b1fe9..8b3407f 100644
+--- a/src/gpu/shader_scan.h
++++ b/src/gpu/shader_scan.h
+@@ -10,6 +10,7 @@ using ScannedShader = regpu::ScannedShader;
+ void ShaderScanNow(unsigned threads);
+ // Starts a low-priority thread that rescans every 1.5 s.
+ void ShaderScanStart();
++void ShaderScanStop();
+ // Moves up to maxCount queued shaders into out; false when none were queued.
+ bool ShaderScanTake(std::vector<ScannedShader>& out, size_t maxCount);
+ // Shaders found so far.
+diff --git a/src/lifecycle.cpp b/src/lifecycle.cpp
+new file mode 100644
+index 0000000..61c071c
+--- /dev/null
++++ b/src/lifecycle.cpp
+@@ -0,0 +1,34 @@
++#include "lifecycle.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++
++namespace
++{
++std::atomic<bool> g_stopping{ true };
++std::mutex g_mutex;
++std::condition_variable g_cv;
++}
++
++void ReGpuLifecycleStart()
++{
++    g_stopping.store(false, std::memory_order_release);
++}
++
++void ReGpuRequestStop()
++{
++    g_stopping.store(true, std::memory_order_release);
++    g_cv.notify_all();
++}
++
++bool ReGpuStopping()
++{
++    return g_stopping.load(std::memory_order_acquire);
++}
++
++bool ReGpuWaitForStop(std::chrono::milliseconds timeout)
++{
++    std::unique_lock lock(g_mutex);
++    return g_cv.wait_for(lock, timeout, [] { return ReGpuStopping(); });
++}
+diff --git a/src/lifecycle.h b/src/lifecycle.h
+new file mode 100644
+index 0000000..54aef3e
+--- /dev/null
++++ b/src/lifecycle.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include <chrono>
++
++void ReGpuLifecycleStart();
++void ReGpuRequestStop();
++bool ReGpuStopping();
++bool ReGpuWaitForStop(std::chrono::milliseconds timeout);
+diff --git a/src/log.cpp b/src/log.cpp
+index 527926a..f2c8530 100644
+--- a/src/log.cpp
++++ b/src/log.cpp
+@@ -17,6 +17,8 @@ std::mutex g_logMutex;
+ std::condition_variable g_logCv;
+ std::deque<std::string> g_queue; // lines waiting for the writer thread
+ bool g_writerStarted = false;
++bool g_writerStopping = false;
++std::thread g_writer;
+ FILE* g_logFile = nullptr;
+ const auto g_start = std::chrono::steady_clock::now();
+ std::deque<std::string> g_recent; // the last lines, for the debug server's log command
+@@ -54,7 +56,9 @@ void WriterLoop()
+     {
+         {
+             std::unique_lock lock(g_logMutex);
+-            g_logCv.wait(lock, [] { return !g_queue.empty(); });
++            g_logCv.wait(lock, [] { return g_writerStopping || !g_queue.empty(); });
++            if (g_writerStopping && g_queue.empty())
++                break;
+             batch.swap(g_queue);
+         }
+         WriteLines(batch);
+@@ -82,10 +86,15 @@ void Write(const char* prefix, const char* fmt, va_list args)
+         WriteLines({ line });
+         return;
+     }
+-    if (!g_writerStarted)
++    if (!g_writerStarted && !g_writerStopping)
+     {
+         g_writerStarted = true;
+-        std::thread(WriterLoop).detach();
++        g_writer = std::thread(WriterLoop);
++    }
++    if (g_writerStopping)
++    {
++        WriteLines({ line });
++        return;
+     }
+     if (g_queue.size() < 200000)
+         g_queue.emplace_back(line);
+@@ -112,7 +121,26 @@ void LogFlush()
+         }
+         Sleep(50);
+     }
+-    Sleep(50); // (the batch the writer took may still be in flight)
++    if (g_writerStarted)
++        Sleep(50); // (the batch the writer took may still be in flight)
++}
++
++void LogStop()
++{
++    {
++        std::lock_guard lock(g_logMutex);
++        g_writerStopping = true;
++    }
++    g_logCv.notify_all();
++    if (g_writer.joinable())
++        g_writer.join();
++    std::lock_guard lock(g_logMutex);
++    g_writerStarted = false;
++    if (g_logFile)
++    {
++        fclose(g_logFile);
++        g_logFile = nullptr;
++    }
+ }
+ 
+ void Fatal(const char* fmt, ...)
+diff --git a/src/log.h b/src/log.h
+index 589503e..8819da1 100644
+--- a/src/log.h
++++ b/src/log.h
+@@ -9,6 +9,8 @@
+ void Log(const char* fmt, ...);
+ // Waits (up to 2 s) until queued lines are written: call before the process dies (a crash handler).
+ void LogFlush();
++// Flushes and joins the optional asynchronous writer, then closes the log file.
++void LogStop();
+ [[noreturn]] void Fatal(const char* fmt, ...);
+ // The last n lines (up to 2000 are kept), for the debug server.
+ std::vector<std::string> LogTail(size_t n);
+diff --git a/src/render/presenter.cpp b/src/render/presenter.cpp
+index 3055166..c516517 100644
+--- a/src/render/presenter.cpp
++++ b/src/render/presenter.cpp
+@@ -6,6 +6,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <mutex>
++#include <new>
+ #include <thread>
+ 
+ #include <d3d12.h>
+@@ -14,6 +15,7 @@
+ #include <wrl/client.h>
+ 
+ #include "log.h"
++#include "lifecycle.h"
+ #include "render/presenter.h"
+ #include "settings.h"
+ 
+@@ -51,6 +53,7 @@ struct Presenter
+ };
+ 
+ Presenter g_p;
++std::thread g_presenterThread;
+ }
+ 
+ // The size the game renders at (settings: resolution and forced aspect ratio).
+@@ -341,7 +344,7 @@ void RenderThread()
+     CreateWindowAndDevice();
+     g_p.ready = true;
+     Log("presenter: window and D3D12 swap chain ready");
+-    for (;;)
++    while (!ReGpuStopping())
+     {
+         MSG msg;
+         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+@@ -352,7 +355,11 @@ void RenderThread()
+         uint64_t frame;
+         {
+             std::unique_lock lock(g_p.mutex);
+-            g_p.cv.wait_for(lock, std::chrono::milliseconds(16), [] { return g_p.pendingFrame != g_p.presentedFrame; });
++            g_p.cv.wait_for(lock, std::chrono::milliseconds(16), [] {
++                return ReGpuStopping() || g_p.pendingFrame != g_p.presentedFrame;
++            });
++            if (ReGpuStopping())
++                break;
+             frame = g_p.pendingFrame;
+             if (frame == g_p.presentedFrame || g_rendererActive)
+                 continue;
+@@ -360,6 +367,19 @@ void RenderThread()
+         }
+         DrawFrame(frame);
+     }
++    g_p.ready = false;
++    if (g_p.queue && g_p.fence)
++    {
++        const UINT64 value = g_p.nextFence++;
++        g_p.queue->Signal(g_p.fence.Get(), value);
++        if (g_p.fence->GetCompletedValue() < value)
++        {
++            g_p.fence->SetEventOnCompletion(value, g_p.fenceEvent);
++            WaitForSingleObject(g_p.fenceEvent, INFINITE);
++        }
++    }
++    if (!GetSettings().hostWindow && g_p.window)
++        DestroyWindow(g_p.window);
+ }
+ }
+ 
+@@ -367,11 +387,33 @@ void PresenterInit()
+ {
+     if (getenv("REGPU_HEADLESS"))
+         return;
+-    std::thread(RenderThread).detach();
++    g_presenterThread = std::thread(RenderThread);
++}
++
++void PresenterStop()
++{
++    g_p.cv.notify_all();
++    if (g_presenterThread.joinable())
++        g_presenterThread.join();
++    if (g_p.fenceEvent)
++    {
++        CloseHandle(g_p.fenceEvent);
++        g_p.fenceEvent = nullptr;
++    }
++    g_p.~Presenter();
++    new (&g_p) Presenter();
++    {
++        std::lock_guard lock(g_deviceMutex);
++        g_queue.Reset();
++        g_device.Reset();
++    }
++    g_rendererActive = false;
+ }
+ 
+ void PresenterSubmitFrame(uint64_t frame)
+ {
++    if (ReGpuStopping())
++        return;
+     {
+         std::lock_guard lock(g_p.mutex);
+         g_p.pendingFrame = frame;
+@@ -413,7 +455,7 @@ void regpu::SetWindowSize(uint32_t width, uint32_t height)
+ 
+ void PresenterSubmitImage(uint32_t width, uint32_t height, std::vector<uint8_t> rgba)
+ {
+-    if (width != kWidth || height != kHeight)
++    if (ReGpuStopping() || width != kWidth || height != kHeight)
+         return;
+     {
+         std::lock_guard lock(g_p.mutex);
+diff --git a/src/render/presenter.h b/src/render/presenter.h
+index 31fcc86..f5991ee 100644
+--- a/src/render/presenter.h
++++ b/src/render/presenter.h
+@@ -4,6 +4,7 @@
+ 
+ // Window + D3D12 swap chain (REGPU_HEADLESS=1 disables it).
+ void PresenterInit();
++void PresenterStop();
+ // The size the game renders at (settings.h: resolution and forced aspect ratio). The swap
+ // chain is the resolution; the image is centred in it and the swap chain stretches to the
+ // window.
+diff --git a/src/settings.cpp b/src/settings.cpp
+index 06ff12a..0358aff 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -2,18 +2,39 @@
+ #include "settings.h"
+ 
+ #include <algorithm>
++#include <condition_variable>
++#include <mutex>
+ 
+ #include "debug.h"
++#include "gpu/shader_scan.h"
++#include "lifecycle.h"
++#include "log.h"
+ #include "memory.h"
+ #include "gpu/renderer.h"
++#include "render/presenter.h"
+ 
+-void PresenterInit();
+-bool PresenterHasFocus();
++void FrameStop();
++void GpuStop();
+ void GpuLogState();
+ void GpuInit();
+ 
+ namespace regpu
+ {
++namespace
++{
++enum class Lifecycle
++{
++    NotStarted,
++    Running,
++    Stopping,
++    Stopped
++};
++
++std::mutex g_lifecycleMutex;
++std::condition_variable g_lifecycleCv;
++Lifecycle g_lifecycle = Lifecycle::NotStarted;
++}
++
+ Config& GetConfig()
+ {
+     static Config config;
+@@ -28,12 +49,51 @@ Host& GetHost()
+ 
+ void Start()
+ {
++    {
++        std::lock_guard lock(g_lifecycleMutex);
++        if (g_lifecycle != Lifecycle::NotStarted)
++            Fatal("regpu::Start called more than once");
++        g_lifecycle = Lifecycle::Running;
++    }
++    ReGpuLifecycleStart();
+     g_base = GetHost().base;
+     DebugServerStart(); // REGPU_DEBUG=1: tools/regpuctl.py drives the running game
+     PresenterInit();
+     GpuInit();
+ }
+ 
++void Stop()
++{
++    {
++        std::unique_lock lock(g_lifecycleMutex);
++        if (g_lifecycle == Lifecycle::NotStarted || g_lifecycle == Lifecycle::Stopped)
++            return;
++        if (g_lifecycle == Lifecycle::Stopping)
++        {
++            g_lifecycleCv.wait(lock, [] { return g_lifecycle == Lifecycle::Stopped; });
++            return;
++        }
++        g_lifecycle = Lifecycle::Stopping;
++    }
++
++    Log("lifecycle: stop requested");
++    ReGpuRequestStop();
++    DebugServerStop();
++    GpuStop();
++    ShaderScanStop();
++    FrameStop();
++    RendererStop();
++    PresenterStop();
++    Log("lifecycle: all ReGPU threads joined");
++    LogStop();
++
++    {
++        std::lock_guard lock(g_lifecycleMutex);
++        g_lifecycle = Lifecycle::Stopped;
++    }
++    g_lifecycleCv.notify_all();
++}
++
+ void Config::RenderSize(uint32_t& w, uint32_t& h) const
+ {
+     w = width;
+diff --git a/tests/lifecycle.cpp b/tests/lifecycle.cpp
+new file mode 100644
+index 0000000..5791ea0
+--- /dev/null
++++ b/tests/lifecycle.cpp
+@@ -0,0 +1,51 @@
++#include <atomic>
++#include <cstdlib>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <rex/ppc/context.h>
++#include "regpu/driver.h"
++#include "regpu/regpu.h"
++
++namespace
++{
++std::mutex g_mutex;
++std::vector<std::thread> g_threads;
++std::atomic<int> g_created{ 0 };
++std::atomic<int> g_joined{ 0 };
++
++void CreateThread(const char*, void (*body)(PPCContext&))
++{
++    std::lock_guard lock(g_mutex);
++    g_created++;
++    g_threads.emplace_back([body] {
++        PPCContext context{};
++        body(context);
++    });
++}
++
++void JoinThreads()
++{
++    std::vector<std::thread> threads;
++    {
++        std::lock_guard lock(g_mutex);
++        threads.swap(g_threads);
++    }
++    for (auto& thread : threads)
++        thread.join();
++    g_joined += int(threads.size());
++}
++}
++
++int main()
++{
++    _putenv_s("REGPU_HEADLESS", "1");
++    regpu::GetHost().createThread = CreateThread;
++    regpu::GetHost().joinThreads = JoinThreads;
++    regpu::Start();
++    regpu::driver::SetInterruptCallback(0, 0);
++    regpu::Stop();
++    regpu::Stop();
++    return g_created == 2 && g_joined == 2 ? 0 : 1;
++}
+diff --git a/tests/linkcheck.cpp b/tests/linkcheck.cpp
+index 1d463da..a0ae498 100644
+--- a/tests/linkcheck.cpp
++++ b/tests/linkcheck.cpp
+@@ -6,4 +6,5 @@ int main()
+ {
+     regpu::Start();
+     regpu::SaveCaches();
++    regpu::Stop();
+ }

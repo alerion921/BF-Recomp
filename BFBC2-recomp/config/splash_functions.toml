@@ -1,0 +1,9 @@
+longjmp_address = 0x82F14140
+setjmp_address = 0x82F14580
+
+[functions]
+0x82DD59C0 = {}
+0x82DD90D0 = {}
+0x82DDD718 = {}
+0x82DDE000 = {}
+0x82F81FD0 = {}

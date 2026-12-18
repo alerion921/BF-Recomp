@@ -1,0 +1,110 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -99,2 +99,6 @@ add_executable(regpu_cache_test EXCLUDE_FROM_ALL tests/cache_store.cpp)
+ target_include_directories(regpu_cache_test PRIVATE src)
+ target_link_libraries(regpu_cache_test PRIVATE regpu)
++
++add_executable(regpu_resolve_layout_test EXCLUDE_FROM_ALL tests/resolve_layout.cpp)
++target_include_directories(regpu_resolve_layout_test PRIVATE src)
++target_link_libraries(regpu_resolve_layout_test PRIVATE regpu)
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -405,6 +405,7 @@ struct ResolvedTexture
+     uint32_t hostWidth = 0, hostHeight = 0;  // the texture (see ScaleX/ScaleY)
+     uint64_t frame = ~0ull;                  // renderer frame of the last resolve into it
+     uint64_t serial = 0;                     // stamp of the last resolve into it (g_resolveSerial)
++    uint64_t guestMemorySerial = 0;          // resolve serial whose tiled bytes were written to guest memory
+     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM; // R32_FLOAT for depth resolves
+     bool swapped = false; // resolved with the copy swap bit: guest memory has red and blue exchanged
+     // Depth resolves: the guest's D24S8 words as RGBA8 (stencil, then depth's low to high bytes),
+@@ -5742,7 +5743,18 @@ const ResolvedTexture* ResolvedFor(const TextureFetch& fetch)
+     const char* name = TextureFormatName(fetch.Format());
+     if (name && (strncmp(name, "DXT", 3) == 0 || strncmp(name, "DXN", 3) == 0 || strncmp(name, "CTX", 3) == 0))
+         return nullptr;
+-    return ResolveCurrent(fetch.Address());
++    const ResolvedTexture* resolved = ResolveCurrent(fetch.Address());
++    if (!resolved)
++        return nullptr;
++    // Resolve resources hold the logical image. Xenos resolve destinations are tiled, but a
++    // title may deliberately fetch those bytes as linear data. Once a write-back made the
++    // guest bytes current, decode them through the fetch's declared layout rather than bypassing
++    // the tiling permutation with the logical host image.
++    static LiveSwitch noLayoutFallback("REGPU_NO_RESOLVE_LAYOUT_FALLBACK");
++    if (!noLayoutFallback && regpu::resolve::GuestMemoryRequiredForResolvedFetch(
++                                 fetch.Tiled(), resolved->serial, resolved->guestMemorySerial))
++        return nullptr;
++    return resolved;
+ }
+ 
+ // The guest bytes a texture check hashes, and how densely.
+@@ -6638,6 +6651,7 @@ void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint
+         std::swap(a.hostHeight, b.hostHeight);
+         std::swap(a.frame, b.frame);
+         std::swap(a.serial, b.serial);
++        std::swap(a.guestMemorySerial, b.guestMemorySerial);
+         std::swap(a.format, b.format);
+         std::swap(a.swapped, b.swapped);
+     };
+@@ -9113,6 +9127,7 @@ void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_
+         return;
+     WriteResolvePixels(pixels, pitch, r.format, r.hostWidth, r.hostHeight, base, width, info, false, 0, width, 0, height);
+     buffer->Unmap(0, nullptr);
++    r.guestMemorySerial = r.serial;
+     NoteResolvedMemory(base, r); // our own write: not a reuse of the memory
+     Log("resolve: wrote %ux%u back to guest memory at %08X (format %u, endian %u, swap %u)", width, height, base, (info >> 7) & 0x3F, info & 7,
+         (info >> 24) & 1);
+diff --git a/src/gpu/resolve_pack.h b/src/gpu/resolve_pack.h
+--- a/src/gpu/resolve_pack.h
++++ b/src/gpu/resolve_pack.h
+@@ -10,6 +10,14 @@ namespace regpu
+ {
+ namespace resolve
+ {
++// A resolve resource is the logical image before its mandatory Xenos tiling.
++// A linear fetch intentionally reinterprets those tiled bytes, so it must use
++// guest memory once the current resolve has been written there.
++constexpr bool GuestMemoryRequiredForResolvedFetch(bool fetchTiled, uint64_t resolveSerial, uint64_t guestMemorySerial)
++{
++    return !fetchTiled && resolveSerial != 0 && guestMemorySerial == resolveSerial;
++}
++
+ // log2 of the bytes per pixel of a destination format; false for a format a resolve can't write.
+ bool DestLog2Bytes(uint32_t format, uint32_t& log2Bytes);
+ 
+diff --git a/tests/resolve_layout.cpp b/tests/resolve_layout.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/resolve_layout.cpp
+@@ -0,0 +1,30 @@
++#include "gpu/resolve_pack.h"
++
++#include <cstdio>
++
++namespace
++{
++int failures = 0;
++
++#define CHECK(expression)                                                                                              \
++    do                                                                                                                 \
++    {                                                                                                                  \
++        if (!(expression))                                                                                             \
++        {                                                                                                              \
++            std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #expression);                       \
++            ++failures;                                                                                                \
++        }                                                                                                              \
++    } while (0)
++}
++
++int main()
++{
++    using regpu::resolve::GuestMemoryRequiredForResolvedFetch;
++
++    CHECK(GuestMemoryRequiredForResolvedFetch(false, 42, 42));
++    CHECK(!GuestMemoryRequiredForResolvedFetch(true, 42, 42));
++    CHECK(!GuestMemoryRequiredForResolvedFetch(false, 42, 41));
++    CHECK(!GuestMemoryRequiredForResolvedFetch(false, 0, 0));
++
++    return failures ? 1 : 0;
++}

@@ -1,0 +1,34 @@
+diff --git a/src/rexglue/commands/migration_scan.cpp b/src/rexglue/commands/migration_scan.cpp
+index 407454c..096e8a1 100644
+--- a/src/rexglue/commands/migration_scan.cpp
++++ b/src/rexglue/commands/migration_scan.cpp
+@@ -57,6 +57,19 @@ bool IsUnderGeneratedTree(const fs::path& project_root, const fs::path& target)
+   return first != rel.end() && first->generic_string() == "generated";
+ }
+ 
++bool IsIgnoredProjectDirectory(const fs::path& project_root, const fs::path& target) {
++  std::error_code ec;
++  auto rel = fs::relative(target, project_root, ec);
++  if (ec)
++    return false;
++  auto first = rel.begin();
++  if (first == rel.end())
++    return false;
++  const std::string name = first->generic_string();
++  return name == ".git" || name == ".vs" || name == "game" || name == "out" ||
++         name == "third_party" || name == "thirdparty";
++}
++
+ template <typename Accept, typename Visit>
+ void WalkProjectFiles(const fs::path& project_root, Accept accept, Visit visit) {
+   std::error_code ec;
+@@ -71,7 +84,8 @@ void WalkProjectFiles(const fs::path& project_root, Accept accept, Visit visit)
+       continue;
+     }
+     if (it->is_directory()) {
+-      if (IsUnderGeneratedTree(project_root, it->path()))
++      if (IsUnderGeneratedTree(project_root, it->path()) ||
++          IsIgnoredProjectDirectory(project_root, it->path()))
+         it.disable_recursion_pending();
+       continue;
+     }

@@ -1,0 +1,72 @@
+# BF Recomp: only source, configs, docs and launcher code go to GitHub.
+# Games, game data, downloaded tools/SDKs and build output are fetched or built locally.
+
+# --- Games and anything copied or derived from them (copyrighted) ---
+/Games/
+BFBC2-recomp/game
+BFBC2-recomp/dlc/
+generated/
+original/
+*.xex
+*.iso
+*.god
+*.stfs
+*.xcp
+*.pipelinecache
+*.pipelinecache.tmp
+
+# --- Downloaded toolchain and SDKs (the launcher installs these) ---
+/Tools/
+/SDK/
+BFBC2-recomp/third_party/rexglue-sdk/
+
+# --- Build output ---
+build/
+out/
+dist/
+CMakeUserPresets.json
+.vs/
+.vscode/
+frames/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.ipdb
+*.iobj
+*.tlog
+
+# --- Binaries ---
+*.exe
+*.dll
+*.lib
+*.so
+*.dylib
+*.a
+# bf1943 needs AMD FidelityFX runtime DLLs at build time (copied next to the game).
+!bf1943-recomp/thirdparty/fidelityfx/bin/*.dll
+!bf1943-recomp/thirdparty/fidelityfx/bin/*.lib
+
+# --- Archives (DLC drops, tool downloads, packaged launcher) ---
+*.7z
+*.zip
+*.rar
+
+# --- Launcher (Electron) ---
+Launcher/node_modules/
+Launcher/logs/
+node_modules/
+
+# --- Logs, caches, OS and editor junk ---
+logs/
+*.log
+__pycache__/
+*.pyc
+.downloads/
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,39 @@
+diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
+index 7df5f52..7c25102 100644
+--- a/src/filesystem/virtual_file_system.cpp
++++ b/src/filesystem/virtual_file_system.cpp
+@@ -385,8 +385,15 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+   Entry* parent_entry = nullptr;
+   Entry* entry = nullptr;
+ 
++  if (!root_entry) {
++    entry = ResolvePath(path);
++    if (entry) {
++      parent_entry = entry->parent();
++    }
++  }
++
+   auto base_path = rex::string::utf8_find_base_guest_path(path);
+-  if (!base_path.empty()) {
++  if (!entry && !base_path.empty()) {
+     parent_entry = !root_entry ? ResolvePath(base_path) : root_entry->ResolvePath(base_path);
+     if (!parent_entry) {
+       *out_action = FileAction::kDoesNotExist;
+@@ -398,16 +405,7 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+ 
+     auto file_name = rex::string::utf8_find_name_from_guest_path(path);
+     entry = parent_entry->GetChild(file_name);
+-    if (!entry && !root_entry) {
+-      // Some virtual overlays are registered for a full path that doesn't exist
+-      // under the real parent device. Resolve the full path too so those
+-      // symlinks can satisfy opens like d:\data\scene\.
+-      entry = ResolvePath(path);
+-      if (entry) {
+-        parent_entry = entry->parent();
+-      }
+-    }
+-  } else {
++  } else if (!entry) {
+     entry = !root_entry ? ResolvePath(path) : root_entry->GetChild(path);
+   }
+ 

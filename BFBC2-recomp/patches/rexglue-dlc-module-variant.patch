@@ -1,0 +1,19 @@
+diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+index c213180..d1a4caa 100644
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -681,7 +681,13 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
+ 
+   // Wire recompiled code (if any) before publishing to user_modules_, so a
+   // failure in this block leaves no half-loaded entry behind.
+-  auto recomp = FindRecompiledModule(path);
++  // A guest path can name different executables, e.g. a DLC's game.xex in
++  // place of the disc's. A module registered as "<path>#<entry point>" is
++  // preferred for the image with that entry point.
++  auto recomp = FindRecompiledModule(fmt::format("{}#{:08x}", path, module->entry_point()));
++  if (!recomp) {
++    recomp = FindRecompiledModule(path);
++  }
+   bool wired_recomp = false;
+   if (recomp && !recomp->shared_lib_name.empty()) {
+     const std::string& lib_key = recomp->guest_path;

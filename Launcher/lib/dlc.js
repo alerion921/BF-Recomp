@@ -1,0 +1,525 @@
+'use strict';
+// Downloadable content (Xbox 360 marketplace packages) for Bad Company 2.
+//
+// Each package is unpacked once into Games\<id>\dlc\<package name>\. Switching it
+// on links that folder into the game's user data the way ReXGlue's content
+// manager expects downloaded content:
+//   userdata\0000000000000000\<title>\00000002\<package name>\          (the files)
+//   userdata\0000000000000000\<title>\Headers\00000002\<package name>.header
+// Switching it off removes the link and the header; the files stay unpacked.
+
+const fs = require('fs');
+const path = require('path');
+const { run, rmrf, readJson, writeJson } = require('./util');
+const toolchain = require('./toolchain');
+
+const CONTENT_TYPE = 2; // marketplace content
+const HDD_DEVICE = 1;
+const TITLES = { bfbc2: 0x454108A8 };
+
+const hex8 = (n) => n.toString(16).toUpperCase().padStart(8, '0');
+const exists = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+
+function dirs(root, id) {
+  const game = path.join(root, 'Games', id);
+  const title = hex8(TITLES[id]);
+  const common = path.join(game, 'userdata', '0000000000000000', title);
+  return {
+    store: path.join(game, 'dlc'),
+    content: path.join(common, hex8(CONTENT_TYPE)),
+    headers: path.join(common, 'Headers', hex8(CONTENT_TYPE)),
+  };
+}
+
+// Reads an STFS package header: null when the file is not one.
+function readPackage(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const h = Buffer.alloc(0x971A);
+    const n = fs.readSync(fd, h, 0, h.length, 0);
+    if (n < 0x500) return null;
+    const magic = h.toString('latin1', 0, 4);
+    if (!['CON ', 'LIVE', 'PIRS'].includes(magic)) return null;
+    const nameBe = h.subarray(0x411, 0x411 + 0x80);
+    const le = Buffer.from(nameBe);
+    le.swap16();
+    const name = le.toString('utf16le').replace(/\0.*$/s, '').trim();
+    let licenseMask = 0;
+    for (let i = 0; i < 16; i++) {
+      const o = 0x22C + i * 0x10;
+      if (h.readUInt32BE(o + 12)) licenseMask = (licenseMask | h.readUInt32BE(o + 8)) >>> 0;
+    }
+    return {
+      magic: magic.trim(), contentType: h.readUInt32BE(0x344), size: Number(h.readBigUInt64BE(0x34C)),
+      version: h.readUInt32BE(0x358), title: h.readUInt32BE(0x360), name, nameBe, licenseMask,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+const KINDS = { 0x00000001: 'a saved game', 0x00010000: 'a profile', 0x00020000: 'a gamer picture', 0x00030000: 'a dashboard theme',
+  0x00080000: 'a demo', 0x00090000: 'a video', 0x000D0000: 'an Arcade game', 0x00007000: 'a Games on Demand copy' };
+
+// Why a package can't be installed for this game, or null when it can.
+function rejectReason(id, p) {
+  if (p.title !== TITLES[id]) return `a package for another game (title ID ${hex8(p.title)})`;
+  if (p.contentType === 0x000B0000) return 'a title update. Title updates patch the game\'s program, so they have to be built into the game itself; the port builds from the disc\'s program and doesn\'t take title updates yet';
+  if (p.contentType !== CONTENT_TYPE) return KINDS[p.contentType] ? `${KINDS[p.contentType]}, not downloadable content` : `not downloadable content (type ${hex8(p.contentType)})`;
+  return null;
+}
+
+// The packages for this game in a file or (recursively) a folder. Archives are not opened here.
+function findPackages(id, source) {
+  const found = [];
+  const skipped = [];
+  const look = (file) => {
+    const p = readPackage(file);
+    if (!p) return;
+    const why = rejectReason(id, p);
+    if (why) skipped.push(`${path.basename(file)}: ${why}`);
+    else found.push({ file, pkg: path.basename(file), ...p });
+  };
+  const walk = (dir, depth) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const f = path.join(dir, e.name);
+      if (e.isDirectory()) { if (depth < 6) walk(f, depth + 1); } else if (e.isFile()) look(f);
+    }
+  };
+  const st = fs.statSync(source);
+  if (st.isDirectory()) walk(source, 0); else look(source);
+  return { found, skipped };
+}
+
+// ---- Archives (.zip, .7z, .rar, .tar…) ----
+
+const ARCHIVE_EXT = /\.(zip|7z|rar|tar|tgz|gz|xz|bz2|zst|cab)$/i;
+function isArchive(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const b = Buffer.alloc(8);
+    fs.readSync(fd, b, 0, 8, 0);
+    if (b.readUInt32BE(0) === 0x504B0304 || b.readUInt32BE(0) === 0x504B0506) return true;          // zip
+    if (b.subarray(0, 6).equals(Buffer.from([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]))) return true;      // 7z
+    if (b.toString('latin1', 0, 4) === 'Rar!') return true;                                          // rar
+    if (b.readUInt16BE(0) === 0x1F8B || b.subarray(0, 6).equals(Buffer.from([0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]))) return true; // gz, xz
+  } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
+  return ARCHIVE_EXT.test(file) && !readPackage(file);
+}
+
+// 7-Zip when it's installed (fastest, every format), else the tar.exe Windows ships (libarchive).
+function archiver() {
+  const pf = [process.env.ProgramW6432, process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean);
+  for (const d of pf) {
+    const z = path.join(d, '7-Zip', '7z.exe');
+    if (fs.existsSync(z)) return { kind: '7z', exe: z };
+  }
+  const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  if (fs.existsSync(tar)) return { kind: 'tar', exe: tar };
+  throw new Error('Opening archives needs 7-Zip or Windows 10 (1803) or newer. Unpack the archive yourself and add the folder instead.');
+}
+
+async function archiveSize(job, tool, file) {
+  let total = 0;
+  const args = tool.kind === '7z' ? ['l', '-slt', '-ba', '-p-', file] : ['-tvf', file];
+  try {
+    await run(job, tool.exe, args, {}, (line) => {
+      const m = tool.kind === '7z' ? /^Size = (\d+)$/.exec(line.trim()) : /^-\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s/.exec(line);
+      if (m) total += Number(m[1]);
+    });
+  } catch (e) {
+    if (e.cancelled) throw e;
+    return null;
+  }
+  return total || null;
+}
+
+async function extract(job, file, out) {
+  const tool = archiver();
+  const name = path.basename(file);
+  job.log(`Opening ${name} with ${tool.kind === '7z' ? '7-Zip' : 'Windows tar'}`);
+  const total = await archiveSize(job, tool, file);
+  const free = freeSpace(out);
+  if (total && free != null && free < total * 2 + 512 * 1024 * 1024) {
+    throw new Error(`Not enough disk space to install from ${name}: it needs about ${fmtBytes(total * 2)} free while installing, and the drive has ${fmtBytes(free)}.`);
+  }
+  fs.mkdirSync(out, { recursive: true });
+  const timer = setInterval(() => {
+    const got = dirSize(out);
+    job.progress(total ? Math.min(0.99, got / total) : null, `Unpacking ${name}: ${fmtBytes(got)}${total ? ` of ${fmtBytes(total)}` : ''}`);
+  }, 700);
+  try {
+    const args = tool.kind === '7z' ? ['x', '-y', '-p-', '-bd', '-bso0', `-o${out}`, file] : ['-xf', file, '-C', out];
+    await run(job, tool.exe, args, {}, (line) => job.quiet(line));
+  } catch (e) {
+    if (e.cancelled) throw e;
+    throw new Error(`Couldn't open ${name}${/password|encrypt/i.test(e.output || '') ? ': it is password protected' : ''}. Unpack it yourself and add the folder instead.`);
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+function freeSpace(dir) {
+  try {
+    let d = dir;
+    while (!fs.existsSync(d)) d = path.dirname(d);
+    const s = fs.statfsSync(d);
+    return s.bavail * s.bsize;
+  } catch { return null; }
+}
+
+const fmtBytes = (n) => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1024 ** 2))} MB`);
+
+// An already unpacked pack: its package.mft has package: bundles and it runs its own game.xex.
+// (The disc has a package.mft too, but with game: bundles only.)
+function isLooseDlc(dir) {
+  try {
+    if (!fs.existsSync(path.join(dir, 'game.xex')) && !fs.existsSync(path.join(dir, 'game.xex.orig'))) return false;
+    const mft = fs.readFileSync(path.join(dir, 'package.mft'), 'latin1');
+    return /^\s*Version\s+\d+/m.test(mft) && /^\s*BundleTarget\s+package:/m.test(mft);
+  } catch { return false; }
+}
+
+// The SDK's XCONTENT_AGGREGATE_DATA (0x148 bytes) plus the license mask.
+function headerBytes(id, pkg, nameBe, licenseMask) {
+  const b = Buffer.alloc(0x148);
+  b.writeUInt32BE(HDD_DEVICE, 0x000);
+  b.writeUInt32BE(CONTENT_TYPE, 0x004);
+  nameBe.copy(b, 0x008, 0, Math.min(nameBe.length, 0x100));
+  b.write(pkg.slice(0, 42), 0x108, 'latin1');
+  b.writeBigUInt64BE(0n, 0x138); // xuid: shared by every profile
+  b.writeUInt32BE(TITLES[id], 0x140);
+  if (!licenseMask) return b;
+  const m = Buffer.alloc(4);
+  m.writeUInt32LE(licenseMask >>> 0, 0);
+  return Buffer.concat([b, m]);
+}
+
+// "Version N" from the package's package.mft (Bad Company 2's DLC numbering).
+function mftVersion(dir) {
+  try {
+    const m = /^\s*Version\s+(\d+)/m.exec(fs.readFileSync(path.join(dir, 'package.mft'), 'latin1'));
+    return m ? Number(m[1]) : null;
+  } catch { return null; }
+}
+
+function dirSize(dir) {
+  let n = 0;
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const f = path.join(dir, e.name);
+      n += e.isDirectory() ? dirSize(f) : fs.statSync(f).size;
+    }
+  } catch { /* gone */ }
+  return n;
+}
+
+const isEnabled = (D, pkg) => exists(path.join(D.content, pkg)) && exists(path.join(D.headers, `${pkg}.header`));
+
+// Level folder names -> map names. The packs are cumulative: each later update carries
+// everything in the earlier ones plus its own maps.
+const MAPS = { mp_001: 'Panama Canal', mp_002: 'Valparaiso', mp_003: 'Laguna Alta', mp_004: 'Isla Inocentes', mp_005: 'Atacama Desert',
+  mp_006: 'Arica Harbor', mp_007: 'White Pass', mp_008: 'Nelson Bay', mp_009: 'Laguna Presa', mp_012: 'Port Valdez',
+  mp_sp_002: 'Cold War', mp_sp_005: 'Heavy Metal', bc1_harvest_day: 'Harvest Day', bc1_oasis: 'Oasis',
+  nam_mp_002: 'Vantage Point', nam_mp_003: 'Hill 137', nam_mp_005: 'Cao Son Temple', nam_mp_006: 'Phu Bai Valley', nam_mp_007: 'Operation Hastings' };
+
+// What a pack adds, from its levels folder: { name, about, maps } or null (no levels).
+function describe(dir) {
+  let levels;
+  try { levels = fs.readdirSync(path.join(dir, 'levels')).map((n) => n.toLowerCase()); } catch { return null; }
+  const base = (n) => n.replace(/_?(cq|gr|sr|sdm|r)$/, '');
+  const named = (pre) => [...new Set(levels.filter((n) => n.startsWith(pre) && !n.endsWith('_common')).map(base))]
+    .map((c) => MAPS[c] || c.toUpperCase());
+  const nam = named('nam_'), bc1 = named('bc1_'), sp = named('mp_sp_');
+  const ons = named('ons_mp_').length ? [...new Set(levels.filter((n) => n.startsWith('ons_mp_')).map((n) => n.slice(4)))].map((c) => MAPS[c] || c.toUpperCase()) : [];
+  const launch = named('mp_0');
+  if (!nam.length && !bc1.length && !sp.length && !ons.length && !launch.length) return null;
+  const extra = [...bc1, ...sp];
+  if (nam.length) {
+    return { name: bc1.length ? 'Vietnam & Bad Company 1 Maps' : 'Vietnam',
+      about: `Battlefield: Bad Company 2 Vietnam's ${nam.length} maps${extra.length ? `, plus ${extra.join(', ')}` : ''}`
+        + `${ons.length ? ', Onslaught' : ''} and the earlier packs' modes.`,
+      maps: [...nam, ...extra] };
+  }
+  if (bc1.length) return { name: 'Bad Company 1 Maps', about: `${extra.join(', ')}.`, maps: extra };
+  if (ons.length) {
+    return { name: 'Onslaught', about: `The co-op Onslaught mode on ${ons.join(', ')}, and the earlier pack's modes.`,
+      maps: ons.map((m) => `${m} (Onslaught)`) };
+  }
+  return { name: 'Extra Map Modes', about: 'More game modes for the launch maps.', maps: launch };
+}
+
+// The unpacked packages, oldest update first.
+function list(root, id) {
+  if (!TITLES[id]) return [];
+  const D = dirs(root, id);
+  let names = [];
+  try { names = fs.readdirSync(D.store, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name); } catch { /* none */ }
+  return names.map((pkg) => {
+    const info = readJson(path.join(D.store, `${pkg}.json`), {});
+    const d = info.update != null ? describe(path.join(D.store, pkg)) : null;
+    return {
+      id: pkg, name: d ? d.name : info.name || pkg, about: d ? d.about : null, package: info.name || pkg,
+      update: info.update ?? null, size: info.size ?? null,
+      installed: info.installed || null, enabled: isEnabled(D, pkg), maps: d ? d.maps : info.maps || [],
+    };
+  }).sort((a, b) => (a.update ?? 99) - (b.update ?? 99) || a.name.localeCompare(b.name));
+}
+
+const shaCache = new Map();
+function xexSha(file) {
+  let st;
+  try { st = fs.statSync(file); } catch { return null; }
+  const key = `${file}|${st.size}|${st.mtimeMs}`;
+  if (!shaCache.has(key)) shaCache.set(key, require('crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
+  return shaCache.get(key);
+}
+const packXex = (root, id, pkg) => path.join(dirs(root, id).store, pkg, 'game.xex');
+
+// The newest installed pack with its own game.xex: what "Build DLC support" translates.
+function newestXex(root, id) {
+  const best = list(root, id).filter((p) => p.update != null && fs.existsSync(packXex(root, id, p.id))).pop();
+  return best ? { pack: best, xex: packXex(root, id, best.id) } : null;
+}
+
+// Default.xex runs the game.xex of the newest switched-on pack, so that program must be
+// the one the installed build translated (state.json dlcXex = its SHA-256).
+const builtSha = (root, id) => readJson(path.join(root, 'Games', id, 'state.json'), {}).dlcXex || null;
+function runs(root, id, packs) {
+  const top = packs.filter((p) => p.enabled && p.update != null).pop();
+  if (!top) return { ok: true, pack: null };
+  const ok = !!builtSha(root, id) && xexSha(packXex(root, id, top.id)) === builtSha(root, id);
+  return { ok, pack: top };
+}
+const notBuilt = (p) => `With ${p.name} on, the game runs the program that comes with it (update ${p.update}), and this build doesn't include it. `
+  + 'Use Build DLC support first, otherwise the game would crash.';
+
+// Whether the packs can be switched on, and what the build supports.
+function support(root, id) {
+  const packs = list(root, id);
+  const n = newestXex(root, id);
+  const sha = builtSha(root, id);
+  const built = sha ? packs.find((p) => p.update != null && xexSha(packXex(root, id, p.id)) === sha) : null;
+  const after = (p) => (p.enabled || p.update == null ? { ok: true }
+    : runs(root, id, packs.map((q) => (q.id === p.id ? { ...q, enabled: true } : q))));
+  return {
+    built: built ? built.id : null,
+    needsBuild: !!n && (!built || built.id !== n.pack.id),
+    newest: n ? n.pack.name : null,
+    packs: packs.map((p) => { const r = after(p); return { ...p, canEnable: r.ok, why: r.ok ? '' : notBuilt(r.pack) }; }),
+  };
+}
+
+// Throws unless the game can start with the packs as they are switched now.
+function checkPlayable(root, id) {
+  if (!TITLES[id]) return;
+  const r = runs(root, id, list(root, id));
+  if (!r.ok) throw new Error(`${r.pack.name} is switched on, but the game was built without its program. Use Build DLC support on the Downloadable content tab, or switch the pack off.`);
+}
+
+function enable(root, id, pkg) {
+  const packs = list(root, id);
+  const me = packs.find((p) => p.id === pkg);
+  if (me && me.update != null && !runs(root, id, packs.map((q) => (q.id === pkg ? { ...q, enabled: true } : q))).ok) {
+    throw new Error(notBuilt(me));
+  }
+  const D = dirs(root, id);
+  const store = path.join(D.store, pkg);
+  const info = readJson(path.join(D.store, `${pkg}.json`), null);
+  if (!info || !fs.existsSync(store)) throw new Error('That downloadable content is not installed.');
+  fs.mkdirSync(D.content, { recursive: true });
+  fs.mkdirSync(D.headers, { recursive: true });
+  const link = path.join(D.content, pkg);
+  if (exists(link)) rmrf(link);
+  fs.symlinkSync(store, link, 'junction');
+  fs.writeFileSync(path.join(D.headers, `${pkg}.header`), headerBytes(id, pkg, Buffer.from(info.nameBe, 'hex'), info.licenseMask));
+}
+
+function disable(root, id, pkg) {
+  const D = dirs(root, id);
+  const link = path.join(D.content, pkg);
+  // A junction: remove the link only, never the files it points at.
+  if (exists(link)) {
+    if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link);
+    else rmrf(link);
+  }
+  rmrf(path.join(D.headers, `${pkg}.header`));
+}
+
+// Switching a pack off can leave an older pack the newest one on; if the build can't run
+// that one's program either, it goes off too. Returns the packs switched off that way.
+function setEnabled(root, id, pkg, on) {
+  if (on) { enable(root, id, pkg); return list(root, id); }
+  disable(root, id, pkg);
+  for (;;) {
+    const r = runs(root, id, list(root, id));
+    if (r.ok) break;
+    disable(root, id, r.pack.id);
+  }
+  return list(root, id);
+}
+
+// Switches on the newest pack after a build that supports it (and nothing it can't run).
+function enableBuilt(root, id) {
+  const n = newestXex(root, id);
+  const sha = builtSha(root, id);
+  if (n && sha && xexSha(n.xex) === sha) enable(root, id, n.pack.id);
+  setEnabled(root, id, '', false);
+}
+
+function remove(root, id, pkg) {
+  const D = dirs(root, id);
+  disable(root, id, pkg);
+  rmrf(path.join(D.store, pkg));
+  rmrf(path.join(D.store, `${pkg}.json`));
+  return list(root, id);
+}
+
+// Records an unpacked pack in the store (Games\<id>\dlc\<pkg>.json).
+function register(root, id, pkg, info, on) {
+  const D = dirs(root, id);
+  const dest = path.join(D.store, pkg);
+  // Some packs carry a re-signed game.xex (only its allowed-media flags changed) with the
+  // retail one beside it as game.xex.orig. The retail one is what the port reads.
+  const orig = path.join(dest, 'game.xex.orig');
+  if (fs.existsSync(orig)) {
+    if (fs.existsSync(path.join(dest, 'game.xex'))) fs.renameSync(path.join(dest, 'game.xex'), path.join(dest, 'game.xex.modified'));
+    fs.renameSync(orig, path.join(dest, 'game.xex'));
+  }
+  const update = mftVersion(dest);
+  const d = describe(dest);
+  if (d && update != null) info = { ...info, name: d.name };
+  writeJson(path.join(D.store, `${pkg}.json`), {
+    ...info, update, size: dirSize(dest), installed: new Date().toISOString(), maps: d ? d.maps : [],
+  });
+  if (on) { try { enable(root, id, pkg); } catch { /* needs Build DLC support first */ } }
+  return update;
+}
+
+// Installs everything for the game found in sources: LIVE packages, folders of them (any
+// depth), already unpacked packs, and archives (.zip, .7z, .rar…) holding any of those.
+async function install(job, root, id, sources, { enable: on = false } = {}) {
+  if (!TITLES[id]) throw new Error('This game has no downloadable content.');
+  sources = [].concat(sources).filter(Boolean);
+  const D = dirs(root, id);
+  fs.mkdirSync(D.store, { recursive: true });
+  const tmp = path.join(D.store, '.incoming');
+  rmrf(tmp);
+  const py = toolchain.paths(root).python;
+  const tool = path.join(root, 'bf1943-recomp', 'tools', 'stfs_extract.py');
+  const res = { done: [], skipped: [] };
+  const inTmp = (f) => path.resolve(f).toLowerCase().startsWith(path.resolve(tmp).toLowerCase() + path.sep);
+  let n = 0;
+
+  const unpackPackage = async (file, p) => {
+    const pkg = path.basename(file);
+    const label = p.name || pkg;
+    job.log(`Unpacking ${label} (${pkg})`);
+    const dest = path.join(D.store, pkg);
+    disable(root, id, pkg);
+    rmrf(dest);
+    rmrf(path.join(D.store, `${pkg}.json`));
+    const free = freeSpace(D.store);
+    if (free != null && p.size && free < p.size + 256 * 1024 * 1024) {
+      throw new Error(`Not enough disk space for ${label}: it needs about ${fmtBytes(p.size)} and the drive has ${fmtBytes(free)}.`);
+    }
+    let got = 0;
+    await run(job, py, ['-I', tool, file, dest], { env: toolchain.buildEnv(root) }, (line) => {
+      job.quiet(line);
+      const m = /^f\s+(\d+)\s+(.*)$/.exec(line.trim());
+      if (m) {
+        got += Number(m[1]);
+        job.progress(p.size ? Math.min(1, got / p.size) : null, `${label}: ${m[2]}`);
+      }
+    });
+    const update = register(root, id, pkg, {
+      name: label, source: file, nameBe: p.nameBe.toString('hex'), licenseMask: p.licenseMask, packageVersion: p.version,
+    }, on);
+    job.log(`Installed ${label}${update ? ` (update ${update})` : ''}.`);
+    res.done.push(pkg);
+    if (inTmp(file)) rmrf(file);
+  };
+
+  const addLoose = async (dir) => {
+    const mft = fs.readFileSync(path.join(dir, 'package.mft'), 'latin1');
+    const sig = (/^\s*Signature\s+([0-9a-f]{8,})/im.exec(mft) || [])[1];
+    const update = mftVersion(dir);
+    const base = path.basename(dir);
+    const pkg = /^[0-9A-F]{16,42}$/i.test(base) ? base.toUpperCase() : (sig ? sig.toUpperCase().slice(0, 42) : `LOOSE${Date.now()}`);
+    const d = describe(dir);
+    const name = d && update != null ? d.name : /^[0-9A-F]{16,42}$/i.test(base) || /^\d+$/.test(base)
+      ? `Battlefield Bad Company 2 Update${update > 1 ? ` #${update}` : ''}` : base;
+    job.log(`Adding the unpacked pack ${name} (${base})`);
+    const dest = path.join(D.store, pkg);
+    disable(root, id, pkg);
+    rmrf(dest);
+    rmrf(path.join(D.store, `${pkg}.json`));
+    if (inTmp(dir)) {
+      fs.renameSync(dir, dest);
+    } else {
+      const total = dirSize(dir);
+      const free = freeSpace(D.store);
+      if (free != null && free < total + 256 * 1024 * 1024) throw new Error(`Not enough disk space for ${name}: it needs about ${fmtBytes(total)} and the drive has ${fmtBytes(free)}.`);
+      const timer = setInterval(() => { const got = dirSize(dest); job.progress(total ? Math.min(0.99, got / total) : null, `${name}: copying ${fmtBytes(got)} of ${fmtBytes(total)}`); }, 700);
+      try { await fs.promises.cp(dir, dest, { recursive: true }); } finally { clearInterval(timer); }
+    }
+    const nameBe = Buffer.from(name.slice(0, 63), 'utf16le').swap16();
+    register(root, id, pkg, { name, source: dir, nameBe: nameBe.toString('hex'), licenseMask: 0, loose: true }, on);
+    job.log(`Installed ${name}${update ? ` (update ${update})` : ''}.`);
+    res.done.push(pkg);
+  };
+
+  const visit = async (src, nest, depth) => {
+    job.check();
+    let st;
+    try { st = fs.statSync(src); } catch { res.skipped.push(`${path.basename(src)}: can't be read`); return; }
+    if (st.isDirectory()) {
+      if (path.resolve(src).toLowerCase() === path.resolve(D.store).toLowerCase()) return;
+      if (isLooseDlc(src)) return addLoose(src);
+      if (depth > 8) return;
+      const entries = fs.readdirSync(src, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const e of entries) if (e.isDirectory() || e.isFile()) await visit(path.join(src, e.name), nest, depth + 1);
+      return;
+    }
+    const p = readPackage(src);
+    if (p) {
+      const why = rejectReason(id, p);
+      if (why) res.skipped.push(`${path.basename(src)}: ${why}`);
+      else await unpackPackage(src, p);
+      return;
+    }
+    if (isArchive(src)) {
+      if (nest >= 3) { res.skipped.push(`${path.basename(src)}: archives inside archives inside archives aren't opened`); return; }
+      const out = path.join(tmp, String(++n));
+      await extract(job, src, out);
+      try { await visit(out, nest + 1, 0); } finally { rmrf(out); }
+    }
+  };
+
+  try {
+    for (const s of sources) {
+      job.log(`Looking for downloadable content in ${s}`);
+      await visit(s, 0, 0);
+    }
+  } finally {
+    rmrf(tmp);
+  }
+  for (const s of res.skipped) job.log(`Skipped ${s}.`);
+  if (!res.done.length) {
+    throw new Error(res.skipped.length ? `Nothing was installed. ${res.skipped[0]}.` : 'No Bad Company 2 downloadable content was found there.');
+  }
+  return res;
+}
+// For the screen: the packs, which can be switched on, and whether a build is needed.
+function overview(root, id) {
+  const s = support(root, id);
+  let opener = null;
+  try { opener = archiver().kind === '7z' ? '7-Zip' : 'Windows tar'; } catch { /* none */ }
+  return { packs: s.packs, built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };
+}
+
+module.exports = { TITLES, list, overview, install, setEnabled, enableBuilt, checkPlayable, remove, findPackages, readPackage, headerBytes, newestXex, xexSha };

@@ -1,0 +1,38 @@
+diff --git a/src/ui/d3d12/d3d12_immediate_drawer.cpp b/src/ui/d3d12/d3d12_immediate_drawer.cpp
+--- a/src/ui/d3d12/d3d12_immediate_drawer.cpp
++++ b/src/ui/d3d12/d3d12_immediate_drawer.cpp
+@@ -334,9 +334,13 @@ void D3D12ImmediateDrawer::Begin(UIDrawContext& ui_draw_context, float coordinat
+       ++it;
+       continue;
+     }
+-    if (std::next(it) != textures_deleted_.end()) {
+-      *it = textures_deleted_.back();
++    // Popping the last element invalidates it, so stop instead of comparing
++    // it with end() again.
++    if (std::next(it) == textures_deleted_.end()) {
++      textures_deleted_.pop_back();
++      break;
+     }
++    *it = std::move(textures_deleted_.back());
+     textures_deleted_.pop_back();
+   }
+ 
+diff --git a/src/ui/vulkan/vulkan_immediate_drawer.cpp b/src/ui/vulkan/vulkan_immediate_drawer.cpp
+--- a/src/ui/vulkan/vulkan_immediate_drawer.cpp
++++ b/src/ui/vulkan/vulkan_immediate_drawer.cpp
+@@ -208,9 +208,13 @@ void VulkanImmediateDrawer::Begin(UIDrawContext& ui_draw_context, float coordina
+       continue;
+     }
+     DestroyTextureResource(it->first);
+-    if (std::next(it) != textures_deleted_.end()) {
+-      *it = textures_deleted_.back();
++    // Popping the last element invalidates it, so stop instead of comparing
++    // it with end() again.
++    if (std::next(it) == textures_deleted_.end()) {
++      textures_deleted_.pop_back();
++      break;
+     }
++    *it = std::move(textures_deleted_.back());
+     textures_deleted_.pop_back();
+   }
+ 
