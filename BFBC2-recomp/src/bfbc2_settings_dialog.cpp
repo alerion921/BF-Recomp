@@ -26,21 +26,22 @@ constexpr std::array<KeybindSpec, RuntimeSettingsDialog::kKeybindCount>
         {"keybind_lstick_down", "Move backward"},
         {"keybind_lstick_left", "Move left"},
         {"keybind_lstick_right", "Move right"},
-        {"keybind_lstick_press", "Sprint / left-stick click"},
-        {"keybind_right_trigger", "Fire / right trigger"},
-        {"keybind_left_trigger", "Aim / left trigger"},
-        {"keybind_a", "A button"},
-        {"keybind_b", "B button"},
-        {"keybind_x", "X button"},
-        {"keybind_y", "Y button"},
-        {"keybind_left_shoulder", "Left shoulder"},
-        {"keybind_right_shoulder", "Right shoulder"},
-        {"keybind_rstick_press", "Melee / right-stick click"},
-        {"keybind_dpad_up", "D-pad up"},
-        {"keybind_dpad_down", "D-pad down"},
-        {"keybind_dpad_left", "D-pad left"},
-        {"keybind_dpad_right", "D-pad right"},
-        {"keybind_back", "Back / scoreboard"},
+        {"keybind_lstick_press", "Sprint (LS click)"},
+        {"keybind_right_trigger", "Fire (RT)"},
+        {"keybind_left_trigger", "Zoom / aim (LT)"},
+        {"keybind_a", "Jump / menu confirm (A)"},
+        {"keybind_b", "Use / enter vehicle / back (B)"},
+        {"keybind_x", "Reload (X)"},
+        {"keybind_y", "Switch weapon (Y)"},
+        {"keybind_left_shoulder", "Grenade (LB)"},
+        {"keybind_right_shoulder", "Melee (RB)"},
+        {"keybind_rstick_press", "Crouch (RS click)"},
+        {"keybind_dpad_up", "Camera / D-pad up"},
+        {"keybind_dpad_down", "Gadget 2 / D-pad down"},
+        {"keybind_dpad_left", "Grenade launcher / D-pad left"},
+        {"keybind_dpad_right", "Gadget 1 / D-pad right"},
+        {"keybind_back", "Scoreboard / spot (Back)"},
+        {"keybind_start", "Pause menu (Start)"},
     }};
 
 constexpr std::array<const char*, 7> kAnisotropyLabels = {
@@ -228,14 +229,41 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
           Apply("mnk_sensitivity", std::to_string(sensitivity));
         }
       }
+      if (IsLiveSetting("mnk_aim_deadzone")) {
+        float deadzone = static_cast<float>(
+            rex::cvar::Query<double>("mnk_aim_deadzone"));
+        if (ImGui::SliderFloat("Aim deadzone compensation", &deadzone, 0.0f,
+                               0.6f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          Apply("mnk_aim_deadzone", std::to_string(deadzone));
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip(
+              "Skips the game's stick deadzone so small mouse movements "
+              "turn the camera. Raise it if slow movements are ignored.");
+        }
+      }
+      if (IsLiveSetting("mnk_aim_curve")) {
+        float curve =
+            static_cast<float>(rex::cvar::Query<double>("mnk_aim_curve"));
+        if (ImGui::SliderFloat("Aim response curve", &curve, 0.25f, 4.0f,
+                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          Apply("mnk_aim_curve", std::to_string(curve));
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip(
+              "Cancels the game's stick acceleration curve. Raise it if "
+              "slow aiming feels too fast.");
+        }
+      }
+      DrawBool("mnk_invert_y", "Invert mouse Y");
       ImGui::EndDisabled();
 
       DrawBool("hid_rumble_enabled", "Controller vibration");
 
       if (ImGui::CollapsingHeader("Mouse and keyboard bindings")) {
         ImGui::TextDisabled(
-            "Use names such as W, Space, LMB, Mouse4, or comma-separated "
-            "alternatives.");
+            "Use names such as W, Space, Control, LMB, Mouse4, WheelUp, "
+            "WheelDown, or comma-separated alternatives.");
         if (ImGui::BeginTable(
                 "##keybind-table", 2,
                 ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
@@ -285,7 +313,7 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
 
     if (ImGui::BeginTabItem("About")) {
       ImGui::TextWrapped(
-          "Press Escape to close this menu. Gameplay input is suppressed while "
+          "Press F1 or Escape to close this menu. Gameplay input is suppressed while "
           "the menu owns keyboard or mouse input, but the game simulation is "
           "not paused.");
       ImGui::Spacing();

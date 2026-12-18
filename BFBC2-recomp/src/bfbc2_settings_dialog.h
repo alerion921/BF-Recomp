@@ -10,7 +10,7 @@ namespace bfbc2 {
 
 class RuntimeSettingsDialog final : public rex::ui::ImGuiDialog {
  public:
-  static constexpr size_t kKeybindCount = 19;
+  static constexpr size_t kKeybindCount = 20;
 
   RuntimeSettingsDialog(rex::ui::ImGuiDrawer* drawer,
                         std::filesystem::path config_path);

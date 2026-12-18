@@ -191,7 +191,8 @@ async function play(id, extra = []) {
   const s = { ...bfSettings(), name: prefs().name };
   const ctx = { job: new Job(() => {}) };
   const r = await g.play(ROOT, s, ctx);
-  if (servers.GAMES[id]) r.args.push('--master', master(), ...extra);
+  if (servers.GAMES[id] && !servers.GAMES[id].listen) r.args.push('--master', master(), ...extra);
+  else r.args.push(...extra);
   const L = games.layout(ROOT, id);
   fs.mkdirSync(L.logs, { recursive: true });
   const out = fs.openSync(path.join(L.logs, 'game.log'), 'w');
@@ -210,6 +211,25 @@ async function play(id, extra = []) {
 
 // ---- Servers ----
 
+// The levels folders of the unpacked game and its DLC packages.
+function levelDirs(id) {
+  const L = games.layout(ROOT, id);
+  const dirs = [path.join(L.files, 'dist', 'xenon', 'levels')];
+  try {
+    for (const d of fs.readdirSync(path.join(L.dir, 'dlc'))) dirs.push(path.join(L.dir, 'dlc', d, 'levels'));
+  } catch { /* no DLC */ }
+  return dirs;
+}
+
+// This PC's IPv4 addresses, for friends joining by address.
+function lanAddresses() {
+  const out = [];
+  for (const list of Object.values(require('os').networkInterfaces())) {
+    for (const a of list || []) if (a.family === 'IPv4' && !a.internal) out.push(a.address);
+  }
+  return out;
+}
+
 // A dedicated server: the game Play starts, with its own user folder (and log) in Games\<id>\server.
 async function host(id, form) {
   const g = games.byId[id];
@@ -217,6 +237,13 @@ async function host(id, form) {
   const f = servers.cleanForm(id, form);
   setPrefs({ host: { ...(prefs().host || {}), [id]: f } });
   const r = await g.play(ROOT, { ...bfSettings(), name: prefs().name }, { job: new Job(() => {}) });
+  if (servers.GAMES[id].listen) {
+    // A listen server: the game itself, hosting from its own window (the host plays on it).
+    if (running.has(id)) throw new Error(`Close ${g.title} first: the server is the game.`);
+    const url = f.publish ? master() : '';
+    const args = [...r.args, ...servers.hostArgs(id, f), ...(url ? [`--online_master=${url}`] : [])];
+    return servers.start(id, { exe: r.exe, args, cwd: r.cwd, env: r.env, windowsHide: false, poll: false }, (v) => send('host', v));
+  }
   const dir = path.join(games.layout(ROOT, id).dir, 'server');
   const data = r.args[r.args.indexOf('--game') + 1];
   const args = ['--game', data, '--user', dir, ...servers.hostArgs(id, f), '--master', master()];
@@ -246,7 +273,8 @@ handle('play', (id) => play(id));
 handle('servers', (id) => servers.browse(id, master()));
 handle('join', (id, server) => play(id, servers.joinArgs(id, server || {})));
 handle('hostInfo', (id) => ({ ...servers.hostState(id), form: servers.cleanForm(id, (prefs().host || {})[id] || servers.defaults(id)),
-  maps: servers.GAMES[id].maps, port: servers.GAMES[id].port, beacon: servers.GAMES[id].beacon }));
+  maps: servers.installedMaps(id, levelDirs(id)), port: servers.GAMES[id].port, beacon: servers.GAMES[id].beacon,
+  addresses: lanAddresses() }));
 handle('hostStart', (id, form) => host(id, form));
 handle('hostStop', (id) => servers.stop(id));
 handle('hostSend', (id, line) => servers.command(id, line));

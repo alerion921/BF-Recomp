@@ -45,6 +45,8 @@ $SdkGraphicsSystemAbstractionPatch = Join-Path $RepoRoot "patches\rexglue-graphi
 $SdkMemExportCensusPatch = Join-Path $RepoRoot "patches\rexglue-memexport-census.patch"
 $SdkDlcModuleVariantPatch = Join-Path $RepoRoot "patches\rexglue-dlc-module-variant.patch"
 $SdkXboxLiveEmulationPatch = Join-Path $RepoRoot "patches\rexglue-xbox-live-emulation.patch"
+$SdkSocketByteOrderPatch = Join-Path $RepoRoot "patches\rexglue-socket-byte-order.patch"
+$SdkMnkPcControlsPatch = Join-Path $RepoRoot "patches\rexglue-mnk-pc-controls.patch"
 
 function Invoke-Git {
     param([string[]]$Arguments)
@@ -253,6 +255,16 @@ Apply-GitPatch `
     -Repository $SdkPath `
     -PatchPath $SdkXboxLiveEmulationPatch `
     -Description "ReXGlue Xbox Live emulation (privileges, XNet, DNS)"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkSocketByteOrderPatch `
+    -Description "ReXGlue socket address byte order (sendto, recvfrom)"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkMnkPcControlsPatch `
+    -Description "ReXGlue keyboard/mouse aim, wheel binds and invert"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

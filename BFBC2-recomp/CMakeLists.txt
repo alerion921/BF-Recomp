@@ -47,6 +47,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_measurement_report.cpp
     src/bfbc2_native_content.cpp
     src/bfbc2_native_renderer.cpp
+    src/bfbc2_online.cpp
     src/bfbc2_package_manifest.cpp
     src/bfbc2_pass_census.cpp
     src/bfbc2_regpu_settings.cpp
@@ -80,7 +81,7 @@ add_custom_target(bfbc2_recomplauncher_manifest ALL
     VERBATIM
 )
 if(WIN32)
-    target_link_libraries(bfbc2_recomp PRIVATE dxgi)
+    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp)
 endif()
 
 if(BFBC2_ENABLE_REGPU)

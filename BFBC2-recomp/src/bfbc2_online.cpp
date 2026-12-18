@@ -1,0 +1,798 @@
+// Online play without Xbox Live (see bfbc2_online.h).
+//
+// Battlefield: Bad Company 2's multiplayer lives in the downloadable content's
+// Game.xex. These hooks drive its own frontend actions from the launcher:
+//  - hosting: the menu handler's "hostMultiplayerLocal" action with the map,
+//    the server made to listen on every interface (not loopback only), a beacon
+//    for the launcher's server list, and the master server announcements;
+//  - joining: the client's "connect to the secondary server" message (40) with
+//    the address, also set as Client.SecondaryServerIp.
+// Only functions the game calls through vtables are hooked: direct calls
+// between generated functions bypass the dispatcher.
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winhttp.h>
+#endif
+
+#include "bfbc2_online.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#include <rex/cvar.h>
+#include <rex/logging.h>
+#include <rex/memory.h>
+#include <rex/runtime.h>
+#include <rex/system/function_dispatcher.h>
+#include <rex/system/xmemory.h>
+
+#include "generated/default/bfbc2_recomp_init.h"
+
+REXCVAR_DEFINE_STRING(online_host_map, "", "BFBC2/Online",
+                      "Host this multiplayer map (a level folder such as MP_001) as a "
+                      "listen server once the main menu is up");
+REXCVAR_DEFINE_STRING(online_join, "", "BFBC2/Online",
+                      "Join the server at this address (ip or ip:port) once the main menu is up");
+REXCVAR_DEFINE_BOOL(online_join_onslaught, false, "BFBC2/Online",
+                    "The joined server plays Onslaught (co-op)");
+REXCVAR_DEFINE_INT32(online_port, 19567, "BFBC2/Online",
+                     "The game's server port (Network.ServerPort)")
+    .range(1, 65535);
+REXCVAR_DEFINE_STRING(online_server_name, "BC2 Server", "BFBC2/Online",
+                      "The hosted server's name in the server lists");
+REXCVAR_DEFINE_INT32(online_max_players, 24, "BFBC2/Online",
+                     "The hosted server's player limit shown in the server lists")
+    .range(2, 32);
+REXCVAR_DEFINE_STRING(online_master, "", "BFBC2/Online",
+                      "Announce the hosted server to this master server (its api.php URL)");
+REXCVAR_DEFINE_INT32(online_auto_delay_ms, 4000, "BFBC2/Online",
+                     "Host or join this long after the main menu is first used (F9 does it now)")
+    .range(0, 120000);
+REXCVAR_DEFINE_BOOL(online_force_listen, true, "BFBC2/Online",
+                    "Make the hosted server listen on every network interface, not only "
+                    "this PC");
+REXCVAR_DEFINE_INT32(online_beacon_port, 19432, "BFBC2/Online",
+                     "UDP port answering the launcher's and master server's server queries")
+    .range(1, 65535);
+REXCVAR_DEFINE_BOOL(online_trace, false, "BFBC2/Online",
+                    "Log the multiplayer menu actions and network messages");
+
+namespace bfbc2 {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// Game.xex (downloadable content) addresses.
+constexpr uint32_t kMenuHandler = 0x82D91048;        // (this, char* action, char* arg)
+constexpr uint32_t kMenuHandlerVtableSlot = 0x82A14FFC;
+constexpr uint32_t kHostActionName = 0x82A26F20;     // "hostMultiplayerLocal"
+constexpr uint32_t kFrontendPump = 0x82ECD068;       // once a frontend frame
+constexpr uint32_t kServerCreate = 0x82D8B708;       // (this, 39, 16, params)
+constexpr uint32_t kClientListener = 0x82C09600;     // (client, category, type, msg)
+constexpr uint32_t kSocketOpen = 0x82BA6CC0;         // (socket, address, arg): UDP/VDP bind
+constexpr uint32_t kSocketOpenVtableSlot = 0x82A03600;
+constexpr uint32_t kSocketDestroy = 0x82BAFE08;      // (socket, flags): closes, frees
+constexpr uint32_t kSocketSend = 0x82BA6910;         // (socket, buffer, length)
+constexpr uint32_t kSocketReceive = 0x82BAB828;      // (socket, buffer, length, length*)
+constexpr uint32_t kLoopback = 0x7F000001;           // 127.0.0.1
+constexpr uint32_t kLoadingManager = 0x8379C4A8;
+constexpr uint32_t kOnStartLoading = 0x82A1460C;     // "onStartLoading"
+constexpr uint32_t kNotify = 0x82EA44E0;             // (manager, char* event)
+constexpr uint32_t kAllocate = 0x82B7D7D0;           // (size) -> memory
+constexpr uint32_t kConstructMessage = 0x82BEAE48;   // (memory) -> message
+constexpr uint32_t kAssignString = 0x82B70C98;       // (string*, begin, end)
+constexpr uint32_t kClientInstance = 0x82CED470;     // () -> client network
+constexpr uint32_t kConnectSecondaryMessage = 40;
+constexpr uint32_t kMessageSize = 144;
+constexpr std::string_view kHostActionText = "hostMultiplayerLocal";
+
+struct Hook {
+  uint32_t address;
+  PPCFunc* hook;
+  std::atomic<PPCFunc*> original{nullptr};
+};
+
+void MenuHandlerHook(PPCContext& ctx, uint8_t* base);
+void FrontendPumpHook(PPCContext& ctx, uint8_t* base);
+void ServerCreateHook(PPCContext& ctx, uint8_t* base);
+void ClientListenerHook(PPCContext& ctx, uint8_t* base);
+void SocketOpenHook(PPCContext& ctx, uint8_t* base);
+void SocketDestroyHook(PPCContext& ctx, uint8_t* base);
+void SocketSendHook(PPCContext& ctx, uint8_t* base);
+void SocketReceiveHook(PPCContext& ctx, uint8_t* base);
+
+Hook g_menu{kMenuHandler, &MenuHandlerHook};
+Hook g_pump{kFrontendPump, &FrontendPumpHook};
+Hook g_server{kServerCreate, &ServerCreateHook};
+Hook g_listener{kClientListener, &ClientListenerHook};
+Hook g_socket{kSocketOpen, &SocketOpenHook};
+Hook g_socket_destroy{kSocketDestroy, &SocketDestroyHook};
+Hook g_socket_send{kSocketSend, &SocketSendHook};
+Hook g_socket_receive{kSocketReceive, &SocketReceiveHook};
+
+enum class Mode { kNone, kHost, kJoin };
+
+struct State {
+  Mode mode = Mode::kNone;
+  bool trace = false;
+  std::string map;      // hosting: the level folder (MP_001)
+  std::string address;  // joining: ip:port
+  std::atomic<bool> trigger{false};
+  std::atomic<bool> auto_done{false};
+  std::atomic<bool> hosting{false};
+  std::atomic<uint32_t> menu_this{0};
+  std::atomic<int64_t> menu_seen_ms{0};
+  std::atomic<int64_t> first_pump_ms{0};
+  std::atomic<OnlineMode*> owner{nullptr};
+} g;
+
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             Clock::now().time_since_epoch())
+      .count();
+}
+
+// The launcher reads these from the game's standard output.
+void Announce(const std::string& line) {
+  std::printf("%s\n", line.c_str());
+  std::fflush(stdout);
+}
+
+bool Committed(uint32_t address, uint32_t size) {
+  auto* memory = rex::Runtime::instance()->memory();
+  if (address < 0x1000) {
+    return false;
+  }
+  for (uint32_t page = address & ~0xFFFu; page < address + size; page += 0x1000) {
+    auto* heap = memory->LookupHeap(page);
+    rex::memory::HeapAllocationInfo info{};
+    if (!heap || !heap->QueryRegionInfo(page, &info) ||
+        !(info.state & rex::memory::kMemoryAllocationCommit)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+uint32_t LoadWord(uint32_t address) {
+  if (!Committed(address & ~3u, 4)) {
+    return 0;
+  }
+  return *rex::Runtime::instance()->memory()->TranslateVirtual<rex::be<uint32_t>*>(address &
+                                                                                   ~3u);
+}
+
+std::string LoadString(uint32_t address, size_t max = 96) {
+  std::string out;
+  if (!address) {
+    return out;
+  }
+  auto* memory = rex::Runtime::instance()->memory();
+  for (size_t i = 0; i < max; ++i) {
+    const uint32_t at = address + static_cast<uint32_t>(i);
+    if ((i == 0 || (at & 0xFFF) == 0) && !Committed(at, 1)) {
+      break;
+    }
+    const char c = *memory->TranslateVirtual<const char*>(at);
+    if (!c) {
+      break;
+    }
+    out.push_back(std::isprint(static_cast<unsigned char>(c)) ? c : '?');
+  }
+  return out;
+}
+
+// A NUL-terminated copy in guest memory (kept: the game may keep the pointer).
+uint32_t GuestString(std::string_view text) {
+  auto* memory = rex::Runtime::instance()->memory();
+  const uint32_t address = memory->SystemHeapAlloc(static_cast<uint32_t>(text.size() + 1));
+  if (!address) {
+    return 0;
+  }
+  char* host = memory->TranslateVirtual<char*>(address);
+  std::memcpy(host, text.data(), text.size());
+  host[text.size()] = '\0';
+  return address;
+}
+
+// The Game.xex this was written against: the downloadable content's, loaded.
+bool GameDataMatches() {
+  if (LoadWord(kMenuHandlerVtableSlot) != kMenuHandler ||
+      LoadWord(kSocketOpenVtableSlot) != kSocketOpen ||
+      !Committed(kHostActionName, static_cast<uint32_t>(kHostActionText.size() + 1))) {
+    return false;
+  }
+  return LoadString(kHostActionName, kHostActionText.size() + 1) == kHostActionText;
+}
+
+// Calls a guest function from inside a hook, on a stack frame below the
+// caller's; the caller's registers are left untouched.
+uint32_t CallGuest(PPCContext& ctx, uint8_t* base, PPCFunc* function, uint32_t r3,
+                   uint32_t r4 = 0, uint32_t r5 = 0, double f1 = 0.0) {
+  if (!function) {
+    return 0;
+  }
+  PPCContext call = ctx;
+  const uint32_t stack = (ctx.r1.u32 - 1024) & ~15u;
+  REX_STORE_U32(stack, ctx.r1.u32);
+  call.r1.u64 = stack;
+  call.r3.u64 = r3;
+  call.r4.u64 = r4;
+  call.r5.u64 = r5;
+  call.f1.f64 = f1;
+  call.lr = 0;
+  function(call, base);
+  return call.r3.u32;
+}
+
+PPCFunc* Guest(uint32_t address) {
+  return rex::Runtime::instance()->function_dispatcher()->GetFunction(address);
+}
+
+std::string ModeName(const std::string& map) {
+  auto ends = [&map](std::string_view suffix) {
+    return map.size() > suffix.size() &&
+           map.compare(map.size() - suffix.size(), suffix.size(), suffix) == 0;
+  };
+  if (map.rfind("ONS_", 0) == 0) return "Onslaught";
+  if (ends("SDM")) return "Squad%20Deathmatch";
+  if (ends("SR")) return "Squad%20Rush";
+  if (ends("CQ")) return "Conquest";
+  if (ends("GR") || ends("R")) return "Rush";
+  // Without a suffix it is the level's own mode.
+  for (const char* conquest : {"MP_001", "MP_003", "MP_005", "MP_007"}) {
+    if (map == conquest) return "Conquest";
+  }
+  return "Rush";
+}
+
+// ---- Hosting and joining ----
+
+void Host(PPCContext& ctx, uint8_t* base) {
+  PPCFunc* handler = g_menu.original.load();
+  const uint32_t self = g.menu_this.load();
+  const uint32_t action = GuestString(kHostActionText);
+  const uint32_t map = GuestString(g.map);
+  if (!handler || !action || !map) {
+    REXLOG_ERROR("[Online] cannot host {}: the menu is not hooked yet", g.map);
+    return;
+  }
+  if (!self) {
+    REXLOG_WARN("[Online] the main menu has not been used yet; hosting without its object");
+  }
+  REXLOG_INFO("[Online] hosting {} (menu 0x{:08X})", g.map, self);
+  g.hosting = true;
+  CallGuest(ctx, base, handler, self, action, map);
+  Announce("hosting " + g.map);
+  if (auto* owner = g.owner.load()) {
+    owner->StartServices();
+  }
+}
+
+void Join(PPCContext& ctx, uint8_t* base) {
+  REXLOG_INFO("[Online] joining {}", g.address);
+  if (const uint32_t manager = LoadWord(kLoadingManager)) {
+    CallGuest(ctx, base, Guest(kNotify), manager, kOnStartLoading);
+  }
+  const uint32_t memory = CallGuest(ctx, base, Guest(kAllocate), kMessageSize);
+  const uint32_t message = memory ? CallGuest(ctx, base, Guest(kConstructMessage), memory) : 0;
+  const uint32_t text = GuestString(g.address);
+  if (!message || !text) {
+    REXLOG_ERROR("[Online] cannot join {}: no message (memory 0x{:08X})", g.address, memory);
+    return;
+  }
+  CallGuest(ctx, base, Guest(kAssignString), message + 40, text,
+            text + static_cast<uint32_t>(g.address.size()));
+  const uint32_t client = CallGuest(ctx, base, Guest(kClientInstance), 0);
+  const uint32_t poster = client ? LoadWord(client + 24) : 0;
+  const uint32_t vtable = poster ? LoadWord(poster) : 0;
+  const uint32_t post = vtable ? LoadWord(vtable + 36) : 0;
+  PPCFunc* function = post ? Guest(post) : nullptr;
+  if (!function) {
+    REXLOG_ERROR("[Online] cannot join {}: no client network (client 0x{:08X} poster 0x{:08X} "
+                 "post 0x{:08X})",
+                 g.address, client, poster, post);
+    return;
+  }
+  CallGuest(ctx, base, function, poster, kConnectSecondaryMessage, message, 0.0);
+  REXLOG_INFO("[Online] connect message posted (client 0x{:08X} message 0x{:08X})", client,
+              message);
+  Announce("joining " + g.address);
+}
+
+// ---- Hooks ----
+
+void MenuHandlerHook(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<uint32_t> logged{0};
+  g.menu_this = ctx.r3.u32;
+  int64_t expected = 0;
+  g.menu_seen_ms.compare_exchange_strong(expected, NowMs());
+  if (g.trace || logged.fetch_add(1) < 60) {
+    REXLOG_INFO("[Online] menu 0x{:08X} action '{}' arg '{}'", ctx.r3.u32,
+                LoadString(ctx.r4.u32), LoadString(ctx.r5.u32));
+  }
+  if (PPCFunc* original = g_menu.original.load()) {
+    original(ctx, base);
+  }
+}
+
+void FrontendPumpHook(PPCContext& ctx, uint8_t* base) {
+  if (PPCFunc* original = g_pump.original.load()) {
+    original(ctx, base);
+  }
+  if (g.mode == Mode::kNone) {
+    return;
+  }
+  const int64_t now = NowMs();
+  int64_t expected = 0;
+  g.first_pump_ms.compare_exchange_strong(expected, now);
+
+  bool fire = g.trigger.exchange(false);
+  const char* reason = "F9";
+  if (!fire && !g.auto_done.load()) {
+    const int64_t delay = REXCVAR_GET(online_auto_delay_ms);
+    const int64_t menu_seen = g.menu_seen_ms.load();
+    if (menu_seen && now - menu_seen >= delay) {
+      fire = true;
+      reason = "the main menu is up";
+    } else if (!menu_seen && now - g.first_pump_ms.load() >= delay + 12000) {
+      fire = true;
+      reason = "the frontend has run for a while";
+    }
+  }
+  if (!fire) {
+    return;
+  }
+  g.auto_done = true;
+  REXLOG_INFO("[Online] starting: {}", reason);
+  if (g.mode == Mode::kHost) {
+    Host(ctx, base);
+  } else {
+    Join(ctx, base);
+  }
+}
+
+// +41 makes the server listen on 127.0.0.1 (otherwise on an empty address, which
+// it cannot open); SocketOpenHook widens that bind to every interface instead.
+void ServerCreateHook(PPCContext& ctx, uint8_t* base) {
+  const bool create = ctx.r4.u32 == 39 && ctx.r5.u32 == 16 && ctx.r6.u32 &&
+                      Committed(ctx.r6.u32, 48);
+  if (create) {
+    const uint32_t params = ctx.r6.u32;
+    REXLOG_INFO("[Online] server create: +40={} +41={} +44=0x{:08X}",
+                static_cast<uint32_t>(REX_LOAD_U8(params + 40)),
+                static_cast<uint32_t>(REX_LOAD_U8(params + 41)),
+                static_cast<uint32_t>(REX_LOAD_U32(params + 44)));
+  }
+  if (PPCFunc* original = g_server.original.load()) {
+    original(ctx, base);
+  }
+  if (create) {
+    REXLOG_INFO("[Online] server create: done");
+  }
+}
+
+// The game's UDP socket open: socket(), then bind() to the address at +4.
+void SocketOpenHook(PPCContext& ctx, uint8_t* base) {
+  const uint32_t address = ctx.r4.u32 + 4;
+  const bool readable = ctx.r4.u32 && Committed(address, 8);
+  uint32_t ip = 0, port = 0;
+  if (readable) {
+    port = REX_LOAD_U16(address + 2);
+    ip = REX_LOAD_U32(address + 4);
+    if (g.hosting && ip == kLoopback && REXCVAR_GET(online_force_listen)) {
+      REX_STORE_U32(address + 4, 0);
+      REXLOG_INFO("[Online] socket: the server listens on every interface, not only 127.0.0.1");
+      ip = 0;
+    }
+  }
+  const uint32_t socket = ctx.r3.u32;
+  const uint32_t caller = static_cast<uint32_t>(ctx.lr);
+  if (PPCFunc* original = g_socket.original.load()) {
+    original(ctx, base);
+  }
+  REXLOG_INFO("[Online] socket 0x{:08X}: open {}.{}.{}.{}:{} {} (from 0x{:08X})", socket,
+              ip >> 24, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF, port,
+              ctx.r3.u32 & 0xFF ? "ok" : "FAILED (port in use or blocked?)", caller);
+}
+
+// Diagnostics: which sockets close, and the traffic of the first packets.
+std::string SocketAddress(uint8_t* base, uint32_t address) {
+  if (!address || !Committed(address, 8)) {
+    return "?";
+  }
+  const uint32_t ip = REX_LOAD_U32(address + 4);
+  return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xFF) + "." +
+         std::to_string((ip >> 8) & 0xFF) + "." + std::to_string(ip & 0xFF) + ":" +
+         std::to_string(REX_LOAD_U16(address + 2));
+}
+
+uint32_t SocketPort(uint8_t* base, uint32_t socket) {
+  return socket && Committed(socket, 180) ? REX_LOAD_U32(socket + 172) & 0xFFFF : 0;
+}
+
+void SocketDestroyHook(PPCContext& ctx, uint8_t* base) {
+  const uint32_t socket = ctx.r3.u32;
+  if (socket && Committed(socket, 180)) {
+    REXLOG_INFO("[Online] socket 0x{:08X}: closed, port {} handles 0x{:X}/0x{:X} flags 0x{:02X} "
+                "(from 0x{:08X})",
+                socket, SocketPort(base, socket), REX_LOAD_U32(socket + 164),
+                REX_LOAD_U32(socket + 168), static_cast<uint32_t>(REX_LOAD_U8(socket + 176)),
+                static_cast<uint32_t>(ctx.lr));
+  }
+  if (PPCFunc* original = g_socket_destroy.original.load()) {
+    original(ctx, base);
+  }
+}
+
+void SocketSendHook(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<uint32_t> logged{0};
+  const uint32_t socket = ctx.r3.u32;
+  const uint32_t length = ctx.r5.u32;
+  std::string to = "?";
+  if (socket && Committed(socket, 180)) {
+    to = SocketAddress(base, socket + (REX_LOAD_U8(socket + 176) & 0x80 ? 8 : 80));
+  }
+  if (PPCFunc* original = g_socket_send.original.load()) {
+    original(ctx, base);
+  }
+  if (g.trace || logged.fetch_add(1) < 60) {
+    REXLOG_INFO("[Online] socket 0x{:08X} port {}: send {} bytes to {} -> {}", socket,
+                SocketPort(base, socket), length, to, ctx.r3.u32 & 0xFF ? "ok" : "FAILED");
+  }
+}
+
+void SocketReceiveHook(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<uint32_t> logged{0};
+  const uint32_t socket = ctx.r3.u32;
+  const uint32_t length_out = ctx.r6.u32;
+  if (PPCFunc* original = g_socket_receive.original.load()) {
+    original(ctx, base);
+  }
+  const uint32_t received =
+      length_out && Committed(length_out, 4) ? REX_LOAD_U32(length_out) : 0;
+  if (received && (g.trace || logged.fetch_add(1) < 60)) {
+    REXLOG_INFO("[Online] socket 0x{:08X} port {}: received {} bytes (from {} / {}) r3={}",
+                socket, SocketPort(base, socket), received, SocketAddress(base, socket + 8),
+                SocketAddress(base, socket + 80), ctx.r3.u32);
+  }
+}
+
+void ClientListenerHook(PPCContext& ctx, uint8_t* base) {
+  static std::atomic<uint32_t> logged{0};
+  if (ctx.r4.u32 == kConnectSecondaryMessage && (g.trace || logged.fetch_add(1) < 40)) {
+    REXLOG_INFO("[Online] client 0x{:08X} message {} type {} (0x{:08X})", ctx.r3.u32,
+                ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+  }
+  if (PPCFunc* original = g_listener.original.load()) {
+    original(ctx, base);
+  }
+}
+
+bool ValidMap(const std::string& map) {
+  return !map.empty() && map.size() <= 32 &&
+         std::all_of(map.begin(), map.end(), [](unsigned char c) {
+           return std::isalnum(c) || c == '_';
+         });
+}
+
+bool ValidAddress(const std::string& address) {
+  return !address.empty() && address.size() <= 64 &&
+         std::all_of(address.begin(), address.end(), [](unsigned char c) {
+           return std::isalnum(c) || c == '.' || c == ':' || c == '-';
+         });
+}
+
+std::string JoinAddress() {
+  std::string address = REXCVAR_GET(online_join);
+  address.erase(std::remove_if(address.begin(), address.end(),
+                               [](unsigned char c) { return std::isspace(c); }),
+                address.end());
+  if (!ValidAddress(address)) {
+    return {};
+  }
+  if (address.find(':') == std::string::npos) {
+    address += ":" + std::to_string(REXCVAR_GET(online_port));
+  }
+  return address;
+}
+
+std::string HostMap() {
+  std::string map = REXCVAR_GET(online_host_map);
+  for (char& c : map) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return ValidMap(map) ? map : std::string();
+}
+
+std::string CleanName(std::string name) {
+  name.erase(std::remove_if(name.begin(), name.end(),
+                            [](unsigned char c) { return c < 0x20 || c == '|' || c == '"'; }),
+             name.end());
+  if (name.size() > 48) {
+    name.resize(48);
+  }
+  return name.empty() ? std::string("BC2 Server") : name;
+}
+
+#ifdef _WIN32
+bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
+  body.clear();
+  std::wstring wide(url.begin(), url.end());
+  URL_COMPONENTS parts{};
+  parts.dwStructSize = sizeof(parts);
+  wchar_t host[256] = {}, path[2048] = {}, extra[2048] = {};
+  parts.lpszHostName = host;
+  parts.dwHostNameLength = 255;
+  parts.lpszUrlPath = path;
+  parts.dwUrlPathLength = 2047;
+  parts.lpszExtraInfo = extra;
+  parts.dwExtraInfoLength = 2047;
+  if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts)) {
+    return false;
+  }
+  const std::wstring target = std::wstring(path) + extra;
+  bool ok = false;
+  HINTERNET session = WinHttpOpen(L"BFBC2-Recomp", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session) {
+    return false;
+  }
+  WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+  HINTERNET connection = WinHttpConnect(session, host, parts.nPort, 0);
+  HINTERNET request =
+      connection ? WinHttpOpenRequest(connection, L"GET", target.c_str(), nullptr,
+                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                      parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE
+                                                                             : 0)
+                 : nullptr;
+  if (request &&
+      WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0,
+                         0, 0) &&
+      WinHttpReceiveResponse(request, nullptr)) {
+    DWORD status = 0, size = sizeof(status);
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+    for (DWORD available = 0; WinHttpQueryDataAvailable(request, &available) && available;) {
+      std::string chunk(available, '\0');
+      DWORD read = 0;
+      if (!WinHttpReadData(request, chunk.data(), available, &read) || !read) {
+        break;
+      }
+      body.append(chunk.data(), read);
+      if (body.size() > (1u << 16)) {
+        break;
+      }
+    }
+    ok = status >= 200 && status < 300;
+  }
+  if (request) WinHttpCloseHandle(request);
+  if (connection) WinHttpCloseHandle(connection);
+  WinHttpCloseHandle(session);
+  return ok;
+}
+#endif
+
+}  // namespace
+
+std::vector<std::string> OnlineSettingsDirectives() {
+  std::vector<std::string> out;
+  const std::string map = HostMap();
+  const std::string join = JoinAddress();
+  if (map.empty() && join.empty()) {
+    return out;
+  }
+  out.push_back("Network.ServerPort " + std::to_string(REXCVAR_GET(online_port)));
+  if (!map.empty()) {
+    // A private game starts with the host alone.
+    out.push_back("Server.PlayerCountNeededForMultiplayer 1");
+  }
+  if (map.rfind("ONS_", 0) == 0 || (map.empty() && REXCVAR_GET(online_join_onslaught))) {
+    out.push_back("Server.IsOnslaught true");
+  }
+  if (map.empty() && !join.empty()) {
+    out.push_back("Client.SecondaryServerIp " + join);
+  }
+  return out;
+}
+
+void OnlineMode::Start(rex::Runtime* runtime, uint32_t dlc_version) {
+  g.trace = REXCVAR_GET(online_trace);
+  g.map = HostMap();
+  g.address = JoinAddress();
+  if (!REXCVAR_GET(online_host_map).empty() && g.map.empty()) {
+    REXLOG_ERROR("[Online] --online_host_map='{}' is not a level folder such as MP_001",
+                 REXCVAR_GET(online_host_map));
+  }
+  if (!REXCVAR_GET(online_join).empty() && g.address.empty()) {
+    REXLOG_ERROR("[Online] --online_join='{}' is not an address such as 192.168.1.20:19567",
+                 REXCVAR_GET(online_join));
+  }
+  g.mode = !g.map.empty() ? Mode::kHost : !g.address.empty() ? Mode::kJoin : Mode::kNone;
+  if (g.mode == Mode::kNone && !g.trace) {
+    return;
+  }
+  if (dlc_version == 0) {
+    REXLOG_WARN("[Online] online play needs the downloadable content's Game.xex; it is not "
+                "installed or not active");
+    return;
+  }
+  if (!runtime || install_.joinable()) {
+    return;
+  }
+  REXLOG_INFO("[Online] {} (port {})",
+              g.mode == Mode::kHost   ? "hosting " + g.map
+              : g.mode == Mode::kJoin ? "joining " + g.address
+                                      : std::string("tracing"),
+              REXCVAR_GET(online_port));
+  g.owner = this;
+  stop_ = false;
+  install_ = std::thread([this, runtime] {
+    auto* dispatcher = runtime->function_dispatcher();
+    std::array<Hook*, 8> hooks = {&g_menu,           &g_pump,        &g_server,
+                                  &g_listener,       &g_socket,      &g_socket_destroy,
+                                  &g_socket_send,    &g_socket_receive};
+    int64_t ready_since = 0;
+    while (!stop_) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      if (!GameDataMatches()) {
+        ready_since = 0;
+        continue;
+      }
+      if (!ready_since) {
+        ready_since = NowMs();
+      }
+      // The function table is filled in after the image is loaded.
+      if (NowMs() - ready_since < 3000) {
+        continue;
+      }
+      for (Hook* hook : hooks) {
+        if (hook == &g_listener && g.mode == Mode::kHost && !g.trace) {
+          continue;
+        }
+        PPCFunc* current = dispatcher->GetFunction(hook->address);
+        if (!current || current == hook->hook) {
+          continue;
+        }
+        hook->original = current;
+        if (dispatcher->SetFunction(hook->address, hook->hook)) {
+          REXLOG_INFO("[Online] hooked 0x{:08X}", hook->address);
+        } else {
+          REXLOG_ERROR("[Online] cannot hook 0x{:08X}", hook->address);
+        }
+      }
+    }
+  });
+}
+
+void OnlineMode::Trigger() {
+  if (g.mode == Mode::kNone) {
+    REXLOG_INFO("[Online] F9: neither hosting nor joining (start from the launcher's Servers tab)");
+    return;
+  }
+  g.trigger = true;
+}
+
+void OnlineMode::StartServices() {
+#ifdef _WIN32
+  if (services_.exchange(true)) {
+    return;
+  }
+  const std::string name = CleanName(REXCVAR_GET(online_server_name));
+  const std::string map = g.map;
+  const int port = REXCVAR_GET(online_port);
+  const int max = REXCVAR_GET(online_max_players);
+  const int beacon_port = REXCVAR_GET(online_beacon_port);
+
+  beacon_ = std::thread([this, name, map, port, max, beacon_port] {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+      return;
+    }
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons(static_cast<u_short>(beacon_port));
+    if (sock == INVALID_SOCKET ||
+        bind(sock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+      REXLOG_ERROR("[Online] beacon: cannot use UDP port {} (error {})", beacon_port,
+                   WSAGetLastError());
+      Announce("master server: UDP port " + std::to_string(beacon_port) +
+               " is in use; the server lists cannot see this game");
+      if (sock != INVALID_SOCKET) closesocket(sock);
+      WSACleanup();
+      return;
+    }
+    REXLOG_INFO("[Online] beacon: answering on UDP port {}", beacon_port);
+    const std::string reply = "BBC2!" + name + "|" + map + "|" + std::to_string(port) + "|1|" +
+                              std::to_string(max);
+    while (!stop_) {
+      fd_set readable{};
+      FD_ZERO(&readable);
+      FD_SET(sock, &readable);
+      timeval timeout{0, 250000};
+      if (select(0, &readable, nullptr, nullptr, &timeout) <= 0) {
+        continue;
+      }
+      char buffer[64];
+      sockaddr_in from{};
+      int from_size = sizeof(from);
+      const int got = recvfrom(sock, buffer, sizeof(buffer), 0,
+                               reinterpret_cast<sockaddr*>(&from), &from_size);
+      if (got >= 5 && std::memcmp(buffer, "BBC2?", 5) == 0) {
+        sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,
+               reinterpret_cast<sockaddr*>(&from), from_size);
+      }
+    }
+    closesocket(sock);
+    WSACleanup();
+  });
+
+  std::string master = REXCVAR_GET(online_master);
+  while (!master.empty() && std::isspace(static_cast<unsigned char>(master.back()))) {
+    master.pop_back();
+  }
+  if (master.empty()) {
+    Announce("master server: not published (only this network can see this game)");
+    return;
+  }
+  master_ = std::thread([this, master, map, port, max] {
+    const std::string game = "?a=announce&game=bfbc2&port=" + std::to_string(port) +
+                             "&max=" + std::to_string(max) + "&mode=" + ModeName(map) + "&v=pc";
+    bool listed = false, first = true;
+    auto next = Clock::now() + std::chrono::seconds(5);
+    while (!stop_) {
+      if (Clock::now() >= next) {
+        next = Clock::now() + std::chrono::seconds(30);
+        std::string body;
+        const bool ok = HttpGet(master + game, body);
+        const bool now_listed = ok && body.find("\"listed\":true") != std::string::npos;
+        if (first || now_listed != listed || !ok) {
+          const std::string reply =
+              body.empty() ? "no answer from " + master : master + " answered " + body;
+          REXLOG_INFO("[Online] master server: {}", reply);
+          Announce("master server: " +
+                   (now_listed ? std::string("this game is listed on the internet") : reply));
+        }
+        listed = now_listed;
+        first = false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    std::string body;
+    HttpGet(master + "?a=remove&game=bfbc2&port=" + std::to_string(port), body, 3000);
+    Announce("master server: this game is off the list");
+  });
+#endif
+}
+
+void OnlineMode::Shutdown() {
+  stop_ = true;
+  for (std::thread* thread : {&install_, &beacon_, &master_}) {
+    if (thread->joinable()) {
+      thread->join();
+    }
+  }
+  OnlineMode* self = this;
+  g.owner.compare_exchange_strong(self, nullptr);
+}
+
+}  // namespace bfbc2

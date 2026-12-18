@@ -73,6 +73,38 @@ constexpr char kTestSettingsPath[] =
 
 static_assert(sizeof(kGameModulePath) <= sizeof(kSplashModulePath));
 
+// Bad Company 2's PC layout over the SDK's generic keyboard pad. A bind the
+// player has changed keeps their value. The game's controller actions:
+// A jump, B use/enter, X reload, Y switch weapon, LB grenade, RB melee,
+// right-stick click crouch, Back scoreboard/spot, d-pad gadgets.
+struct PcKeybind {
+  const char* cvar;
+  const char* keys;
+};
+constexpr PcKeybind kPcKeybinds[] = {
+    {"keybind_a", "Space, Return"},
+    {"keybind_b", "E, Backspace"},
+    {"keybind_x", "R"},
+    {"keybind_y", "1, 2, WheelUp, WheelDown"},
+    {"keybind_left_shoulder", "G"},
+    {"keybind_right_shoulder", "F, V"},
+    {"keybind_rstick_press", "C, Control"},
+    {"keybind_dpad_up", "Up, T"},
+    {"keybind_dpad_left", "Left, 3"},
+    {"keybind_dpad_right", "Right, 4"},
+    {"keybind_dpad_down", "Down, 5"},
+    {"keybind_back", "Tab, Q"},
+    {"keybind_start", "Escape"},
+};
+
+void ApplyPcKeybindDefaults() {
+  for (const PcKeybind& bind : kPcKeybinds) {
+    if (!rex::cvar::HasNonDefaultValue(bind.cvar)) {
+      rex::cvar::SetFlagByName(bind.cvar, bind.keys);
+    }
+  }
+}
+
 bool RegisterGameplayTestSettings(rex::Runtime& runtime) {
   const std::string settings_root = REXCVAR_GET(gameplay_test_settings_root);
   if (settings_root.empty()) {
@@ -184,6 +216,8 @@ void Bfbc2RecompApp::OnPreSetup(rex::RuntimeConfig &config) {
 }
 
 void Bfbc2RecompApp::OnPostLoadXexImage() {
+  ApplyPcKeybindDefaults();
+
   const std::string settings_root = REXCVAR_GET(gameplay_test_settings_root);
   const bool normal_frontend = REXCVAR_GET(normal_frontend_settings);
   const std::string direct_campaign =
@@ -206,7 +240,8 @@ void Bfbc2RecompApp::OnPostLoadXexImage() {
     auto* file_system = runtime()->file_system();
     std::string error;
     if (!file_system ||
-        !bfbc2::MountNormalFrontendSettings(*file_system, runtime()->game_data_root(), error)) {
+        !bfbc2::MountNormalFrontendSettings(*file_system, runtime()->game_data_root(),
+                                            bfbc2::OnlineSettingsDirectives(), error)) {
       REX_FATAL("Cannot use normal frontend settings: {}",
                 file_system ? error : "VFS is unavailable");
       return;
@@ -301,6 +336,7 @@ void Bfbc2RecompApp::OnPostLaunchModule(rex::system::XThread *thread) {
     REX_FATAL("Cannot install BFBC2 native frame capture hooks");
     return;
   }
+  online_.Start(runtime(), package_view_.dlc_version);
   if (package_view_.dlc_version != 0) {
     // The gameplay-test tooling hooks fixed addresses in the disc's Game.xex.
     REXLOG_INFO("Gameplay-test tooling is disabled while downloadable content version {} "
@@ -318,7 +354,7 @@ void Bfbc2RecompApp::OnCreateDialogs(rex::ui::ImGuiDrawer *drawer) {
     runtime_settings_dialog_ =
         std::make_unique<bfbc2::RuntimeSettingsDialog>(drawer, config_path);
     rex::ui::RegisterBind(
-        "bind_bfbc2_runtime_settings", "Escape",
+        "bind_bfbc2_runtime_settings", "F1",
         "Toggle the BFBC2 runtime settings menu", [this] {
           if (runtime_settings_dialog_) {
             runtime_settings_dialog_->Toggle();
@@ -328,6 +364,9 @@ void Bfbc2RecompApp::OnCreateDialogs(rex::ui::ImGuiDrawer *drawer) {
   if (bfbc2::SurveyDialog::Enabled() && drawer) {
     survey_dialog_ = std::make_unique<bfbc2::SurveyDialog>(drawer, native_renderer_);
   }
+  rex::ui::RegisterBind("bind_bfbc2_online", "F9",
+                        "Host or join the launcher's multiplayer server now",
+                        [this] { online_.Trigger(); });
 }
 
 void Bfbc2RecompApp::OnShutdown() {
@@ -342,6 +381,8 @@ void Bfbc2RecompApp::OnShutdown() {
 #endif
   measurement_digest_.Shutdown();
   rex::ui::UnregisterBind("bind_bfbc2_runtime_settings");
+  rex::ui::UnregisterBind("bind_bfbc2_online");
+  online_.Shutdown();
   runtime_settings_dialog_.reset();
   survey_dialog_.reset();
   native_renderer_.Shutdown();

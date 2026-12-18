@@ -92,6 +92,29 @@
       "defaults": { "show_fps_counter": "false" }
     },
     {
+      "id": "frame_limit", "label": "Frame rate limit", "group": "Display",
+      "help": "Caps the frame rate for smoother pacing and less heat. Direct3D 12 only.",
+      "choices": [
+        { "label": "Off", "set": { "d3d12_present_frame_limiter": "false" } },
+        { "label": "30", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "30.0" } },
+        { "label": "60", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "60.0" } },
+        { "label": "120", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "120.0" } },
+        { "label": "144", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "144.0" } },
+        { "label": "165", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "165.0" } },
+        { "label": "240", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "240.0" } }
+      ],
+      "defaults": { "d3d12_present_frame_limiter": "false", "d3d12_present_frame_limiter_fps": "120.0" }
+    },
+    {
+      "id": "aspect", "label": "Aspect ratio", "group": "Display",
+      "help": "Keep 16:9 adds black bars on wider or taller screens. Stretch fills the whole window.",
+      "choices": [
+        { "label": "Keep 16:9", "set": { "present_letterbox": "true" } },
+        { "label": "Stretch", "set": { "present_letterbox": "false" } }
+      ],
+      "defaults": { "present_letterbox": "true" }
+    },
+    {
       "id": "monitor", "label": "Monitor", "group": "Display",
       "help": "The screen the game opens on.",
       "advanced": true,
@@ -168,9 +191,33 @@
     },
     {
       "id": "sensitivity", "label": "Mouse sensitivity", "group": "Controls",
-      "help": "How fast the mouse turns the view.",
+      "help": "How fast the mouse turns the view. 1.0 is a full stick turn at a moderate mouse speed.",
       "slider": { "key": "mnk_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
       "defaults": { "mnk_sensitivity": "1.0" },
+      "when": { "mnk_mode": "true" }
+    },
+    {
+      "id": "aim_deadzone", "label": "Aim deadzone compensation", "group": "Controls",
+      "help": "Skips the game's stick deadzone so small mouse movements turn the view. Raise it if slow movements are ignored.",
+      "slider": { "key": "mnk_aim_deadzone", "min": 0, "max": 0.6, "step": 0.01, "format": "%.2f" },
+      "defaults": { "mnk_aim_deadzone": "0.2" },
+      "when": { "mnk_mode": "true" }
+    },
+    {
+      "id": "aim_curve", "label": "Aim response curve", "group": "Controls",
+      "help": "Cancels the game's stick acceleration. Raise it if slow aiming feels too fast, lower it if fine aiming feels sluggish.",
+      "slider": { "key": "mnk_aim_curve", "min": 0.25, "max": 4, "step": 0.05, "format": "%.2f" },
+      "defaults": { "mnk_aim_curve": "1.0" },
+      "when": { "mnk_mode": "true" }
+    },
+    {
+      "id": "invert_y", "label": "Invert mouse Y", "group": "Controls",
+      "help": "Moving the mouse forward looks down.",
+      "choices": [
+        { "label": "Off", "set": { "mnk_invert_y": "false" } },
+        { "label": "On", "set": { "mnk_invert_y": "true" } }
+      ],
+      "defaults": { "mnk_invert_y": "false" },
       "when": { "mnk_mode": "true" }
     },
     {

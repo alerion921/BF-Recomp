@@ -1,7 +1,7 @@
 'use strict';
 // The Servers tab (the server list and hosting) and the master server preference.
 
-const MP = { bf1943: { ports: 'UDP 1003 and 19430' }, bfbc1: { ports: 'UDP 1503 and 19431' } };
+const MP = { bf1943: { ports: 'UDP 1003 and 19430' }, bfbc1: { ports: 'UDP 1503 and 19431' }, bfbc2: { ports: 'UDP 19567 and 19432', listen: true } };
 const SV = {}; // game id -> {view, info, list, loading, error, masterError, at, join, form, log}
 const LOCK = '<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
 
@@ -51,12 +51,21 @@ function buildServers(root, g) {
   root.append(h('div', { class: 'sv-top' }, switcher, h('span', { class: 'muted small', id: 'sv-note' })));
 
   // Browse
+  const direct = h('input', { type: 'text', spellcheck: 'false', id: 'sv-direct', placeholder: `Address, e.g. 192.168.1.20 or 85.10.1.2:${v.info.port}` });
+  const directJoin = () => {
+    const m = /^\s*([\d.]+)(?::(\d+))?\s*$/.exec(direct.value);
+    if (!m) { toast('Type an IP address, optionally with :port.', 'error'); return; }
+    joinServer(g, { name: m[1], address: m[1], port: m[2] ? Number(m[2]) : v.info.port, map: '' });
+  };
+  direct.addEventListener('keydown', (e) => { if (e.key === 'Enter') directJoin(); });
   root.append(h('div', { class: 'card', id: 'sv-browse' },
     h('div', { class: 'card-head' }, h('h3', {}, 'Servers'),
       h('div', { class: 'card-tools' }, h('span', { class: 'muted small', id: 'sv-status' }),
         h('button', { class: 'btn small', id: 'sv-refresh', onclick: () => loadServers(g.id) }, 'Refresh'))),
     h('div', { class: 'alert warn hidden', id: 'sv-alert' }),
-    h('div', { class: 'sv-table', id: 'sv-list' })));
+    h('div', { class: 'sv-table', id: 'sv-list' }),
+    h('div', { class: 'sv-cmd', style: 'margin-top:12px' }, direct,
+      h('button', { class: 'btn primary', id: 'sv-direct-join', onclick: directJoin }, 'Join by address'))));
 
   // Host
   const f = v.form;
@@ -74,25 +83,33 @@ function buildServers(root, g) {
   const pick = (key, opts) => h('div', { class: 'seg', 'data-key': key },
     opts.map(([text, x]) => h('button', { 'data-x': String(x), onclick: () => { f[key] = x; save(); updateServers(g); } }, text)));
   const toggle = (key) => h('button', { class: 'toggle', 'data-key': key, onclick: () => { f[key] = !f[key]; save(); updateServers(g); } });
+  const listen = !!MP[g.id].listen;
+  const maxP = h('input', { type: 'range', min: 2, max: 32, step: 1, value: f.maxPlayers || 24, id: 'sv-maxp' });
+  const maxPOut = h('output', { id: 'sv-maxp-out' }, String(f.maxPlayers || 24));
+  maxP.addEventListener('input', () => { f.maxPlayers = Number(maxP.value); maxPOut.textContent = maxP.value; save(); });
   const maps = h('div', { class: 'sv-maps', id: 'sv-maps' }, v.info.maps.map(([m, label]) => h('button', {
     class: 'sv-map', 'data-m': m, onclick: () => {
-      f.maps = f.maps.includes(m) ? f.maps.filter((x) => x !== m) : [...f.maps, m];
+      if (listen) {
+        f.maps = [m];
+        if (/^ONS_/.test(m)) f.maxPlayers = Math.min(f.maxPlayers || 4, 4);
+      } else f.maps = f.maps.includes(m) ? f.maps.filter((x) => x !== m) : [...f.maps, m];
       save();
       updateServers(g);
     },
   }, h('i'), label)));
   const form = h('fieldset', { class: 'sv-form', id: 'sv-form' },
     field('Server name', null, name),
-    h('div', { class: 'setting sv-maps-row' }, h('div', {}, h('div', { class: 's-label' }, 'Maps'),
-      h('div', { class: 's-help' }, 'Played in the order you pick them.')), maps),
-    field('Bots', 'Fill the empty slots. 0 for none.', h('div', { class: 'slider' }, bots, botsOut)),
-    field('Tick rate', 'Updates a second. 75 is the default; 30 is the original game\'s.', pick('tickrate', [['30', 30], ['60', 60], ['75', 75], ['100', 100]])),
-    field('Weather', null, pick('weather', [['Clear', 'clear'], ['Rain', 'rain']])),
-    field('Time of day', null, pick('time', [['Dawn', 'dawn'], ['Day', 'day'], ['Sunset', 'sunset'], ['Night', 'night']])),
-    field('Password', 'Players need it to join.', pw),
-    field('Admin password', 'Lets players run admin commands in the game.', apw),
-    field('Hardcore', 'No HUD help and more damage.', toggle('hardcore')),
-    field('List on the master server', `So players on the internet see it. Your router must forward ${MP[g.id].ports} to this PC.`, toggle('publish')));
+    h('div', { class: 'setting sv-maps-row' }, h('div', {}, h('div', { class: 's-label' }, listen ? 'Map' : 'Maps'),
+      h('div', { class: 's-help' }, listen ? 'The game hosts it from its own window; you play on it. Onslaught is co-op for up to 4.' : 'Played in the order you pick them.')), maps),
+    ...(listen ? [field('Max players', null, h('div', { class: 'slider' }, maxP, maxPOut))] : [
+      field('Bots', 'Fill the empty slots. 0 for none.', h('div', { class: 'slider' }, bots, botsOut)),
+      field('Tick rate', 'Updates a second. 75 is the default; 30 is the original game\'s.', pick('tickrate', [['30', 30], ['60', 60], ['75', 75], ['100', 100]])),
+      field('Weather', null, pick('weather', [['Clear', 'clear'], ['Rain', 'rain']])),
+      field('Time of day', null, pick('time', [['Dawn', 'dawn'], ['Day', 'day'], ['Sunset', 'sunset'], ['Night', 'night']])),
+      field('Password', 'Players need it to join.', pw),
+      field('Admin password', 'Lets players run admin commands in the game.', apw),
+      field('Hardcore', 'No HUD help and more damage.', toggle('hardcore'))]),
+    field('List on the master server', `Off: a private game, no master server needed. Friends join with your address. On: players on the internet see it; your router must forward ${MP[g.id].ports} to this PC.`, toggle('publish')));
   const startBtn = h('button', { class: 'btn primary', id: 'sv-start', onclick: () => hostToggle(g.id) }, 'Start server');
   const cmd = h('input', { type: 'text', spellcheck: 'false', placeholder: 'Command, e.g. help, map, bots 8, kick #1', id: 'sv-cmd' });
   const sendCmd = () => {
@@ -138,6 +155,17 @@ function updateServers(g) {
     for (const b of s.children) b.classList.toggle('on', b.dataset.x === String(f[s.dataset.key]));
   }
   for (const t of document.querySelectorAll('#sv-form .toggle[data-key]')) t.classList.toggle('on', !!f[t.dataset.key]);
+  const maxP = $('sv-maxp');
+  if (maxP) {
+    const cap = /^ONS_/.test(f.maps[0] || '') ? 4 : 32;
+    if ((f.maxPlayers || 24) > cap) f.maxPlayers = cap;
+    maxP.max = cap;
+    maxP.value = f.maxPlayers || 24;
+    $('sv-maxp-out').textContent = String(f.maxPlayers || 24);
+  }
+  const dj = $('sv-direct-join');
+  dj.disabled = !g.status.installed || !!g.running;
+  dj.title = !g.status.installed ? `Build ${g.title} to join.` : g.running ? `${g.title} is running already.` : '';
   for (const b of $('sv-maps').children) {
     const i = f.maps.indexOf(b.dataset.m);
     b.classList.toggle('on', i >= 0);
@@ -161,13 +189,15 @@ function updateServers(g) {
   const fact = (label, value) => facts.append(h('div', { class: 'li sv-fact' }, h('span', { class: 'muted' }, label), h('span', {}, value)));
   fact('Map', !info.running ? '—' : info.map ? mapName(g.id, info.map) : 'Loading…');
   fact('Ports', MP[g.id].ports);
-  fact('Master server', !f.publish ? 'Not listed' : !master ? 'No master server set' : info.listed || (info.running ? 'Waiting…' : 'Listed when running'));
+  if (MP[g.id].listen && (info.addresses || []).length) fact('Friends join with', info.addresses.map((a) => `${a}:${info.port}`).join(', '));
+  fact('Master server', !f.publish ? 'Not listed (private)' : !master ? 'No master server set' : info.listed || (info.running ? 'Waiting…' : 'Listed when running'));
   if (info.running && info.since) fact('Up', upTime(info.since));
   const pl = $('sv-players');
   pl.textContent = '';
   const players = info.running ? info.players : null;
   $('sv-pcount').textContent = players ? `${players.length}${info.bots != null ? ` + ${info.bots} bots` : ''}` : '';
   if (!info.running) pl.append(h('div', { class: 'muted small sv-pempty' }, 'Start the server to see who is on it.'));
+  else if (MP[g.id].listen) pl.append(h('div', { class: 'muted small sv-pempty' }, 'See the scoreboard in the game.'));
   else if (!players) pl.append(h('div', { class: 'muted small sv-pempty' }, 'Checking…'));
   else if (!players.length) pl.append(h('div', { class: 'muted small sv-pempty' }, 'Nobody yet.'));
   else {
@@ -178,8 +208,8 @@ function updateServers(g) {
         h('button', { class: 'btn small danger', onclick: () => hostCommand(g.id, `ban #${p.n}`) }, 'Ban')));
     }
   }
-  $('sv-cmd').disabled = !info.running;
-  $('sv-send').disabled = !info.running;
+  $('sv-cmd').disabled = !info.running || !!MP[g.id].listen;
+  $('sv-send').disabled = !info.running || !!MP[g.id].listen;
 }
 
 function upTime(since) {

@@ -1,0 +1,375 @@
+diff --git a/include/rex/input/mnk/mnk_input_driver.h b/include/rex/input/mnk/mnk_input_driver.h
+index ee512d5..35a0d65 100644
+--- a/include/rex/input/mnk/mnk_input_driver.h
++++ b/include/rex/input/mnk/mnk_input_driver.h
+@@ -14,6 +14,7 @@
+ #include <rex/ui/window_listener.h>
+ 
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <mutex>
+ #include <queue>
+@@ -52,6 +53,7 @@ class MnkInputDriver final : public InputDriver,
+   void OnMouseDown(rex::ui::MouseEvent& e) override;
+   void OnMouseUp(rex::ui::MouseEvent& e) override;
+   void OnMouseMove(rex::ui::MouseEvent& e) override;
++  void OnMouseWheel(rex::ui::MouseEvent& e) override;
+ 
+   // WindowListener
+   void OnClosing(rex::ui::UIEvent& e) override;
+@@ -69,6 +71,8 @@ class MnkInputDriver final : public InputDriver,
+   void SetKeyState(uint16_t vk, bool down);
+   void EnqueueKeystroke(uint16_t vk_pad, bool down);
+   void ClearStateLocked();
++  void UpdateWheelLocked(std::chrono::steady_clock::time_point now);
++  void ComputeAimLocked(std::chrono::steady_clock::time_point now, int32_t& rx, int32_t& ry);
+ 
+   rex::ui::Window* attached_window_ = nullptr;
+ 
+@@ -83,6 +87,24 @@ class MnkInputDriver final : public InputDriver,
+   int32_t prev_mouse_y_ = 0;
+   bool mouse_position_valid_ = false;
+ 
++  // Mouse aim: counts are turned into a stick deflection from their rate over
++  // the time since the previous poll.
++  std::chrono::steady_clock::time_point aim_last_time_{};
++  bool aim_time_valid_ = false;
++  int32_t aim_last_rx_ = 0;
++  int32_t aim_last_ry_ = 0;
++
++  // Mouse wheel: each detent becomes one press and one release of the
++  // "WheelUp"/"WheelDown" bind, each held for at least one poll.
++  struct WheelState {
++    uint32_t pending = 0;
++    bool pressed = false;
++    uint32_t polls = 0;
++    std::chrono::steady_clock::time_point until{};
++  };
++  WheelState wheel_[2];
++  int32_t wheel_remainder_ = 0;
++
+   std::atomic<bool> has_focus_{true};
+   std::atomic<bool> detaching_{false};
+   std::atomic<bool> mouse_capture_requested_{false};
+diff --git a/src/input/mnk/mnk_input_driver.cpp b/src/input/mnk/mnk_input_driver.cpp
+index b0127f4..0e18961 100644
+--- a/src/input/mnk/mnk_input_driver.cpp
++++ b/src/input/mnk/mnk_input_driver.cpp
+@@ -19,6 +19,7 @@
+ #include <rex/ui/windowed_app_context.h>
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cmath>
+ #include <cstring>
+ #include <string_view>
+@@ -33,6 +34,14 @@ REXCVAR_DEFINE_BOOL(mnk_capture_mouse, false, "Input",
+ REXCVAR_DEFINE_INT32(mnk_user_index, 0, "Input", "Controller slot (0-3) for MnK").range(0, 3);
+ REXCVAR_DEFINE_DOUBLE(mnk_sensitivity, 1.0, "Input", "Mouse sensitivity for right stick")
+     .range(0.01, 10.0);
++REXCVAR_DEFINE_DOUBLE(mnk_aim_deadzone, 0.2, "Input",
++                      "Stick deflection added to any mouse movement, to step over the "
++                      "game's own right-stick deadzone")
++    .range(0.0, 0.6);
++REXCVAR_DEFINE_DOUBLE(mnk_aim_curve, 1.0, "Input",
++                      "Mouse aim response exponent (above 1 boosts small movements)")
++    .range(0.25, 4.0);
++REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "Input", "Invert mouse vertical aim");
+ 
+ REXCVAR_DEFINE_STRING(keybind_a, "Space", "Input/Keybinds/Controller", "A button");
+ REXCVAR_DEFINE_STRING(keybind_b, "C", "Input/Keybinds/Controller", "B button");
+@@ -61,6 +70,38 @@ namespace rex::input::mnk {
+ 
+ using rex::ui::VirtualKey;
+ 
++namespace {
++
++// Mouse counts per second (at sensitivity 1) that deflect the stick fully.
++constexpr double kAimFullRate = 2500.0;
++// Pending mouse motion is released over about one game frame (exponential
++// time constant), so uneven mouse reports and frame times do not make the
++// stick flicker between zero and a jump. Motion is conserved.
++constexpr double kAimSmoothSeconds = 0.02;
++// Below this speed the remaining motion is dropped, ending the tail.
++constexpr double kAimStopDeflection = 0.003;
++// Polls closer together than this reuse the previous deflection, so several
++// polls in one game frame do not split the motion into tiny steps.
++constexpr double kAimMinInterval = 0.008;
++// A long gap (first poll after idle) is measured as at most this long.
++constexpr double kAimMaxInterval = 0.05;
++// Motion beyond full deflection is carried into later polls, up to this long.
++constexpr double kAimMaxCarrySeconds = 0.25;
++constexpr auto kWheelPhase = std::chrono::milliseconds(45);
++constexpr uint32_t kWheelMaxPending = 3;
++
++enum WheelDir : size_t { kWheelUp = 0, kWheelDown = 1 };
++
++bool TokenEquals(std::string_view a, std::string_view b) {
++  return a.size() == b.size() &&
++         std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
++           return std::tolower(static_cast<unsigned char>(x)) ==
++                  std::tolower(static_cast<unsigned char>(y));
++         });
++}
++
++}  // namespace
++
+ MnkInputDriver::MnkInputDriver(rex::ui::Window* window, size_t window_z_order)
+     : InputDriver(window, window_z_order) {}
+ 
+@@ -131,9 +172,88 @@ void MnkInputDriver::ClearStateLocked() {
+   mouse_dx_ = 0.0f;
+   mouse_dy_ = 0.0f;
+   mouse_position_valid_ = false;
++  aim_time_valid_ = false;
++  aim_last_rx_ = 0;
++  aim_last_ry_ = 0;
++  wheel_[kWheelUp] = {};
++  wheel_[kWheelDown] = {};
++  wheel_remainder_ = 0;
+ }
+ 
+-static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_val) {
++void MnkInputDriver::UpdateWheelLocked(std::chrono::steady_clock::time_point now) {
++  for (WheelState& w : wheel_) {
++    if (w.polls == 0 || now < w.until) {
++      continue;
++    }
++    if (w.pressed) {
++      w.pressed = false;
++    } else if (w.pending > 0) {
++      --w.pending;
++      w.pressed = true;
++    } else {
++      continue;
++    }
++    w.polls = 0;
++    w.until = now + kWheelPhase;
++  }
++}
++
++void MnkInputDriver::ComputeAimLocked(std::chrono::steady_clock::time_point now, int32_t& rx,
++                                      int32_t& ry) {
++  double dt = kAimMaxInterval;
++  if (aim_time_valid_) {
++    dt = std::chrono::duration<double>(now - aim_last_time_).count();
++    if (dt < kAimMinInterval) {
++      rx = aim_last_rx_;
++      ry = aim_last_ry_;
++      return;
++    }
++    dt = std::min(dt, kAimMaxInterval);
++  }
++  aim_last_time_ = now;
++  aim_time_valid_ = true;
++
++  // Release part of the pending motion as this poll's speed.
++  const double sensitivity = REXCVAR_GET(mnk_sensitivity);
++  const double release = 1.0 - std::exp(-dt / kAimSmoothSeconds);
++  const double vx = mouse_dx_ * release * sensitivity / (dt * kAimFullRate);
++  const double vy = mouse_dy_ * release * sensitivity / (dt * kAimFullRate);
++  const double magnitude = std::hypot(vx, vy);
++  rx = 0;
++  ry = 0;
++  if (magnitude < kAimStopDeflection) {
++    mouse_dx_ = 0.0f;
++    mouse_dy_ = 0.0f;
++    aim_last_rx_ = 0;
++    aim_last_ry_ = 0;
++    return;
++  }
++  {
++    const double deadzone = REXCVAR_GET(mnk_aim_deadzone);
++    const double curve = REXCVAR_GET(mnk_aim_curve);
++    const double out =
++        deadzone + (1.0 - deadzone) * std::pow(std::min(magnitude, 1.0), 1.0 / curve);
++    const double scale = out / magnitude * double(INT16_MAX);
++    rx = static_cast<int32_t>(std::lround(vx * scale));
++    ry = static_cast<int32_t>(std::lround(-vy * scale));
++    if (REXCVAR_GET(mnk_invert_y)) {
++      ry = -ry;
++    }
++  }
++
++  // Keep the unreleased motion, plus what full deflection could not express.
++  const double used = magnitude > 1.0 ? release / magnitude : release;
++  const double keep = 1.0 - used;
++  const float max_carry =
++      static_cast<float>(kAimMaxCarrySeconds * kAimFullRate / std::max(sensitivity, 0.01));
++  mouse_dx_ = std::clamp(static_cast<float>(mouse_dx_ * keep), -max_carry, max_carry);
++  mouse_dy_ = std::clamp(static_cast<float>(mouse_dy_ * keep), -max_carry, max_carry);
++  aim_last_rx_ = rx;
++  aim_last_ry_ = ry;
++}
++
++static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_val,
++                          bool wheel_up = false, bool wheel_down = false) {
+   std::string_view remaining(cvar_val);
+   while (!remaining.empty()) {
+     const size_t comma = remaining.find(',');
+@@ -149,6 +269,18 @@ static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_v
+     while (!token.empty() && token.back() == ' ') {
+       token.remove_suffix(1);
+     }
++    if (TokenEquals(token, "WheelUp")) {
++      if (wheel_up) {
++        return true;
++      }
++      continue;
++    }
++    if (TokenEquals(token, "WheelDown")) {
++      if (wheel_down) {
++        return true;
++      }
++      continue;
++    }
+     const VirtualKey vk = rex::ui::ParseVirtualKey(token);
+     const uint16_t idx = static_cast<uint16_t>(vk);
+     if (vk != VirtualKey::kNone && idx < 256 && key_down[idx]) {
+@@ -233,62 +365,71 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
+   }
+ #endif
+ 
++  const auto now = std::chrono::steady_clock::now();
++  UpdateWheelLocked(now);
++  const bool wheel_up = wheel_[kWheelUp].pressed;
++  const bool wheel_down = wheel_[kWheelDown].pressed;
++  ++wheel_[kWheelUp].polls;
++  ++wheel_[kWheelDown].polls;
++  const auto pressed = [&](const std::string& bind) {
++    return IsBindPressed(key_down_, bind, wheel_up, wheel_down);
++  };
++
+   uint16_t buttons = 0;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_a)))
++  if (pressed(REXCVAR_GET(keybind_a)))
+     buttons |= X_INPUT_GAMEPAD_A;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_b)))
++  if (pressed(REXCVAR_GET(keybind_b)))
+     buttons |= X_INPUT_GAMEPAD_B;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_x)))
++  if (pressed(REXCVAR_GET(keybind_x)))
+     buttons |= X_INPUT_GAMEPAD_X;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_y)))
++  if (pressed(REXCVAR_GET(keybind_y)))
+     buttons |= X_INPUT_GAMEPAD_Y;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_left_shoulder)))
++  if (pressed(REXCVAR_GET(keybind_left_shoulder)))
+     buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_right_shoulder)))
++  if (pressed(REXCVAR_GET(keybind_right_shoulder)))
+     buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_press)))
++  if (pressed(REXCVAR_GET(keybind_lstick_press)))
+     buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_press)))
++  if (pressed(REXCVAR_GET(keybind_rstick_press)))
+     buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_back)))
++  if (pressed(REXCVAR_GET(keybind_back)))
+     buttons |= X_INPUT_GAMEPAD_BACK;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_start)))
++  if (pressed(REXCVAR_GET(keybind_start)))
+     buttons |= X_INPUT_GAMEPAD_START;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_guide)))
++  if (pressed(REXCVAR_GET(keybind_guide)))
+     buttons |= X_INPUT_GAMEPAD_GUIDE;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_up)))
++  if (pressed(REXCVAR_GET(keybind_dpad_up)))
+     buttons |= X_INPUT_GAMEPAD_DPAD_UP;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_down)))
++  if (pressed(REXCVAR_GET(keybind_dpad_down)))
+     buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_left)))
++  if (pressed(REXCVAR_GET(keybind_dpad_left)))
+     buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_right)))
++  if (pressed(REXCVAR_GET(keybind_dpad_right)))
+     buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+ 
+-  uint8_t lt = IsBindPressed(key_down_, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
+-  uint8_t rt = IsBindPressed(key_down_, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
++  uint8_t lt = pressed(REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
++  uint8_t rt = pressed(REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+ 
+   int32_t lx = 0;
+   int32_t ly = 0;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_left)))
++  if (pressed(REXCVAR_GET(keybind_lstick_left)))
+     lx -= INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_right)))
++  if (pressed(REXCVAR_GET(keybind_lstick_right)))
+     lx += INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_up)))
++  if (pressed(REXCVAR_GET(keybind_lstick_up)))
+     ly += INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_down)))
++  if (pressed(REXCVAR_GET(keybind_lstick_down)))
+     ly -= INT16_MAX;
+ 
+-  double sensitivity = REXCVAR_GET(mnk_sensitivity);
+-  constexpr double kBaseScale = 200.0;
+-  int32_t rx = mouse_look_active
+-                   ? static_cast<int32_t>(mouse_dx_ * sensitivity * kBaseScale)
+-                   : 0;
+-  int32_t ry = mouse_look_active
+-                   ? static_cast<int32_t>(-mouse_dy_ * sensitivity * kBaseScale)
+-                   : 0;
+-  mouse_dx_ = 0.0f;
+-  mouse_dy_ = 0.0f;
++  int32_t rx = 0;
++  int32_t ry = 0;
++  if (mouse_look_active) {
++    ComputeAimLocked(now, rx, ry);
++  } else {
++    mouse_dx_ = 0.0f;
++    mouse_dy_ = 0.0f;
++    aim_time_valid_ = false;
++  }
+ 
+   auto clamp16 = [](int32_t v) -> int16_t {
+     return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
+@@ -413,9 +554,7 @@ void MnkInputDriver::ApplyMouseCapture() {
+     mouse_dy_ = 0.0f;
+     mouse_position_valid_ = false;
+   }
+-  if (!relative_mouse_mode_) {
+-    RecenterCursor();
+-  }
++  RecenterCursor();
+ }
+ 
+ void MnkInputDriver::ReleaseMouseCapture() {
+@@ -574,6 +713,9 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
+     if (relative_mouse_mode_) {
+       mouse_dx_ += e.dx();
+       mouse_dy_ += e.dy();
++      // Raw input does not move the hidden cursor back; keep it centred so it
++      // never leaves the window (SetCursorPos produces no raw input).
++      recenter = mouse_captured_ && (e.dx() != 0.0f || e.dy() != 0.0f);
+     } else {
+       const int32_t x = e.x();
+       const int32_t y = e.y();
+@@ -592,6 +734,21 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
+   }
+ }
+ 
++void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
++  if (!IsEnabled() || !has_focus_.load(std::memory_order_relaxed) ||
++      !is_active()) {
++    return;
++  }
++  std::lock_guard lock(state_mutex_);
++  wheel_remainder_ += e.scroll_y();
++  constexpr int32_t kDetent = int32_t(rex::ui::MouseEvent::kScrollPerDetent);
++  while (wheel_remainder_ >= kDetent || wheel_remainder_ <= -kDetent) {
++    WheelState& w = wheel_[wheel_remainder_ > 0 ? kWheelUp : kWheelDown];
++    w.pending = std::min(w.pending + 1, kWheelMaxPending);
++    wheel_remainder_ -= wheel_remainder_ > 0 ? kDetent : -kDetent;
++  }
++}
++
+ void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
+   has_focus_.store(false, std::memory_order_relaxed);
+   mouse_capture_requested_.store(false, std::memory_order_relaxed);

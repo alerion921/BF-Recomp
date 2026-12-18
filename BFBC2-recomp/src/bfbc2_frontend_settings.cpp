@@ -291,9 +291,21 @@ bool MountSettingsOverlay(rex::filesystem::VirtualFileSystem& file_system,
 
 bool BuildNormalFrontendSettings(std::string_view source, std::string& settings,
                                  std::string& error) {
-  constexpr std::array<std::string_view, 1> kDirectives = {
-      "Client.LoadMenu true"};
-  return BuildSettingsOverlay(source, kDirectives, settings, error);
+  return BuildNormalFrontendSettings(source, {}, settings, error);
+}
+
+bool BuildNormalFrontendSettings(std::string_view source,
+                                 const std::vector<std::string>& extra,
+                                 std::string& settings, std::string& error) {
+  std::vector<std::string_view> directives = {"Client.LoadMenu true"};
+  for (const std::string& line : extra) {
+    if (line.find_first_of("\r\n") != std::string::npos) {
+      error = "A settings line contains a line break";
+      return false;
+    }
+    directives.push_back(line);
+  }
+  return BuildSettingsOverlay(source, directives, settings, error);
 }
 
 bool BuildDirectCampaignSettings(std::string_view source,
@@ -315,11 +327,18 @@ bool BuildDirectCampaignSettings(std::string_view source,
 bool MountNormalFrontendSettings(rex::filesystem::VirtualFileSystem& file_system,
                                  const std::filesystem::path& game_data_root,
                                  std::string& error) {
+  return MountNormalFrontendSettings(file_system, game_data_root, {}, error);
+}
+
+bool MountNormalFrontendSettings(rex::filesystem::VirtualFileSystem& file_system,
+                                 const std::filesystem::path& game_data_root,
+                                 const std::vector<std::string>& extra,
+                                 std::string& error) {
   error.clear();
   std::string source;
   std::string settings;
   if (!ReadSourceSettings(game_data_root, source, error) ||
-      !BuildNormalFrontendSettings(source, settings, error)) {
+      !BuildNormalFrontendSettings(source, extra, settings, error)) {
     return false;
   }
   return MountSettingsOverlay(file_system, std::move(settings), error);

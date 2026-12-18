@@ -12,17 +12,51 @@ const { killTree } = require('./util');
 const DEFAULT_MASTER = 'https://masterserver.dankelsoft.dk/api.php';
 
 // lan.cpp: the beacon's tag and UDP port; the game port is 1003 + the game's port offset.
+// listen: the server is the game itself (its window, the host plays on it), not a console.
+// Bad Company 2's levels (the folder names under levels\ of the disc and the DLC packages). The suffix is the
+// mode; without one it is the level's own: Conquest for 001/003/005/007, Rush for the others.
+const BC2_LEVELS = {
+  MP_001: 'Panama Canal', MP_002: 'Valparaiso', MP_003: 'Laguna Alta', MP_004: 'Isla Inocentes', MP_005: 'Atacama Desert',
+  MP_006: 'Arica Harbor', MP_007: 'White Pass', MP_008: 'Nelson Bay', MP_009: 'Laguna Presa', MP_012: 'Port Valdez',
+  MP_SP_002: 'Cold War', MP_SP_005: 'Heavy Metal', BC1_HARVEST_DAY: 'Harvest Day', BC1_OASIS: 'Oasis',
+  NAM_MP_002: 'Vantage Point', NAM_MP_003: 'Hill 137', NAM_MP_005: 'Cao Son Temple', NAM_MP_006: 'Phu Bai Valley',
+  NAM_MP_007: 'Operation Hastings',
+};
+const BC2_MODES = { CQ: 'Conquest', GR: 'Rush', R: 'Rush', SR: 'Squad Rush', SDM: 'Squad Deathmatch' };
+const BC2_CONQUEST = ['MP_001', 'MP_003', 'MP_005', 'MP_007'];
+function bc2Map(m) {
+  m = String(m || '').toUpperCase();
+  if (/^ONS_MP_\d{3}$/.test(m)) { const n = BC2_LEVELS[m.slice(4)]; return n ? [m, `${n} (Onslaught)`, 'Onslaught'] : null; }
+  const x = /^(.+?)_?(CQ|GR|SR|SDM|R)?$/.exec(m);
+  for (const [base, suffix] of [[m, ''], x ? [x[1], x[2] || ''] : [m, '']]) {
+    const name = BC2_LEVELS[base];
+    if (!name) continue;
+    const mode = BC2_MODES[suffix] || (BC2_CONQUEST.includes(base) ? 'Conquest' : 'Rush');
+    return [m, `${name} (${mode})`, mode];
+  }
+  return null;
+}
+const BC2_MAPS = ['MP_001', 'MP_001SR', 'MP_001SDM', 'MP_002', 'MP_002SR', 'MP_003', 'MP_003SR', 'MP_004', 'MP_004SDM',
+  'MP_005', 'MP_005GR', 'MP_005SR', 'MP_006', 'MP_006CQ', 'MP_006SDM', 'MP_007', 'MP_007GR', 'MP_007SDM', 'MP_008',
+  'MP_008CQ', 'MP_008SDM', 'MP_009CQ', 'MP_009GR', 'MP_009SR', 'MP_009SDM', 'MP_012CQ', 'MP_012GR', 'MP_012SR',
+  'MP_SP_002GR', 'MP_SP_002SR', 'MP_SP_002SDM', 'MP_SP_005CQ', 'MP_SP_005SDM',
+  'BC1_HARVEST_DAY_CQ', 'BC1_HARVEST_DAY_GR', 'BC1_HARVEST_DAY_SR', 'BC1_HARVEST_DAY_SDM',
+  'BC1_OASIS_CQ', 'BC1_OASIS_GR', 'BC1_OASIS_SR', 'BC1_OASIS_SDM',
+  ...['002', '003', '005', '006', '007'].flatMap((n) => ['CQ', 'R', 'SR', 'SDM'].map((s) => `NAM_MP_${n}${s}`)),
+  'ONS_MP_002', 'ONS_MP_004', 'ONS_MP_005', 'ONS_MP_008'].map((m) => bc2Map(m).slice(0, 2));
+const MODE_ORDER = ['Rush', 'Conquest', 'Squad Rush', 'Squad Deathmatch', 'Onslaught'];
 const GAMES = {
   bf1943: {
-    tag: 'BF43', beacon: 19430, port: 1003, master: 'bf1943',
+    tag: 'BF43', beacon: 19430, port: 1003, master: 'bf1943', title: 'Battlefield 1943',
     maps: [['Wake_island_s', 'Wake Island'], ['Iwo_Jima_s', 'Iwo Jima'], ['Guadal_Canal', 'Guadalcanal'], ['Coral_sea', 'Coral Sea']],
   },
   bfbc1: {
-    tag: 'BFBC', beacon: 19431, port: 1503, master: 'bfbc1',
+    tag: 'BFBC', beacon: 19431, port: 1503, master: 'bfbc1', title: 'Bad Company',
     maps: [['mp_harbour_day1', 'Valley Run'], ['mp_harbour_day2', 'Deconstruction'], ['mp_ignition_day1', 'Oasis'],
       ['mp_ignition_day2', 'Final Ignition'], ['mp_monastery_day1', 'End of the Line'], ['mp_monastery_day2', 'Ascension'],
       ['mp_beachhead_day1', 'Harvest Day'], ['mp_beachhead_day2', 'Over and Out']],
   },
+  bfbc2: { tag: 'BBC2', beacon: 19432, port: 19567, master: 'bfbc2', title: 'Bad Company 2', listen: true, maps: BC2_MAPS },
 };
 const TICKRATES = [30, 60, 75, 100];
 const TIMES = ['dawn', 'day', 'sunset', 'night'];
@@ -34,6 +68,22 @@ function isPrivate(ip) {
   return a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
 }
 const clean = (s, max) => String(s == null ? '' : s).replace(/[\x00-\x1f|"]/g, '').trim().slice(0, max);
+
+// The maps the installed game has: for Bad Company 2 the level folders of the disc and the DLC packages
+// (dirs: the levels folders), grouped by mode. The others: all.
+function installedMaps(id, dirs = []) {
+  const G = GAMES[id];
+  if (id !== 'bfbc2') return G.maps;
+  const have = new Set();
+  for (const d of dirs) {
+    let names = [];
+    try { names = fs.readdirSync(d); } catch { continue; }
+    for (const n of names) have.add(n.toUpperCase());
+  }
+  const maps = have.size ? G.maps.filter(([m]) => have.has(m)) : G.maps;
+  const order = (m) => MODE_ORDER.indexOf(bc2Map(m)[2]);
+  return maps.map((x, i) => [x, i]).sort((a, b) => order(a[0][0]) - order(b[0][0]) || a[1] - b[1]).map(([x]) => x);
+}
 
 // ---- The master server ----
 
@@ -107,9 +157,13 @@ async function fetchMaster(url, game) {
 async function testMaster(raw) {
   const url = masterUrl(raw);
   if (!url) throw new Error('No master server set: only servers on your network are listed.');
-  let list;
-  try { list = await fetchMaster(url, 'bf1943'); } catch (e) { throw new Error(`${url}: ${e.message}`); }
-  return `The master server works (${list.length} Battlefield 1943 server${list.length === 1 ? '' : 's'} listed).`;
+  const counts = [];
+  for (const G of Object.values(GAMES)) {
+    let list;
+    try { list = await fetchMaster(url, G.master); } catch (e) { throw new Error(`${url}: ${e.message}`); }
+    counts.push(`${G.title} ${list.length}`);
+  }
+  return `The master server works (servers listed: ${counts.join(', ')}).`;
 }
 
 // ---- The beacon (lan.cpp Beacon): "<tag>?" is answered with
@@ -257,6 +311,9 @@ function joinArgs(id, s) {
   const address = String(s.address || '').trim();
   if (!isIp(address)) throw new Error('That is not a server address.');
   const port = parseInt(s.port, 10) || GAMES[id].port;
+  if (GAMES[id].listen) {
+    return [`--online_join=${address}:${port}`, ...(/^ons_/i.test(s.map || '') ? ['--online_join_onslaught=true'] : [])];
+  }
   const args = ['--join', `${address}:${port}`];
   if (/^[\w-]+$/.test(s.map || '')) args.push('--host-map', s.map);
   if (s.password) args.push('--join-password', String(s.password));
@@ -266,6 +323,7 @@ function joinArgs(id, s) {
 // ---- Hosting ----
 
 function defaults(id) {
+  if (GAMES[id].listen) return { name: 'My Server', maps: [GAMES[id].maps[0][0]], maxPlayers: 24, publish: false };
   return {
     name: 'My Server', maps: GAMES[id].maps.map(([m]) => m), bots: 8, tickrate: 75, weather: 'clear', time: 'day',
     password: '', adminPassword: '', hardcore: false, publish: false,
@@ -276,6 +334,13 @@ function cleanForm(id, f = {}) {
   const G = GAMES[id], d = defaults(id);
   const known = G.maps.map(([m]) => m);
   const maps = [...new Set((Array.isArray(f.maps) ? f.maps : d.maps).filter((m) => known.includes(m)))];
+  // A listen server plays one map (the game's own menu picks the next); Onslaught is for 4.
+  if (G.listen) {
+    const n = Math.round(Number(f.maxPlayers));
+    const cap = /^ONS_/.test(maps[0] || '') ? 4 : 32;
+    return { name: clean(f.name, 48) || d.name, maps: maps.slice(0, 1),
+      maxPlayers: Math.min(cap, n >= 2 && n <= 32 ? n : d.maxPlayers), publish: !!f.publish };
+  }
   const bots = Math.round(Number(f.bots));
   return {
     name: clean(f.name, 48) || d.name,
@@ -291,10 +356,13 @@ function cleanForm(id, f = {}) {
   };
 }
 
-// start_server.bat's command line.
+// start_server.bat's command line (a listen server: the game's --online_* settings).
 function hostArgs(id, form) {
   const f = cleanForm(id, form);
   if (!f.maps.length) throw new Error('Choose at least one map.');
+  if (GAMES[id].listen) {
+    return [`--online_host_map=${f.maps[0]}`, `--online_server_name=${f.name}`, `--online_max_players=${f.maxPlayers}`];
+  }
   const args = ['--dedicated', '--name', f.name, '--servername', f.name, '--maps', f.maps.join(','), '--bots', String(f.bots),
     '--tickrate', String(f.tickrate), '--weather', f.weather, '--time', f.time];
   if (f.password) args.push('--password', f.password);
@@ -362,7 +430,7 @@ function start(id, spec, emit) {
     .replace(/(--(?:admin-)?password )("[^"]*"|\S+)/g, '$1***'));
   let child;
   try {
-    child = spawn(spec.exe, spec.args, { cwd: spec.cwd, env: spec.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawn(spec.exe, spec.args, { cwd: spec.cwd, env: spec.env, windowsHide: spec.windowsHide !== false, stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (e) {
     throw new Error(`The server did not start: ${e.message}`);
   }
@@ -383,7 +451,7 @@ function start(id, spec, emit) {
   }
   child.stdin.on('error', () => {});
   // The player list: the console's "players", asked now and then (its lines kept out of the log).
-  h.poll = setInterval(() => {
+  h.poll = spec.poll === false ? null : setInterval(() => {
     if (!h.child || h.auto) return;
     h.auto = true;
     h.collecting = null;
@@ -433,5 +501,5 @@ const running = (id) => !!(hosts.get(id) && hosts.get(id).child);
 
 module.exports = {
   DEFAULT_MASTER, GAMES, masterUrl, parseMaster, fetchMaster, testMaster, encodeQuery, parseBeacon, query, geo, isPrivate,
-  browse, joinArgs, defaults, cleanForm, hostArgs, hostState, start, stop, command, stopAll, running,
+  browse, joinArgs, defaults, cleanForm, hostArgs, hostState, start, stop, command, stopAll, running, installedMaps, bc2Map,
 };
