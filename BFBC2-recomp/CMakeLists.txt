@@ -29,6 +29,13 @@ add_library(bfbc2_formats STATIC
     src/bfbc2_xenon_texture.cpp
 )
 target_include_directories(bfbc2_formats PUBLIC src)
+# miniz comes from the SDK's SDL copy; REXSDK_DIR may point outside the project (the launcher's SDK folder).
+if(REXSDK_DIR)
+    set(BFBC2_MINIZ_DIR "${REXSDK_DIR}/thirdparty/sdl3/src/video")
+else()
+    set(BFBC2_MINIZ_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rexglue-sdk/thirdparty/sdl3/src/video")
+endif()
+set_source_files_properties(src/bfbc2_gzip.cpp PROPERTIES INCLUDE_DIRECTORIES "${BFBC2_MINIZ_DIR}")
 
 set(BFBC2_RECOMP_SOURCES
     src/bfbc2_draw_coverage.cpp
