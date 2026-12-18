@@ -18,8 +18,47 @@ endif()
 if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_easu_ps.h")
     add_compile_definitions(REX_HAS_FIDELITYFX_SDK=1)
 endif()
+if(WIN32 AND REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/graphics/vulkan/scene_fx.cpp")
+    set(BC2_REFERENCE "${CMAKE_CURRENT_SOURCE_DIR}/../bf1943-recomp")
+    set(BC2_FFX "${BC2_REFERENCE}/thirdparty/fidelityfx")
+    set(BC2_NGX "${BC2_REFERENCE}/thirdparty/dlss")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(BC2_FFX_FG "${BC2_REFERENCE}/thirdparty/fidelityfx_fg")
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${BC2_REFERENCE}/tools/fetch_fsr3fg.py"
+        --to "${BC2_FFX_FG}" RESULT_VARIABLE bc2_fsr_fg_result)
+    if(NOT bc2_fsr_fg_result EQUAL 0)
+        message(WARNING "FSR 3 frame generation SDK unavailable. Continuing with ordinary presentation.")
+        set(BC2_FFX_FG "")
+    endif()
+    if(NOT BC2_VK_HEADERS)
+        # Standalone builds use the same offline compiler as Install & Build.
+        set(BC2_VK_HEADERS "${CMAKE_CURRENT_BINARY_DIR}/bc2_vk_shaders")
+        execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${BC2_REFERENCE}/tools/build_xenia_shaders.py"
+            "${REXSDK_DIR}/src/graphics/vulkan/bc2" "${BC2_VK_HEADERS}" COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    if(NOT EXISTS "${BC2_NGX}/lib/nvsdk_ngx_d.lib" OR NOT EXISTS "${BC2_NGX}/bin/nvngx_dlss.dll"
+       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_vk.h"
+       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_vk.h")
+        execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${BC2_REFERENCE}/tools/fetch_dlss.py"
+            RESULT_VARIABLE bc2_ngx_result)
+        if(NOT bc2_ngx_result EQUAL 0)
+            message(WARNING "NVIDIA SDK download failed. Continuing without DLSS.")
+            set(BC2_NGX "")
+        endif()
+    endif()
+    if(BC2_NGX)
+        # Use the pinned Streamline archive only for the NGX Vulkan DLSS-G
+        # feature DLL. ReXGlue owns presentation and needs no interposer.
+        set(BC2_FG_DIR "${CMAKE_CURRENT_BINARY_DIR}/bc2_ngx")
+        execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fetch_bc2_dlssg.py"
+            --to "${BC2_FG_DIR}" RESULT_VARIABLE bc2_fg_result)
+        if(NOT bc2_fg_result EQUAL 0)
+            message(WARNING "DLSS Frame Generation runtime unavailable. Real frames remain available.")
+            set(BC2_FG_DIR "")
+        endif()
+    endif()
+endif()
 include(generated/rexglue.cmake)
-
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
 foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
     if(TARGET ${module})
@@ -30,18 +69,10 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
     endif()
 endforeach()
 
-option(BFBC2_ENABLE_REGPU "Build the experimental ReGPU graphics system (Windows AMD64, D3D12)" OFF)
-# Existing portable launchers set BFBC2_ENABLE_REGPU=OFF and pass the
-# bundled Python path. Include the selectable renderer on those builds too.
-set(_bc2_pack_default OFF)
-if(WIN32 AND Python3_EXECUTABLE MATCHES "/Tools/python/python.exe$" AND
-   EXISTS "${CMAKE_SOURCE_DIR}/../bf1943-recomp/tools/fetch_dlss.py")
-    set(_bc2_pack_default ON)
-endif()
-option(BFBC2_GRAPHICS_PACK "Include ReGPU, NGX DLSS and FidelityFX upscaling" ${_bc2_pack_default})
-if(BFBC2_GRAPHICS_PACK)
-    set(BFBC2_ENABLE_REGPU ON)
-endif()
+# Older launcher builds and their CMake caches explicitly select ReGPU.
+# Keep its sources available, but exclude it from BC2's ReXGlue build.
+set(BFBC2_ENABLE_REGPU OFF)
+option(BFBC2_GRAPHICS_PACK "Include legacy ReGPU graphics effects when building ReGPU" OFF)
 if(BFBC2_ENABLE_REGPU)
     include(cmake/bfbc2_regpu.cmake)
 endif()
@@ -96,6 +127,29 @@ endif()
 
 rexglue_setup_target(bfbc2_recomp)
 target_link_libraries(bfbc2_recomp PRIVATE bfbc2_formats)
+
+if(TARGET rexgraphics AND BC2_VK_HEADERS AND BC2_FFX)
+    if(BC2_NGX)
+        target_link_libraries(rexruntime PRIVATE "${BC2_NGX}/lib/nvsdk_ngx_d.lib")
+    endif()
+    set(bc2_temporal_dlls "")
+    foreach(runtime IN ITEMS "${BC2_NGX}/bin/nvngx_dlss.dll"
+            "${BC2_FG_DIR}/bin/nvngx_dlssg.dll"
+            "${BC2_FFX_FG}/bin/amd_fidelityfx_framegeneration_vk.dll"
+            "${BC2_FFX}/bin/amd_fidelityfx_loader_vk.dll" "${BC2_FFX}/bin/amd_fidelityfx_upscaler_vk.dll")
+        if(NOT runtime MATCHES "^/bin/" AND EXISTS "${runtime}")
+            list(APPEND bc2_temporal_dlls "${runtime}")
+        endif()
+    endforeach()
+    # Retry missing runtime copies even when the executable is up to date.
+    if(bc2_temporal_dlls)
+        add_custom_target(bfbc2_temporal_runtime
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:bfbc2_recomp>"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${bc2_temporal_dlls} "$<TARGET_FILE_DIR:bfbc2_recomp>"
+            VERBATIM)
+        add_dependencies(bfbc2_recomp bfbc2_temporal_runtime)
+    endif()
+endif()
 
 # RecompLauncher reads recomplauncher.json from beside the executable, so every
 # build folder (and any release packaged from it) carries the current copy.

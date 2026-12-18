@@ -152,6 +152,7 @@ void RuntimeSettingsView::SaveRestart(std::string_view name, std::string_view va
   }
 }
 
+#if BFBC2_HAS_REGPU
 void RuntimeSettingsView::ReGpuGraphics() {
   ImGui::TextColored(ImVec4(1, .72f, .24f, 1), "ReGPU  /  Direct3D 12");
   ImGui::TextDisabled("These settings take effect after restarting BC2.");
@@ -210,6 +211,7 @@ void RuntimeSettingsView::ReGpuGraphics() {
   ImGui::TextWrapped("Can take much longer to prepare on the first launch. "
                      "Optimized shaders remain cached. Show FPS reports GPU and shader wait times.");
 }
+#endif
 
 void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
   if (!visible_) {
@@ -308,10 +310,12 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
       ImGui::EndTabItem();
     }
 
+#if BFBC2_HAS_REGPU
     if (!drawer && ImGui::BeginTabItem("Graphics")) {
       ReGpuGraphics();
       ImGui::EndTabItem();
     }
+#endif
     if (drawer && ImGui::BeginTabItem("Graphics")) {
       auto* presenter = drawer->presenter();
       if (presenter) {
@@ -359,20 +363,54 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
       }
       ImGui::Separator();
       if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan") {
-        ImGui::TextUnformatted("Vulkan performance");
-        DrawBool("async_shader_compilation", "Background pipeline creation",
-                 "Affects new draws now and pipeline loading on the next launch.");
-        if (rex::cvar::Query<bool>("async_shader_compilation")) {
-          const auto threads = rex::cvar::Query<int32_t>("vulkan_pipeline_creation_threads");
-          const auto current = threads < 0 ? std::string("Auto") : std::to_string(threads);
-          if (ImGui::BeginCombo("Pipeline workers (restart)", current.c_str())) {
-            for (int n : {-1, 2, 4, 8}) {
-              const auto label = n < 0 ? std::string("Auto") : std::to_string(n);
-              if (ImGui::Selectable(label.c_str(), threads == n))
-                SaveRestart("vulkan_pipeline_creation_threads", std::to_string(n));
-            }
-            ImGui::EndCombo();
+        ImGui::TextUnformatted("Vulkan upscaling (restart required)");
+        constexpr const char* modes[] = {"off", "dlss", "dlaa", "fsr3", "fsr3_native"};
+        const auto currentMode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
+        int mode = 0;
+        for (int i = 1; i < 5; ++i) if (currentMode == modes[i]) mode = i;
+        if (ImGui::Combo("Upscaling", &mode, "Off\0DLSS\0DLAA\0FSR 3\0FSR 3 Native AA\0"))
+          SaveRestart("bfbc2_vk_upscaler", modes[mode]);
+        if (mode) {
+          if (mode == 1 || mode == 3) {
+            int quality = rex::cvar::Query<int32_t>("bfbc2_vk_quality") - 1;
+            if (ImGui::Combo("Upscale quality", &quality, "Quality\0Balanced\0Performance\0"))
+              SaveRestart("bfbc2_vk_quality", std::to_string(quality + 1));
+          } else {
+            ImGui::TextDisabled("Native AA needs 2x render scale for 1440p or 3x for 4K.");
           }
+          int sharp = int(std::round(20.0 * rex::cvar::Query<double>("bfbc2_vk_sharpness")));
+          if (ImGui::SliderInt("Scene sharpness", &sharp, 0, 20, "%d / 20"))
+            SaveRestart("bfbc2_vk_sharpness", std::to_string(sharp / 20.0));
+          int fg = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? 2 :
+                   rex::cvar::Query<bool>("bfbc2_vk_dlssg") ? 1 : 0;
+          if (ImGui::Combo("Frame generation", &fg, "Off\0NVIDIA DLSS 2x\0FSR 3 2x\0")) {
+            const auto oldNvidia = rex::cvar::Query<bool>("bfbc2_vk_dlssg");
+            const auto oldAmd = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg");
+            if (rex::cvar::SetFlagByName("bfbc2_vk_dlssg", fg == 1 ? "true" : "false") &&
+                rex::cvar::SetFlagByName("bfbc2_vk_fsr3fg", fg == 2 ? "true" : "false") &&
+                rex::cvar::SaveConfigValues(config_path_, {"bfbc2_vk_dlssg", "bfbc2_vk_fsr3fg"})) {
+              status_ = "Frame generation saved. Restart to apply.";
+            } else {
+              rex::cvar::SetFlagByName("bfbc2_vk_dlssg", oldNvidia ? "true" : "false");
+              rex::cvar::SetFlagByName("bfbc2_vk_fsr3fg", oldAmd ? "true" : "false");
+              status_ = "Could not save frame generation.";
+            }
+          }
+          ImGui::TextDisabled("Experimental. F2 shows active effects and rendered and presented FPS.");
+          ImGui::TextDisabled("Motion is estimated from camera rotation.");
+        }
+        ImGui::Separator();
+        ImGui::TextUnformatted("Vulkan performance");
+        ImGui::TextDisabled("Draws wait for their shaders. New shaders can cause brief pauses.");
+        const auto threads = rex::cvar::Query<int32_t>("vulkan_pipeline_creation_threads");
+        const auto current = threads < 0 ? std::string("Auto") : std::to_string(threads);
+        if (ImGui::BeginCombo("Cache loading workers (restart)", current.c_str())) {
+          for (int n : {-1, 2, 4, 8}) {
+            const auto label = n < 0 ? std::string("Auto") : std::to_string(n);
+            if (ImGui::Selectable(label.c_str(), threads == n))
+              SaveRestart("vulkan_pipeline_creation_threads", std::to_string(n));
+          }
+          ImGui::EndCombo();
         }
       } else {
         ImGui::TextUnformatted("Direct3D 12 performance");

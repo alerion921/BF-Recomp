@@ -1,0 +1,69 @@
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -247,7 +247,7 @@
+                     "Enable the developer cvar browser on F4")
+     .debug_only();
+ 
+-REXCVAR_DEFINE_STRING(gpu_backend, "auto", "GPU",
++REXCVAR_DEFINE_STRING(gpu_backend, "vulkan", "GPU",
+                       "Graphics API used for rendering (auto, d3d12, vulkan). Auto prefers "
+                       "Direct3D 12 when available. Applied at startup; when the selected API "
+                       "fails to initialize, any other compiled-in backend is tried.")
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -122,7 +122,7 @@
+     .range(1, 100000)
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+-REXCVAR_DEFINE_BOOL(async_shader_compilation, !REX_PLATFORM_MAC, "GPU",
++REXCVAR_DEFINE_BOOL(async_shader_compilation, false, "GPU",
+                     "Compile shaders and create pipelines asynchronously in background "
+                     "threads. This reduces stutter but may cause brief visual artifacts while "
+                     "pipelines are being prepared.")
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -343,22 +343,25 @@
+     }
+   }
+ 
+-  std::vector<uint32_t> placeholder_pixel_shader_spirv;
+-  std::string placeholder_pixel_shader_compile_error;
+-  if (command_processor_.CompileGlslToSpirv(
+-          VK_SHADER_STAGE_FRAGMENT_BIT, kPlaceholderPixelShaderSource,
+-          placeholder_pixel_shader_spirv, placeholder_pixel_shader_compile_error)) {
+-    placeholder_pixel_shader_ = ui::vulkan::util::CreateShaderModule(
+-        vulkan_device, placeholder_pixel_shader_spirv.data(),
+-        placeholder_pixel_shader_spirv.size() * sizeof(uint32_t));
+-  } else {
+-    REXGPU_WARN("VulkanPipelineCache: Failed to compile placeholder pixel shader: {}",
+-                placeholder_pixel_shader_compile_error);
+-  }
+-  if (placeholder_pixel_shader_ == VK_NULL_HANDLE) {
+-    REXGPU_WARN(
+-        "VulkanPipelineCache: Failed to create placeholder pixel shader - "
+-        "async placeholder hot-swap will be unavailable");
++  // Synchronous draws never need the runtime-compiled placeholder.
++  if (REXCVAR_GET(async_shader_compilation)) {
++    std::vector<uint32_t> placeholder_pixel_shader_spirv;
++    std::string placeholder_pixel_shader_compile_error;
++    if (command_processor_.CompileGlslToSpirv(
++            VK_SHADER_STAGE_FRAGMENT_BIT, kPlaceholderPixelShaderSource,
++            placeholder_pixel_shader_spirv, placeholder_pixel_shader_compile_error)) {
++      placeholder_pixel_shader_ = ui::vulkan::util::CreateShaderModule(
++          vulkan_device, placeholder_pixel_shader_spirv.data(),
++          placeholder_pixel_shader_spirv.size() * sizeof(uint32_t));
++    } else {
++      REXGPU_WARN("VulkanPipelineCache: Failed to compile placeholder pixel shader: {}",
++                  placeholder_pixel_shader_compile_error);
++    }
++    if (placeholder_pixel_shader_ == VK_NULL_HANDLE) {
++      REXGPU_WARN(
++          "VulkanPipelineCache: Failed to create placeholder pixel shader - "
++          "async placeholder hot-swap will be unavailable");
++    }
+   }
+ 
+   uint32_t logical_processor_count = rex::thread::logical_processor_count();

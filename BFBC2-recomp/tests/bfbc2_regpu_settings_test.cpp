@@ -50,26 +50,18 @@ int main() {
       CHECK(bfbc2::ResolveGpuSystem({"rexglue", backend, "diagnostic", compiled}, error) ==
             GpuSystem::kReXGlue);
       CHECK(error.empty());
+      CHECK(bfbc2::ResolveGpuSystem({"regpu", backend, "off", compiled}, error) ==
+            GpuSystem::kReXGlue);
+      CHECK(error.empty());
     }
   }
 
   CHECK(!bfbc2::ResolveGpuSystem({"vulkan", "auto", "off", true}, error));
   CHECK(error.find("Unknown bfbc2_gpu_system") != std::string::npos);
 
-  error.clear();
-  CHECK(!bfbc2::ResolveGpuSystem({"regpu", "auto", "off", false}, error));
-  CHECK(error.find("BFBC2_ENABLE_REGPU") != std::string::npos);
-
-  CHECK(bfbc2::ResolveGpuSystem({"regpu", "auto", "off", true}, error) == GpuSystem::kReGpu);
-  CHECK(bfbc2::ResolveGpuSystem({"regpu", "d3d12", "", true}, error) == GpuSystem::kReGpu);
-
-  error.clear();
-  CHECK(!bfbc2::ResolveGpuSystem({"regpu", "vulkan", "off", true}, error));
-  CHECK(error.find("Direct3D 12") != std::string::npos);
-
-  error.clear();
-  CHECK(!bfbc2::ResolveGpuSystem({"regpu", "d3d12", "overlay", true}, error));
-  CHECK(error.find("native renderer") != std::string::npos);
+  CHECK(bfbc2::ResolveGpuSystem({"regpu", "d3d12", "overlay", true}, error) ==
+        GpuSystem::kReXGlue);
+  CHECK(error.empty());
 
   CHECK(std::string(bfbc2::ReGpuTextureGammaDefault(false)) == "1");
   CHECK(bfbc2::ReGpuTextureGammaDefault(true) == nullptr);

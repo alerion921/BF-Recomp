@@ -1,0 +1,1168 @@
+diff --git a/include/rex/ui/bc2_frame_stats.h b/include/rex/ui/bc2_frame_stats.h
+new file mode 100644
+index 0000000..0fac202
+--- /dev/null
++++ b/include/rex/ui/bc2_frame_stats.h
+@@ -0,0 +1,79 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <mutex>
++
++namespace rex::ui::bc2 {
++enum class Upscaler { Off, DLSS, DLAA, FSR3, NativeAA };
++enum class Generator { Off, NVIDIA, FSR3 };
++struct Sample {
++  double fps = 0;
++  Upscaler upscaler = Upscaler::Off;
++  Generator generator = Generator::Off;
++};
++// All backends report only successful presentation, including repaints.
++// The FFX swapchain reports completed presents asynchronously. Compare the
++// counter delta with successful real submissions over the same sampling window.
++class PresentationStats {
++  using Clock = std::chrono::steady_clock;
++  std::mutex mutex_;
++  struct Entry { Clock::time_point time; uint64_t total; };
++  std::array<Entry, 1024> history_{};
++  size_t first_ = 0, size_ = 0;
++  uint64_t total_ = 0;
++  Clock::time_point generated_{};
++  bool fsr_ = false;
++  Upscaler mode_ = Upscaler::Off;
++  void Trim(Clock::time_point now) {
++    while (size_ && (size_ == history_.size() ||
++                     now-history_[first_].time > std::chrono::seconds(1))) {
++      first_ = (first_+1) % history_.size();
++      --size_;
++    }
++  }
++ public:
++  void Record(uint64_t frames, Upscaler mode, Generator path, bool interpolated) {
++    std::lock_guard lock(mutex_);
++    const auto now = Clock::now();
++    if (fsr_ != (path == Generator::FSR3)) {
++      first_ = size_ = 0;
++      fsr_ = path == Generator::FSR3;
++    }
++    Trim(now);
++    if (!size_ || mode != mode_) generated_ = {};
++    mode_ = mode;
++    if (interpolated && mode != Upscaler::Off) generated_ = now;
++    total_ += frames;
++    history_[(first_+size_) % history_.size()] = {now, total_};
++    ++size_;
++  }
++  Sample Read() {
++    std::lock_guard lock(mutex_);
++    const auto now = Clock::now();
++    Trim(now);
++    if (!size_) return {};
++    Sample sample;
++    sample.upscaler = mode_;
++    // Count intervals over the same trailing second as GetGuestFrameStats.
++    // Cumulative counts preserve multi-present FFX batches without guessing
++    // the factor or assigning fabricated timestamps to generated frames.
++    const auto& oldest = history_[first_];
++    const auto& newest = history_[(first_+size_-1) % history_.size()];
++    const auto intervals = newest.total - oldest.total;
++    const double span = std::chrono::duration<double>(newest.time-oldest.time).count();
++    const double age = std::chrono::duration<double>(now-newest.time).count();
++    if (span > 0 && intervals) {
++      const double partial = std::min(age*double(intervals)/span, 1.0);
++      sample.fps = (double(intervals)+partial)/(span+age);
++    }
++    if (now-generated_ < std::chrono::milliseconds(500) && mode_ != Upscaler::Off) {
++      if (!fsr_) sample.generator = Generator::NVIDIA;
++      else if (intervals > size_-1) sample.generator = Generator::FSR3;
++    }
++    return sample;
++  }
++};
++inline PresentationStats presentation;
++}  // namespace rex::ui::bc2
+diff --git a/include/rex/ui/vulkan/bf_fsr3fg.h b/include/rex/ui/vulkan/bf_fsr3fg.h
+new file mode 100644
+index 0000000..a1eea4a
+--- /dev/null
++++ b/include/rex/ui/vulkan/bf_fsr3fg.h
+@@ -0,0 +1,100 @@
++// BC2, adapted from BF1943: AMD FSR 3.1 frame generation (thirdparty/fidelityfx_fg, the FSR SDK
++// 2.4 FFX API; amd_fidelityfx_loader_vk.dll and
++// amd_fidelityfx_framegeneration_vk.dll next to the exe, loaded at run time, so
++// the game runs without them: the option then just stays off).
++//
++// The presenter's VkSwapchainKHR is replaced by the SDK's frame generation
++// swapchain (the presenter calls the wrappers below instead of the
++// vkCreate/Destroy/GetImages/Acquire/Present entry points; with the option off
++// they are the plain Vulkan calls). The scene's depth and motion vectors and
++// the upscaled frame without the HUD come from the command processor
++// (graphics/vulkan/scene_fx.cpp, Publish), once per game frame; at each paint of a new
++// game frame the presenter records the frame generation "prepare" pass from
++// them, and the swapchain then interpolates one frame between the previous
++// and this one inside the present call and paces both presents.
++
++#ifndef REX_UI_VULKAN_BF_FSR3FG_H_
++#define REX_UI_VULKAN_BF_FSR3FG_H_
++
++#include <atomic>
++#include <memory>
++#include <rex/ui/bc2_frame_stats.h>
++#include <cstdint>
++
++#include "rex/ui/vulkan/api.h"
++
++namespace rex {
++namespace ui {
++namespace vulkan {
++
++class VulkanDevice;
++
++namespace bffg {
++
++// The option (bfbc2_vk_fsr3fg), set before the
++// Vulkan device is made: the device then gets the queues and the timeline
++// semaphore feature the swapchain needs.
++inline std::atomic<bool> requested{false};
++// Queues the swapchain wants besides the presenter's own (present, async
++// compute, image acquire), in the graphics queue family.
++constexpr uint32_t kExtraQueues = 3;
++
++// The swapchain is the frame generation one now (the option is on and it
++// started).
++inline std::atomic<bool> active{false};
++
++// One game frame's inputs, images in VK_IMAGE_LAYOUT_GENERAL (the command
++// processor writes a separate copy for each mailbox slot).
++struct Snapshot {
++  // Owned by the corresponding guest output mailbox image. Its submission
++  // references keep the three inputs alive through the GPU read.
++  std::shared_ptr<void> storage;
++  uint64_t seq = 0;  // 0: none yet
++  VkImage depth = VK_NULL_HANDLE;    // R32_SFLOAT, reversed, render size
++  VkImage motion = VK_NULL_HANDLE;   // R16G16_SFLOAT, render pixels
++  VkImage hudless = VK_NULL_HANDLE;  // R16G16B16A16_SFLOAT, display size: no HUD
++  uint32_t render_width = 0, render_height = 0;
++  uint32_t display_width = 0, display_height = 0;
++  float jitter_x = 0.0f, jitter_y = 0.0f;  // render pixels
++  float frame_ms = 16.7f;
++  float near_plane = 0.1f, far_plane = 10000.0f, fov_y = 1.0f;
++  bool reset = false;
++};
++
++// The DLLs are there and load (once).
++bool Available();
++// From the command processor, before handing the image to the presenter.
++void Publish(Snapshot& destination, const Snapshot& snapshot);
++
++// The presenter's swapchain entry points. CreateSwapchain destroys old_swapchain
++// itself when it makes the frame generation one (DestroySwapchain of that
++// handle afterwards does nothing); where frame generation is off or cannot
++// start it is vkCreateSwapchainKHR with old_swapchain.
++VkResult CreateSwapchain(const VulkanDevice* device,
++                         const VkSwapchainCreateInfoKHR& create_info,
++                         VkSwapchainKHR old_swapchain,
++                         VkSwapchainKHR* swapchain_out);
++void DestroySwapchain(const VulkanDevice* device, VkSwapchainKHR swapchain);
++VkResult GetSwapchainImages(const VulkanDevice* device, VkSwapchainKHR swapchain,
++                            uint32_t* count, VkImage* images);
++VkResult AcquireNextImage(const VulkanDevice* device, VkSwapchainKHR swapchain,
++                          uint64_t timeout, VkSemaphore semaphore,
++                          uint32_t* image_index);
++VkResult QueuePresent(const VulkanDevice* device, VkQueue queue,
++                      const VkPresentInfoKHR& present_info, bc2::Upscaler mode, bool generated);
++
++// At the start of the presenter's draw command buffer (before its render
++// pass): configures the swapchain for this present and records the prepare
++// pass when a new game frame is to be interpolated.
++void BeginPresent(const VulkanDevice* device, VkSwapchainKHR swapchain,
++                  VkCommandBuffer command_buffer, uint32_t width,
++                  uint32_t height, const Snapshot& s);
++
++void Shutdown();
++
++}  // namespace bffg
++}  // namespace vulkan
++}  // namespace ui
++}  // namespace rex
++
++#endif  // REX_UI_VULKAN_BF_FSR3FG_H_
+diff --git a/include/rex/ui/vulkan/functions/device_1_0.inc b/include/rex/ui/vulkan/functions/device_1_0.inc
+index 575d5f0..b147226 100644
+--- a/include/rex/ui/vulkan/functions/device_1_0.inc
++++ b/include/rex/ui/vulkan/functions/device_1_0.inc
+@@ -15,6 +15,7 @@ XE_UI_VULKAN_FUNCTION(vkCmdClearColorImage)
+ XE_UI_VULKAN_FUNCTION(vkCmdClearDepthStencilImage)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyBuffer)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyBufferToImage)
++XE_UI_VULKAN_FUNCTION(vkCmdCopyImage)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyImageToBuffer)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyQueryPoolResults)
+ XE_UI_VULKAN_FUNCTION(vkCmdDispatch)
+@@ -85,6 +86,7 @@ XE_UI_VULKAN_FUNCTION(vkResetDescriptorPool)
+ XE_UI_VULKAN_FUNCTION(vkResetFences)
+ XE_UI_VULKAN_FUNCTION(vkQueueBindSparse)
+ XE_UI_VULKAN_FUNCTION(vkQueueSubmit)
++XE_UI_VULKAN_FUNCTION(vkQueueWaitIdle)
+ XE_UI_VULKAN_FUNCTION(vkUnmapMemory)
+ XE_UI_VULKAN_FUNCTION(vkUpdateDescriptorSets)
+ XE_UI_VULKAN_FUNCTION(vkWaitForFences)
+diff --git a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
+index f042b8f..ac71fbe 100644
+--- a/include/rex/ui/vulkan/presenter.h
++++ b/include/rex/ui/vulkan/presenter.h
+@@ -22,6 +22,7 @@
+ #include <rex/ui/presenter.h>
+ #include <rex/ui/surface.h>
+ #include <rex/ui/vulkan/device.h>
++#include <rex/ui/vulkan/bf_fsr3fg.h>
+ #include <rex/ui/vulkan/instance.h>
+ #include <rex/ui/vulkan/submission_tracker.h>
+ #include <rex/ui/vulkan/ui_samplers.h>
+@@ -102,6 +103,8 @@ class VulkanPresenter final : public Presenter {
+     uint64_t image_version() const { return image_version_; }
+     // Whether a proper barrier must be done to acquire the image.
+     bool image_ever_written_previously() const { return image_ever_written_previously_; }
++    bffg::Snapshot* fsr_frame = nullptr;
++    bc2::Upscaler upscaler = bc2::Upscaler::Off;
+     VkImage interpolated = VK_NULL_HANDLE;
+     VkImageView interpolated_view = VK_NULL_HANDLE;
+     float interpolated_interval_ms = 0.f;
+@@ -168,6 +171,8 @@ class VulkanPresenter final : public Presenter {
+       return std::move(image);
+     }
+ 
++    bffg::Snapshot fsr_frame;
++    bc2::Upscaler upscaler = bc2::Upscaler::Off;
+     GuestOutputImage(const GuestOutputImage& image) = delete;
+     GuestOutputImage& operator=(const GuestOutputImage& image) = delete;
+     ~GuestOutputImage();
+@@ -198,7 +203,7 @@ class VulkanPresenter final : public Presenter {
+ 
+   PaintResult PaintImage(bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
+                          const GuestOutputPaintConfig& guest_output_paint_config,
+-                         const std::shared_ptr<GuestOutputImage>& guest_output_image);
++                         const std::shared_ptr<GuestOutputImage>& guest_output_image, bool generated = false);
+   struct GuestOutputImageInstance {
+     std::shared_ptr<GuestOutputImage> interpolated;
+     float interpolated_interval_ms = 0.f;
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index b24a11f..e50d931 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -134,6 +134,9 @@ if(REXGLUE_USE_VULKAN AND WIN32 AND BC2_VK_HEADERS AND BC2_FFX)
+     target_include_directories(rexgraphics PRIVATE "${BC2_VK_HEADERS}" "${BC2_FFX}/include")
+     target_compile_definitions(rexgraphics PRIVATE BC2_VK_TEMPORAL=1)
+     target_compile_definitions(rexui PRIVATE BC2_VK_TEMPORAL=1)
++    if(BC2_FFX_FG)
++        target_include_directories(rexui PRIVATE "${BC2_FFX_FG}")
++    endif()
+     if(BC2_NGX)
+         target_compile_definitions(rexgraphics PRIVATE BC2_VK_NGX=1)
+         target_include_directories(rexgraphics PRIVATE "${BC2_NGX}/include")
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 67b9ab3..b4c0856 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -3406,7 +3406,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+         // queue, and also need to submit the release barrier.
+         const bool submitted = EndSubmission(true);
+ #if BC2_VK_TEMPORAL
+-        if (submitted) vulkan_context.interpolated_interval_ms = scene_fx::GeneratedInterval();
++        if (submitted) scene_fx::Finish(vulkan_context);
+ #endif
+         return submitted;
+       });
+diff --git a/src/graphics/vulkan/scene_fx.cpp b/src/graphics/vulkan/scene_fx.cpp
+index 3464aab..d797b5e 100644
+--- a/src/graphics/vulkan/scene_fx.cpp
++++ b/src/graphics/vulkan/scene_fx.cpp
+@@ -45,7 +45,8 @@ struct Image {
+     info.extent = {w,h,1};
+     info.arrayLayers = info.mipLevels = 1;
+     info.samples = VK_SAMPLE_COUNT_1_BIT;
+-    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
++    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     if (!util::CreateDedicatedAllocationImage(d, info, util::MemoryPurpose::kDeviceLocal, image, memory))
+       return false;
+     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+@@ -93,6 +94,7 @@ struct Camera {
+ struct State {
+   const Device* d{};
+   bool on{}, dlss{}, native{}, initialized{}, failed{}, fg{}, recorded{}, dispatched{};
++  bool amd{}, publish{}, current{};
+   bool fgReported{}, depth{}, past{}, previous{}, cut{}, reported{}, missed{};
+   int quality{};
+   float sharp{}, jx{}, jy{}, interval{};
+@@ -299,7 +301,8 @@ void Start(const Device* device) {
+   if (s.dlss ? !bfdlss::Available(device) : !bffsr::Available())
+     return s.Fail("requested upscaler unavailable on this device or runtime missing");
+   s.on = true;
+-  if (rex::cvar::Query<bool>("bfbc2_vk_dlssg")) {
++  s.amd = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") && ui::vulkan::bffg::requested;
++  if (!rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") && rex::cvar::Query<bool>("bfbc2_vk_dlssg")) {
+     s.fg = bfdlss::CanGenerate(device);
+     if (!s.fg) REXLOG_WARN("BC2 DLSS-G unavailable, check nvngx_dlssg.dll, adapter and driver");
+   }
+@@ -468,10 +471,88 @@ void Interpolate(VkCommandBuffer cb, const void* data) {
+     }
+   }
+ }
+-float GeneratedInterval() { return s.interval; }
++namespace bffg = ui::vulkan::bffg;
++// Keep snapshots attached to the corresponding presenter mailbox image.
++// The host may repaint, skip or delay a frame independently of IssueSwap.
++struct FrameImages {
++  const Device* device;
++  Image depth, motion, hudless;
++  explicit FrameImages(const Device* d) : device(d) {}
++  ~FrameImages() {
++    depth.Release(device);
++    motion.Release(device);
++    hudless.Release(device);
++  }
++};
++struct Copies { VkImage depth, motion, hudless; };
++void CopyFrame(VkCommandBuffer cb, const void* data) {
++  if (!s.dispatched) return;
++  Copies images;
++  std::memcpy(&images, data, sizeof(images));
++  auto copy = [cb](VkImage from, VkImage to, uint32_t w, uint32_t h) {
++    VkImageCopy region{};
++    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
++    region.extent = {w,h,1};
++    Barrier(cb,from,general,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++    Barrier(cb,to,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    s.d->functions().vkCmdCopyImage(cb,from,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                  to,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
++    Barrier(cb,to,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,general);
++    Barrier(cb,from,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,general);
++  };
++  copy(s.z.image, images.depth, s.w, s.h);
++  copy(s.mv.image, images.motion, s.w, s.h);
++  copy(s.temporal.image, images.hudless, s.dw, s.dh);
++  s.publish = true;
++}
++void Finish(Output& out) {
++  if (!s.current || !s.dispatched) return;
++  using Mode = ui::bc2::Upscaler;
++  out.upscaler = s.dlss ? (s.native ? Mode::DLAA : Mode::DLSS)
++                         : (s.native ? Mode::NativeAA : Mode::FSR3);
++  out.interpolated_interval_ms = s.interval;
++  if (!s.publish || !out.fsr_frame) return;
++  const auto& f = s.inputs;
++  auto frame = *out.fsr_frame;
++  frame.seq = s.frame + 1;
++  frame.render_width = f.render_width;
++  frame.render_height = f.render_height;
++  frame.display_width = f.display_width;
++  frame.display_height = f.display_height;
++  frame.jitter_x = f.jitter_x; frame.jitter_y = f.jitter_y;
++  frame.frame_ms = f.frame_ms;
++  frame.near_plane = f.near_plane; frame.far_plane = f.far_plane;
++  frame.fov_y = f.fov_y;
++  frame.reset = f.reset;
++  bffg::Publish(*out.fsr_frame, frame);
++}
+ void Generate(VulkanCommandProcessor& cp, Output& out) {
+   s.interval = 0;
+-  if (!s.on || !s.fg || !s.recorded || s.frame != cp.GetCurrentFrame()) return;
++  s.publish = false;
++  s.current = s.on && s.recorded && s.frame == cp.GetCurrentFrame();
++  if (!s.current) return;
++  if (s.amd && bffg::active && out.fsr_frame) {
++    auto& frame = *out.fsr_frame;
++    if (!frame.storage) {
++      auto images = std::make_shared<FrameImages>(s.d);
++      if (!images->depth.Create(s.d,VK_FORMAT_R32_SFLOAT,s.w,s.h) ||
++          !images->motion.Create(s.d,VK_FORMAT_R16G16_SFLOAT,s.w,s.h) ||
++          !images->hudless.Create(s.d,colorFormat,s.dw,s.dh)) {
++        REXLOG_WARN("BC2 FSR 3 FG snapshot allocation failed, keeping real frames");
++        s.amd = false;
++        return;
++      }
++      frame.storage = images;
++      frame.depth = images->depth.image;
++      frame.motion = images->motion.image;
++      frame.hudless = images->hudless.image;
++    }
++    cp.SubmitBarriers(true);
++    Copies images{frame.depth, frame.motion, frame.hudless};
++    cp.deferred_command_buffer().CmdExternalCompute(CopyFrame, images);
++    return;
++  }
++  if (!s.fg) return;
+   if (!out.interpolated || !out.interpolated_view) {
+     REXLOG_WARN("BC2 DLSS-G output allocation unavailable, keeping real frames");
+     s.fg = false;
+diff --git a/src/graphics/vulkan/scene_fx.h b/src/graphics/vulkan/scene_fx.h
+index a776768..1b8a7f2 100644
+--- a/src/graphics/vulkan/scene_fx.h
++++ b/src/graphics/vulkan/scene_fx.h
+@@ -16,7 +16,7 @@ VkImageView Record(VulkanCommandProcessor& cp, VkImageView final_view, uint32_t&
+                    uint32_t& height, uint32_t display_width, uint32_t display_height,
+                    uint32_t scale_x, uint32_t scale_y);
+ void Generate(VulkanCommandProcessor& cp, ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& out);
+-float GeneratedInterval();
++void Finish(ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& out);
+ void Shutdown();
+ }  // namespace scene_fx
+ }  // namespace rex::graphics::vulkan
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 8b4b31d..5b67b26 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -41,6 +41,7 @@ set(REXUI_VULKAN_SOURCES
+     vulkan/vulkan_instance.cpp
+     vulkan/vulkan_mem_alloc.cpp
+     vulkan/vulkan_presenter.cpp
++    vulkan/bf_fsr3fg.cpp
+     vulkan/vulkan_provider.cpp
+     vulkan/vulkan_submission_tracker.cpp
+     vulkan/vulkan_upload_buffer_pool.cpp
+diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
+index 146c021..f49b150 100644
+--- a/src/ui/d3d12/d3d12_presenter.cpp
++++ b/src/ui/d3d12/d3d12_presenter.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/ui/bc2_frame_stats.h>
+ #include <algorithm>
+ #include <atomic>
+ #include <climits>
+@@ -1306,6 +1307,8 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+   {
+     PROFILE_SCOPE_COUNTER(kCpuD3D12PresentUs);
+     present_result = paint_context_.swap_chain->Present(sync_interval, present_flags);
++    if (present_result == S_OK)
++      bc2::presentation.Record(1, bc2::Upscaler::Off, bc2::Generator::Off, false);
+   }
+   // Even if presentation has failed, work might have been enqueued anyway
+   // internally before the failure according to Jesse Natalie from the DirectX
+diff --git a/src/ui/overlay/fps_overlay.cpp b/src/ui/overlay/fps_overlay.cpp
+index f4b5809..8d55d04 100644
+--- a/src/ui/overlay/fps_overlay.cpp
++++ b/src/ui/overlay/fps_overlay.cpp
+@@ -15,6 +15,8 @@
+ #include <algorithm>
+ 
+ #include <imgui.h>
++#include <rex/ui/bc2_frame_stats.h>
++#include <rex/cvar.h>
+ 
+ namespace rex::ui {
+ 
+@@ -34,9 +36,42 @@ void FpsOverlayDialog::OnDraw(ImGuiIO& io) {
+                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings |
+                        ImGuiWindowFlags_NoFocusOnAppearing |
+                        ImGuiWindowFlags_AlwaysAutoResize)) {
+-    if (stats.frame_count > 0 && stats.fps > 0.0) {
+-      ImGui::Text("%.0f FPS", stats.fps);
+-      ImGui::PushFont(nullptr, 14.0f);
++    const auto output = bc2::presentation.Read();
++    const bool rendered = stats.frame_count > 0 && stats.fps > 0.0;
++    if (rendered) ImGui::Text("Rendered FPS   %.0f", stats.fps);
++    else ImGui::TextUnformatted("Rendered FPS   --");
++    if (output.fps > 0) ImGui::Text("Presented FPS  %.0f", output.fps);
++    else ImGui::TextUnformatted("Presented FPS  --");
++    ImGui::PushFont(nullptr, 14.0f);
++    const auto active_color = ImVec4(.58f, 1.f, .64f, 1.f);
++    const auto inactive_color = ImVec4(1.f, .8f, .4f, 1.f);
++    const auto off_color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
++    const char* up = nullptr;
++    switch (output.upscaler) {
++      case bc2::Upscaler::DLSS: up = "DLSS"; break;
++      case bc2::Upscaler::DLAA: up = "DLAA"; break;
++      case bc2::Upscaler::FSR3: up = "FSR 3"; break;
++      case bc2::Upscaler::NativeAA: up = "FSR 3 Native AA"; break;
++      default: break;
++    }
++    const char* fg = output.generator == bc2::Generator::NVIDIA ? "DLSS-G" :
++                     output.generator == bc2::Generator::FSR3 ? "FSR 3" : nullptr;
++    auto status = [&](const char* label, const char* active, const char* selected) {
++      ImGui::TextUnformatted(label);
++      ImGui::SameLine();
++      if (active) ImGui::TextColored(active_color, "%s active", active);
++      else if (selected) ImGui::TextColored(inactive_color, "%s inactive", selected);
++      else ImGui::TextColored(off_color, "Off");
++    };
++    // Preferences can change in F1 before restart. They may explain
++    // inactivity but must never be used to infer a successful dispatch.
++    const auto choice = up ? std::string() : rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
++    status("Upscaler ", up, choice == "dlss" ? "DLSS" : choice == "dlaa" ? "DLAA" :
++           choice == "fsr3" ? "FSR 3" : choice == "fsr3_native" ? "FSR 3 Native AA" : nullptr);
++    status("Frame gen", fg, fg ? nullptr : rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? "FSR 3" :
++           rex::cvar::Query<bool>("bfbc2_vk_dlssg") ? "DLSS-G" : nullptr);
++    ImGui::Separator();
++    if (rendered) {
+       ImGui::Text("avg %.2f ms", stats.frame_time_ms);
+       if (stats.worst_frame_ms > 0.0) {
+         ImGui::Text("max %.2f ms", stats.worst_frame_ms);
+@@ -57,10 +92,8 @@ void FpsOverlayDialog::OnDraw(ImGuiIO& io) {
+                       std::max(0.0, stats.gpu_ms - gpu_known_ms));
+         }
+       }
+-      ImGui::PopFont();
+-    } else {
+-      ImGui::TextUnformatted("-- FPS");
+     }
++    ImGui::PopFont();
+   }
+   ImGui::End();
+   ImGui::PopFont();
+diff --git a/src/ui/vulkan/bf_fsr3fg.cpp b/src/ui/vulkan/bf_fsr3fg.cpp
+new file mode 100644
+index 0000000..ef1f545
+--- /dev/null
++++ b/src/ui/vulkan/bf_fsr3fg.cpp
+@@ -0,0 +1,490 @@
++// BC2, adapted from BF1943: AMD FSR 3.1 frame generation (bf_fsr3fg.h).
++
++#include "rex/ui/vulkan/bf_fsr3fg.h"
++
++#include <algorithm>
++#include <filesystem>
++#include <cstring>
++
++#include "rex/logging.h"
++#include "rex/ui/vulkan/device.h"
++#include "rex/ui/vulkan/instance.h"
++
++// Windows, with the SDK fetched (tools/fetch_fsr3fg.py); otherwise the plain
++// Vulkan swapchain calls and no frame generation.
++#if BC2_VK_TEMPORAL && defined(_WIN32) && __has_include("framegeneration/include/ffx_framegeneration.h")
++#define BF_FSR3FG 1
++#ifndef _WINDOWS
++#define _WINDOWS
++#endif
++#include <windows.h>
++#include "api/include/ffx_api.h"
++#include "api/include/ffx_api_loader.h"
++#include "api/include/vk/ffx_api_vk.h"
++#include "framegeneration/include/ffx_framegeneration.h"
++#include "framegeneration/include/vk/ffx_api_framegeneration_vk.h"
++#endif
++
++namespace rex {
++namespace ui {
++namespace vulkan {
++namespace bffg {
++
++void Publish(Snapshot& destination, const Snapshot& snapshot) {
++  destination = snapshot;
++}
++
++#ifdef BF_FSR3FG
++
++namespace {
++
++struct State {
++  bool tried = false, loaded = false, failed = false;
++  int failures = 0;  // (frame generation swapchains that could not be made: three in a row switch it off)
++  HMODULE module = nullptr;
++  ffxFunctions ffx = {};
++  // The swapchain (its context, the replacement entry points) and the frame
++  // generation context that dispatches the interpolation.
++  ffxContext swapchain_context = nullptr, fg_context = nullptr;
++  ffxQueryDescSwapchainReplacementFunctionsVK fn = {};
++  VkSwapchainKHR swapchain = VK_NULL_HANDLE;
++  // Handed back by the caller after CreateSwapchain destroyed it already.
++  VkSwapchainKHR retired = VK_NULL_HANDLE;
++  uint32_t family = 0;
++  VkFormat format = VK_FORMAT_UNDEFINED;
++  uint32_t width = 0, height = 0;
++  uint64_t frame_id = 0, last_seq = 0;
++  bool first_after_reset = true;
++} g;
++
++const VulkanDevice* g_device = nullptr;
++
++// The FidelityFX dispatch callback may be on a pacing thread.
++std::atomic<bool> interpolated{false};
++uint64_t last_present_count = 0;
++
++void Message(uint32_t type, const wchar_t* message) {
++  char text[512];
++  size_t n = 0;
++  for (; message[n] && n + 1 < sizeof(text); ++n) text[n] = char(message[n] < 128 ? message[n] : '?');
++  text[n] = 0;
++  REXLOG_INFO("fsr3fg: {}{}", type == FFX_API_MESSAGE_TYPE_ERROR ? "error: " : "", text);
++}
++
++// Submits the SDK makes on a queue that may also be used by others: the game
++// queue is the presenter's (Xenia locks it), the others get a lock each.
++VkResult GameSubmit(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
++  const auto queue = g_device->AcquireQueue(g.family, 0);
++  return g_device->functions().vkQueueSubmit(queue.queue(), count, submits, fence);
++}
++template <uint32_t kIndex>
++VkResult OwnSubmit(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
++  const auto queue = g_device->AcquireQueue(g.family, kIndex);
++  return g_device->functions().vkQueueSubmit(queue.queue(), count, submits, fence);
++}
++
++FfxApiResource Image(VkImage image, VkFormat format, uint32_t width, uint32_t height) {
++  VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++  info.imageType = VK_IMAGE_TYPE_2D;
++  info.format = format;
++  info.extent = {width, height, 1};
++  info.mipLevels = 1;
++  info.arrayLayers = 1;
++  info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++  // All of them are kept in VK_IMAGE_LAYOUT_GENERAL.
++  return ffxApiGetResourceVK(reinterpret_cast<void*>(image),
++                             ffxApiGetImageResourceDescriptionVK(image, info, 0),
++                             FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++}
++
++bool Load() {
++  if (g.tried) return g.loaded;
++  g.tried = true;
++  wchar_t exe[32768];
++  const auto len = GetModuleFileNameW(nullptr, exe, 32768);
++  if (!len || len >= 32768) return false;
++  const auto dir = std::filesystem::path(exe).parent_path();
++  std::error_code ec;
++  if (!std::filesystem::is_regular_file(dir / L"amd_fidelityfx_framegeneration_vk.dll", ec)) {
++    REXLOG_WARN("BC2 FSR 3 FG inactive, amd_fidelityfx_framegeneration_vk.dll missing");
++    return false;
++  }
++  g.module = LoadLibraryExW((dir / L"amd_fidelityfx_loader_vk.dll").c_str(), nullptr,
++                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++  if (g.module) {
++    ffxLoadFunctions(&g.ffx, g.module);
++    if (!g.ffx.CreateContext || !g.ffx.Dispatch || !g.ffx.Query || !g.ffx.Configure || !g.ffx.DestroyContext) {
++      FreeLibrary(g.module);
++      g.module = nullptr;
++    }
++  }
++  if (!g.module) {
++    REXLOG_WARN("fsr3fg: amd_fidelityfx_loader_vk.dll not found or incomplete");
++    return false;
++  }
++  g.loaded = true;
++  REXLOG_INFO("fsr3fg: loaded");
++  return true;
++}
++
++void Teardown(const VulkanDevice* device) {
++  if (!g.swapchain_context && !g.fg_context && g.swapchain == VK_NULL_HANDLE) return;
++  const auto& dfn = device->functions();
++  if (g.swapchain_context) {
++    // The presents the swapchain still has in flight.
++    ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait = {};
++    wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
++    g.ffx.Dispatch(&g.swapchain_context, &wait.header);
++  }
++  {
++    const auto queue = device->AcquireQueue(device->queue_family_graphics_compute(), 0);
++    dfn.vkQueueWaitIdle(queue.queue());
++  }
++  if (g.fg_context) g.ffx.DestroyContext(&g.fg_context, nullptr);
++  g.fg_context = nullptr;
++  if (g.swapchain_context) g.ffx.DestroyContext(&g.swapchain_context, nullptr);
++  g.swapchain_context = nullptr;
++  if (g.swapchain != VK_NULL_HANDLE && g.fn.pOutDestroySwapchainFFXAPI) {
++    g.fn.pOutDestroySwapchainFFXAPI(device->device(), g.swapchain, nullptr, nullptr);
++  }
++  g.retired = g.swapchain;
++  g.swapchain = VK_NULL_HANDLE;
++  g.fn = {};
++  active = false;
++}
++
++// The frame generation swapchain in place of vkCreateSwapchainKHR. False (and
++// nothing left behind) if it cannot be made.
++bool TryCreate(const VulkanDevice* device, const VkSwapchainCreateInfoKHR& create_info,
++               VkSwapchainKHR old_swapchain, VkSwapchainKHR* out, bool* old_consumed) {
++  *old_consumed = false;
++  const auto& queue_families = device->queue_families();
++  const uint32_t family = device->queue_family_graphics_compute();
++  if (queue_families[family].queues.size() < 1 + kExtraQueues) {
++    REXLOG_WARN("fsr3fg: the graphics queue family has {} queue(s), {} needed: frame generation off",
++           queue_families[family].queues.size(), 1 + kExtraQueues);
++    return false;
++  }
++  if (create_info.imageSharingMode != VK_SHARING_MODE_EXCLUSIVE) {
++    REXLOG_WARN("fsr3fg: the presentation queue family differs from the graphics one: frame generation off");
++    return false;
++  }
++  g_device = device;
++  g.family = family;
++  VkSwapchainCreateInfoKHR info = create_info;
++  // The swapchain the game's passes see is the SDK's; it copies and composes
++  // into the real one.
++  info.imageUsage |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++  VkSwapchainKHR swapchain = old_swapchain;
++  info.oldSwapchain = old_swapchain;
++
++  ffxCreateContextDescFrameGenerationSwapChainVersionVK version = {};
++  version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK;
++  version.version = FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION;
++  ffxCreateContextDescFrameGenerationSwapChainModeVK mode = {};
++  mode.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_MODE_VK;
++  mode.composeOnPresentQueue = false;
++  version.header.pNext = &mode.header;
++  ffxCreateContextDescFrameGenerationSwapChainVK desc = {};
++  desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
++  desc.header.pNext = &version.header;
++  desc.physicalDevice = device->physical_device();
++  desc.device = device->device();
++  desc.swapchain = &swapchain;
++  desc.allocator = nullptr;
++  desc.createInfo = info;
++  desc.gameQueue = {queue_families[family].queues[0]->queue, family, GameSubmit};
++  desc.presentQueue = {queue_families[family].queues[1]->queue, family, OwnSubmit<1>};
++  desc.asyncComputeQueue = {queue_families[family].queues[2]->queue, family, OwnSubmit<2>};
++  desc.imageAcquireQueue = {queue_families[family].queues[3]->queue, family, OwnSubmit<3>};
++  ffxReturnCode_t r = g.ffx.CreateContext(&g.swapchain_context, &desc.header, nullptr);
++  if (r == FFX_API_RETURN_OK && swapchain != old_swapchain) *old_consumed = old_swapchain != VK_NULL_HANDLE;
++  if (r != FFX_API_RETURN_OK || swapchain == VK_NULL_HANDLE) {
++    REXLOG_ERROR("fsr3fg: no frame generation swapchain ({})", uint32_t(r));
++    if (r == FFX_API_RETURN_OK && g.swapchain_context) g.ffx.DestroyContext(&g.swapchain_context, nullptr);
++    g.swapchain_context = nullptr;
++    return false;
++  }
++  g.swapchain = swapchain;
++  g.fn = {};
++  g.fn.header.type = FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK;
++  if (g.ffx.Query(&g.swapchain_context, &g.fn.header) != FFX_API_RETURN_OK || !g.fn.pOutQueuePresentKHR ||
++      !g.fn.pOutGetLastPresentCountFFXAPI || !g.fn.pOutAcquireNextImageKHR || !g.fn.pOutGetSwapchainImagesKHR || !g.fn.pOutDestroySwapchainFFXAPI) {
++    REXLOG_ERROR("fsr3fg: the swapchain's entry points are missing");
++    Teardown(device);
++    return false;
++  }
++
++  // The frame generation context that interpolates in the swapchain's presents.
++  ffxCreateBackendVKDesc backend = {};
++  backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++  backend.deviceContext.vkDevice = device->device();
++  backend.deviceContext.vkPhysicalDevice = device->physical_device();
++  backend.deviceContext.vkDeviceProcAddr = device->vulkan_instance()->functions().vkGetDeviceProcAddr;
++  ffxCreateContextDescFrameGenerationVersion fg_version = {};
++  fg_version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
++  fg_version.version = FFX_FRAMEGENERATION_VERSION;
++  ffxCreateContextDescFrameGenerationHudless hudless = {};
++  hudless.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
++  hudless.hudlessBackBufferFormat = ffxApiGetSurfaceFormatVK(VK_FORMAT_R16G16B16A16_SFLOAT);
++  hudless.header.pNext = &fg_version.header;
++  backend.header.pNext = &hudless.header;
++  ffxCreateContextDescFrameGeneration fg = {};
++  fg.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
++  fg.header.pNext = &backend.header;
++  // The game's depth is reversed; its motion vectors are in render pixels.
++  fg.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
++  fg.displaySize = {create_info.imageExtent.width, create_info.imageExtent.height};
++  fg.maxRenderSize = fg.displaySize;
++  fg.backBufferFormat = ffxApiGetSurfaceFormatVK(create_info.imageFormat);
++  r = g.ffx.CreateContext(&g.fg_context, &fg.header, nullptr);
++  if (r != FFX_API_RETURN_OK) {
++    REXLOG_ERROR("fsr3fg: no frame generation context ({})", uint32_t(r));
++    g.fg_context = nullptr;
++    Teardown(device);
++    return false;
++  }
++  g.format = create_info.imageFormat;
++  g.width = create_info.imageExtent.width;
++  g.height = create_info.imageExtent.height;
++  last_present_count = 0;
++  interpolated.store(false);
++  g.frame_id = 0;
++  g.last_seq = 0;
++  g.first_after_reset = true;
++  *out = g.swapchain;
++  active = true;
++  REXLOG_INFO("fsr3fg: frame generation swapchain {}x{}", g.width, g.height);
++  return true;
++}
++
++ffxReturnCode_t Interpolate(ffxDispatchDescFrameGeneration* params, void* context) {
++  const auto result = g.ffx.Dispatch(reinterpret_cast<ffxContext*>(context), &params->header);
++  if (result == FFX_API_RETURN_OK && params->numGeneratedFrames)
++    interpolated.store(true, std::memory_order_release);
++  return result;
++}
++
++}  // namespace
++
++bool Available() { return Load(); }
++
++VkResult CreateSwapchain(const VulkanDevice* device, const VkSwapchainCreateInfoKHR& create_info,
++                         VkSwapchainKHR old_swapchain, VkSwapchainKHR* swapchain_out) {
++  if (requested && !g.failed && Load()) {
++    VkSwapchainKHR old = old_swapchain;
++    bool gone = false;  // old is destroyed already (the caller's later destroy of it is then a no-op)
++    if (old != VK_NULL_HANDLE && old == g.swapchain) {
++      Teardown(device);
++      old = VK_NULL_HANDLE;
++      gone = true;
++    } else if (g.swapchain != VK_NULL_HANDLE) {
++      Teardown(device);
++      g.retired = VK_NULL_HANDLE;  // (a swapchain nobody will destroy again: its handle may be reused)
++    }
++    bool consumed = false;
++    if (TryCreate(device, create_info, old, swapchain_out, &consumed)) {
++      g.failures = 0;
++      if (old != VK_NULL_HANDLE) g.retired = old_swapchain;  // the SDK destroyed it
++      return VK_SUCCESS;
++    }
++    // Not available here (or not working): the plain swapchain, which must not
++    // be made from an old one the SDK already destroyed.
++    gone |= consumed;
++    g.retired = gone ? old_swapchain : VK_NULL_HANDLE;
++    if (gone) old = VK_NULL_HANDLE;
++    if (++g.failures >= 3) {
++      g.failed = true;
++      REXLOG_WARN("fsr3fg: three failures to make the swapchain: frame generation off for this run");
++    } else {
++      REXLOG_WARN("fsr3fg: failure {} of 3 (tried again with the next swapchain)", g.failures);
++    }
++    old_swapchain = old;
++  }
++  VkSwapchainCreateInfoKHR info = create_info;
++  info.oldSwapchain = old_swapchain;
++  return device->functions().vkCreateSwapchainKHR(device->device(), &info, nullptr, swapchain_out);
++}
++
++void DestroySwapchain(const VulkanDevice* device, VkSwapchainKHR swapchain) {
++  if (swapchain == VK_NULL_HANDLE) return;
++  if (swapchain == g.retired) {
++    g.retired = VK_NULL_HANDLE;
++    return;
++  }
++  if (swapchain == g.swapchain) {
++    Teardown(device);
++    g.retired = VK_NULL_HANDLE;
++    return;
++  }
++  device->functions().vkDestroySwapchainKHR(device->device(), swapchain, nullptr);
++}
++
++VkResult GetSwapchainImages(const VulkanDevice* device, VkSwapchainKHR swapchain, uint32_t* count,
++                            VkImage* images) {
++  if (swapchain != VK_NULL_HANDLE && swapchain == g.swapchain) {
++    return g.fn.pOutGetSwapchainImagesKHR(device->device(), swapchain, count, images);
++  }
++  return device->functions().vkGetSwapchainImagesKHR(device->device(), swapchain, count, images);
++}
++
++VkResult AcquireNextImage(const VulkanDevice* device, VkSwapchainKHR swapchain, uint64_t timeout,
++                          VkSemaphore semaphore, uint32_t* image_index) {
++  if (swapchain != VK_NULL_HANDLE && swapchain == g.swapchain) {
++    VkResult r = g.fn.pOutAcquireNextImageKHR(device->device(), swapchain, timeout, semaphore, VK_NULL_HANDLE,
++                                              image_index);
++    return r;
++  }
++  return device->functions().vkAcquireNextImageKHR(device->device(), swapchain, timeout, semaphore,
++                                                   VK_NULL_HANDLE, image_index);
++}
++
++VkResult QueuePresent(const VulkanDevice* device, VkQueue queue, const VkPresentInfoKHR& present_info, bc2::Upscaler mode, bool generated) {
++  if (present_info.swapchainCount == 1 && present_info.pSwapchains[0] != VK_NULL_HANDLE &&
++      present_info.pSwapchains[0] == g.swapchain) {
++    const auto result = g.fn.pOutQueuePresentKHR(queue, &present_info);
++    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
++      const auto count = g.fn.pOutGetLastPresentCountFFXAPI(g.swapchain);
++      const auto delta = count >= last_present_count ? count-last_present_count : 0;
++      last_present_count = count;
++      bc2::presentation.Record(delta, mode, bc2::Generator::FSR3, interpolated.exchange(false));
++    }
++    return result;
++  }
++  const auto result = device->functions().vkQueuePresentKHR(queue, &present_info);
++  if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
++    bc2::presentation.Record(1, mode, generated ? bc2::Generator::NVIDIA : bc2::Generator::Off, generated);
++  return result;
++}
++
++void BeginPresent(const VulkanDevice* device, VkSwapchainKHR swapchain, VkCommandBuffer command_buffer,
++                  uint32_t width, uint32_t height, const Snapshot& s) {
++  if (swapchain == VK_NULL_HANDLE || swapchain != g.swapchain || !g.fg_context) return;
++  // A new game frame: it and the one before it get a generated frame between
++  // them; a repaint of the same game frame is only presented.
++  const bool usable = s.seq && s.depth && s.motion && s.render_width && s.render_height &&
++                      width == g.width && height == g.height &&
++                      s.render_width <= width && s.render_height <= height;
++  const bool generate = usable && s.seq != g.last_seq;
++  const bool hudless = generate && s.hudless && s.display_width == width && s.display_height == height;
++  ++g.frame_id;
++  if (!usable) g.first_after_reset = true;
++
++  ffxConfigureDescFrameGeneration config = {};
++  config.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
++  config.swapChain = reinterpret_cast<void*>(swapchain);
++  config.presentCallback = nullptr;
++  config.presentCallbackUserContext = nullptr;
++  config.frameGenerationCallback = Interpolate;
++  config.frameGenerationCallbackUserContext = &g.fg_context;
++  config.frameGenerationEnabled = generate;
++  config.allowAsyncWorkloads = false;
++  if (hudless) config.HUDLessColor = Image(s.hudless, VK_FORMAT_R16G16B16A16_SFLOAT, width, height);
++  config.flags = 0;
++  config.onlyPresentGenerated = false;
++  config.generationRect = {0, 0, int32_t(width), int32_t(height)};
++  config.frameID = g.frame_id;
++  ffxReturnCode_t r = g.ffx.Configure(&g.fg_context, &config.header);
++  if (r != FFX_API_RETURN_OK) {
++    static int logs = 0;
++    if (logs++ < 5) REXLOG_ERROR("fsr3fg: configure failed ({})", uint32_t(r));
++    g.first_after_reset = true;
++    if (generate) {
++      config.frameGenerationEnabled = false;
++      config.HUDLessColor = {};
++      g.ffx.Configure(&g.fg_context, &config.header);
++    }
++    return;
++  }
++  if (!generate) return;
++
++  // What the game frame wrote (the command processor's copies) to compute.
++  const VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT,
++                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
++  device->functions().vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0,
++                                           nullptr);
++  ffxDispatchDescFrameGenerationPrepareV2 prepare = {};
++  prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
++  prepare.frameID = g.frame_id;
++  prepare.flags = 0;
++  prepare.commandList = command_buffer;
++  prepare.renderSize = {s.render_width, s.render_height};
++  prepare.jitterOffset = {s.jitter_x, s.jitter_y};
++  prepare.motionVectorScale = {1.0f, 1.0f};  // already in render pixels
++  prepare.frameTimeDelta = s.frame_ms;
++  prepare.reset = s.reset || g.first_after_reset || s.seq != g.last_seq + 1;
++  prepare.cameraNear = s.near_plane;
++  prepare.cameraFar = s.far_plane;
++  prepare.cameraFovAngleVertical = s.fov_y;
++  prepare.viewSpaceToMetersFactor = 0.0f;
++  prepare.depth = Image(s.depth, VK_FORMAT_R32_SFLOAT, s.render_width, s.render_height);
++  prepare.motionVectors = Image(s.motion, VK_FORMAT_R16G16_SFLOAT, s.render_width, s.render_height);
++  prepare.cameraUp[1] = 1.0f;
++  prepare.cameraRight[0] = 1.0f;
++  prepare.cameraForward[2] = -1.0f;
++  r = g.ffx.Dispatch(&g.fg_context, &prepare.header);
++  if (r != FFX_API_RETURN_OK) {
++    // Nothing prepared for this frame: it is only presented.
++    static int logs = 0;
++    g.first_after_reset = true;
++    if (logs++ < 5) REXLOG_ERROR("fsr3fg: prepare failed ({})", uint32_t(r));
++    ffxConfigureDescFrameGeneration off = config;
++    off.frameGenerationEnabled = false;
++    off.HUDLessColor = {};
++    g.ffx.Configure(&g.fg_context, &off.header);
++    return;
++  }
++  g.last_seq = s.seq;
++  g.first_after_reset = false;
++}
++
++void Shutdown() {
++  if (g_device) Teardown(g_device);
++  g_device = nullptr;
++  if (g.module) FreeLibrary(g.module);
++  g = State{};
++  requested = false;
++}
++
++#else  // !BF_FSR3FG
++
++bool Available() {
++  REXLOG_WARN("BC2 FSR 3 FG support unavailable in this build");
++  return false;
++}
++
++VkResult CreateSwapchain(const VulkanDevice* device, const VkSwapchainCreateInfoKHR& create_info,
++                         VkSwapchainKHR old_swapchain, VkSwapchainKHR* swapchain_out) {
++  VkSwapchainCreateInfoKHR info = create_info;
++  info.oldSwapchain = old_swapchain;
++  return device->functions().vkCreateSwapchainKHR(device->device(), &info, nullptr, swapchain_out);
++}
++void DestroySwapchain(const VulkanDevice* device, VkSwapchainKHR swapchain) {
++  device->functions().vkDestroySwapchainKHR(device->device(), swapchain, nullptr);
++}
++VkResult GetSwapchainImages(const VulkanDevice* device, VkSwapchainKHR swapchain, uint32_t* count,
++                            VkImage* images) {
++  return device->functions().vkGetSwapchainImagesKHR(device->device(), swapchain, count, images);
++}
++VkResult AcquireNextImage(const VulkanDevice* device, VkSwapchainKHR swapchain, uint64_t timeout,
++                          VkSemaphore semaphore, uint32_t* image_index) {
++  return device->functions().vkAcquireNextImageKHR(device->device(), swapchain, timeout, semaphore,
++                                                   VK_NULL_HANDLE, image_index);
++}
++VkResult QueuePresent(const VulkanDevice* device, VkQueue queue, const VkPresentInfoKHR& present_info, bc2::Upscaler mode, bool generated) {
++  const auto result = device->functions().vkQueuePresentKHR(queue, &present_info);
++  if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
++    bc2::presentation.Record(1, mode, generated ? bc2::Generator::NVIDIA : bc2::Generator::Off, generated);
++  return result;
++}
++void BeginPresent(const VulkanDevice*, VkSwapchainKHR, VkCommandBuffer, uint32_t, uint32_t, const Snapshot&) {}
++void Shutdown() {}
++
++#endif  // BF_FSR3FG
++
++}  // namespace bffg
++}  // namespace vulkan
++}  // namespace ui
++}  // namespace rex
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index c338bf4..de1a3fa 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/vulkan/device.h>
++#include <rex/ui/vulkan/bf_fsr3fg.h>
+ #if BC2_VK_TEMPORAL
+ #include "../../graphics/vulkan/bf_dlss.h"
+ #endif
+@@ -517,6 +518,26 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+         size_t(1), device->queue_families_[device->queue_family_sparse_binding_].queues.size()));
+   }
+ 
++#if BC2_VK_TEMPORAL
++  if (with_swapchain && with_gpu_emulation) {
++    bffg::requested = false;
++    if (mode != "off" && rex::cvar::Query<bool>("bfbc2_vk_fsr3fg")) {
++      const uint32_t family = device->queue_family_graphics_compute_;
++      constexpr uint32_t count = 1 + bffg::kExtraQueues;
++      if (get_physical_device_properties2_supported && properties.apiVersion >= VK_API_VERSION_1_2 &&
++          features_1_2.supported.timelineSemaphore && queue_families[family].queueCount >= count) {
++        if (bffg::Available()) {
++          device->queue_families_[family].queues.resize(count);
++          features_1_2.enabled.timelineSemaphore = VK_TRUE;
++          bffg::requested = true;
++          REXLOG_INFO("BC2 FSR 3 FG: reserved four graphics queues and timeline semaphores");
++        }
++      } else {
++        REXLOG_WARN("BC2 FSR 3 FG unavailable: needs timeline semaphores and four graphics queues");
++      }
++    }
++  }
++#endif
+   size_t max_enabled_queues_per_family = 0;
+   for (const QueueFamily& queue_family : device->queue_families_) {
+     max_enabled_queues_per_family =
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index f1c3b50..b83005b 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -261,6 +261,7 @@ VulkanPresenter::~VulkanPresenter() {
+   // and the vkQueuePresentKHR semaphore wait).
+   // This will await completion of all paint submissions also.
+   paint_context_.DestroySwapchainAndVulkanSurface();
++  bffg::Shutdown();
+ 
+   // Await completion of the usage of everything before destroying anything
+   // (paint submission completion already awaited).
+@@ -850,7 +851,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+         paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo, surface_unusable);
+     // Destroy the old swapchain that may be retired now.
+     if (old_swapchain != VK_NULL_HANDLE) {
+-      dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
++      bffg::DestroySwapchain(vulkan_device_, old_swapchain);
+     }
+     if (paint_context_.swapchain == VK_NULL_HANDLE) {
+       // Couldn't create the swapchain for the existing surface - start over.
+@@ -1034,8 +1035,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+   for (;;) {
+     uint32_t swapchain_image_count = uint32_t(paint_context_.swapchain_images.size());
+     bool swapchain_images_were_empty = !swapchain_image_count;
+-    swapchain_images_get_result = dfn.vkGetSwapchainImagesKHR(
+-        device, paint_context_.swapchain, &swapchain_image_count,
++    swapchain_images_get_result = bffg::GetSwapchainImages(
++        vulkan_device_, paint_context_.swapchain, &swapchain_image_count,
+         swapchain_images_were_empty ? nullptr : paint_context_.swapchain_images.data());
+     // If the original swapchain image count was 0 (first call), SUCCESS is
+     // returned, not INCOMPLETE.
+@@ -1182,7 +1183,11 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
+     }
+   }
+ #endif
++  context.fsr_frame = &image_instance.image->fsr_frame;
++  context.fsr_frame->seq = 0;
+   bool refresher_succeeded = refresher(context);
++  image_instance.image->upscaler = context.upscaler;
++  if (image_instance.interpolated) image_instance.interpolated->upscaler = context.upscaler;
+   image_instance.interpolated_interval_ms = refresher_succeeded ? context.interpolated_interval_ms : 0.f;
+   if (refresher_succeeded) {
+     image_instance.ever_successfully_refreshed = true;
+@@ -1514,7 +1519,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   swapchain_create_info.clipped = VK_TRUE;
+   swapchain_create_info.oldSwapchain = old_swapchain;
+   VkSwapchainKHR swapchain;
+-  if (dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain) != VK_SUCCESS) {
++  if (bffg::CreateSwapchain(vulkan_device, swapchain_create_info, old_swapchain, &swapchain) != VK_SUCCESS) {
+     REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain");
+     return VK_NULL_HANDLE;
+   }
+@@ -1572,8 +1577,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+ void VulkanPresenter::PaintContext::DestroySwapchainAndVulkanSurface() {
+   VkSwapchainKHR old_swapchain = PrepareForSwapchainRetirement();
+   if (old_swapchain != VK_NULL_HANDLE) {
+-    vulkan_device->functions().vkDestroySwapchainKHR(vulkan_device->device(), old_swapchain,
+-                                                     nullptr);
++    bffg::DestroySwapchain(vulkan_device, old_swapchain);
+   }
+   present_queue_family = UINT32_MAX;
+   if (vulkan_surface != VK_NULL_HANDLE) {
+@@ -1681,7 +1685,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+     // Both images share the same mailbox acquisition. The normal paint path
+     // supplies swapchain synchronization and a lifetime reference for each.
+     const auto start = std::chrono::steady_clock::now();
+-    const auto r = PaintImage(false,guest_output_properties,guest_output_paint_config,interpolated);
++    const auto r = PaintImage(false,guest_output_properties,guest_output_paint_config,interpolated,true);
+     if (r != PaintResult::kPresented && r != PaintResult::kPresentedSuboptimal) return r;
+     static thread_local bool reported_dlssg = false;
+     if (!reported_dlssg) {
+@@ -1697,7 +1701,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+ Presenter::PaintResult VulkanPresenter::PaintImage(
+     bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
+     const GuestOutputPaintConfig& guest_output_paint_config,
+-    const std::shared_ptr<GuestOutputImage>& guest_output_image) {
++    const std::shared_ptr<GuestOutputImage>& guest_output_image, bool generated) {
+   if (paint_context_.requested_vsync != rex::cvar::Query<bool>("vsync"))
+     return PaintResult::kNotPresentedConnectionOutdated;
+   const auto timing_start = std::chrono::steady_clock::now();
+@@ -1743,8 +1747,8 @@ Presenter::PaintResult VulkanPresenter::PaintImage(
+   uint32_t swapchain_image_index;
+   const auto timing_acquire_start = std::chrono::steady_clock::now();
+   VkResult acquire_result =
+-      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+-                                VK_NULL_HANDLE, &swapchain_image_index);
++      bffg::AcquireNextImage(vulkan_device_, paint_context_.swapchain, UINT64_MAX,
++                             acquire_semaphore, &swapchain_image_index);
+   const auto timing_acquire_end = std::chrono::steady_clock::now();
+   switch (acquire_result) {
+     case VK_SUCCESS:
+@@ -1776,6 +1780,13 @@ Presenter::PaintResult VulkanPresenter::PaintImage(
+   assert_not_zero(paint_context_.swapchain_extent.width);
+   assert_not_zero(paint_context_.swapchain_extent.height);
+ 
++  if (bffg::active) {
++    static const bffg::Snapshot empty;
++    bffg::BeginPresent(vulkan_device_, paint_context_.swapchain, draw_command_buffer,
++                       paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height,
++                       guest_output_image ? guest_output_image->fsr_frame : empty);
++  }
++
+   bool swapchain_image_clear_needed = true;
+   VkClearAttachment swapchain_image_clear_attachment;
+   swapchain_image_clear_attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+@@ -2416,7 +2427,8 @@ Presenter::PaintResult VulkanPresenter::PaintImage(
+   {
+     const VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+-    present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
++    present_result = bffg::QueuePresent(vulkan_device_, queue_acquisition.queue(), present_info,
++        guest_output_image ? guest_output_image->upscaler : bc2::Upscaler::Off, generated);
+   }
+   const auto timing_present_end = std::chrono::steady_clock::now();
+   AccumulateAndMaybeLogPresentTiming(

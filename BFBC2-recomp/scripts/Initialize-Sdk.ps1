@@ -52,6 +52,22 @@ $SdkResolvePacingPatch = Join-Path $RepoRoot "patches\rexglue-bc2-resolve-pacing
 $SdkLevelPipelinesPatch = Join-Path $RepoRoot "patches\rexglue-bc2-level-pipelines.patch"
 $SdkVertexFetchPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-vertex-fetch.patch"
 $SdkVertexConstantsPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-vertex-constants.patch"
+$SdkVulkanBaselinePatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-baseline.patch"
+$SdkVulkanUpscalersPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-upscalers.patch"
+$SdkFrameGenerationPatch = Join-Path $RepoRoot "patches\rexglue-bc2-frame-generation.patch"
+
+# The portable BF-Recomp tree vendors BC2 without a third_party SDK gitlink.
+# Its launcher reads the patch declarations above and owns the pinned checkout.
+if ((Test-Path -LiteralPath (Join-Path $RepoRoot "..\Launcher\lib\games.js")) -and
+    -not (Test-Path -LiteralPath (Join-Path $RepoRoot ".gitmodules"))) {
+    foreach ($patch in (Get-Variable -Scope Script -Name "Sdk*Patch", "ImGuiPatch", "SdlMinizPatch")) {
+        if (-not (Test-Path -LiteralPath $patch.Value -PathType Leaf)) {
+            throw "Missing SDK patch: $($patch.Value)"
+        }
+    }
+    Write-Host "Portable BF-Recomp patch files found. Install & Build will initialize and patch SDK\rexglue-sdk."
+    return
+}
 
 function Invoke-Git {
     param([string[]]$Arguments)
@@ -282,15 +298,23 @@ if (-not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkMnkRawLookPatch -Rev
         -Description "ReXGlue direct mouse look"
 }
 
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkResolvePacingPatch `
-    -Description "BFBC2 fast D3D12 resolve pacing"
+# Stage 3 extends the existing FPS overlay and Vulkan upscaler hunks.
+$hasFrameGeneration = Test-GitPatch -Repository $SdkPath -PatchPath $SdkFrameGenerationPatch -Reverse
+if (-not $hasFrameGeneration) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkResolvePacingPatch `
+        -Description "BFBC2 fast D3D12 resolve pacing"
+}
 
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkLevelPipelinesPatch `
-    -Description "BFBC2 level notifications and Vulkan pipeline streaming"
+# The upscaler patch extends both pipeline patches in place.
+$hasUpscalers = $hasFrameGeneration -or (Test-GitPatch -Repository $SdkPath -PatchPath $SdkVulkanUpscalersPatch -Reverse)
+if (-not $hasUpscalers) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkLevelPipelinesPatch `
+        -Description "BFBC2 level notifications and Vulkan pipeline streaming"
+}
 
 Apply-GitPatch `
     -Repository $SdkPath `
@@ -301,6 +325,25 @@ Apply-GitPatch `
     -Repository $SdkPath `
     -PatchPath $SdkVertexConstantsPatch `
     -Description "BFBC2 Vulkan scalar vertex addressing and bounded palette reads"
+
+if (-not $hasUpscalers) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkVulkanBaselinePatch `
+        -Description "BFBC2 Vulkan default and synchronous shader compilation"
+}
+
+if (-not $hasFrameGeneration) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkVulkanUpscalersPatch `
+        -Description "BFBC2 Vulkan DLSS, FSR 3, scene capture and NVIDIA frame generation"
+}
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkFrameGenerationPatch `
+    -Description "BFBC2 FSR 3 frame generation and F2 presentation counters"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

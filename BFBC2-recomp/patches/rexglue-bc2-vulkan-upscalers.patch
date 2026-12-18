@@ -1,0 +1,3481 @@
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 5e2b9e2..6cc19c4 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -154,6 +154,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+ 
+   // Returns the deferred drawing command list for the currently open
+   // submission.
++  void InvalidateExternalCompute() { current_external_compute_pipeline_ = VK_NULL_HANDLE; }
+   DeferredCommandBuffer& deferred_command_buffer() {
+     assert_true(submission_open_);
+     return deferred_command_buffer_;
+diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
+index 5aeec6b..380b377 100644
+--- a/include/rex/graphics/vulkan/deferred_command_buffer.h
++++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <cstddef>
++#include <type_traits>
+ #include <cstdint>
+ #include <cstring>
+ #include <vector>
+@@ -266,6 +267,17 @@ class DeferredCommandBuffer {
+     args.flags = flags;
+   }
+ 
++  // Executed at the recorded point, outside a render pass. The payload
++  // belongs to the command stream, including when submission is delayed.
++  using ComputeFn = void (*)(VkCommandBuffer, const void*);
++  template <typename T>
++  void CmdExternalCompute(ComputeFn fn, const T& payload) {
++    static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= alignof(uintmax_t));
++    auto* out = WriteCommand(Command::kExternalCompute, sizeof(ComputeFn) + sizeof(T));
++    std::memcpy(out, &fn, sizeof(fn));
++    std::memcpy(reinterpret_cast<uint8_t*>(out) + sizeof(fn), &payload, sizeof(T));
++  }
++
+   void CmdVkDispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) {
+     auto& args = *reinterpret_cast<ArgsVkDispatch*>(
+         WriteCommand(Command::kVkDispatch, sizeof(ArgsVkDispatch)));
+@@ -440,6 +452,7 @@ class DeferredCommandBuffer {
+     kVkCopyBufferToImage,
+     kVkCopyImageToBuffer,
+     kVkCopyQueryPoolResults,
++    kExternalCompute,
+     kVkDispatch,
+     kVkDraw,
+     kVkDrawIndexed,
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index 849f271..3a5841b 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -122,6 +122,17 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   // Binding information for the last successful update.
+   RenderPassKey last_update_render_pass_key() const { return last_update_render_pass_key_; }
+   VkRenderPass last_update_render_pass() const { return last_update_render_pass_; }
++
++  struct SceneAttachment {
++    VkImage image;
++    VkImageView view;
++    VkImageLayout layout;
++    VkPipelineStageFlags stages;
++    VkAccessFlags access;
++    uint32_t width, height;
++    bool multisampled;
++  };
++  bool GetSceneAttachment(bool depth, SceneAttachment& out) const;
+   const Framebuffer* last_update_framebuffer() const { return last_update_framebuffer_; }
+   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,
+                                          uint32_t* color_attachment_count_out,
+diff --git a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
+index 485338b..f042b8f 100644
+--- a/include/rex/ui/vulkan/presenter.h
++++ b/include/rex/ui/vulkan/presenter.h
+@@ -68,6 +68,7 @@ class VulkanPresenter final : public Presenter {
+   // invocation), to avoid recreation of dependent objects every frame.
+   static constexpr size_t kMaxActiveGuestOutputImageVersions = kGuestOutputMailboxSize;
+ 
++  inline static std::atomic<bool> request_interpolation{false};
+   static constexpr VkFormat kGuestOutputFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+   // The guest output is expected to be acquired and released in this state by
+   // the refresher. The exception is the first write to the current guest output
+@@ -101,6 +102,9 @@ class VulkanPresenter final : public Presenter {
+     uint64_t image_version() const { return image_version_; }
+     // Whether a proper barrier must be done to acquire the image.
+     bool image_ever_written_previously() const { return image_ever_written_previously_; }
++    VkImage interpolated = VK_NULL_HANDLE;
++    VkImageView interpolated_view = VK_NULL_HANDLE;
++    float interpolated_interval_ms = 0.f;
+ 
+    private:
+     VkImage image_;
+@@ -192,7 +196,12 @@ class VulkanPresenter final : public Presenter {
+     VkImageView view_ = VK_NULL_HANDLE;
+   };
+ 
++  PaintResult PaintImage(bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
++                         const GuestOutputPaintConfig& guest_output_paint_config,
++                         const std::shared_ptr<GuestOutputImage>& guest_output_image);
+   struct GuestOutputImageInstance {
++    std::shared_ptr<GuestOutputImage> interpolated;
++    float interpolated_interval_ms = 0.f;
+     // Refresher-side reference (painting has its own references for the purpose
+     // of destruction only after painting is done on the GPU).
+     std::shared_ptr<GuestOutputImage> image;
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index f793059..b24a11f 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -124,6 +124,21 @@ target_include_directories(rexgraphics PRIVATE
+ )
+ 
+ target_compile_options(rexgraphics PRIVATE -Wno-unused-variable)
++if(REXGLUE_USE_VULKAN AND WIN32 AND BC2_VK_HEADERS AND BC2_FFX)
++    foreach(shader IN ITEMS bc2_depth_cs bc2_depth_ms_cs bc2_scene_cs bc2_composite_cs)
++        if(NOT EXISTS "${BC2_VK_HEADERS}/xenia/gpu/shaders/bytecode/vulkan_spirv/${shader}.h")
++            message(FATAL_ERROR "Missing ${shader}.h. Run BC2 Install & Build to compile the Vulkan shaders.")
++        endif()
++    endforeach()
++    target_sources(rexgraphics PRIVATE vulkan/bf_fsr3.cpp vulkan/bf_dlss.cpp vulkan/scene_fx.cpp)
++    target_include_directories(rexgraphics PRIVATE "${BC2_VK_HEADERS}" "${BC2_FFX}/include")
++    target_compile_definitions(rexgraphics PRIVATE BC2_VK_TEMPORAL=1)
++    target_compile_definitions(rexui PRIVATE BC2_VK_TEMPORAL=1)
++    if(BC2_NGX)
++        target_compile_definitions(rexgraphics PRIVATE BC2_VK_NGX=1)
++        target_include_directories(rexgraphics PRIVATE "${BC2_NGX}/include")
++    endif()
++endif()
+ 
+ target_link_libraries(rexgraphics PUBLIC
+     rexcore
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_composite.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_composite.cs.glsl
+new file mode 100644
+index 0000000..cf909b1
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_composite.cs.glsl
+@@ -0,0 +1,35 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x=8, local_size_y=8) in;
++layout(push_constant) uniform Pass {
++  ivec2 src, dst;
++  vec4 rotation[3];
++  float sharpen;
++  uint fallback;
++} p;
++layout(binding=0) uniform sampler2D finalImage;
++layout(binding=1, rgba16f) uniform writeonly image2D composite;
++layout(binding=3) uniform sampler2D preHUD;
++layout(binding=4) uniform sampler2D temporal;
++void main() {
++  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(q,p.dst))) return;
++  vec2 uv = (vec2(q)+.5)/vec2(p.dst);
++  vec2 coord = clamp(uv*vec2(p.src),vec2(.5),vec2(p.src)-.5);
++  vec4 finalColor = textureLod(finalImage,coord/vec2(textureSize(finalImage,0)),0.);
++  if (p.fallback != 0u) { imageStore(composite,q,finalColor); return; }
++  vec3 before = textureLod(preHUD,uv,0.).rgb;
++  vec3 delta = abs(before-finalColor.rgb);
++  float hud = smoothstep(.035,.16,max(delta.r,max(delta.g,delta.b)));
++  vec3 c = texelFetch(temporal,q,0).rgb;
++  if (any(isnan(c)) || any(isinf(c))) c = finalColor.rgb;
++  if (p.sharpen > 0.) {
++    vec2 d = 1./vec2(p.dst);
++    vec3 n = textureLod(temporal,uv+vec2(d.x,0.),0.).rgb +
++             textureLod(temporal,uv-vec2(d.x,0.),0.).rgb +
++             textureLod(temporal,uv+vec2(0.,d.y),0.).rgb +
++             textureLod(temporal,uv-vec2(0.,d.y),0.).rgb;
++    c += clamp(c-.25*n,vec3(-.06),vec3(.06))*p.sharpen;
++  }
++  imageStore(composite,q,vec4(mix(clamp(c,0.,1.),finalColor.rgb,hud),finalColor.a));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_depth.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_depth.cs.glsl
+new file mode 100644
+index 0000000..0f44b9b
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_depth.cs.glsl
+@@ -0,0 +1,27 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x=8, local_size_y=8) in;
++layout(push_constant) uniform Pass {
++  ivec2 src, dst;
++  vec4 rotation[3];
++  float sharpen;
++  uint fallback;
++} p;
++layout(binding=0) uniform sampler2D sceneDepth;
++layout(binding=1, r32f) uniform writeonly image2D depthOut;
++layout(binding=2, rg16f) uniform writeonly image2D motionOut;
++void main() {
++  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(q,p.dst))) return;
++  vec2 uv = (vec2(q)+0.5)/vec2(p.dst);
++  ivec2 pt = min(ivec2(uv*vec2(p.src)),p.src-1);
++  float z = texelFetch(sceneDepth,pt,0).x;
++
++  imageStore(depthOut,q,vec4(z));
++  // Rotation only. A missing camera gives the identity transform.
++  vec2 focal = vec2(float(p.dst.y)/float(p.dst.x),1.)/tan(0.5);
++  vec3 ray = vec3((uv*2.-1.)*vec2(1.,-1.)/focal,-1.);
++  vec3 prev = vec3(dot(p.rotation[0].xyz,ray),dot(p.rotation[1].xyz,ray),dot(p.rotation[2].xyz,ray));
++  vec2 oldUV = prev.xy*focal/max(-prev.z,0.001)*vec2(.5,-.5)+.5;
++  imageStore(motionOut,q,vec4((oldUV-uv)*vec2(p.dst),0.,0.));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_depth_ms.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_depth_ms.cs.glsl
+new file mode 100644
+index 0000000..6452a5b
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_depth_ms.cs.glsl
+@@ -0,0 +1,27 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x=8, local_size_y=8) in;
++layout(push_constant) uniform Pass {
++  ivec2 src, dst;
++  vec4 rotation[3];
++  float sharpen;
++  uint fallback;
++} p;
++layout(binding=0) uniform sampler2DMS sceneDepth;
++layout(binding=1, r32f) uniform writeonly image2D depthOut;
++layout(binding=2, rg16f) uniform writeonly image2D motionOut;
++void main() {
++  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(q,p.dst))) return;
++  vec2 uv = (vec2(q)+0.5)/vec2(p.dst);
++  ivec2 pt = min(ivec2(uv*vec2(p.src)),p.src-1);
++  float z = texelFetch(sceneDepth,pt,0).x;
++  for (int i=1;i<textureSamples(sceneDepth);++i) z=max(z,texelFetch(sceneDepth,pt,i).x);
++  imageStore(depthOut,q,vec4(z));
++  // Rotation only. A missing camera gives the identity transform.
++  vec2 focal = vec2(float(p.dst.y)/float(p.dst.x),1.)/tan(0.5);
++  vec3 ray = vec3((uv*2.-1.)*vec2(1.,-1.)/focal,-1.);
++  vec3 prev = vec3(dot(p.rotation[0].xyz,ray),dot(p.rotation[1].xyz,ray),dot(p.rotation[2].xyz,ray));
++  vec2 oldUV = prev.xy*focal/max(-prev.z,0.001)*vec2(.5,-.5)+.5;
++  imageStore(motionOut,q,vec4((oldUV-uv)*vec2(p.dst),0.,0.));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_scene.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_scene.cs.glsl
+new file mode 100644
+index 0000000..16b3159
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/bc2_scene.cs.glsl
+@@ -0,0 +1,18 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x=8, local_size_y=8) in;
++layout(push_constant) uniform Pass {
++  ivec2 src, dst;
++  vec4 rotation[3];
++  float sharpen;
++  uint fallback;
++} p;
++layout(binding=0) uniform sampler2D toneMapped;
++layout(binding=1, rgba16f) uniform writeonly image2D scene;
++void main() {
++  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(q,p.dst))) return;
++  vec2 uv = (vec2(q)+0.5)/vec2(p.dst);
++  vec2 coord = clamp(uv*vec2(p.src),vec2(.5),vec2(p.src)-.5);
++  imageStore(scene,q,vec4(textureLod(toneMapped,coord/vec2(textureSize(toneMapped,0)),0.).rgb,1.));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/load_storage.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/load_storage.cs.glsl
+new file mode 100644
+index 0000000..ab131e7
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/load_storage.cs.glsl
+@@ -0,0 +1,109 @@
++#version 450
++layout(local_size_x = 4, local_size_y = 32, local_size_z = 1) in;
++layout(set = 1, binding = 0, std430) readonly buffer XeTextureLoadSource {
++  uvec4 data[];
++} xe_src;
++layout(set = 0, binding = 0, r32ui) uniform writeonly uimage2D xe_dest;
++layout(push_constant, std430) uniform XeTextureLoadConstants {
++  uint info;
++  uint guest_offset;
++  uint guest_pitch_aligned;
++  uint guest_z_stride_block_rows_aligned;
++  uvec3 size_blocks;
++  uint host_offset;
++  uint host_pitch;
++  uint height_texels;
++} xe;
++void main() {
++  uint endian = (xe.info >> 2u) & 3u;
++  uvec2 scale = (uvec2(xe.info) >> uvec2(4u, 7u)) & uvec2(7u);
++  uvec3 block_index = gl_GlobalInvocationID << uvec3(3u, 0u, 0u);
++  if (any(greaterThanEqual(block_index.xy, xe.size_blocks.xy))) {
++    return;
++  }
++  uint block_x = block_index.x;
++  uint block_x_div_4 = block_x >> 2u;
++  uvec2 block_xy_div_scale_pre = uvec2(block_x_div_4, block_index.y);
++  uvec2 block_xy_unscaled = block_xy_div_scale_pre / scale;
++  uvec3 guest_block = uvec3(block_xy_unscaled.x << 2u, block_xy_unscaled.y, block_index.z);
++  uint guest_block_offset;
++  if ((xe.info & 2u) != 0u) {
++    ivec3 b = ivec3(guest_block);
++    int by = b.y;
++    int bz = b.z;
++    int bz_div_4 = bz >> 2;
++    int bx = b.x;
++    int t0 = (((bx & 7) + ((by & 6) << 2)) << int(8u)) >> 6;
++    int t1 = ((by >> 3) + bz_div_4) & 1;
++    int t2 = t1 + ((((bx >> 3) + (t1 << 1)) & 3) << 1);
++    int t3 = (((((((((bx >> 5) +
++                     (((by >> 4) + (bz_div_4 * int(xe.guest_z_stride_block_rows_aligned >> 4u))) *
++                      int(xe.guest_pitch_aligned >> 5u))) << int(8u)) & 268435455) << 1) +
++                 (t0 & (-16))) << 1) + (t0 & 15)) + ((bz & 3) << int(8u))) + ((by & 1) << 4);
++    guest_block_offset =
++        uint(((((((((t2 & 1) << 3) + ((t3 >> 6) & 7)) << 3) + (t2 & (-2))) << 2) +
++              (t3 & (-512))) << 3) + (t3 & 63));
++  } else {
++    ivec2 b = ivec2(guest_block.xy);
++    int bx = b.x;
++    int by = b.y;
++    int t0 = ((bx & 7) + ((by & 14) << 2)) << int(2u);
++    int t1 = (((((bx >> 5) + ((by >> 5) * int(xe.guest_pitch_aligned >> 5u))) << int(9u)) +
++               ((t0 & (-16)) << 1)) + (t0 & 15)) + ((by & 1) << 4);
++    guest_block_offset =
++        uint((((((t1 & (-512)) << 3) + ((by & 16) << 7)) + ((t1 & 448) << 2)) +
++              (((((by & 8) >> 2) + (bx >> 3)) & 3) << 6)) + (t1 & 63));
++  }
++  uvec2 scale_remainder = block_xy_div_scale_pre - (block_xy_unscaled * scale);
++  uint scale_x = scale.x;
++  uint scale_y = scale.y;
++  uint source_index =
++      (xe.guest_offset +
++       ((guest_block_offset * (scale_x * scale_y)) +
++        (((((scale_remainder.x * scale_y) + scale_remainder.y) << 2u) + (block_x & 3u))
++         << 2u))) >> 4u;
++  bool endian_8in16 = endian == 2u;
++  bool endian_swap_8 = (endian == 1u) || endian_8in16;
++  bool endian_swap_16 = endian_8in16 || (endian == 3u);
++  uvec4 value_0 = xe_src.data[source_index];
++  if (endian_swap_8) {
++    value_0 = ((value_0 & uvec4(16711935u)) << uvec4(8u)) |
++              ((value_0 & uvec4(4278255360u)) >> uvec4(8u));
++  }
++  if (endian_swap_16) {
++    value_0 = (value_0 << uvec4(16u)) | (value_0 >> uvec4(16u));
++  }
++  int dest_y = int(block_index.y);
++  for (uint j = 0u; j < 4u; ++j) {
++    uint dest_x = block_x + j;
++    if (dest_x < xe.size_blocks.x) {
++      imageStore(xe_dest, ivec2(int(dest_x), dest_y), uvec4(value_0[j], 0u, 0u, 0u));
++    }
++  }
++  uint second_advance_bytes;
++  if (scale_x > 1u) {
++    uint x_unscaled_remainder = block_x_div_4 - ((block_x_div_4 / scale_x) * scale_x);
++    if ((x_unscaled_remainder + 1u) == scale_x) {
++      second_advance_bytes = (32u * scale_x) - (x_unscaled_remainder << 4u);
++    } else {
++      second_advance_bytes = 16u;
++    }
++  } else {
++    second_advance_bytes = 32u;
++  }
++  uint source_index_1 = source_index + ((second_advance_bytes * scale_y) >> 4u);
++  uvec4 value_1 = xe_src.data[source_index_1];
++  if (endian_swap_8) {
++    value_1 = ((value_1 & uvec4(16711935u)) << uvec4(8u)) |
++              ((value_1 & uvec4(4278255360u)) >> uvec4(8u));
++  }
++  if (endian_swap_16) {
++    value_1 = (value_1 << uvec4(16u)) | (value_1 >> uvec4(16u));
++  }
++  for (uint j = 0u; j < 4u; ++j) {
++    uint dest_x = block_x + 4u + j;
++    if (dest_x < xe.size_blocks.x) {
++      imageStore(xe_dest, ivec2(int(dest_x), dest_y), uvec4(value_1[j], 0u, 0u, 0u));
++    }
++  }
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/load_texel.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/load_texel.cs.glsl
+new file mode 100644
+index 0000000..71d7bc1
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/load_texel.cs.glsl
+@@ -0,0 +1,105 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 4, local_size_y = 32, local_size_z = 1) in;
++layout(set = 1, binding = 0) uniform utextureBuffer xe_src;
++layout(set = 0, binding = 0, std430) writeonly buffer XeTextureLoadDest {
++  uvec4 data[];
++} xe_dest;
++layout(push_constant, std430) uniform XeTextureLoadConstants {
++  uint info;
++  uint guest_offset;
++  uint guest_pitch_aligned;
++  uint guest_z_stride_block_rows_aligned;
++  uvec3 size_blocks;
++  uint host_offset;
++  uint host_pitch;
++  uint height_texels;
++} xe;
++void main() {
++  uint endian = (xe.info >> 2u) & 3u;
++  uvec2 scale = (uvec2(xe.info) >> uvec2(4u, 7u)) & uvec2(7u);
++  uvec3 block_index = gl_GlobalInvocationID << uvec3(3u, 0u, 0u);
++  if (any(greaterThanEqual(block_index.xy, xe.size_blocks.xy))) {
++    return;
++  }
++  ivec3 block_index_int = ivec3(block_index);
++  uint dest_index =
++      (uint((block_index_int.x * 4) +
++            (((block_index_int.z * int(xe.size_blocks.y)) + block_index_int.y) *
++             int(xe.host_pitch))) +
++       xe.host_offset) >> 4u;
++  uint block_x = block_index.x;
++  uint block_x_div_4 = block_x >> 2u;
++  uvec2 block_xy_div_scale_pre = uvec2(block_x_div_4, block_index.y);
++  uvec2 block_xy_unscaled = block_xy_div_scale_pre / scale;
++  uvec3 guest_block = uvec3(block_xy_unscaled.x << 2u, block_xy_unscaled.y, block_index.z);
++  uint guest_block_offset;
++  if ((xe.info & 2u) != 0u) {
++    ivec3 b = ivec3(guest_block);
++    int by = b.y;
++    int bz = b.z;
++    int bz_div_4 = bz >> 2;
++    int bx = b.x;
++    int t0 = (((bx & 7) + ((by & 6) << 2)) << int(8u)) >> 6;
++    int t1 = ((by >> 3) + bz_div_4) & 1;
++    int t2 = t1 + ((((bx >> 3) + (t1 << 1)) & 3) << 1);
++    int t3 = (((((((((bx >> 5) +
++                     (((by >> 4) + (bz_div_4 * int(xe.guest_z_stride_block_rows_aligned >> 4u))) *
++                      int(xe.guest_pitch_aligned >> 5u))) << int(8u)) & 268435455) << 1) +
++                 (t0 & (-16))) << 1) + (t0 & 15)) + ((bz & 3) << int(8u))) + ((by & 1) << 4);
++    guest_block_offset =
++        uint(((((((((t2 & 1) << 3) + ((t3 >> 6) & 7)) << 3) + (t2 & (-2))) << 2) +
++              (t3 & (-512))) << 3) + (t3 & 63));
++  } else {
++    ivec2 b = ivec2(guest_block.xy);
++    int bx = b.x;
++    int by = b.y;
++    int t0 = ((bx & 7) + ((by & 14) << 2)) << int(2u);
++    int t1 = (((((bx >> 5) + ((by >> 5) * int(xe.guest_pitch_aligned >> 5u))) << int(9u)) +
++               ((t0 & (-16)) << 1)) + (t0 & 15)) + ((by & 1) << 4);
++    guest_block_offset =
++        uint((((((t1 & (-512)) << 3) + ((by & 16) << 7)) + ((t1 & 448) << 2)) +
++              (((((by & 8) >> 2) + (bx >> 3)) & 3) << 6)) + (t1 & 63));
++  }
++  uvec2 scale_remainder = block_xy_div_scale_pre - (block_xy_unscaled * scale);
++  uint scale_x = scale.x;
++  uint scale_y = scale.y;
++  uint source_index =
++      (xe.guest_offset +
++       ((guest_block_offset * (scale_x * scale_y)) +
++        (((((scale_remainder.x * scale_y) + scale_remainder.y) << 2u) + (block_x & 3u))
++         << 2u))) >> 4u;
++  bool endian_8in16 = endian == 2u;
++  bool endian_swap_8 = (endian == 1u) || endian_8in16;
++  uvec4 value_0 = texelFetch(xe_src, int(source_index));
++  if (endian_swap_8) {
++    value_0 = ((value_0 & uvec4(16711935u)) << uvec4(8u)) |
++              ((value_0 & uvec4(4278255360u)) >> uvec4(8u));
++  }
++  bool endian_swap_16 = endian_8in16 || (endian == 3u);
++  if (endian_swap_16) {
++    value_0 = (value_0 << uvec4(16u)) | (value_0 >> uvec4(16u));
++  }
++  xe_dest.data[dest_index] = value_0;
++  uint second_advance_bytes;
++  if (scale_x > 1u) {
++    uint x_unscaled_remainder = block_x_div_4 - ((block_x_div_4 / scale_x) * scale_x);
++    if ((x_unscaled_remainder + 1u) == scale_x) {
++      second_advance_bytes = (32u * scale_x) - (x_unscaled_remainder << 4u);
++    } else {
++      second_advance_bytes = 16u;
++    }
++  } else {
++    second_advance_bytes = 32u;
++  }
++  uint source_index_1 = source_index + ((second_advance_bytes * scale_y) >> 4u);
++  uvec4 value_1 = texelFetch(xe_src, int(source_index_1));
++  if (endian_swap_8) {
++    value_1 = ((value_1 & uvec4(16711935u)) << uvec4(8u)) |
++              ((value_1 & uvec4(4278255360u)) >> uvec4(8u));
++  }
++  if (endian_swap_16) {
++    value_1 = (value_1 << uvec4(16u)) | (value_1 >> uvec4(16u));
++  }
++  xe_dest.data[dest_index + 1u] = value_1;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color1.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color1.cs.glsl
+new file mode 100644
+index 0000000..f3815cf
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color1.cs.glsl
+@@ -0,0 +1,101 @@
++#version 450
++#define XE_SOURCE_MSAA_SAMPLES 1
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++layout(push_constant) uniform XePushConstants {
++  uint edram_info;
++  uint coordinate_info;
++  uint dest_info;
++  uint dest_coordinate_info;
++  uint dest_base;
++  uint source_base_tiles;
++  uint source_pitch_tiles;
++  uint dispatch_first_tile;
++  uint height_pixels;
++  uint source_format_case;
++} xe;
++layout(set = 0, binding = 0) writeonly buffer XeResolveDest { uint xe_resolve_dest[]; };
++#if XE_SOURCE_MSAA_SAMPLES > 1
++layout(set = 1, binding = 0) uniform texture2DMS xe_resolve_source;
++#else
++layout(set = 1, binding = 0) uniform texture2D xe_resolve_source;
++#endif
++
++int XeTiledOffset32bpp(int x, int y, int pitch) {
++  int macro_part = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
++  int micro_part = ((x & 7) + ((y & 0xE) << 2)) << 2;
++  int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
++  return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
++         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
++}
++
++void main() {
++  uint sx = gl_GlobalInvocationID.x;
++  uint sy = gl_GlobalInvocationID.y;
++  uint region_pitch_tiles = xe.edram_info & 1023u;
++  uint region_base_tiles = (xe.edram_info >> 13u) & 2047u;
++  uint global_tile = xe.dispatch_first_tile + (sy >> 4u) * region_pitch_tiles + sx / 80u;
++  uint intratile_x = sx % 80u;
++  uint intratile_y = sy & 15u;
++  uint region_tile = global_tile - region_base_tiles;
++  uvec2 region_pixel = uvec2((region_tile % region_pitch_tiles) * 80u + intratile_x,
++                             (region_tile / region_pitch_tiles) * 16u + intratile_y);
++  ivec2 dest_pixel =
++      ivec2(region_pixel) - ivec2(int((xe.coordinate_info & 15u) << 3u),
++                                  int(((xe.coordinate_info >> 4u) & 1u) << 3u));
++  uint width_pixels = ((xe.coordinate_info >> 5u) & 2047u) << 3u;
++  if (dest_pixel.x < 0 || dest_pixel.y < 0 || uint(dest_pixel.x) >= width_pixels ||
++      uint(dest_pixel.y) >= xe.height_pixels) {
++    return;
++  }
++  uint rt_tile = global_tile - xe.source_base_tiles;
++  ivec2 rt_pixel = ivec2(int((rt_tile % xe.source_pitch_tiles) * 80u + intratile_x),
++                         int((rt_tile / xe.source_pitch_tiles) * 16u + intratile_y));
++#if XE_SOURCE_MSAA_SAMPLES == 4
++  // 4x MSAA owners: samples interleave 2x2 per pixel, host sample index is
++  // (x & 1) | ((y & 1) << 1).
++  vec4 source_color =
++      texelFetch(xe_resolve_source, ivec2(rt_pixel.x >> 1, rt_pixel.y >> 1),
++                 int((uint(rt_pixel.x) & 1u) | ((uint(rt_pixel.y) & 1u) << 1u)));
++#elif XE_SOURCE_MSAA_SAMPLES == 2
++  // EDRAM sample rows of a native 2x MSAA owner interleave the two samples
++  // vertically; guest vertical sample 0 is host sample 1 and vice versa.
++  vec4 source_color = texelFetch(xe_resolve_source, ivec2(rt_pixel.x, rt_pixel.y >> 1),
++                                 int((uint(rt_pixel.y) & 1u) ^ 1u));
++#else
++  vec4 source_color = texelFetch(xe_resolve_source, rt_pixel, 0);
++#endif
++  uint texel;
++  if (xe.source_format_case == 1u) {
++    texel = uint(round(clamp(source_color.r, 0.0, 1.0) * 1023.0)) |
++            (uint(round(clamp(source_color.g, 0.0, 1.0) * 1023.0)) << 10u) |
++            (uint(round(clamp(source_color.b, 0.0, 1.0) * 1023.0)) << 20u) |
++            (uint(round(clamp(source_color.a, 0.0, 1.0) * 3.0)) << 30u);
++  } else {
++    texel = packUnorm4x8(source_color);
++  }
++  if (((xe.dest_info >> 24u) & 1u) != 0u) {
++    // copy_dest_swap: red/blue swap within the guest dword.
++    if (xe.source_format_case == 1u) {
++      texel = (texel & 0xC00FFC00u) | ((texel & 0x3FFu) << 20u) | ((texel >> 20u) & 0x3FFu);
++    } else {
++      texel = (texel & 0xFF00FF00u) | ((texel & 0xFFu) << 16u) | ((texel >> 16u) & 0xFFu);
++    }
++  }
++  uint dest_endian = xe.dest_info & 7u;
++  if (dest_endian == 1u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++  } else if (dest_endian == 2u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++    texel = (texel << 16u) | (texel >> 16u);
++  } else if (dest_endian == 3u) {
++    texel = (texel << 16u) | (texel >> 16u);
++  }
++  int dest_pitch = int((xe.dest_coordinate_info & 1023u) << 5u);
++  ivec2 dest_tiled_pixel =
++      dest_pixel + ivec2(int(((xe.dest_coordinate_info >> 20u) & 15u) << 3u),
++                         int(((xe.dest_coordinate_info >> 24u) & 15u) << 3u));
++  uint dest_address = xe.dest_base + uint(XeTiledOffset32bpp(dest_tiled_pixel.x,
++                                                             dest_tiled_pixel.y, dest_pitch));
++  xe_resolve_dest[dest_address >> 2u] = texel;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color2.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color2.cs.glsl
+new file mode 100644
+index 0000000..de050fb
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color2.cs.glsl
+@@ -0,0 +1,101 @@
++#version 450
++#define XE_SOURCE_MSAA_SAMPLES 2
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++layout(push_constant) uniform XePushConstants {
++  uint edram_info;
++  uint coordinate_info;
++  uint dest_info;
++  uint dest_coordinate_info;
++  uint dest_base;
++  uint source_base_tiles;
++  uint source_pitch_tiles;
++  uint dispatch_first_tile;
++  uint height_pixels;
++  uint source_format_case;
++} xe;
++layout(set = 0, binding = 0) writeonly buffer XeResolveDest { uint xe_resolve_dest[]; };
++#if XE_SOURCE_MSAA_SAMPLES > 1
++layout(set = 1, binding = 0) uniform texture2DMS xe_resolve_source;
++#else
++layout(set = 1, binding = 0) uniform texture2D xe_resolve_source;
++#endif
++
++int XeTiledOffset32bpp(int x, int y, int pitch) {
++  int macro_part = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
++  int micro_part = ((x & 7) + ((y & 0xE) << 2)) << 2;
++  int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
++  return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
++         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
++}
++
++void main() {
++  uint sx = gl_GlobalInvocationID.x;
++  uint sy = gl_GlobalInvocationID.y;
++  uint region_pitch_tiles = xe.edram_info & 1023u;
++  uint region_base_tiles = (xe.edram_info >> 13u) & 2047u;
++  uint global_tile = xe.dispatch_first_tile + (sy >> 4u) * region_pitch_tiles + sx / 80u;
++  uint intratile_x = sx % 80u;
++  uint intratile_y = sy & 15u;
++  uint region_tile = global_tile - region_base_tiles;
++  uvec2 region_pixel = uvec2((region_tile % region_pitch_tiles) * 80u + intratile_x,
++                             (region_tile / region_pitch_tiles) * 16u + intratile_y);
++  ivec2 dest_pixel =
++      ivec2(region_pixel) - ivec2(int((xe.coordinate_info & 15u) << 3u),
++                                  int(((xe.coordinate_info >> 4u) & 1u) << 3u));
++  uint width_pixels = ((xe.coordinate_info >> 5u) & 2047u) << 3u;
++  if (dest_pixel.x < 0 || dest_pixel.y < 0 || uint(dest_pixel.x) >= width_pixels ||
++      uint(dest_pixel.y) >= xe.height_pixels) {
++    return;
++  }
++  uint rt_tile = global_tile - xe.source_base_tiles;
++  ivec2 rt_pixel = ivec2(int((rt_tile % xe.source_pitch_tiles) * 80u + intratile_x),
++                         int((rt_tile / xe.source_pitch_tiles) * 16u + intratile_y));
++#if XE_SOURCE_MSAA_SAMPLES == 4
++  // 4x MSAA owners: samples interleave 2x2 per pixel, host sample index is
++  // (x & 1) | ((y & 1) << 1).
++  vec4 source_color =
++      texelFetch(xe_resolve_source, ivec2(rt_pixel.x >> 1, rt_pixel.y >> 1),
++                 int((uint(rt_pixel.x) & 1u) | ((uint(rt_pixel.y) & 1u) << 1u)));
++#elif XE_SOURCE_MSAA_SAMPLES == 2
++  // EDRAM sample rows of a native 2x MSAA owner interleave the two samples
++  // vertically; guest vertical sample 0 is host sample 1 and vice versa.
++  vec4 source_color = texelFetch(xe_resolve_source, ivec2(rt_pixel.x, rt_pixel.y >> 1),
++                                 int((uint(rt_pixel.y) & 1u) ^ 1u));
++#else
++  vec4 source_color = texelFetch(xe_resolve_source, rt_pixel, 0);
++#endif
++  uint texel;
++  if (xe.source_format_case == 1u) {
++    texel = uint(round(clamp(source_color.r, 0.0, 1.0) * 1023.0)) |
++            (uint(round(clamp(source_color.g, 0.0, 1.0) * 1023.0)) << 10u) |
++            (uint(round(clamp(source_color.b, 0.0, 1.0) * 1023.0)) << 20u) |
++            (uint(round(clamp(source_color.a, 0.0, 1.0) * 3.0)) << 30u);
++  } else {
++    texel = packUnorm4x8(source_color);
++  }
++  if (((xe.dest_info >> 24u) & 1u) != 0u) {
++    // copy_dest_swap: red/blue swap within the guest dword.
++    if (xe.source_format_case == 1u) {
++      texel = (texel & 0xC00FFC00u) | ((texel & 0x3FFu) << 20u) | ((texel >> 20u) & 0x3FFu);
++    } else {
++      texel = (texel & 0xFF00FF00u) | ((texel & 0xFFu) << 16u) | ((texel >> 16u) & 0xFFu);
++    }
++  }
++  uint dest_endian = xe.dest_info & 7u;
++  if (dest_endian == 1u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++  } else if (dest_endian == 2u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++    texel = (texel << 16u) | (texel >> 16u);
++  } else if (dest_endian == 3u) {
++    texel = (texel << 16u) | (texel >> 16u);
++  }
++  int dest_pitch = int((xe.dest_coordinate_info & 1023u) << 5u);
++  ivec2 dest_tiled_pixel =
++      dest_pixel + ivec2(int(((xe.dest_coordinate_info >> 20u) & 15u) << 3u),
++                         int(((xe.dest_coordinate_info >> 24u) & 15u) << 3u));
++  uint dest_address = xe.dest_base + uint(XeTiledOffset32bpp(dest_tiled_pixel.x,
++                                                             dest_tiled_pixel.y, dest_pitch));
++  xe_resolve_dest[dest_address >> 2u] = texel;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color4.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color4.cs.glsl
+new file mode 100644
+index 0000000..4bd6806
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_color4.cs.glsl
+@@ -0,0 +1,101 @@
++#version 450
++#define XE_SOURCE_MSAA_SAMPLES 4
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++layout(push_constant) uniform XePushConstants {
++  uint edram_info;
++  uint coordinate_info;
++  uint dest_info;
++  uint dest_coordinate_info;
++  uint dest_base;
++  uint source_base_tiles;
++  uint source_pitch_tiles;
++  uint dispatch_first_tile;
++  uint height_pixels;
++  uint source_format_case;
++} xe;
++layout(set = 0, binding = 0) writeonly buffer XeResolveDest { uint xe_resolve_dest[]; };
++#if XE_SOURCE_MSAA_SAMPLES > 1
++layout(set = 1, binding = 0) uniform texture2DMS xe_resolve_source;
++#else
++layout(set = 1, binding = 0) uniform texture2D xe_resolve_source;
++#endif
++
++int XeTiledOffset32bpp(int x, int y, int pitch) {
++  int macro_part = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
++  int micro_part = ((x & 7) + ((y & 0xE) << 2)) << 2;
++  int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
++  return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
++         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
++}
++
++void main() {
++  uint sx = gl_GlobalInvocationID.x;
++  uint sy = gl_GlobalInvocationID.y;
++  uint region_pitch_tiles = xe.edram_info & 1023u;
++  uint region_base_tiles = (xe.edram_info >> 13u) & 2047u;
++  uint global_tile = xe.dispatch_first_tile + (sy >> 4u) * region_pitch_tiles + sx / 80u;
++  uint intratile_x = sx % 80u;
++  uint intratile_y = sy & 15u;
++  uint region_tile = global_tile - region_base_tiles;
++  uvec2 region_pixel = uvec2((region_tile % region_pitch_tiles) * 80u + intratile_x,
++                             (region_tile / region_pitch_tiles) * 16u + intratile_y);
++  ivec2 dest_pixel =
++      ivec2(region_pixel) - ivec2(int((xe.coordinate_info & 15u) << 3u),
++                                  int(((xe.coordinate_info >> 4u) & 1u) << 3u));
++  uint width_pixels = ((xe.coordinate_info >> 5u) & 2047u) << 3u;
++  if (dest_pixel.x < 0 || dest_pixel.y < 0 || uint(dest_pixel.x) >= width_pixels ||
++      uint(dest_pixel.y) >= xe.height_pixels) {
++    return;
++  }
++  uint rt_tile = global_tile - xe.source_base_tiles;
++  ivec2 rt_pixel = ivec2(int((rt_tile % xe.source_pitch_tiles) * 80u + intratile_x),
++                         int((rt_tile / xe.source_pitch_tiles) * 16u + intratile_y));
++#if XE_SOURCE_MSAA_SAMPLES == 4
++  // 4x MSAA owners: samples interleave 2x2 per pixel, host sample index is
++  // (x & 1) | ((y & 1) << 1).
++  vec4 source_color =
++      texelFetch(xe_resolve_source, ivec2(rt_pixel.x >> 1, rt_pixel.y >> 1),
++                 int((uint(rt_pixel.x) & 1u) | ((uint(rt_pixel.y) & 1u) << 1u)));
++#elif XE_SOURCE_MSAA_SAMPLES == 2
++  // EDRAM sample rows of a native 2x MSAA owner interleave the two samples
++  // vertically; guest vertical sample 0 is host sample 1 and vice versa.
++  vec4 source_color = texelFetch(xe_resolve_source, ivec2(rt_pixel.x, rt_pixel.y >> 1),
++                                 int((uint(rt_pixel.y) & 1u) ^ 1u));
++#else
++  vec4 source_color = texelFetch(xe_resolve_source, rt_pixel, 0);
++#endif
++  uint texel;
++  if (xe.source_format_case == 1u) {
++    texel = uint(round(clamp(source_color.r, 0.0, 1.0) * 1023.0)) |
++            (uint(round(clamp(source_color.g, 0.0, 1.0) * 1023.0)) << 10u) |
++            (uint(round(clamp(source_color.b, 0.0, 1.0) * 1023.0)) << 20u) |
++            (uint(round(clamp(source_color.a, 0.0, 1.0) * 3.0)) << 30u);
++  } else {
++    texel = packUnorm4x8(source_color);
++  }
++  if (((xe.dest_info >> 24u) & 1u) != 0u) {
++    // copy_dest_swap: red/blue swap within the guest dword.
++    if (xe.source_format_case == 1u) {
++      texel = (texel & 0xC00FFC00u) | ((texel & 0x3FFu) << 20u) | ((texel >> 20u) & 0x3FFu);
++    } else {
++      texel = (texel & 0xFF00FF00u) | ((texel & 0xFFu) << 16u) | ((texel >> 16u) & 0xFFu);
++    }
++  }
++  uint dest_endian = xe.dest_info & 7u;
++  if (dest_endian == 1u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++  } else if (dest_endian == 2u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++    texel = (texel << 16u) | (texel >> 16u);
++  } else if (dest_endian == 3u) {
++    texel = (texel << 16u) | (texel >> 16u);
++  }
++  int dest_pitch = int((xe.dest_coordinate_info & 1023u) << 5u);
++  ivec2 dest_tiled_pixel =
++      dest_pixel + ivec2(int(((xe.dest_coordinate_info >> 20u) & 15u) << 3u),
++                         int(((xe.dest_coordinate_info >> 24u) & 15u) << 3u));
++  uint dest_address = xe.dest_base + uint(XeTiledOffset32bpp(dest_tiled_pixel.x,
++                                                             dest_tiled_pixel.y, dest_pitch));
++  xe_resolve_dest[dest_address >> 2u] = texel;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth1.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth1.cs.glsl
+new file mode 100644
+index 0000000..46a098e
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth1.cs.glsl
+@@ -0,0 +1,87 @@
++#version 450
++#define XE_SOURCE_MSAA_SAMPLES 1
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++layout(push_constant) uniform XePushConstants {
++  uint edram_info;
++  uint coordinate_info;
++  uint dest_info;
++  uint dest_coordinate_info;
++  uint dest_base;
++  uint source_base_tiles;
++  uint source_pitch_tiles;
++  uint dispatch_first_tile;
++  uint height_pixels;
++  uint source_format_case;
++} xe;
++layout(set = 0, binding = 0) writeonly buffer XeResolveDest { uint xe_resolve_dest[]; };
++#if XE_SOURCE_MSAA_SAMPLES > 1
++layout(set = 1, binding = 0) uniform texture2DMS xe_resolve_source;
++layout(set = 1, binding = 1) uniform utexture2DMS xe_resolve_source_stencil;
++#else
++layout(set = 1, binding = 0) uniform texture2D xe_resolve_source;
++layout(set = 1, binding = 1) uniform utexture2D xe_resolve_source_stencil;
++#endif
++
++int XeTiledOffset32bpp(int x, int y, int pitch) {
++  int macro_part = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
++  int micro_part = ((x & 7) + ((y & 0xE) << 2)) << 2;
++  int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
++  return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
++         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
++}
++
++void main() {
++  uint sx = gl_GlobalInvocationID.x;
++  uint sy = gl_GlobalInvocationID.y;
++  uint region_pitch_tiles = xe.edram_info & 1023u;
++  uint region_base_tiles = (xe.edram_info >> 13u) & 2047u;
++  uint global_tile = xe.dispatch_first_tile + (sy >> 4u) * region_pitch_tiles + sx / 80u;
++  uint intratile_x = sx % 80u;
++  uint intratile_y = sy & 15u;
++  uint region_tile = global_tile - region_base_tiles;
++  uvec2 region_pixel = uvec2((region_tile % region_pitch_tiles) * 80u + intratile_x,
++                             (region_tile / region_pitch_tiles) * 16u + intratile_y);
++  ivec2 dest_pixel =
++      ivec2(region_pixel) - ivec2(int((xe.coordinate_info & 15u) << 3u),
++                                  int(((xe.coordinate_info >> 4u) & 1u) << 3u));
++  uint width_pixels = ((xe.coordinate_info >> 5u) & 2047u) << 3u;
++  if (dest_pixel.x < 0 || dest_pixel.y < 0 || uint(dest_pixel.x) >= width_pixels ||
++      uint(dest_pixel.y) >= xe.height_pixels) {
++    return;
++  }
++  uint rt_tile = global_tile - xe.source_base_tiles;
++  ivec2 rt_pixel = ivec2(int((rt_tile % xe.source_pitch_tiles) * 80u + intratile_x),
++                         int((rt_tile / xe.source_pitch_tiles) * 16u + intratile_y));
++#if XE_SOURCE_MSAA_SAMPLES == 4
++  ivec2 rt_ms_pixel = ivec2(rt_pixel.x >> 1, rt_pixel.y >> 1);
++  int rt_ms_sample = int((uint(rt_pixel.x) & 1u) | ((uint(rt_pixel.y) & 1u) << 1u));
++  float depth = texelFetch(xe_resolve_source, rt_ms_pixel, rt_ms_sample).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_ms_pixel, rt_ms_sample).r & 0xFFu;
++#elif XE_SOURCE_MSAA_SAMPLES == 2
++  ivec2 rt_ms_pixel = ivec2(rt_pixel.x, rt_pixel.y >> 1);
++  int rt_ms_sample = int((uint(rt_pixel.y) & 1u) ^ 1u);
++  float depth = texelFetch(xe_resolve_source, rt_ms_pixel, rt_ms_sample).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_ms_pixel, rt_ms_sample).r & 0xFFu;
++#else
++  float depth = texelFetch(xe_resolve_source, rt_pixel, 0).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_pixel, 0).r & 0xFFu;
++#endif
++  uint texel = (uint(round(clamp(depth, 0.0, 1.0) * 16777215.0)) << 8u) | stencil_value;
++  uint dest_endian = xe.dest_info & 7u;
++  if (dest_endian == 1u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++  } else if (dest_endian == 2u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++    texel = (texel << 16u) | (texel >> 16u);
++  } else if (dest_endian == 3u) {
++    texel = (texel << 16u) | (texel >> 16u);
++  }
++  int dest_pitch = int((xe.dest_coordinate_info & 1023u) << 5u);
++  ivec2 dest_tiled_pixel =
++      dest_pixel + ivec2(int(((xe.dest_coordinate_info >> 20u) & 15u) << 3u),
++                         int(((xe.dest_coordinate_info >> 24u) & 15u) << 3u));
++  uint dest_address = xe.dest_base + uint(XeTiledOffset32bpp(dest_tiled_pixel.x,
++                                                             dest_tiled_pixel.y, dest_pitch));
++  xe_resolve_dest[dest_address >> 2u] = texel;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth2.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth2.cs.glsl
+new file mode 100644
+index 0000000..3823bcb
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth2.cs.glsl
+@@ -0,0 +1,87 @@
++#version 450
++#define XE_SOURCE_MSAA_SAMPLES 2
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++layout(push_constant) uniform XePushConstants {
++  uint edram_info;
++  uint coordinate_info;
++  uint dest_info;
++  uint dest_coordinate_info;
++  uint dest_base;
++  uint source_base_tiles;
++  uint source_pitch_tiles;
++  uint dispatch_first_tile;
++  uint height_pixels;
++  uint source_format_case;
++} xe;
++layout(set = 0, binding = 0) writeonly buffer XeResolveDest { uint xe_resolve_dest[]; };
++#if XE_SOURCE_MSAA_SAMPLES > 1
++layout(set = 1, binding = 0) uniform texture2DMS xe_resolve_source;
++layout(set = 1, binding = 1) uniform utexture2DMS xe_resolve_source_stencil;
++#else
++layout(set = 1, binding = 0) uniform texture2D xe_resolve_source;
++layout(set = 1, binding = 1) uniform utexture2D xe_resolve_source_stencil;
++#endif
++
++int XeTiledOffset32bpp(int x, int y, int pitch) {
++  int macro_part = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
++  int micro_part = ((x & 7) + ((y & 0xE) << 2)) << 2;
++  int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
++  return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
++         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
++}
++
++void main() {
++  uint sx = gl_GlobalInvocationID.x;
++  uint sy = gl_GlobalInvocationID.y;
++  uint region_pitch_tiles = xe.edram_info & 1023u;
++  uint region_base_tiles = (xe.edram_info >> 13u) & 2047u;
++  uint global_tile = xe.dispatch_first_tile + (sy >> 4u) * region_pitch_tiles + sx / 80u;
++  uint intratile_x = sx % 80u;
++  uint intratile_y = sy & 15u;
++  uint region_tile = global_tile - region_base_tiles;
++  uvec2 region_pixel = uvec2((region_tile % region_pitch_tiles) * 80u + intratile_x,
++                             (region_tile / region_pitch_tiles) * 16u + intratile_y);
++  ivec2 dest_pixel =
++      ivec2(region_pixel) - ivec2(int((xe.coordinate_info & 15u) << 3u),
++                                  int(((xe.coordinate_info >> 4u) & 1u) << 3u));
++  uint width_pixels = ((xe.coordinate_info >> 5u) & 2047u) << 3u;
++  if (dest_pixel.x < 0 || dest_pixel.y < 0 || uint(dest_pixel.x) >= width_pixels ||
++      uint(dest_pixel.y) >= xe.height_pixels) {
++    return;
++  }
++  uint rt_tile = global_tile - xe.source_base_tiles;
++  ivec2 rt_pixel = ivec2(int((rt_tile % xe.source_pitch_tiles) * 80u + intratile_x),
++                         int((rt_tile / xe.source_pitch_tiles) * 16u + intratile_y));
++#if XE_SOURCE_MSAA_SAMPLES == 4
++  ivec2 rt_ms_pixel = ivec2(rt_pixel.x >> 1, rt_pixel.y >> 1);
++  int rt_ms_sample = int((uint(rt_pixel.x) & 1u) | ((uint(rt_pixel.y) & 1u) << 1u));
++  float depth = texelFetch(xe_resolve_source, rt_ms_pixel, rt_ms_sample).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_ms_pixel, rt_ms_sample).r & 0xFFu;
++#elif XE_SOURCE_MSAA_SAMPLES == 2
++  ivec2 rt_ms_pixel = ivec2(rt_pixel.x, rt_pixel.y >> 1);
++  int rt_ms_sample = int((uint(rt_pixel.y) & 1u) ^ 1u);
++  float depth = texelFetch(xe_resolve_source, rt_ms_pixel, rt_ms_sample).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_ms_pixel, rt_ms_sample).r & 0xFFu;
++#else
++  float depth = texelFetch(xe_resolve_source, rt_pixel, 0).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_pixel, 0).r & 0xFFu;
++#endif
++  uint texel = (uint(round(clamp(depth, 0.0, 1.0) * 16777215.0)) << 8u) | stencil_value;
++  uint dest_endian = xe.dest_info & 7u;
++  if (dest_endian == 1u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++  } else if (dest_endian == 2u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++    texel = (texel << 16u) | (texel >> 16u);
++  } else if (dest_endian == 3u) {
++    texel = (texel << 16u) | (texel >> 16u);
++  }
++  int dest_pitch = int((xe.dest_coordinate_info & 1023u) << 5u);
++  ivec2 dest_tiled_pixel =
++      dest_pixel + ivec2(int(((xe.dest_coordinate_info >> 20u) & 15u) << 3u),
++                         int(((xe.dest_coordinate_info >> 24u) & 15u) << 3u));
++  uint dest_address = xe.dest_base + uint(XeTiledOffset32bpp(dest_tiled_pixel.x,
++                                                             dest_tiled_pixel.y, dest_pitch));
++  xe_resolve_dest[dest_address >> 2u] = texel;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth4.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth4.cs.glsl
+new file mode 100644
+index 0000000..d25cfcb
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/resolve_depth4.cs.glsl
+@@ -0,0 +1,87 @@
++#version 450
++#define XE_SOURCE_MSAA_SAMPLES 4
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++layout(push_constant) uniform XePushConstants {
++  uint edram_info;
++  uint coordinate_info;
++  uint dest_info;
++  uint dest_coordinate_info;
++  uint dest_base;
++  uint source_base_tiles;
++  uint source_pitch_tiles;
++  uint dispatch_first_tile;
++  uint height_pixels;
++  uint source_format_case;
++} xe;
++layout(set = 0, binding = 0) writeonly buffer XeResolveDest { uint xe_resolve_dest[]; };
++#if XE_SOURCE_MSAA_SAMPLES > 1
++layout(set = 1, binding = 0) uniform texture2DMS xe_resolve_source;
++layout(set = 1, binding = 1) uniform utexture2DMS xe_resolve_source_stencil;
++#else
++layout(set = 1, binding = 0) uniform texture2D xe_resolve_source;
++layout(set = 1, binding = 1) uniform utexture2D xe_resolve_source_stencil;
++#endif
++
++int XeTiledOffset32bpp(int x, int y, int pitch) {
++  int macro_part = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
++  int micro_part = ((x & 7) + ((y & 0xE) << 2)) << 2;
++  int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
++  return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
++         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
++}
++
++void main() {
++  uint sx = gl_GlobalInvocationID.x;
++  uint sy = gl_GlobalInvocationID.y;
++  uint region_pitch_tiles = xe.edram_info & 1023u;
++  uint region_base_tiles = (xe.edram_info >> 13u) & 2047u;
++  uint global_tile = xe.dispatch_first_tile + (sy >> 4u) * region_pitch_tiles + sx / 80u;
++  uint intratile_x = sx % 80u;
++  uint intratile_y = sy & 15u;
++  uint region_tile = global_tile - region_base_tiles;
++  uvec2 region_pixel = uvec2((region_tile % region_pitch_tiles) * 80u + intratile_x,
++                             (region_tile / region_pitch_tiles) * 16u + intratile_y);
++  ivec2 dest_pixel =
++      ivec2(region_pixel) - ivec2(int((xe.coordinate_info & 15u) << 3u),
++                                  int(((xe.coordinate_info >> 4u) & 1u) << 3u));
++  uint width_pixels = ((xe.coordinate_info >> 5u) & 2047u) << 3u;
++  if (dest_pixel.x < 0 || dest_pixel.y < 0 || uint(dest_pixel.x) >= width_pixels ||
++      uint(dest_pixel.y) >= xe.height_pixels) {
++    return;
++  }
++  uint rt_tile = global_tile - xe.source_base_tiles;
++  ivec2 rt_pixel = ivec2(int((rt_tile % xe.source_pitch_tiles) * 80u + intratile_x),
++                         int((rt_tile / xe.source_pitch_tiles) * 16u + intratile_y));
++#if XE_SOURCE_MSAA_SAMPLES == 4
++  ivec2 rt_ms_pixel = ivec2(rt_pixel.x >> 1, rt_pixel.y >> 1);
++  int rt_ms_sample = int((uint(rt_pixel.x) & 1u) | ((uint(rt_pixel.y) & 1u) << 1u));
++  float depth = texelFetch(xe_resolve_source, rt_ms_pixel, rt_ms_sample).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_ms_pixel, rt_ms_sample).r & 0xFFu;
++#elif XE_SOURCE_MSAA_SAMPLES == 2
++  ivec2 rt_ms_pixel = ivec2(rt_pixel.x, rt_pixel.y >> 1);
++  int rt_ms_sample = int((uint(rt_pixel.y) & 1u) ^ 1u);
++  float depth = texelFetch(xe_resolve_source, rt_ms_pixel, rt_ms_sample).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_ms_pixel, rt_ms_sample).r & 0xFFu;
++#else
++  float depth = texelFetch(xe_resolve_source, rt_pixel, 0).r;
++  uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_pixel, 0).r & 0xFFu;
++#endif
++  uint texel = (uint(round(clamp(depth, 0.0, 1.0) * 16777215.0)) << 8u) | stencil_value;
++  uint dest_endian = xe.dest_info & 7u;
++  if (dest_endian == 1u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++  } else if (dest_endian == 2u) {
++    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
++    texel = (texel << 16u) | (texel >> 16u);
++  } else if (dest_endian == 3u) {
++    texel = (texel << 16u) | (texel >> 16u);
++  }
++  int dest_pitch = int((xe.dest_coordinate_info & 1023u) << 5u);
++  ivec2 dest_tiled_pixel =
++      dest_pixel + ivec2(int(((xe.dest_coordinate_info >> 20u) & 15u) << 3u),
++                         int(((xe.dest_coordinate_info >> 24u) & 15u) << 3u));
++  uint dest_address = xe.dest_base + uint(XeTiledOffset32bpp(dest_tiled_pixel.x,
++                                                             dest_tiled_pixel.y, dest_pitch));
++  xe_resolve_dest[dest_address >> 2u] = texel;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_fxaa.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_fxaa.cs.glsl
+new file mode 100644
+index 0000000..1854989
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_fxaa.cs.glsl
+@@ -0,0 +1,69 @@
++#version 450
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform XeApplyGammaRampConstants {
++  uvec2 xe_fxaa_size;
++  vec2 xe_fxaa_size_inv;
++};
++
++layout(set = 0, binding = 0) uniform sampler2D xe_fxaa_source;
++layout(set = 1, binding = 0, rgb10_a2) writeonly uniform image2D xe_fxaa_dest;
++
++const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
++const float kEdgeThreshold = 0.166;
++const float kEdgeThresholdMin = 0.0833;
++const float kSpanMax = 8.0;
++const float kDirReduceMul = 0.125;
++const float kDirReduceMin = 1.0 / 128.0;
++
++float SampleLuma(vec2 uv) {
++  return textureLod(xe_fxaa_source, uv, 0.0).a;
++}
++
++void main() {
++  uvec2 pixel = gl_GlobalInvocationID.xy;
++  if (any(greaterThanEqual(pixel, xe_fxaa_size))) {
++    return;
++  }
++
++  vec2 uv = (vec2(pixel) + vec2(0.5)) * xe_fxaa_size_inv;
++  vec2 texel = xe_fxaa_size_inv;
++  vec4 rgbm = textureLod(xe_fxaa_source, uv, 0.0);
++
++  float lumaM = rgbm.a;
++  float lumaNW = SampleLuma(uv + vec2(-texel.x, -texel.y));
++  float lumaNE = SampleLuma(uv + vec2( texel.x, -texel.y));
++  float lumaSW = SampleLuma(uv + vec2(-texel.x,  texel.y));
++  float lumaSE = SampleLuma(uv + vec2( texel.x,  texel.y));
++
++  float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
++  float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
++  float lumaRange = lumaMax - lumaMin;
++
++  vec3 result = rgbm.rgb;
++  if (lumaRange >= max(kEdgeThresholdMin, lumaMax * kEdgeThreshold)) {
++    vec2 dir;
++    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
++    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
++
++    float dirReduce = max(
++        (lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * kDirReduceMul),
++        kDirReduceMin);
++    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
++    dir = clamp(dir * rcpDirMin, vec2(-kSpanMax), vec2(kSpanMax)) * texel;
++
++    vec3 rgbA =
++        0.5 *
++        (textureLod(xe_fxaa_source, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
++         textureLod(xe_fxaa_source, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
++    vec3 rgbB =
++        rgbA * 0.5 +
++        0.25 *
++            (textureLod(xe_fxaa_source, uv + dir * -0.5, 0.0).rgb +
++             textureLod(xe_fxaa_source, uv + dir * 0.5, 0.0).rgb);
++    float lumaB = dot(rgbB, kLumaWeights);
++    result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
++  }
++
++  imageStore(xe_fxaa_dest, ivec2(pixel), vec4(result, 1.0));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_fxaa_extreme.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_fxaa_extreme.cs.glsl
+new file mode 100644
+index 0000000..c3f9c3d
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_fxaa_extreme.cs.glsl
+@@ -0,0 +1,69 @@
++#version 450
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform XeApplyGammaRampConstants {
++  uvec2 xe_fxaa_size;
++  vec2 xe_fxaa_size_inv;
++};
++
++layout(set = 0, binding = 0) uniform sampler2D xe_fxaa_source;
++layout(set = 1, binding = 0, rgb10_a2) writeonly uniform image2D xe_fxaa_dest;
++
++const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
++const float kEdgeThreshold = 0.063;
++const float kEdgeThresholdMin = 0.0312;
++const float kSpanMax = 12.0;
++const float kDirReduceMul = 0.125;
++const float kDirReduceMin = 1.0 / 128.0;
++
++float SampleLuma(vec2 uv) {
++  return textureLod(xe_fxaa_source, uv, 0.0).a;
++}
++
++void main() {
++  uvec2 pixel = gl_GlobalInvocationID.xy;
++  if (any(greaterThanEqual(pixel, xe_fxaa_size))) {
++    return;
++  }
++
++  vec2 uv = (vec2(pixel) + vec2(0.5)) * xe_fxaa_size_inv;
++  vec2 texel = xe_fxaa_size_inv;
++  vec4 rgbm = textureLod(xe_fxaa_source, uv, 0.0);
++
++  float lumaM = rgbm.a;
++  float lumaNW = SampleLuma(uv + vec2(-texel.x, -texel.y));
++  float lumaNE = SampleLuma(uv + vec2( texel.x, -texel.y));
++  float lumaSW = SampleLuma(uv + vec2(-texel.x,  texel.y));
++  float lumaSE = SampleLuma(uv + vec2( texel.x,  texel.y));
++
++  float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
++  float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
++  float lumaRange = lumaMax - lumaMin;
++
++  vec3 result = rgbm.rgb;
++  if (lumaRange >= max(kEdgeThresholdMin, lumaMax * kEdgeThreshold)) {
++    vec2 dir;
++    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
++    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
++
++    float dirReduce = max(
++        (lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * kDirReduceMul),
++        kDirReduceMin);
++    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
++    dir = clamp(dir * rcpDirMin, vec2(-kSpanMax), vec2(kSpanMax)) * texel;
++
++    vec3 rgbA =
++        0.5 *
++        (textureLod(xe_fxaa_source, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
++         textureLod(xe_fxaa_source, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
++    vec3 rgbB =
++        rgbA * 0.5 +
++        0.25 *
++            (textureLod(xe_fxaa_source, uv + dir * -0.5, 0.0).rgb +
++             textureLod(xe_fxaa_source, uv + dir * 0.5, 0.0).rgb);
++    float lumaB = dot(rgbB, kLumaWeights);
++    result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
++  }
++
++  imageStore(xe_fxaa_dest, ivec2(pixel), vec4(result, 1.0));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl.cs.glsl
+new file mode 100644
+index 0000000..afc98fd
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl.cs.glsl
+@@ -0,0 +1,30 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform XeApplyGammaRampConstants {
++  uvec2 xe_apply_gamma_size;
++};
++
++layout(set = 0, binding = 0) uniform utextureBuffer xe_apply_gamma_ramp;
++layout(set = 1, binding = 0) uniform texture2D xe_apply_gamma_source;
++layout(set = 2, binding = 0, rgb10_a2) writeonly uniform image2D xe_apply_gamma_dest;
++
++float ApplyPwl(uint source_value_10b, uint channel) {
++  uint source_value_base = source_value_10b >> 3u;
++  uvec4 pwl = texelFetch(xe_apply_gamma_ramp, int(source_value_base * 3u + channel));
++  float value = float(pwl.x) + float((source_value_10b & 7u) * pwl.y) * 0.125;
++  return clamp(value * 1.52737048e-05, 0.0, 1.0);
++}
++
++void main() {
++  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(uvec2(pixel), xe_apply_gamma_size))) {
++    return;
++  }
++
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, pixel, 0).rgb * 1023.0 + vec3(0.5)).bgr;
++  imageStore(xe_apply_gamma_dest, pixel,
++             vec4(ApplyPwl(source.r, 0u), ApplyPwl(source.g, 1u),
++                  ApplyPwl(source.b, 2u), 1.0));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl.ps.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl.ps.glsl
+new file mode 100644
+index 0000000..178bd50
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl.ps.glsl
+@@ -0,0 +1,23 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(set = 0, binding = 0) uniform utextureBuffer xe_apply_gamma_ramp;
++layout(set = 1, binding = 0) uniform texture2D xe_apply_gamma_source;
++
++layout(location = 0) out vec4 xe_apply_gamma_color;
++
++float ApplyPwl(uint source_value_10b, uint channel) {
++  uint source_value_base = source_value_10b >> 3u;
++  uvec4 pwl = texelFetch(xe_apply_gamma_ramp, int(source_value_base * 3u + channel));
++  float value = float(pwl.x) + float((source_value_10b & 7u) * pwl.y) * 0.125;
++  return clamp(value * 1.52737048e-05, 0.0, 1.0);
++}
++
++void main() {
++  ivec2 pixel = ivec2(gl_FragCoord.xy);
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, pixel, 0).rgb * 1023.0 + vec3(0.5)).bgr;
++  xe_apply_gamma_color = vec4(
++      ApplyPwl(source.r, 0u),
++      ApplyPwl(source.g, 1u),
++      ApplyPwl(source.b, 2u),
++      1.0);
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl_luma.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl_luma.cs.glsl
+new file mode 100644
+index 0000000..aa4dd40
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_pwl_luma.cs.glsl
+@@ -0,0 +1,32 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform XeApplyGammaRampConstants {
++  uvec2 xe_apply_gamma_size;
++};
++
++layout(set = 0, binding = 0) uniform utextureBuffer xe_apply_gamma_ramp;
++layout(set = 1, binding = 0) uniform texture2D xe_apply_gamma_source;
++layout(set = 2, binding = 0, rgba16f) writeonly uniform image2D xe_apply_gamma_dest;
++
++const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
++
++float ApplyPwl(uint source_value_10b, uint channel) {
++  uint source_value_base = source_value_10b >> 3u;
++  uvec4 pwl = texelFetch(xe_apply_gamma_ramp, int(source_value_base * 3u + channel));
++  float value = float(pwl.x) + float((source_value_10b & 7u) * pwl.y) * 0.125;
++  return clamp(value * 1.52737048e-05, 0.0, 1.0);
++}
++
++void main() {
++  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(uvec2(pixel), xe_apply_gamma_size))) {
++    return;
++  }
++
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, pixel, 0).rgb * 1023.0 + vec3(0.5)).bgr;
++  vec3 rgb = vec3(ApplyPwl(source.r, 0u), ApplyPwl(source.g, 1u),
++                  ApplyPwl(source.b, 2u));
++  imageStore(xe_apply_gamma_dest, pixel, vec4(rgb, dot(rgb, kLumaWeights)));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table.cs.glsl
+new file mode 100644
+index 0000000..dfa090d
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table.cs.glsl
+@@ -0,0 +1,25 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform XeApplyGammaRampConstants {
++  uvec2 xe_apply_gamma_size;
++};
++
++layout(set = 0, binding = 0) uniform textureBuffer xe_apply_gamma_ramp;
++layout(set = 1, binding = 0) uniform texture2D xe_apply_gamma_source;
++layout(set = 2, binding = 0, rgb10_a2) writeonly uniform image2D xe_apply_gamma_dest;
++
++void main() {
++  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(uvec2(pixel), xe_apply_gamma_size))) {
++    return;
++  }
++
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, pixel, 0).rgb * 255.0 + vec3(0.5)).bgr;
++  imageStore(
++      xe_apply_gamma_dest, pixel,
++      vec4(texelFetch(xe_apply_gamma_ramp, int(source.r)).b,
++           texelFetch(xe_apply_gamma_ramp, int(source.g)).g,
++           texelFetch(xe_apply_gamma_ramp, int(source.b)).r, 1.0));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table.ps.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table.ps.glsl
+new file mode 100644
+index 0000000..e3fe148
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table.ps.glsl
+@@ -0,0 +1,16 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(set = 0, binding = 0) uniform textureBuffer xe_apply_gamma_ramp;
++layout(set = 1, binding = 0) uniform texture2D xe_apply_gamma_source;
++
++layout(location = 0) out vec4 xe_apply_gamma_color;
++
++void main() {
++  ivec2 pixel = ivec2(gl_FragCoord.xy);
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, pixel, 0).rgb * 255.0 + vec3(0.5)).bgr;
++  xe_apply_gamma_color = vec4(
++      texelFetch(xe_apply_gamma_ramp, int(source.r)).b,
++      texelFetch(xe_apply_gamma_ramp, int(source.g)).g,
++      texelFetch(xe_apply_gamma_ramp, int(source.b)).r,
++      1.0);
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table_luma.cs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table_luma.cs.glsl
+new file mode 100644
+index 0000000..592c3f7
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/swap_table_luma.cs.glsl
+@@ -0,0 +1,26 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform XeApplyGammaRampConstants {
++  uvec2 xe_apply_gamma_size;
++};
++
++layout(set = 0, binding = 0) uniform textureBuffer xe_apply_gamma_ramp;
++layout(set = 1, binding = 0) uniform texture2D xe_apply_gamma_source;
++layout(set = 2, binding = 0, rgba16f) writeonly uniform image2D xe_apply_gamma_dest;
++
++const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
++
++void main() {
++  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(uvec2(pixel), xe_apply_gamma_size))) {
++    return;
++  }
++
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, pixel, 0).rgb * 255.0 + vec3(0.5)).bgr;
++  vec3 rgb = vec3(texelFetch(xe_apply_gamma_ramp, int(source.r)).b,
++                  texelFetch(xe_apply_gamma_ramp, int(source.g)).g,
++                  texelFetch(xe_apply_gamma_ramp, int(source.b)).r);
++  imageStore(xe_apply_gamma_dest, pixel, vec4(rgb, dot(rgb, kLumaWeights)));
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_adaptive.vs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_adaptive.vs.glsl
+new file mode 100644
+index 0000000..20a1fa9
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_adaptive.vs.glsl
+@@ -0,0 +1,36 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++
++layout(location = 0) out float xe_out_value;
++
++uint xe_swap_8_in_16(uint value) {
++  return ((value << 8u) & 0xFF00FF00u) | ((value >> 8u) & 0x00FF00FFu);
++}
++
++uint xe_swap_16_in_32(uint value) {
++  return ((value & 0x0000FFFFu) << 16u) | (value >> 16u);
++}
++
++void main() {
++  uint value = uint(gl_VertexIndex);
++  uint endian = xe_system_cbuffer.xe_vertex_index_endian;
++  if (endian == 1u || endian == 2u || endian == 3u) {
++    value = xe_swap_8_in_16(value);
++  }
++  if (endian == 2u || endian == 3u) {
++    value = xe_swap_16_in_32(value);
++  }
++  float tessellation_factor = float(value) + 1.0;
++  tessellation_factor = max(
++      tessellation_factor, xe_system_cbuffer.xe_tessellation_factor_range_min);
++  tessellation_factor = min(
++      tessellation_factor, xe_system_cbuffer.xe_tessellation_factor_range_max);
++  xe_out_value = tessellation_factor;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_index.vs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_index.vs.glsl
+new file mode 100644
+index 0000000..74ce746
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_index.vs.glsl
+@@ -0,0 +1,35 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++
++layout(location = 0) out float xe_out_value;
++
++uint xe_swap_8_in_16(uint value) {
++  return ((value << 8u) & 0xFF00FF00u) | ((value >> 8u) & 0x00FF00FFu);
++}
++
++uint xe_swap_16_in_32(uint value) {
++  return ((value & 0x0000FFFFu) << 16u) | (value >> 16u);
++}
++
++void main() {
++  uint value = uint(gl_VertexIndex);
++  uint endian = xe_system_cbuffer.xe_vertex_index_endian;
++  if (endian == 1u || endian == 2u || endian == 3u) {
++    value = xe_swap_8_in_16(value);
++  }
++  if (endian == 2u || endian == 3u) {
++    value = xe_swap_16_in_32(value);
++  }
++  value = uint(int(value) + xe_system_cbuffer.xe_vertex_base_index);
++  value &= 0x00FFFFFFu;
++  value = max(value, xe_system_cbuffer.xe_vertex_index_min);
++  value = min(value, xe_system_cbuffer.xe_vertex_index_max);
++  xe_out_value = float(value);
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_adaptive.hs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_adaptive.hs.glsl
+new file mode 100644
+index 0000000..1bfb130
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_adaptive.hs.glsl
+@@ -0,0 +1,36 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++layout(location = 0) in float xe_input_value[];
++layout(location = 0) patch out vec4 xe_out_patch_control_point_indices;
++layout(vertices = 1) out;
++
++void main() {
++  gl_out[gl_InvocationID].gl_Position = vec4(0.0);
++  if (gl_InvocationID != 0u) {
++    return;
++  }
++
++  vec4 patch_control_point_indices = vec4(0.0);
++
++  uint patch_index = uint(int(gl_PrimitiveID) + xe_system_cbuffer.xe_vertex_base_index);
++  patch_index &= 0x00FFFFFFu;
++  patch_index = max(patch_index, xe_system_cbuffer.xe_vertex_index_min);
++  patch_index = min(patch_index, xe_system_cbuffer.xe_vertex_index_max);
++  patch_control_point_indices.x = float(patch_index);
++
++  gl_TessLevelOuter[0] = xe_input_value[3];
++  gl_TessLevelOuter[1] = xe_input_value[0];
++  gl_TessLevelOuter[2] = xe_input_value[1];
++  gl_TessLevelOuter[3] = xe_input_value[2];
++  gl_TessLevelInner[0] = min(xe_input_value[2], xe_input_value[0]);
++  gl_TessLevelInner[1] = min(xe_input_value[1], xe_input_value[3]);
++
++  xe_out_patch_control_point_indices = patch_control_point_indices;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_cp.hs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_cp.hs.glsl
+new file mode 100644
+index 0000000..1b68481
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_cp.hs.glsl
+@@ -0,0 +1,36 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++layout(location = 0) in float xe_input_value[];
++layout(location = 0) patch out vec4 xe_out_patch_control_point_indices;
++layout(vertices = 4) out;
++
++void main() {
++  gl_out[gl_InvocationID].gl_Position = vec4(0.0);
++  if (gl_InvocationID != 0u) {
++    return;
++  }
++
++  vec4 patch_control_point_indices = vec4(0.0);
++  patch_control_point_indices.x = xe_input_value[0];
++  patch_control_point_indices.y = xe_input_value[1];
++  patch_control_point_indices.z = xe_input_value[2];
++  patch_control_point_indices.w = xe_input_value[3];
++
++  float tessellation_factor = xe_system_cbuffer.xe_tessellation_factor_range_max;
++
++  gl_TessLevelOuter[0] = tessellation_factor;
++  gl_TessLevelOuter[1] = tessellation_factor;
++  gl_TessLevelOuter[2] = tessellation_factor;
++  gl_TessLevelOuter[3] = tessellation_factor;
++  gl_TessLevelInner[0] = tessellation_factor;
++  gl_TessLevelInner[1] = tessellation_factor;
++
++  xe_out_patch_control_point_indices = patch_control_point_indices;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_patch.hs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_patch.hs.glsl
+new file mode 100644
+index 0000000..825f30e
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_quad_patch.hs.glsl
+@@ -0,0 +1,33 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++layout(location = 0) in float xe_input_value[];
++layout(location = 0) patch out vec4 xe_out_patch_control_point_indices;
++layout(vertices = 1) out;
++
++void main() {
++  gl_out[gl_InvocationID].gl_Position = vec4(0.0);
++  if (gl_InvocationID != 0u) {
++    return;
++  }
++
++  vec4 patch_control_point_indices = vec4(0.0);
++  patch_control_point_indices.x = xe_input_value[0];
++
++  float tessellation_factor = xe_system_cbuffer.xe_tessellation_factor_range_max;
++
++  gl_TessLevelOuter[0] = tessellation_factor;
++  gl_TessLevelOuter[1] = tessellation_factor;
++  gl_TessLevelOuter[2] = tessellation_factor;
++  gl_TessLevelOuter[3] = tessellation_factor;
++  gl_TessLevelInner[0] = tessellation_factor;
++  gl_TessLevelInner[1] = tessellation_factor;
++
++  xe_out_patch_control_point_indices = patch_control_point_indices;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_adaptive.hs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_adaptive.hs.glsl
+new file mode 100644
+index 0000000..cbadf33
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_adaptive.hs.glsl
+@@ -0,0 +1,35 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++layout(location = 0) in float xe_input_value[];
++layout(location = 0) patch out vec4 xe_out_patch_control_point_indices;
++layout(vertices = 1) out;
++
++void main() {
++  gl_out[gl_InvocationID].gl_Position = vec4(0.0);
++  if (gl_InvocationID != 0u) {
++    return;
++  }
++
++  vec4 patch_control_point_indices = vec4(0.0);
++
++  uint patch_index = uint(int(gl_PrimitiveID) + xe_system_cbuffer.xe_vertex_base_index);
++  patch_index &= 0x00FFFFFFu;
++  patch_index = max(patch_index, xe_system_cbuffer.xe_vertex_index_min);
++  patch_index = min(patch_index, xe_system_cbuffer.xe_vertex_index_max);
++  patch_control_point_indices.x = float(patch_index);
++
++  gl_TessLevelOuter[0] = xe_input_value[1];
++  gl_TessLevelOuter[1] = xe_input_value[2];
++  gl_TessLevelOuter[2] = xe_input_value[0];
++  gl_TessLevelInner[0] = min(min(xe_input_value[2], xe_input_value[1]),
++                             xe_input_value[0]);
++
++  xe_out_patch_control_point_indices = patch_control_point_indices;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_cp.hs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_cp.hs.glsl
+new file mode 100644
+index 0000000..e608aa6
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_cp.hs.glsl
+@@ -0,0 +1,33 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++layout(location = 0) in float xe_input_value[];
++layout(location = 0) patch out vec4 xe_out_patch_control_point_indices;
++layout(vertices = 3) out;
++
++void main() {
++  gl_out[gl_InvocationID].gl_Position = vec4(0.0);
++  if (gl_InvocationID != 0u) {
++    return;
++  }
++
++  vec4 patch_control_point_indices = vec4(0.0);
++  patch_control_point_indices.x = xe_input_value[0];
++  patch_control_point_indices.y = xe_input_value[1];
++  patch_control_point_indices.z = xe_input_value[2];
++
++  float tessellation_factor = xe_system_cbuffer.xe_tessellation_factor_range_max;
++
++  gl_TessLevelOuter[0] = tessellation_factor;
++  gl_TessLevelOuter[1] = tessellation_factor;
++  gl_TessLevelOuter[2] = tessellation_factor;
++  gl_TessLevelInner[0] = tessellation_factor;
++
++  xe_out_patch_control_point_indices = patch_control_point_indices;
++}
+diff --git a/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_patch.hs.glsl b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_patch.hs.glsl
+new file mode 100644
+index 0000000..2398c8b
+--- /dev/null
++++ b/src/graphics/vulkan/bc2/xenia/gpu/shaders/tess_tri_patch.hs.glsl
+@@ -0,0 +1,31 @@
++#version 450
++layout(set = 0, binding = 0, std140) uniform XeSystemConstants {
++  layout(offset = 8) uint xe_vertex_index_endian;
++  layout(offset = 16) int xe_vertex_base_index;
++  layout(offset = 496) uint xe_vertex_index_min;
++  layout(offset = 500) uint xe_vertex_index_max;
++  layout(offset = 504) float xe_tessellation_factor_range_min;
++  layout(offset = 508) float xe_tessellation_factor_range_max;
++} xe_system_cbuffer;
++layout(location = 0) in float xe_input_value[];
++layout(location = 0) patch out vec4 xe_out_patch_control_point_indices;
++layout(vertices = 1) out;
++
++void main() {
++  gl_out[gl_InvocationID].gl_Position = vec4(0.0);
++  if (gl_InvocationID != 0u) {
++    return;
++  }
++
++  vec4 patch_control_point_indices = vec4(0.0);
++  patch_control_point_indices.x = xe_input_value[0];
++
++  float tessellation_factor = xe_system_cbuffer.xe_tessellation_factor_range_max;
++
++  gl_TessLevelOuter[0] = tessellation_factor;
++  gl_TessLevelOuter[1] = tessellation_factor;
++  gl_TessLevelOuter[2] = tessellation_factor;
++  gl_TessLevelInner[0] = tessellation_factor;
++
++  xe_out_patch_control_point_indices = patch_control_point_indices;
++}
+diff --git a/src/graphics/vulkan/bf_dlss.cpp b/src/graphics/vulkan/bf_dlss.cpp
+new file mode 100644
+index 0000000..593fdcf
+--- /dev/null
++++ b/src/graphics/vulkan/bf_dlss.cpp
+@@ -0,0 +1,317 @@
++// BC2 Vulkan, adapted from BF1943: NVIDIA DLSS super resolution (bf_dlss.h).
++// This software contains source code provided by NVIDIA Corporation (the
++// DLSS SDK's headers, thirdparty/dlss, under NVIDIA's own licence there).
++
++#include "bf_dlss.h"
++
++#include <algorithm>
++#include <cmath>
++#include <filesystem>
++#include <windows.h>
++#include <string>
++#include <vector>
++
++#include "rex/logging.h"
++#include "rex/ui/vulkan/device.h"
++#include "rex/ui/vulkan/instance.h"
++#include "rex/ui/vulkan/util.h"
++
++#if BC2_VK_NGX
++#include "nvsdk_ngx_helpers_vk.h"
++#include "nvsdk_ngx_vk.h"
++#include "nvsdk_ngx_helpers_dlssg_vk.h"
++#include <rex/cvar.h>
++
++namespace rex {
++namespace graphics {
++namespace bfdlss {
++namespace {
++
++// Not a registered NVIDIA application: a project id of our own, engine custom.
++constexpr char kProjectId[] = "af271eb4-7a92-48b8-a0da-34b57996002a";
++constexpr char kEngineVersion[] = "1.0";
++const wchar_t* kDataPath = L".";
++
++bool tried = false, ok = false, initialized = false;
++VkPhysicalDevice prepared = VK_NULL_HANDLE;
++NVSDK_NGX_Parameter* params = nullptr;
++NVSDK_NGX_Handle* feature = nullptr;
++NVSDK_NGX_Handle* fg_feature = nullptr;
++NVSDK_NGX_Parameter* fg_params = nullptr;
++bool fg_present = false;
++uint32_t feature_render_w = 0, feature_render_h = 0, feature_display_w = 0, feature_display_h = 0;
++
++NVSDK_NGX_FeatureDiscoveryInfo Discovery() {
++  NVSDK_NGX_FeatureDiscoveryInfo info = {};
++  info.SDKVersion = NVSDK_NGX_Version_API;
++  info.FeatureID = NVSDK_NGX_Feature_SuperSampling;
++  info.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Project_Id;
++  info.Identifier.v.ProjectDesc.ProjectId = kProjectId;
++  info.Identifier.v.ProjectDesc.EngineType = NVSDK_NGX_ENGINE_TYPE_CUSTOM;
++  info.Identifier.v.ProjectDesc.EngineVersion = kEngineVersion;
++  info.ApplicationDataPath = kDataPath;
++  return info;
++}
++
++std::vector<std::string> DeviceExtensions(VkInstance instance, VkPhysicalDevice physical_device,
++                                          bool generation = false) {
++  std::vector<std::string> names;
++  NVSDK_NGX_FeatureDiscoveryInfo info = Discovery();
++  if (generation) info.FeatureID = NVSDK_NGX_Feature_FrameGeneration;
++  uint32_t count = 0;
++  VkExtensionProperties* extensions = nullptr;
++  NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(instance, physical_device, &info,
++                                                                              &count, &extensions);
++  if (NVSDK_NGX_FAILED(r)) {
++    REXLOG_INFO("dlss: no device extension requirements ({:08X})", uint32_t(r));
++    return names;
++  }
++  for (uint32_t i = 0; i < count; ++i) names.emplace_back(extensions[i].extensionName);
++  REXLOG_INFO("dlss: {} device extensions asked for", count);
++  return names;
++}
++
++NVSDK_NGX_Resource_VK Resource(VkImage image, VkImageView view, VkFormat format, uint32_t width, uint32_t height,
++                               bool write) {
++  return NVSDK_NGX_Create_ImageView_Resource_VK(view, image, ui::vulkan::util::InitializeSubresourceRange(), format,
++                                                width, height, write);
++}
++
++bool EnsureFeature(VkCommandBuffer cb, const bffsr::Frame& f) {
++  if (feature && feature_render_w == f.render_width && feature_render_h == f.render_height &&
++      feature_display_w == f.display_width && feature_display_h == f.display_height) {
++    return true;
++  }
++  if (feature) return false;  // Dimensions are fixed until shutdown.
++  NVSDK_NGX_DLSS_Create_Params create = {};
++  create.Feature.InWidth = f.render_width;
++  create.Feature.InHeight = f.render_height;
++  create.Feature.InTargetWidth = f.display_width;
++  create.Feature.InTargetHeight = f.display_height;
++  create.Feature.InPerfQualityValue =
++      f.quality == 0 ? NVSDK_NGX_PerfQuality_Value_DLAA :
++      f.quality == 3 ? NVSDK_NGX_PerfQuality_Value_MaxPerf :
++      f.quality == 2 ? NVSDK_NGX_PerfQuality_Value_Balanced :
++                       NVSDK_NGX_PerfQuality_Value_MaxQuality;
++  // Depth: reversed (the game's); the colour: the tone-mapped frame (not HDR);
++  // the motion vectors: render size, without the jitter.
++  create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++  NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT(cb, 1, 1, &feature, params, &create);
++  if (NVSDK_NGX_FAILED(r)) {
++    REXLOG_WARN("dlss: no feature for {}x{} -> {}x{} ({:08X})", f.render_width, f.render_height, f.display_width,
++           f.display_height, uint32_t(r));
++    feature = nullptr;
++    ok = false;  // not again
++    return false;
++  }
++  feature_render_w = f.render_width, feature_render_h = f.render_height;
++  feature_display_w = f.display_width, feature_display_h = f.display_height;
++  REXLOG_INFO("dlss: feature {}x{} -> {}x{}", f.render_width, f.render_height, f.display_width, f.display_height);
++  return true;
++}
++
++float Halton(uint32_t index, uint32_t base) {
++  float f = 1.0f, r = 0.0f;
++  for (; index; index /= base) {
++    f /= float(base);
++    r += f * float(index % base);
++  }
++  return r;
++}
++
++}  // namespace
++
++std::vector<std::string> Prepare(VkInstance instance, VkPhysicalDevice physical_device) {
++  wchar_t exe[32768];
++  auto len = GetModuleFileNameW(nullptr, exe, 32768);
++  std::error_code ec;
++  if (!len || len >= 32768 || !std::filesystem::is_regular_file(
++          std::filesystem::path(exe).parent_path() / L"nvngx_dlss.dll", ec)) {
++    REXLOG_WARN("BC2 DLSS disabled, nvngx_dlss.dll missing beside the game");
++    return {};
++  }
++  prepared = physical_device;
++  auto extensions = DeviceExtensions(instance,physical_device);
++  fg_present = rex::cvar::Query<bool>("bfbc2_vk_dlssg") &&
++      std::filesystem::is_regular_file(std::filesystem::path(exe).parent_path()/L"nvngx_dlssg.dll",ec);
++  if (fg_present) {
++    auto extra = DeviceExtensions(instance,physical_device,true);
++    extensions.insert(extensions.end(),extra.begin(),extra.end());
++  }
++  return extensions;
++}
++
++bool Available(const ui::vulkan::VulkanDevice* device) {
++  if (tried) return ok;
++  tried = true;
++  if (!prepared || device->physical_device() != prepared) return false;
++  const ui::vulkan::VulkanInstance* instance = device->vulkan_instance();
++  NVSDK_NGX_FeatureDiscoveryInfo info = Discovery();
++  NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_Init_with_ProjectID(
++      kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, kEngineVersion, kDataPath, instance->instance(),
++      device->physical_device(), device->device(), instance->functions().vkGetInstanceProcAddr,
++      instance->functions().vkGetDeviceProcAddr, info.FeatureInfo);
++  if (NVSDK_NGX_FAILED(r)) {
++    REXLOG_INFO("dlss: NGX did not start ({:08X})", uint32_t(r));
++    return false;
++  }
++  initialized = true;
++  if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetCapabilityParameters(&params)) || !params) {
++    REXLOG_INFO("dlss: no capability parameters");
++    return false;
++  }
++  int available = 0, needs_driver = 0;
++  NVSDK_NGX_Parameter_GetI(params, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
++  NVSDK_NGX_Parameter_GetI(params, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
++  REXLOG_INFO("dlss: {}{}", available ? "available" : "not available on this GPU",
++         needs_driver ? " (needs a newer driver)" : "");
++  ok = available != 0 && !needs_driver;
++  return ok;
++}
++
++bool Evaluate(const ui::vulkan::VulkanDevice* device, VkCommandBuffer cb, const bffsr::Frame& f) {
++  if (!Available(device) || !ok || !EnsureFeature(cb, f)) return false;
++  NVSDK_NGX_Resource_VK color = Resource(f.color, f.color_view, f.color_format, f.render_width, f.render_height, false);
++  NVSDK_NGX_Resource_VK depth =
++      Resource(f.depth, f.depth_view, VK_FORMAT_R32_SFLOAT, f.render_width, f.render_height, false);
++  NVSDK_NGX_Resource_VK motion =
++      Resource(f.motion, f.motion_view, VK_FORMAT_R16G16_SFLOAT, f.render_width, f.render_height, false);
++  NVSDK_NGX_Resource_VK output =
++      Resource(f.output, f.output_view, f.output_format, f.display_width, f.display_height, true);
++  NVSDK_NGX_VK_DLSS_Eval_Params e = {};
++  e.Feature.pInColor = &color;
++  e.Feature.pInOutput = &output;
++  e.pInDepth = &depth;
++  e.pInMotionVectors = &motion;
++  e.InJitterOffsetX = f.jitter_x;
++  e.InJitterOffsetY = f.jitter_y;
++  e.InRenderSubrectDimensions = {f.render_width, f.render_height};
++  e.InReset = f.reset ? 1 : 0;
++  e.InMVScaleX = e.InMVScaleY = 1.0f;  // already in render pixels
++  e.InPreExposure = 1.0f;
++  e.InExposureScale = 1.0f;
++  e.InFrameTimeDeltaInMsec = f.frame_ms;
++  NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cb, feature, params, &e);
++  if (NVSDK_NGX_FAILED(r)) {
++    static int logs = 0;
++    if (logs++ < 5) REXLOG_WARN("dlss: evaluate failed ({:08X})", uint32_t(r));
++    return false;
++  }
++  return true;
++}
++
++void Jitter(uint32_t n, uint32_t render_width, uint32_t display_width, float& x, float& y) {
++  float scale = render_width ? float(display_width) / float(render_width) : 1.0f;
++  uint32_t phases = std::max(8u, uint32_t(std::ceil(8.0f * scale * scale)));
++  uint32_t i = n % phases + 1;
++  x = Halton(i, 2) - 0.5f;
++  y = Halton(i, 3) - 0.5f;
++}
++
++bool CanGenerate(const ui::vulkan::VulkanDevice* device) {
++  if (!fg_present || !Available(device)) return false;
++  if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetCapabilityParameters(&fg_params)) || !fg_params)
++    return false;
++  int supported = 0, update = 0;
++  NVSDK_NGX_Parameter_GetI(fg_params,NVSDK_NGX_Parameter_FrameGeneration_Available,&supported);
++  NVSDK_NGX_Parameter_GetI(fg_params,NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,&update);
++  return supported && !update;
++}
++
++bool Generate(VkCommandBuffer cb, const bffsr::Frame& f, VkFormat format,
++              VkImage color, VkImageView color_view, VkImage result, VkImageView result_view) {
++  if (!fg_feature) {
++    NVSDK_NGX_DLSSG_Create_Params create{};
++    create.Width = f.display_width;
++    create.Height = f.display_height;
++    create.NativeBackbufferFormat = uint32_t(format);
++    create.RenderWidth = f.render_width;
++    create.RenderHeight = f.render_height;
++    auto status = NGX_VK_CREATE_DLSSG(cb,1,1,&fg_feature,fg_params,&create);
++    if (NVSDK_NGX_FAILED(status) || !fg_feature) {
++      REXLOG_WARN("BC2 DLSS-G feature creation failed ({:08X}), using real frames",uint32_t(status));
++      return false;
++    }
++  }
++  auto back = Resource(color,color_view,format,f.display_width,f.display_height,false);
++  auto out = Resource(result,result_view,format,f.display_width,f.display_height,true);
++  auto z = Resource(f.depth,f.depth_view,VK_FORMAT_R32_SFLOAT,f.render_width,f.render_height,false);
++  auto mv = Resource(f.motion,f.motion_view,VK_FORMAT_R16G16_SFLOAT,f.render_width,f.render_height,false);
++  NVSDK_NGX_VK_DLSSG_Eval_Params eval{};
++  eval.pBackbuffer = &back;
++  eval.pOutputInterpFrame = &out;
++  eval.pDepth = &z;
++  eval.pMVecs = &mv;
++
++  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
++  opt.cameraNear = f.near_plane;
++  opt.cameraFar = f.far_plane;
++  opt.cameraFOV = f.fov_y;
++  opt.cameraAspectRatio = float(f.display_width)/f.display_height;
++  opt.cameraRight[0] = opt.cameraUp[1] = 1;
++  opt.cameraFwd[2] = -1;
++  opt.depthInverted = true;
++  opt.cameraMotionIncluded = true;
++  opt.reset = f.reset;
++  opt.jitterOffset[0] = f.jitter_x;
++  opt.jitterOffset[1] = f.jitter_y;
++  opt.mvecScale[0] = 1.f/f.render_width;
++  opt.mvecScale[1] = 1.f/f.render_height;
++  opt.motionVectorsInvalidValue = -65504.f;
++  opt.depthSubrectSize = opt.mvecsSubrectSize = {f.render_width,f.render_height};
++  opt.outputInterpSubrectSize = opt.backbufferSubrectSize = {f.display_width,f.display_height};
++  // Infinite reversed-Z projection in row-vector form. As in the scene
++  // shader, only the view rotation is reconstructed from guest constants.
++  float y = 1.f/std::tan(.5f*f.fov_y), x = y/opt.cameraAspectRatio;
++  opt.cameraViewToClip[0][0]=x; opt.cameraViewToClip[1][1]=y;
++  opt.cameraViewToClip[2][3]=-1; opt.cameraViewToClip[3][2]=f.near_plane;
++  opt.clipToCameraView[0][0]=1.f/x; opt.clipToCameraView[1][1]=1.f/y;
++  opt.clipToCameraView[2][3]=1.f/f.near_plane; opt.clipToCameraView[3][2]=-1;
++  for (int i=0;i<4;++i) {
++    opt.clipToLensClip[i][i] = 1;
++    for (int j=0;j<4;++j) {
++      for (int a=0;a<4;++a) for (int b=0;b<4;++b) {
++        float weight = opt.clipToCameraView[i][a]*opt.cameraViewToClip[b][j];
++        opt.clipToPrevClip[i][j] += weight * f.rotation[b][a];
++        opt.prevClipToClip[i][j] += weight * f.rotation[a][b];
++      }
++    }
++  }
++  auto status = NGX_VK_EVALUATE_DLSSG(cb,fg_feature,fg_params,&eval,&opt);
++  if (NVSDK_NGX_FAILED(status)) {
++    REXLOG_WARN("BC2 DLSS-G dispatch failed ({:08X}), using real frames",uint32_t(status));
++    return false;
++  }
++  return true;
++}
++
++void Shutdown(const ui::vulkan::VulkanDevice* device) {
++  if (fg_feature) NVSDK_NGX_VULKAN_ReleaseFeature(fg_feature);
++  if (fg_params && fg_params != params) NVSDK_NGX_VULKAN_DestroyParameters(fg_params);
++  fg_params = nullptr;
++  fg_feature = nullptr;
++  fg_present = false;
++  if (feature) NVSDK_NGX_VULKAN_ReleaseFeature(feature);
++  feature = nullptr;
++  if (params) NVSDK_NGX_VULKAN_DestroyParameters(params);
++  params = nullptr;
++  if (initialized && device) NVSDK_NGX_VULKAN_Shutdown1(device->device());
++  tried = ok = initialized = false;
++  prepared = VK_NULL_HANDLE;
++}
++
++}  // namespace bfdlss
++}  // namespace graphics
++}  // namespace rex
++
++#else
++namespace rex::graphics::bfdlss {
++std::vector<std::string> Prepare(VkInstance, VkPhysicalDevice) { return {}; }
++bool Available(const ui::vulkan::VulkanDevice*) { return false; }
++bool Evaluate(const ui::vulkan::VulkanDevice*, VkCommandBuffer, const bffsr::Frame&) { return false; }
++void Jitter(uint32_t, uint32_t, uint32_t, float& x, float& y) { x = y = 0; }
++bool CanGenerate(const ui::vulkan::VulkanDevice*) { return false; }
++bool Generate(VkCommandBuffer, const bffsr::Frame&, VkFormat, VkImage, VkImageView, VkImage, VkImageView) { return false; }
++void Shutdown(const ui::vulkan::VulkanDevice*) {}
++}
++#endif
+diff --git a/src/graphics/vulkan/bf_dlss.h b/src/graphics/vulkan/bf_dlss.h
+new file mode 100644
+index 0000000..f01dcf6
+--- /dev/null
++++ b/src/graphics/vulkan/bf_dlss.h
+@@ -0,0 +1,41 @@
++// BC2 Vulkan, adapted from BF1943: NVIDIA DLSS super resolution (thirdparty/dlss, the DLSS SDK 310;
++// nvngx_dlss.dll next to the exe). The same frame path as FSR 3 (bf_fsr3.h):
++// the pre-HUD frame, the scene's depth and motion vectors, upscaled to the
++// window's size, the HUD back on top; only the upscale itself differs.
++
++#ifndef REX_BC2_VULKAN_BF_DLSS_H_
++#define REX_BC2_VULKAN_BF_DLSS_H_
++
++#include <string>
++#include <vector>
++#include <cstdint>
++
++#include "bf_fsr3.h"
++
++namespace rex {
++namespace graphics {
++namespace bfdlss {
++
++std::vector<std::string> Prepare(VkInstance instance, VkPhysicalDevice physical_device);
++
++// NGX started on this device and DLSS supported (tried once).
++bool Available(const ui::vulkan::VulkanDevice* device);
++
++// Records the upscale into cb (the feature is made, or remade when the sizes
++// change, on the way). False if DLSS is not available.
++bool Evaluate(const ui::vulkan::VulkanDevice* device, VkCommandBuffer cb, const bffsr::Frame& frame);
++
++// The jitter for frame index n (Halton 2/3, 8 x the scale squared phases), in
++// render pixels, each -0.5...0.5.
++void Jitter(uint32_t n, uint32_t render_width, uint32_t display_width, float& x, float& y);
++
++bool CanGenerate(const ui::vulkan::VulkanDevice* device);
++bool Generate(VkCommandBuffer cb, const bffsr::Frame& frame, VkFormat format,
++              VkImage color, VkImageView color_view, VkImage result, VkImageView result_view);
++void Shutdown(const ui::vulkan::VulkanDevice* device);
++
++}  // namespace bfdlss
++}  // namespace graphics
++}  // namespace rex
++
++#endif  // REX_BC2_VULKAN_BF_DLSS_H_
+diff --git a/src/graphics/vulkan/bf_fsr3.cpp b/src/graphics/vulkan/bf_fsr3.cpp
+new file mode 100644
+index 0000000..89e630a
+--- /dev/null
++++ b/src/graphics/vulkan/bf_fsr3.cpp
+@@ -0,0 +1,173 @@
++// BC2 Vulkan, adapted from BF1943: AMD FSR 3 temporal upscaling (bf_fsr3.h).
++
++#include "bf_fsr3.h"
++
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++#include <algorithm>
++#include <windows.h>
++#include <filesystem>
++#include <rex/logging.h>
++#include <rex/ui/vulkan/device.h>
++#include <rex/ui/vulkan/instance.h>
++#include "ffx_api.h"
++#include "ffx_api_loader.h"
++#include "ffx_upscale.h"
++#include "vk/ffx_api_vk.h"
++
++namespace rex {
++namespace graphics {
++namespace bffsr {
++namespace {
++
++bool tried = false;
++HMODULE module = nullptr;
++ffxFunctions ffx = {};
++ffxContext context = nullptr;
++uint32_t context_render_w = 0, context_render_h = 0, context_display_w = 0, context_display_h = 0;
++
++void Message(uint32_t type, const wchar_t* message) {
++  char text[512];
++  size_t n = 0;
++  for (; message[n] && n + 1 < sizeof(text); ++n) text[n] = char(message[n] < 128 ? message[n] : '?');
++  text[n] = 0;
++  REXLOG_INFO("fsr3: {}{}", type == FFX_API_MESSAGE_TYPE_ERROR ? "error: " : "", text);
++}
++
++FfxApiResource Image(VkImage image, VkFormat format, uint32_t width, uint32_t height, bool storage) {
++  VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++  info.imageType = VK_IMAGE_TYPE_2D;
++  info.format = format;
++  info.extent = {width, height, 1};
++  info.mipLevels = 1;
++  info.arrayLayers = 1;
++  info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
++  // All of them are in VK_IMAGE_LAYOUT_GENERAL (FSR's state for that).
++  return ffxApiGetResourceVK(reinterpret_cast<void*>(image),
++                             ffxApiGetImageResourceDescriptionVK(image, info, 0),
++                             FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++}
++
++bool EnsureContext(const ui::vulkan::VulkanDevice* device, const Frame& f) {
++  if (context && context_render_w == f.render_width && context_render_h == f.render_height &&
++      context_display_w == f.display_width && context_display_h == f.display_height) {
++    return true;
++  }
++  if (context) return false;
++  ffxCreateBackendVKDesc backend = {};
++  backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++  backend.deviceContext.vkDevice = device->device();
++  backend.deviceContext.vkPhysicalDevice = device->physical_device();
++  backend.deviceContext.vkDeviceProcAddr = device->vulkan_instance()->functions().vkGetDeviceProcAddr;
++  ffxCreateContextDescUpscale desc = {};
++  desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++  desc.header.pNext = &backend.header;
++  // Depth: reversed (the game's), the colour: the tone-mapped frame.
++  desc.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
++  desc.maxRenderSize = {f.render_width, f.render_height};
++  desc.maxUpscaleSize = {f.display_width, f.display_height};
++  desc.fpMessage = Message;
++  if (ffx.CreateContext(&context, &desc.header, nullptr) != FFX_API_RETURN_OK) {
++    REXLOG_WARN("fsr3: no context for {}x{} -> {}x{}", f.render_width, f.render_height, f.display_width,
++           f.display_height);
++    context = nullptr;
++    return false;
++  }
++  context_render_w = f.render_width, context_render_h = f.render_height;
++  context_display_w = f.display_width, context_display_h = f.display_height;
++  REXLOG_INFO("fsr3: context {}x{} -> {}x{}", f.render_width, f.render_height, f.display_width,
++         f.display_height);
++  return true;
++}
++
++}  // namespace
++
++bool Available() {
++  if (!tried) {
++    tried = true;
++    wchar_t exe[32768];
++    auto len = GetModuleFileNameW(nullptr, exe, 32768);
++    if (!len || len >= 32768) return false;
++    const auto dir = std::filesystem::path(exe).parent_path();
++    std::error_code ec;
++    if (std::filesystem::is_regular_file(dir / L"amd_fidelityfx_upscaler_vk.dll", ec))
++      module = LoadLibraryExW((dir / L"amd_fidelityfx_loader_vk.dll").c_str(), nullptr,
++          LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++    if (module) {
++      ffxLoadFunctions(&ffx, module);
++      if (!ffx.CreateContext || !ffx.Dispatch || !ffx.Query || !ffx.DestroyContext) {
++        FreeLibrary(module);
++        module = nullptr;
++      }
++    }
++    REXLOG_INFO("fsr3: {}", module ? "loaded" : "amd_fidelityfx_loader_vk.dll not found or incomplete");
++  }
++  return module != nullptr;
++}
++
++void Jitter(uint32_t n, uint32_t render_width, uint32_t display_width, float& x, float& y) {
++  x = y = 0.0f;
++  if (!Available() || !context) return;
++  int32_t phases = 8;
++  ffxQueryDescUpscaleGetJitterPhaseCount count = {};
++  count.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
++  count.renderWidth = render_width;
++  count.displayWidth = display_width;
++  count.pOutPhaseCount = &phases;
++  ffx.Query(&context, &count.header);
++  ffxQueryDescUpscaleGetJitterOffset offset = {};
++  offset.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
++  offset.index = int32_t(n % uint32_t(std::max(phases, 1)));
++  offset.phaseCount = phases;
++  offset.pOutX = &x;
++  offset.pOutY = &y;
++  ffx.Query(&context, &offset.header);
++}
++
++bool Dispatch(const ui::vulkan::VulkanDevice* device, VkCommandBuffer cb, const Frame& f) {
++  if (!Available() || !EnsureContext(device, f)) return false;
++  ffxDispatchDescUpscale d = {};
++  d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
++  d.commandList = cb;
++  d.color = Image(f.color, f.color_format, f.render_width, f.render_height, false);
++  d.depth = Image(f.depth, VK_FORMAT_R32_SFLOAT, f.render_width, f.render_height, false);
++  d.motionVectors = Image(f.motion, VK_FORMAT_R16G16_SFLOAT, f.render_width, f.render_height, false);
++  d.output = Image(f.output, f.output_format, f.display_width, f.display_height, true);
++  d.jitterOffset = {f.jitter_x, f.jitter_y};
++  d.motionVectorScale = {1.0f, 1.0f};  // already in render pixels
++  d.renderSize = {f.render_width, f.render_height};
++  d.upscaleSize = {f.display_width, f.display_height};
++  d.enableSharpening = f.sharpness > 0.0f;
++  d.sharpness = f.sharpness;
++  d.frameTimeDelta = f.frame_ms;
++  d.preExposure = 1.0f;
++  d.reset = f.reset;
++  d.cameraNear = f.near_plane;
++  d.cameraFar = f.far_plane;
++  d.cameraFovAngleVertical = f.fov_y;
++  d.viewSpaceToMetersFactor = 1.0f;
++  d.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
++  ffxReturnCode_t r = ffx.Dispatch(&context, &d.header);
++  if (r != FFX_API_RETURN_OK) {
++    static int logs = 0;
++    if (logs++ < 5) REXLOG_WARN("fsr3: dispatch failed ({})", uint32_t(r));
++    return false;
++  }
++  return true;
++}
++
++void Shutdown() {
++  if (context) ffx.DestroyContext(&context, nullptr);
++  context = nullptr;
++  if (module) FreeLibrary(module);
++  module = nullptr;
++  ffx = {};
++  tried = false;
++}
++}  // namespace bffsr
++}  // namespace graphics
++}  // namespace rex
+diff --git a/src/graphics/vulkan/bf_fsr3.h b/src/graphics/vulkan/bf_fsr3.h
+new file mode 100644
+index 0000000..5352d5d
+--- /dev/null
++++ b/src/graphics/vulkan/bf_fsr3.h
+@@ -0,0 +1,61 @@
++#ifndef REX_BC2_VULKAN_BF_FSR3_H_
++#define REX_BC2_VULKAN_BF_FSR3_H_
++
++#include <atomic>
++#include <cstdint>
++
++#include "rex/ui/vulkan/api.h"
++
++namespace rex {
++namespace ui {
++namespace vulkan {
++class VulkanDevice;
++}  // namespace vulkan
++}  // namespace ui
++namespace graphics {
++namespace vulkan {
++class VulkanCommandProcessor;
++}  // namespace vulkan
++namespace bffsr {
++
++// The FSR DLLs found and loaded (once).
++bool Available();
++
++// One frame's inputs, all images in VK_IMAGE_LAYOUT_GENERAL (render size
++// unless said otherwise).
++struct Frame {
++  VkImage color = VK_NULL_HANDLE;   // the pre-HUD frame
++  VkFormat color_format = VK_FORMAT_UNDEFINED;
++  VkImage depth = VK_NULL_HANDLE;   // R32_SFLOAT
++  VkImage motion = VK_NULL_HANDLE;  // R16G16_SFLOAT, in pixels
++  VkImage output = VK_NULL_HANDLE;  // display size, storage-capable
++  VkFormat output_format = VK_FORMAT_UNDEFINED;
++  // Their views (DLSS).
++  VkImageView color_view = VK_NULL_HANDLE, depth_view = VK_NULL_HANDLE;
++  VkImageView motion_view = VK_NULL_HANDLE, output_view = VK_NULL_HANDLE;
++  int quality = 1;  // 0 native AA, 1 quality, 2 balanced, 3 performance
++  uint32_t render_width = 0, render_height = 0;
++  uint32_t display_width = 0, display_height = 0;
++  float jitter_x = 0.0f, jitter_y = 0.0f;  // pixels
++  float frame_ms = 16.7f;
++  float near_plane = 0.1f, far_plane = 10000.0f, fov_y = 1.0f;
++  float rotation[4][4] = {{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}};
++  bool reset = false;
++  float sharpness = 0.3f;
++};
++
++// Records the upscale into cb. False if FSR is not available or the context
++// could not be made (it is remade when the sizes change).
++bool Dispatch(const ui::vulkan::VulkanDevice* device, VkCommandBuffer cb, const Frame& frame);
++
++// The jitter for frame index n (Halton 2/3, the phase count FSR asks for at
++// these sizes), in render pixels, each -0.5...0.5.
++void Jitter(uint32_t n, uint32_t render_width, uint32_t display_width, float& x, float& y);
++
++void Shutdown();
++
++}  // namespace bffsr
++}  // namespace graphics
++}  // namespace rex
++
++#endif  // REX_BC2_VULKAN_BF_FSR3_H_
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 587d27b..67b9ab3 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -61,6 +61,9 @@
+ #include <rex/ui/flags.h>
+ #include <rex/ui/vulkan/presenter.h>
+ #include <rex/ui/vulkan/util.h>
++#if BC2_VK_TEMPORAL
++#include "scene_fx.h"
++#endif
+ 
+ // Legacy backend compatibility aliases for shared readback controls.
+ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+@@ -163,6 +166,23 @@ REXCVAR_DEFINE_INT32(vulkan_gpu_clock_log_interval_frames, 0, "GPU/Vulkan",
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ namespace rex::graphics::vulkan {
++#if BC2_VK_TEMPORAL
++namespace offline {
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_fxaa_extreme_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_fxaa_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_table_ps.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_pwl_ps.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_table_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_pwl_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_table_luma_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/swap_pwl_luma_cs.h"
++template<size_t N>
++bool Load(std::vector<uint32_t>& dest, const uint32_t (&src)[N]) {
++  dest.assign(src,src+N);
++  return true;
++}
++}  // namespace offline
++#endif
+ 
+ namespace {
+ 
+@@ -1010,6 +1030,26 @@ bool VulkanCommandProcessor::CompileGlslToSpirv(VkShaderStageFlagBits stage,
+                                                 std::string_view source,
+                                                 std::vector<uint32_t>& spirv_out,
+                                                 std::string& error_out) const {
++#if BC2_VK_TEMPORAL
++  if (source == GetSwapFxaaComputeSource(true))
++    return offline::Load(spirv_out,offline::swap_fxaa_extreme_cs);
++  if (source == GetSwapFxaaComputeSource(false))
++    return offline::Load(spirv_out,offline::swap_fxaa_cs);
++  if (source == GetSwapApplyGammaTablePixelRbSwapSource())
++    return offline::Load(spirv_out,offline::swap_table_ps);
++  if (source == GetSwapApplyGammaPwlPixelRbSwapSource())
++    return offline::Load(spirv_out,offline::swap_pwl_ps);
++  if (source == GetSwapApplyGammaTableComputeRbSwapSource())
++    return offline::Load(spirv_out,offline::swap_table_cs);
++  if (source == GetSwapApplyGammaPwlComputeRbSwapSource())
++    return offline::Load(spirv_out,offline::swap_pwl_cs);
++  if (source == GetSwapApplyGammaTableFxaaLumaComputeRbSwapSource())
++    return offline::Load(spirv_out,offline::swap_table_luma_cs);
++  if (source == GetSwapApplyGammaPwlFxaaLumaComputeRbSwapSource())
++    return offline::Load(spirv_out,offline::swap_pwl_luma_cs);
++  error_out = "Unknown BC2 offline swap shader";
++  return false;
++#else
+   EShLanguage glslang_stage;
+   switch (stage) {
+     case VK_SHADER_STAGE_VERTEX_BIT:
+@@ -1035,6 +1075,7 @@ bool VulkanCommandProcessor::CompileGlslToSpirv(VkShaderStageFlagBits stage,
+       return false;
+   }
+   return CompileGlslToSpirvInternal(glslang_stage, source, spirv_out, error_out);
++#endif
+ }
+ 
+ bool VulkanCommandProcessor::SetupContext() {
+@@ -1042,6 +1083,9 @@ bool VulkanCommandProcessor::SetupContext() {
+     REXGPU_ERROR("Failed to initialize base command processor context");
+     return false;
+   }
++#if BC2_VK_TEMPORAL
++  scene_fx::Start(GetVulkanDevice());
++#endif
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
+@@ -2183,6 +2227,9 @@ bool VulkanCommandProcessor::SetupContext() {
+ 
+ void VulkanCommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
++#if BC2_VK_TEMPORAL
++  scene_fx::Shutdown();
++#endif
+   ShutdownGpuTimestampResources();
+   ShutdownOcclusionQueryResources();
+ 
+@@ -2755,6 +2802,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
+   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
++#if BC2_VK_TEMPORAL
++  if (auto temporal_view = scene_fx::Record(*this,swap_texture_view,guest_output_width,
++        guest_output_height,display_width,display_height,texture_cache_->draw_resolution_scale_x(),
++        texture_cache_->draw_resolution_scale_y())) {
++    swap_texture_view = temporal_view;
++  }
++#endif
+   // Ultrawide: while the native renderer is serving frames, allocate the
+   // guest output at the wide display aspect; emulated frames keep the
+   // frontbuffer aspect and present pillarboxed.
+@@ -3344,11 +3398,17 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+           NativeRhiEndFrame(native_rhi_device_);
+         }
+ 
++#if BC2_VK_TEMPORAL
++        scene_fx::Generate(*this,vulkan_context);
++#endif
+         // Need to submit all the commands before giving the image back to the
+         // presenter so it can submit its own commands for displaying it to the
+         // queue, and also need to submit the release barrier.
+-        EndSubmission(true);
+-        return true;
++        const bool submitted = EndSubmission(true);
++#if BC2_VK_TEMPORAL
++        if (submitted) vulkan_context.interpolated_interval_ms = scene_fx::GeneratedInterval();
++#endif
++        return submitted;
+       });
+ 
+   // End the frame even if did not present for any reason (the image refresher
+@@ -4123,6 +4183,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     }
+     uint32_t gpu_timestamp_start =
+         BeginGpuTimestampedDraw(rex::perf::DrawBucket::kCopyResolve);
++#if BC2_VK_TEMPORAL
++    scene_fx::EndDepth(*this,*render_target_cache_);
++#endif
+     bool copy_result = IssueCopy();
+     EndGpuTimestampedDraw(gpu_timestamp_start);
+     return copy_result;
+@@ -4510,6 +4573,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+           &debug_team_profile_bg_texture_base, &debug_team_profile_bg_texture_length);
+ 
+   const VulkanPipelineCache::PipelineLayoutProvider* pipeline_layout_provider;
++#if BC2_VK_TEMPORAL
++  if (!normalized_depth_control.z_enable)
++    scene_fx::EndDepth(*this,*render_target_cache_);
++#endif
+   // Set up the render targets - this may perform dispatches and draws.
+   {
+     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageRenderTargetUs);
+@@ -4913,6 +4980,28 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     deferred_command_buffer_.CmdVkDrawIndexed(host_draw_vertex_count, 1, 0, 0, 0);
+   }
+   EndGpuTimestampedDraw(gpu_timestamp_start);
++#if BC2_VK_TEMPORAL
++  if (host_render_targets_used && is_rasterization_done && !memexport_writes_possible &&
++      !viewport_info.xy_offset[0] && !viewport_info.xy_offset[1]) {
++    bool opaque_screen = pixel_shader && !normalized_depth_control.z_enable &&
++        (normalized_color_mask & 7) == 7 && index_count <= 6 &&
++        (regs[XE_GPU_REG_RB_BLENDCONTROL0] & 0x1FFFu) == 1u;
++    uint32_t width = viewport_info.xy_extent[0], height = viewport_info.xy_extent[1];
++    // With clipping disabled Xenia uses a very large host viewport. The
++    // scissor is the actual destination rectangle of these fullscreen draws.
++    if (opaque_screen && regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable) {
++      draw_util::Scissor scissor;
++      draw_util::GetScissor(regs,scissor);
++      if (!scissor.offset[0] && !scissor.offset[1]) {
++        width = scissor.extent[0] * draw_resolution_scale_x;
++        height = scissor.extent[1] * draw_resolution_scale_y;
++      }
++    }
++    scene_fx::Observe(*this,*render_target_cache_,width,height,normalized_depth_control.z_enable,
++                      opaque_screen,pixel_shader ? pixel_shader->ucode_data_hash() : 0,
++                      &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 8*4]);
++  }
++#endif
+ 
+   // Invalidate textures in memexported memory and watch for changes.
+   if (!memexport_ranges_.empty()) {
+@@ -7546,6 +7635,9 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
+   }
+   viewport.minDepth = viewport_info.z_min;
+   viewport.maxDepth = viewport_info.z_max;
++#if BC2_VK_TEMPORAL
++  if (normalized_depth_control.z_enable) scene_fx::Jitter(viewport);
++#endif
+   SetViewport(viewport);
+ 
+   // Scissor.
+diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
+index 09e3afe..97e7f92 100644
+--- a/src/graphics/vulkan/deferred_command_buffer.cpp
++++ b/src/graphics/vulkan/deferred_command_buffer.cpp
+@@ -190,6 +190,12 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+                                       args.stride, args.flags);
+       } break;
+ 
++      case Command::kExternalCompute: {
++        ComputeFn fn;
++        std::memcpy(&fn, stream, sizeof(fn));
++        fn(command_buffer, reinterpret_cast<const uint8_t*>(stream) + sizeof(fn));
++        break;
++      }
+       case Command::kVkDispatch: {
+         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
+         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 6dc85b6..c2cb5ab 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -63,6 +63,23 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ namespace rex::graphics::vulkan {
++#if BC2_VK_TEMPORAL
++namespace offline {
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_index_vs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_adaptive_vs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_tri_adaptive_hs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_tri_patch_hs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_tri_cp_hs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_quad_adaptive_hs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_quad_patch_hs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/tess_quad_cp_hs.h"
++template<size_t N>
++bool Load(std::vector<uint32_t>& dest, const uint32_t (&src)[N]) {
++  dest.assign(src,src+N);
++  return true;
++}
++}  // namespace offline
++#endif
+ 
+ namespace {
+ 
+@@ -343,6 +360,7 @@ bool VulkanPipelineCache::Initialize() {
+     }
+   }
+ 
++#if !BC2_VK_TEMPORAL
+   // Synchronous draws never need the runtime-compiled placeholder.
+   if (REXCVAR_GET(async_shader_compilation)) {
+     std::vector<uint32_t> placeholder_pixel_shader_spirv;
+@@ -364,6 +382,7 @@ bool VulkanPipelineCache::Initialize() {
+     }
+   }
+ 
++#endif
+   uint32_t logical_processor_count = rex::thread::logical_processor_count();
+   if (!logical_processor_count) {
+     logical_processor_count = 6;
+@@ -1807,8 +1826,15 @@ VkShaderModule VulkanPipelineCache::GetTessellationVertexShader(bool adaptive) {
+   std::string compile_error;
+   std::string source = adaptive ? GetTessellationAdaptiveVertexShaderGlsl()
+                                 : GetTessellationIndexedVertexShaderGlsl();
++#if BC2_VK_TEMPORAL
++  static_assert(offsetof(SpirvShaderTranslator::SystemConstants,vertex_index_min) == 496);
++  static_assert(offsetof(SpirvShaderTranslator::SystemConstants,tessellation_factor_range_max) == 508);
++  if (!(adaptive ? offline::Load(shader_spirv,offline::tess_adaptive_vs) :
++                   offline::Load(shader_spirv,offline::tess_index_vs))) {
++#else
+   if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_VERTEX_BIT, source, shader_spirv,
+                                              compile_error)) {
++#endif
+     REXGPU_ERROR(
+         "VulkanPipelineCache: Failed to compile tessellation {} vertex "
+         "shader: {}",
+@@ -1861,8 +1887,21 @@ VkShaderModule VulkanPipelineCache::GetTessellationControlShader(
+   std::string compile_error;
+   std::string source = GetTessellationControlShaderGlsl(
+       host_vertex_shader_type, tessellation_mode, input_control_points, output_control_points);
++#if BC2_VK_TEMPORAL
++  const bool tri = IsTriangleDomainHostVertexShaderType(host_vertex_shader_type);
++  const bool adaptive = tessellation_mode == xenos::TessellationMode::kAdaptive;
++  bool loaded = false;
++  if (tri && adaptive) loaded = offline::Load(shader_spirv,offline::tess_tri_adaptive_hs);
++  if (tri && !adaptive && output_control_points == 1) loaded = offline::Load(shader_spirv,offline::tess_tri_patch_hs);
++  if (tri && !adaptive && output_control_points == 3) loaded = offline::Load(shader_spirv,offline::tess_tri_cp_hs);
++  if (!tri && adaptive) loaded = offline::Load(shader_spirv,offline::tess_quad_adaptive_hs);
++  if (!tri && !adaptive && output_control_points == 1) loaded = offline::Load(shader_spirv,offline::tess_quad_patch_hs);
++  if (!tri && !adaptive && output_control_points == 4) loaded = offline::Load(shader_spirv,offline::tess_quad_cp_hs);
++  if (!loaded) {
++#else
+   if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, source,
+                                              shader_spirv, compile_error)) {
++#endif
+     REXGPU_ERROR(
+         "VulkanPipelineCache: Failed to compile tessellation control shader "
+         "0x{:08X}: {}",
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index c7be36d..bc2bcd8 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -85,6 +85,21 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_inexact_rt_transfers, false, "GPU/Vulkan",
+ //     "GPU");
+ 
+ namespace rex::graphics::vulkan {
++#if BC2_VK_TEMPORAL
++namespace offline {
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_color1_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_color2_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_color4_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_depth1_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_depth2_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_depth4_cs.h"
++template<size_t N>
++bool Load(std::vector<uint32_t>& dest, const uint32_t (&src)[N]) {
++  dest.assign(src,src+N);
++  return true;
++}
++}  // namespace offline
++#endif
+ 
+ // Generated with `xb buildshaders`.
+ namespace shaders {
+@@ -1895,6 +1910,24 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
+   return true;
+ }
+ 
++bool VulkanRenderTargetCache::GetSceneAttachment(bool depth, SceneAttachment& out) const {
++  if (GetPath() != Path::kHostRenderTargets || !last_update_framebuffer_) return false;
++  const auto* base = reinterpret_cast<const RenderTarget*>(
++      last_update_framebuffer_attachments_[depth ? 0 : 1]);
++  if (!base || bool(base->key().is_depth) != depth) return false;
++  const auto* rt = static_cast<const VulkanRenderTarget*>(base);
++  const auto key = rt->key();
++  if (rt->current_layout() == VK_IMAGE_LAYOUT_UNDEFINED) return false;
++  if (!depth && key.GetColorFormat() != xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++      key.GetColorFormat() != xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
++      key.GetColorFormat() != xenos::ColorRenderTargetFormat::k_2_10_10_10) return false;
++  out = {rt->image(), rt->view_depth_color(), rt->current_layout(), rt->current_stage_mask(),
++         rt->current_access_mask(), key.GetWidth() * draw_resolution_scale_x(),
++         GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * draw_resolution_scale_y(),
++         key.msaa_samples != xenos::MsaaSamples::k1X};
++  return out.image && out.view;
++}
++
+ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
+     VkRenderingAttachmentInfo* color_attachments, uint32_t* color_attachment_count_out,
+     VkRenderingAttachmentInfo* depth_attachment,
+@@ -6533,8 +6566,19 @@ VkPipeline VulkanRenderTargetCache::GetDirectResolveFast32Pipeline(
+   source.insert(version_line_end + 1, kSampleCountDefines[msaa_index]);
+   std::vector<uint32_t> spirv;
+   std::string compile_error;
++#if BC2_VK_TEMPORAL
++  bool loaded = false;
++  if (!is_depth && msaa_index == 0) loaded = offline::Load(spirv,offline::resolve_color1_cs);
++  if (!is_depth && msaa_index == 1) loaded = offline::Load(spirv,offline::resolve_color2_cs);
++  if (!is_depth && msaa_index == 2) loaded = offline::Load(spirv,offline::resolve_color4_cs);
++  if (is_depth && msaa_index == 0) loaded = offline::Load(spirv,offline::resolve_depth1_cs);
++  if (is_depth && msaa_index == 1) loaded = offline::Load(spirv,offline::resolve_depth2_cs);
++  if (is_depth && msaa_index == 2) loaded = offline::Load(spirv,offline::resolve_depth4_cs);
++  if (!loaded) {
++#else
+   if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv,
+                                              compile_error)) {
++#endif
+     REXGPU_WARN(
+         "VulkanRenderTargetCache: Failed to compile the direct fast 32bpp resolve shader "
+         "(depth={}, msaa={}): {}",
+diff --git a/src/graphics/vulkan/scene_fx.cpp b/src/graphics/vulkan/scene_fx.cpp
+new file mode 100644
+index 0000000..3464aab
+--- /dev/null
++++ b/src/graphics/vulkan/scene_fx.cpp
+@@ -0,0 +1,503 @@
++// BC2 scene capture. All recordings and vendor contexts are owned by the
++// graphics command processor. No compile or dispatch happens on the UI thread.
++#include "scene_fx.h"
++#include "bf_dlss.h"
++#include "bf_fsr3.h"
++#include <rex/graphics/vulkan/command_processor.h>
++#include <rex/graphics/vulkan/render_target_cache.h>
++#include <rex/ui/vulkan/instance.h>
++#include <rex/ui/vulkan/util.h>
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <unordered_set>
++
++namespace rex::graphics::vulkan::scene_fx {
++namespace {
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/bc2_depth_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/bc2_depth_ms_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/bc2_scene_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/bc2_composite_cs.h"
++
++namespace util = rex::ui::vulkan::util;
++using Device = ui::vulkan::VulkanDevice;
++using Attachment = VulkanRenderTargetCache::SceneAttachment;
++using Clock = std::chrono::steady_clock;
++constexpr VkImageLayout general = VK_IMAGE_LAYOUT_GENERAL;
++constexpr VkImageLayout sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++constexpr VkPipelineStageFlags compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++constexpr VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++constexpr VkAccessFlags rw = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++constexpr uint32_t kCandidates = 8, kSets = 2 + kCandidates;
++constexpr VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
++struct Image {
++  VkImage image{};
++  VkDeviceMemory memory{};
++  VkImageView view{};
++  bool Create(const Device* d, VkFormat format, uint32_t w, uint32_t h) {
++    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    info.imageType = VK_IMAGE_TYPE_2D;
++    info.format = format;
++    info.extent = {w,h,1};
++    info.arrayLayers = info.mipLevels = 1;
++    info.samples = VK_SAMPLE_COUNT_1_BIT;
++    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
++    if (!util::CreateDedicatedAllocationImage(d, info, util::MemoryPurpose::kDeviceLocal, image, memory))
++      return false;
++    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++    vi.image = image;
++    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    vi.format = format;
++    vi.subresourceRange = util::InitializeSubresourceRange();
++    return d->functions().vkCreateImageView(d->device(), &vi, nullptr, &view) == VK_SUCCESS;
++  }
++  void Release(const Device* d) {
++    auto& f = d->functions();
++    if (view) f.vkDestroyImageView(d->device(), view, nullptr);
++    if (image) f.vkDestroyImage(d->device(), image, nullptr);
++    if (memory) f.vkFreeMemory(d->device(), memory, nullptr);
++  }
++};
++struct Params {
++  uint32_t sw, sh, w, h;
++  float rows[3][4] = {{1,0,0,0},{0,1,0,0},{0,0,1,0}};
++  float sharp = 0;
++  uint32_t fallback = 0;
++};
++static_assert(sizeof(Params) == 72);
++struct Camera {
++  float data[20]{};
++  bool valid = false;
++  void Read(const uint32_t* c) {
++    float a[20];
++    std::memcpy(a,c,sizeof(a));
++    for (float value : a) if (!std::isfinite(value)) return;
++    for (int i=0; i<3; ++i) {
++      for (int j=0; j<=i; ++j) {
++        float dot = 0;
++        for (int k=0; k<3; ++k) dot += a[i*4+k]*a[j*4+k];
++        if (std::abs(dot - float(i == j)) > .015f) return;
++      }
++      float error = a[i*4+3];
++      for (int k=0; k<3; ++k) error += a[i*4+k]*a[16+k];
++      if (std::abs(error) > .1f) return;
++    }
++    std::memcpy(data,a,sizeof(data));
++    valid = true;
++  }
++};
++struct State {
++  const Device* d{};
++  bool on{}, dlss{}, native{}, initialized{}, failed{}, fg{}, recorded{}, dispatched{};
++  bool fgReported{}, depth{}, past{}, previous{}, cut{}, reported{}, missed{};
++  int quality{};
++  float sharp{}, jx{}, jy{}, interval{};
++  uint32_t sw{},sh{},w{},h{},dw{},dh{}, draws{}, candidates{}, phase{};
++  uint32_t largestW{}, largestH{}, depthDraws{};
++  uint64_t frame = UINT64_MAX, lastHash{}, hash{};
++  Camera camera{}, prior{};
++  Clock::time_point last{};
++  std::unordered_set<uint64_t> logged;
++  VkDescriptorSetLayout layout{};
++  VkPipelineLayout pipelineLayout{};
++  VkDescriptorPool pool{};
++  VkDescriptorSet sets[3*kSets]{};
++  VkPipeline pipelines[4]{};
++  VkSampler linear{}, nearest{};
++  Image scene, z, mv, temporal, result;
++  bffsr::Frame inputs{};
++  void Begin(uint64_t id) {
++    if (frame == id) return;
++    if (frame + 1 != id || !recorded) { previous = false; jx = jy = 0; }
++    frame = id;
++    depth = past = recorded = dispatched = cut = false;
++    draws = candidates = hash = 0;
++    largestW = largestH = depthDraws = 0;
++    camera = {};
++  }
++  void Fail(const char* reason) {
++    if (!failed) REXLOG_WARN("BC2 Vulkan temporal effects disabled: {}", reason);
++    failed = true;
++    ui::vulkan::VulkanPresenter::request_interpolation.store(false);
++    on = false;
++    jx = jy = 0;
++  }
++} s;
++bool CreateResources() {
++  const auto dev = s.d->device();
++  const auto& f = s.d->functions();
++  if (!s.scene.Create(s.d,colorFormat,s.w,s.h) ||
++      !s.z.Create(s.d,VK_FORMAT_R32_SFLOAT,s.w,s.h) ||
++      !s.mv.Create(s.d,VK_FORMAT_R16G16_SFLOAT,s.w,s.h) ||
++      !s.temporal.Create(s.d,colorFormat,s.dw,s.dh) ||
++      !s.result.Create(s.d,colorFormat,s.dw,s.dh)) return false;
++  VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++  si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++  if (f.vkCreateSampler(dev,&si,nullptr,&s.nearest) != VK_SUCCESS) return false;
++  si.magFilter = si.minFilter = VK_FILTER_LINEAR;
++  if (f.vkCreateSampler(dev,&si,nullptr,&s.linear) != VK_SUCCESS) return false;
++  VkDescriptorSetLayoutBinding bindings[5]{};
++  for (uint32_t i = 0; i<5; ++i) {
++    bindings[i] = {i, (i == 1 || i == 2) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
++                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
++  }
++  VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++  li.bindingCount = 5;
++  li.pBindings = bindings;
++  if (f.vkCreateDescriptorSetLayout(dev,&li,nullptr,&s.layout) != VK_SUCCESS) return false;
++  VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Params)};
++  VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++  pi.setLayoutCount = pi.pushConstantRangeCount = 1;
++  pi.pSetLayouts = &s.layout;
++  pi.pPushConstantRanges = &push;
++  if (f.vkCreatePipelineLayout(dev,&pi,nullptr,&s.pipelineLayout) != VK_SUCCESS) return false;
++  auto make = [](const auto& code) {
++    return util::CreateComputePipeline(s.d,s.pipelineLayout,code,sizeof(code));
++  };
++  s.pipelines[0] = make(bc2_depth_cs);
++  s.pipelines[1] = make(bc2_depth_ms_cs);
++  s.pipelines[2] = make(bc2_scene_cs);
++  s.pipelines[3] = make(bc2_composite_cs);
++  for (auto pipeline : s.pipelines) if (!pipeline) return false;
++  // One independent descriptor set per capture, across three in-flight
++  // frames. Images are shared in queue order with explicit barriers.
++  constexpr uint32_t count = 3*kSets;
++  VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2*count},
++                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,3*count}};
++  VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++  pool.maxSets = count;
++  pool.poolSizeCount = 2;
++  pool.pPoolSizes = sizes;
++  if (f.vkCreateDescriptorPool(dev,&pool,nullptr,&s.pool) != VK_SUCCESS) return false;
++  std::array<VkDescriptorSetLayout,count> layouts;
++  layouts.fill(s.layout);
++  VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++  alloc.descriptorPool = s.pool;
++  alloc.descriptorSetCount = count;
++  alloc.pSetLayouts = layouts.data();
++  return f.vkAllocateDescriptorSets(dev,&alloc,s.sets) == VK_SUCCESS;
++}
++
++void Barrier(VkCommandBuffer cb, VkImage image, VkImageLayout oldLayout, VkImageLayout next,
++             VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
++  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++  b.srcAccessMask = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : rw;
++  b.dstAccessMask = rw;
++  b.oldLayout = oldLayout;
++  b.newLayout = next;
++  b.image = image;
++  b.subresourceRange = util::InitializeSubresourceRange(aspect);
++  s.d->functions().vkCmdPipelineBarrier(cb,all,all,0,0,nullptr,0,nullptr,1,&b);
++}
++struct Pass {
++  uint32_t pipeline;
++  VkDescriptorSet set;
++  Params params;
++  Attachment target{};
++};
++Pass Bind(uint32_t pipeline, uint32_t slot, VkImageView input, VkImageView output, Params params) {
++  VkDescriptorSet set = s.sets[(s.frame%3)*kSets+slot];
++  VkDescriptorImageInfo images[5] = {{pipeline<2?s.nearest:s.linear,input,sampled},
++    {VK_NULL_HANDLE,output,general},{VK_NULL_HANDLE,s.mv.view,general},
++    {s.linear,s.scene.view,general},{s.linear,s.temporal.view,general}};
++  VkWriteDescriptorSet writes[5]{};
++  uint32_t count = pipeline == 3 ? 5 : pipeline == 2 ? 2 : 3;
++  for (uint32_t i=0; i<count; ++i) {
++    auto& w = writes[i];
++    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    w.dstSet = set;
++    w.dstBinding = i;
++    w.descriptorCount = 1;
++    w.descriptorType = i == 1 || i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
++                                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++    w.pImageInfo = images+i;
++  }
++  s.d->functions().vkUpdateDescriptorSets(s.d->device(),count,writes,0,nullptr);
++  return {pipeline,set,params};
++}
++void Run(VkCommandBuffer cb, const Pass& p) {
++  const auto& f = s.d->functions();
++  f.vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipelines[p.pipeline]);
++  f.vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipelineLayout,0,1,&p.set,0,nullptr);
++  f.vkCmdPushConstants(cb,s.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Params),&p.params);
++  f.vkCmdDispatch(cb,(p.params.w+7)/8,(p.params.h+7)/8,1);
++}
++void Capture(VkCommandBuffer cb, const void* payload) {
++  Pass p;
++  std::memcpy(&p,payload,sizeof(p));
++  const bool depth = p.pipeline < 2;
++  VkImageAspectFlags mask = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT :
++                                    VK_IMAGE_ASPECT_COLOR_BIT;
++  Barrier(cb,p.target.image,p.target.layout,sampled,mask);
++  auto image = depth ? s.z.image : s.scene.image;
++  Barrier(cb,image,VK_IMAGE_LAYOUT_UNDEFINED,general);
++  if (depth) Barrier(cb,s.mv.image,VK_IMAGE_LAYOUT_UNDEFINED,general);
++  Run(cb,p);
++  Barrier(cb,p.target.image,sampled,p.target.layout,mask);
++  Barrier(cb,image,general,general);
++  if (depth) Barrier(cb,s.mv.image,general,general);
++}
++void Enqueue(VulkanCommandProcessor& cp, void (*fn)(VkCommandBuffer,const void*), const Pass& p) {
++  cp.SubmitBarriers(true);
++  cp.deferred_command_buffer().CmdExternalCompute(fn,p);
++  cp.InvalidateExternalCompute();
++}
++void Upscale(VkCommandBuffer cb, const void* payload) {
++  Pass p;
++  std::memcpy(&p,payload,sizeof(p));
++  Barrier(cb,s.temporal.image,VK_IMAGE_LAYOUT_UNDEFINED,general);
++  Barrier(cb,s.result.image,VK_IMAGE_LAYOUT_UNDEFINED,general);
++  auto& f = s.inputs;
++  s.dispatched = s.dlss ? bfdlss::Evaluate(s.d,cb,f) : bffsr::Dispatch(s.d,cb,f);
++  Barrier(cb,s.temporal.image,general,general);
++  if (!s.dispatched) {
++    // The presenter has already sized its image. Copy the original frame
++    // for this submission and bypass the entire effect on subsequent frames.
++    p.params.fallback = 1;
++    s.Fail("upscale dispatch failed");
++  } else if (!s.reported) {
++    REXLOG_INFO("BC2 Vulkan {} active: {}x{} -> {}x{}, pre-HUD PS {:016X}",
++                s.dlss ? (s.native ? "DLAA" : "DLSS") : (s.native ? "FSR 3 Native AA" : "FSR 3"),
++                s.w,s.h,s.dw,s.dh,s.hash);
++    s.reported = true;
++  }
++  Run(cb,p);
++  Barrier(cb,s.result.image,general,sampled);
++  if (s.dispatched) {
++    ++s.phase;
++    if (s.dlss) bfdlss::Jitter(s.phase,s.w,s.dw,s.jx,s.jy);
++    else bffsr::Jitter(s.phase,s.w,s.dw,s.jx,s.jy);
++  }
++}
++bool Fits(const Attachment& a) { return a.width >= s.sw && a.height >= s.sh; }
++} // namespace
++
++void Start(const Device* device) {
++  const auto mode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
++  if (mode.empty() || mode == "off") return;
++  s.d = device;
++  s.dlss = mode == "dlss" || mode == "dlaa";
++  s.native = mode == "dlaa" || mode == "fsr3_native";
++  s.quality = s.native ? 0 : std::clamp(rex::cvar::Query<int32_t>("bfbc2_vk_quality"),1,3);
++  s.sharp = float(rex::cvar::Query<double>("bfbc2_vk_sharpness"));
++  VkPhysicalDeviceFeatures features{};
++  const auto& fn = device->vulkan_instance()->functions();
++  fn.vkGetPhysicalDeviceFeatures(device->physical_device(), &features);
++  if (!features.shaderStorageImageExtendedFormats) return s.Fail("no RG16F storage support");
++  for (auto format : {colorFormat,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R16G16_SFLOAT}) {
++    VkFormatProperties props{};
++    fn.vkGetPhysicalDeviceFormatProperties(device->physical_device(),format,&props);
++    VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++    if (format == colorFormat) needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++    if ((props.optimalTilingFeatures & needed) != needed) return s.Fail("required image format unsupported");
++  }
++  if (s.dlss ? !bfdlss::Available(device) : !bffsr::Available())
++    return s.Fail("requested upscaler unavailable on this device or runtime missing");
++  s.on = true;
++  if (rex::cvar::Query<bool>("bfbc2_vk_dlssg")) {
++    s.fg = bfdlss::CanGenerate(device);
++    if (!s.fg) REXLOG_WARN("BC2 DLSS-G unavailable, check nvngx_dlssg.dll, adapter and driver");
++  }
++  REXLOG_INFO("BC2 Vulkan {} ready, waiting for scene depth and a pre-HUD pass",mode);
++}
++
++void EndDepth(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache) {
++  if (!s.on || !s.initialized || !cp.submission_open()) return;
++  s.Begin(cp.GetCurrentFrame());
++  if (s.depth || s.draws < 12) return;
++  Attachment target;
++  if (!cache.GetSceneAttachment(true,target) || !Fits(target)) return;
++  Params p{s.sw,s.sh,s.w,s.h};
++  s.cut = s.camera.valid != s.prior.valid;
++  if (s.camera.valid && s.prior.valid) {
++    float distance = 0;
++    for (int i=0;i<3;++i) {
++      float diff = s.camera.data[16+i]-s.prior.data[16+i];
++      distance += diff*diff;
++      for (int j=0;j<3;++j) {
++        float dot = 0;
++        for (int k=0;k<3;++k) dot += s.prior.data[i*4+k]*s.camera.data[j*4+k];
++        p.rows[i][j] = dot;
++      }
++    }
++    s.cut = distance > 16.f || p.rows[2][2] < .85f;
++    if (s.cut) p = Params{s.sw,s.sh,s.w,s.h};
++  }
++  std::memcpy(s.inputs.rotation,p.rows,sizeof(p.rows));
++  Pass pass = Bind(target.multisampled ? 1 : 0,0,target.view,s.z.view,p);
++  pass.target = target;
++  Enqueue(cp,Capture,pass);
++  s.depth = true;
++}
++
++void Observe(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache,
++             uint32_t width, uint32_t height, bool depth, bool opaqueScreen,
++             uint64_t shader, const uint32_t* view) {
++  if (!s.on || !s.initialized) return;
++  s.Begin(cp.GetCurrentFrame());
++  if (depth && !s.reported && !s.missed) {
++    ++s.depthDraws;
++    if (uint64_t(width)*height > uint64_t(s.largestW)*s.largestH) {
++      s.largestW = width;
++      s.largestH = height;
++    }
++  }
++  if (width != s.sw || height != s.sh) return;
++  if (depth && !s.depth) {
++    ++s.draws;
++    if (!s.camera.valid) s.camera.Read(view);
++    return;
++  }
++  // BC2 has multiple post chains. Prefer the last full-viewport, opaque
++  // LDR pass before alpha-blended HUD work. No per-map hash allowlist.
++  if (!opaqueScreen || !s.depth || !shader || s.candidates >= kCandidates) return;
++  Attachment target;
++  if (!cache.GetSceneAttachment(false,target) || target.multisampled || !Fits(target)) return;
++  if (s.logged.size() < 64 && s.logged.insert(shader).second)
++    REXLOG_INFO("BC2 Vulkan tonemap candidate PS {:016X}, {}x{}, pass {}",shader,width,height,s.candidates+1);
++  Pass pass = Bind(2,1+s.candidates++,target.view,s.scene.view,{width,height,s.w,s.h});
++  pass.target = target;
++  Enqueue(cp,Capture,pass);
++  s.hash = shader;
++  s.past = true;
++}
++
++void Jitter(VkViewport& viewport) {
++  if (!s.on || !s.initialized || s.past || !s.previous ||
++      viewport.width != float(s.sw) || viewport.height != float(s.sh)) return;
++  viewport.x += s.jx * float(s.sw)/s.w;
++  viewport.y += s.jy * float(s.sh)/s.h;
++}
++
++VkImageView Record(VulkanCommandProcessor& cp, VkImageView final_view, uint32_t& width,
++                   uint32_t& height, uint32_t display_width, uint32_t display_height,
++                   uint32_t scale_x, uint32_t scale_y) {
++  if (!s.on) return VK_NULL_HANDLE;
++  s.Begin(cp.GetCurrentFrame());
++  if (!s.initialized) {
++    if (!width || !height || display_width < 640 || display_height < 360) return VK_NULL_HANDLE;
++    s.dw = display_width;
++    s.dh = display_height;
++    // BC2's native scene is 720p. An unscaled final resolve may still
++    // contain an internally scaled scene, so use the actual draw scale.
++    s.sw = 1280 * scale_x;
++    s.sh = 720 * scale_y;
++    float ratio[] = {1.f,2.f/3.f,1.f/1.7f,.5f};
++    if (s.native && (s.sw < s.dw || s.sh < s.dh)) {
++      s.Fail("native AA needs a higher render scale for this output");
++      return VK_NULL_HANDLE;
++    }
++    s.w = std::min(s.sw,uint32_t(std::round(s.dw*ratio[s.quality])));
++    s.h = std::min(s.sh,uint32_t(std::round(s.dh*ratio[s.quality])));
++    if (!CreateResources()) { s.Fail("could not allocate scene resources"); return VK_NULL_HANDLE; }
++    s.initialized = true;
++    return VK_NULL_HANDLE;
++  }
++  if (display_width != s.dw || display_height != s.dh) {
++    s.Fail("video mode changed, restart to recreate the temporal context");
++    return VK_NULL_HANDLE;
++  }
++  if (!s.depth || !s.past || !s.candidates) {
++    if (!s.missed && s.depthDraws >= 12) {
++      REXLOG_INFO("BC2 Vulkan native output, expected {}x{}, largest depth viewport {}x{}, "
++                  "matching draws={}, depth captured={}, pre-HUD candidates={}",
++                  s.sw,s.sh,s.largestW,s.largestH,s.draws,s.depth,s.candidates);
++      s.missed = true;
++    }
++    s.previous = false;
++    s.jx = s.jy = 0;
++    return VK_NULL_HANDLE;
++  }
++  auto now = Clock::now();
++  auto& f = s.inputs;
++  f.color = s.scene.image; f.color_view = s.scene.view;
++  f.depth = s.z.image; f.depth_view = s.z.view;
++  f.motion = s.mv.image; f.motion_view = s.mv.view;
++  f.output = s.temporal.image; f.output_view = s.temporal.view;
++  f.color_format = f.output_format = colorFormat;
++  f.render_width = s.w; f.render_height = s.h;
++  f.display_width = s.dw; f.display_height = s.dh;
++  f.quality = s.quality; f.sharpness = s.sharp;
++  f.jitter_x = s.jx; f.jitter_y = s.jy;
++  f.frame_ms = s.previous ? std::chrono::duration<float,std::milli>(now-s.last).count() : 16.67f;
++  f.reset = !s.previous || s.cut || s.hash != s.lastHash || f.frame_ms > 100.f;
++  s.last = now;
++  s.lastHash = s.hash;
++  s.prior = s.camera;
++  s.previous = s.recorded = true;
++  ui::vulkan::VulkanPresenter::request_interpolation.store(s.fg);
++  s.past = false;
++  Params p{width,height,s.dw,s.dh};
++  p.sharp = s.dlss ? s.sharp : 0.f;
++  Enqueue(cp,Upscale,Bind(3,kSets-1,final_view,s.result.view,p));
++  width = s.dw;
++  height = s.dh;
++  return s.result.view;
++}
++
++using Presenter = ui::vulkan::VulkanPresenter;
++using Output = Presenter::VulkanGuestOutputRefreshContext;
++struct Pair { VkImage real, generated; VkImageView realView, generatedView; };
++void Interpolate(VkCommandBuffer cb, const void* data) {
++  Pair out;
++  std::memcpy(&out,data,sizeof(out));
++  if (!s.dispatched || !s.fg) return;
++  Barrier(cb,out.real,sampled,general);
++  Barrier(cb,out.generated,VK_IMAGE_LAYOUT_UNDEFINED,general);
++  Barrier(cb,s.z.image,general,general);
++  Barrier(cb,s.mv.image,general,general);
++  bool ok = bfdlss::Generate(cb,s.inputs,Presenter::kGuestOutputFormat,
++                            out.real,out.realView,out.generated,out.generatedView);
++  Barrier(cb,out.real,general,sampled);
++  Barrier(cb,out.generated,general,sampled);
++  if (!ok) {
++    s.fg = false;
++    Presenter::request_interpolation.store(false);
++    return;
++  }
++  if (!s.inputs.reset) {
++    s.interval = std::clamp(s.inputs.frame_ms*.5f, .5f, 8.f);
++    if (!s.fgReported) {
++      s.fgReported = true;
++      REXLOG_INFO("BC2 DLSS-G 2x: first interpolated frame recorded");
++    }
++  }
++}
++float GeneratedInterval() { return s.interval; }
++void Generate(VulkanCommandProcessor& cp, Output& out) {
++  s.interval = 0;
++  if (!s.on || !s.fg || !s.recorded || s.frame != cp.GetCurrentFrame()) return;
++  if (!out.interpolated || !out.interpolated_view) {
++    REXLOG_WARN("BC2 DLSS-G output allocation unavailable, keeping real frames");
++    s.fg = false;
++    Presenter::request_interpolation.store(false);
++    return;
++  }
++  cp.SubmitBarriers(true);
++  Pair pair{out.image(),out.interpolated,out.image_view(),out.interpolated_view};
++  cp.deferred_command_buffer().CmdExternalCompute(Interpolate,pair);
++  cp.InvalidateExternalCompute();
++}
++
++void Shutdown() {
++  Presenter::request_interpolation.store(false);
++  if (!s.d) return;
++  bfdlss::Shutdown(s.d);
++  bffsr::Shutdown();
++  auto dev = s.d->device();
++  auto& f = s.d->functions();
++  if (s.pool) f.vkDestroyDescriptorPool(dev,s.pool,nullptr);
++  for (auto p : s.pipelines) if (p) f.vkDestroyPipeline(dev,p,nullptr);
++  if (s.pipelineLayout) f.vkDestroyPipelineLayout(dev,s.pipelineLayout,nullptr);
++  if (s.layout) f.vkDestroyDescriptorSetLayout(dev,s.layout,nullptr);
++  if (s.linear) f.vkDestroySampler(dev,s.linear,nullptr);
++  if (s.nearest) f.vkDestroySampler(dev,s.nearest,nullptr);
++  for (auto* i : {&s.scene,&s.z,&s.mv,&s.temporal,&s.result}) i->Release(s.d);
++  s = State{};
++}
++}  // namespace rex::graphics::vulkan::scene_fx
+diff --git a/src/graphics/vulkan/scene_fx.h b/src/graphics/vulkan/scene_fx.h
+new file mode 100644
+index 0000000..a776768
+--- /dev/null
++++ b/src/graphics/vulkan/scene_fx.h
+@@ -0,0 +1,22 @@
++#pragma once
++#include <rex/ui/vulkan/device.h>
++#include <rex/ui/vulkan/presenter.h>
++
++namespace rex::graphics::vulkan {
++class VulkanCommandProcessor;
++class VulkanRenderTargetCache;
++namespace scene_fx {
++void Start(const ui::vulkan::VulkanDevice* device);
++void EndDepth(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache);
++void Observe(VulkanCommandProcessor& cp, VulkanRenderTargetCache& cache,
++             uint32_t width, uint32_t height, bool depth, bool opaqueScreen,
++             uint64_t shader, const uint32_t* view);
++void Jitter(VkViewport& viewport);
++VkImageView Record(VulkanCommandProcessor& cp, VkImageView final_view, uint32_t& width,
++                   uint32_t& height, uint32_t display_width, uint32_t display_height,
++                   uint32_t scale_x, uint32_t scale_y);
++void Generate(VulkanCommandProcessor& cp, ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& out);
++float GeneratedInterval();
++void Shutdown();
++}  // namespace scene_fx
++}  // namespace rex::graphics::vulkan
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index 9791c90..47762d7 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -64,6 +64,17 @@ REXCVAR_DEFINE_BOOL(vulkan_storage_image_texture_loads, false, "GPU/Vulkan",
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ namespace rex::graphics::vulkan {
++#if BC2_VK_TEMPORAL
++namespace offline {
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/load_storage_cs.h"
++#include "xenia/gpu/shaders/bytecode/vulkan_spirv/load_texel_cs.h"
++template<size_t N>
++bool Load(std::vector<uint32_t>& dest, const uint32_t (&src)[N]) {
++  dest.assign(src,src+N);
++  return true;
++}
++}  // namespace offline
++#endif
+ 
+ namespace {
+ 
+@@ -1644,8 +1655,12 @@ VkPipeline VulkanTextureCache::GetLoadPipelineScaledTexelBuffer(LoadShaderIndex
+ 
+   std::vector<uint32_t> spirv;
+   std::string compile_error;
++#if BC2_VK_TEMPORAL
++  if (!offline::Load(spirv,offline::load_texel_cs)) {
++#else
+   if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv,
+                                              compile_error)) {
++#endif
+     REXGPU_WARN(
+         "VulkanTextureCache: Failed to compile the texel-buffer load shader (index {}): {}",
+         uint32_t(load_shader), compile_error);
+@@ -1686,8 +1701,12 @@ VkPipeline VulkanTextureCache::GetLoadPipelineScaledStorageDest(LoadShaderIndex
+ 
+   std::vector<uint32_t> spirv;
+   std::string compile_error;
++#if BC2_VK_TEMPORAL
++  if (!offline::Load(spirv,offline::load_storage_cs)) {
++#else
+   if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv,
+                                              compile_error)) {
++#endif
+     REXGPU_WARN(
+         "VulkanTextureCache: Failed to compile the storage-image load shader (index {}): {}",
+         uint32_t(load_shader), compile_error);
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index 72ff3b4..c338bf4 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -20,6 +20,9 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/vulkan/device.h>
++#if BC2_VK_TEMPORAL
++#include "../../graphics/vulkan/bf_dlss.h"
++#endif
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
+                     "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
+@@ -259,6 +262,18 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ #undef XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION
+ #undef XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION
+ 
++#if BC2_VK_TEMPORAL
++  // Append only extensions that the adapter advertises. Preserve any
++  // existing ReXGlue feature flags when an extension is already requested.
++  bool ngx_extension = false;
++  const auto mode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
++  if (with_gpu_emulation && properties.vendorID == 0x10DE &&
++      (mode == "dlss" || mode == "dlaa" || (mode != "off" && rex::cvar::Query<bool>("bfbc2_vk_dlssg")))) {
++    for (const auto& name : rex::graphics::bfdlss::Prepare(vulkan_instance->instance(), physical_device)) {
++      requested_extensions.try_emplace(name, &ngx_extension);
++    }
++  }
++#endif
+   std::vector<const char*> enabled_extensions;
+   {
+     uint32_t supported_extension_count = 0;
+@@ -285,6 +300,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+           continue;
+         }
+         assert_not_null(requested_extension_it->second);
++#if BC2_VK_TEMPORAL
++        if (requested_extension_it->second == &ngx_extension) {
++          enabled_extensions.emplace_back(requested_extension_it->first.c_str());
++          continue;
++        }
++#endif
+         if (!*requested_extension_it->second) {
+           enabled_extensions.emplace_back(requested_extension_it->first.c_str());
+           *requested_extension_it->second = true;
+@@ -558,6 +579,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ 
+   VkPhysicalDeviceFeatures enabled_features = {};
+   device_create_info.pEnabledFeatures = &enabled_features;
++#if BC2_VK_TEMPORAL
++  enabled_features.shaderStorageImageExtendedFormats = supported_features.shaderStorageImageExtendedFormats;
++#endif
+ 
+ #define XE_UI_VULKAN_LIMIT(name)                     \
+   device->properties_.name = properties.limits.name; \
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index b7a2972..f1c3b50 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <thread>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
+@@ -1156,6 +1157,7 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
+     guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
+         image_instance.last_refresher_submission);
+     image_instance.image.reset();
++    image_instance.interpolated.reset();
+   }
+   if (!image_instance.image) {
+     std::unique_ptr<GuestOutputImage> new_image =
+@@ -1169,7 +1171,19 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
+   VulkanGuestOutputRefreshContext context(is_8bpc_out_ref, image_instance.image->image(),
+                                           image_instance.image->view(), image_instance.version,
+                                           image_instance.ever_successfully_refreshed);
++#if BC2_VK_TEMPORAL
++  if (request_interpolation.load()) {
++    if (!image_instance.interpolated) {
++      image_instance.interpolated = GuestOutputImage::Create(vulkan_device_,frontbuffer_width,frontbuffer_height);
++    }
++    if (image_instance.interpolated) {
++      context.interpolated = image_instance.interpolated->image();
++      context.interpolated_view = image_instance.interpolated->view();
++    }
++  }
++#endif
+   bool refresher_succeeded = refresher(context);
++  image_instance.interpolated_interval_ms = refresher_succeeded ? context.interpolated_interval_ms : 0.f;
+   if (refresher_succeeded) {
+     image_instance.ever_successfully_refreshed = true;
+   }
+@@ -1639,6 +1653,51 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+ }
+ 
+ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
++  GuestOutputProperties guest_output_properties;
++  GuestOutputPaintConfig guest_output_paint_config;
++  std::shared_ptr<GuestOutputImage> guest_output_image, interpolated;
++  float interval_ms = 0;
++  {
++    uint32_t guest_output_mailbox_index;
++    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
++        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
++    if (guest_output_mailbox_index != UINT32_MAX) {
++      assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
++      auto& pair = guest_output_images_[guest_output_mailbox_index];
++      guest_output_image = pair.image;
++      if (pair.interpolated_interval_ms > 0.f) {
++        interpolated = pair.interpolated;
++        interval_ms = pair.interpolated_interval_ms;
++        pair.interpolated_interval_ms = 0.f;  // Never replay a generated frame.
++      }
++    }
++    // Incremented the reference count of the guest output image - safe to leave
++    // the consumer critical section now as everything here either will be using
++    // the new reference or is exclusively owned by main target painting (and
++    // multiple threads can't paint the main target at the same time).
++  }
++
++  if (interpolated) {
++    // Both images share the same mailbox acquisition. The normal paint path
++    // supplies swapchain synchronization and a lifetime reference for each.
++    const auto start = std::chrono::steady_clock::now();
++    const auto r = PaintImage(false,guest_output_properties,guest_output_paint_config,interpolated);
++    if (r != PaintResult::kPresented && r != PaintResult::kPresentedSuboptimal) return r;
++    static thread_local bool reported_dlssg = false;
++    if (!reported_dlssg) {
++      REXLOG_INFO("BC2 DLSS-G 2x: first interpolated frame presented");
++      reported_dlssg = true;
++    }
++    if (!paint_context_.requested_vsync)
++      std::this_thread::sleep_until(start + std::chrono::microseconds(int64_t(interval_ms * 1000.f)));
++  }
++  return PaintImage(execute_ui_drawers,guest_output_properties,guest_output_paint_config,guest_output_image);
++}
++
++Presenter::PaintResult VulkanPresenter::PaintImage(
++    bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
++    const GuestOutputPaintConfig& guest_output_paint_config,
++    const std::shared_ptr<GuestOutputImage>& guest_output_image) {
+   if (paint_context_.requested_vsync != rex::cvar::Query<bool>("vsync"))
+     return PaintResult::kNotPresentedConnectionOutdated;
+   const auto timing_start = std::chrono::steady_clock::now();
+@@ -1745,23 +1804,6 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+ 
+   bool swapchain_image_pass_begun = false;
+ 
+-  GuestOutputProperties guest_output_properties;
+-  GuestOutputPaintConfig guest_output_paint_config;
+-  std::shared_ptr<GuestOutputImage> guest_output_image;
+-  {
+-    uint32_t guest_output_mailbox_index;
+-    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+-        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
+-    if (guest_output_mailbox_index != UINT32_MAX) {
+-      assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+-      guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+-    }
+-    // Incremented the reference count of the guest output image - safe to leave
+-    // the consumer critical section now as everything here either will be using
+-    // the new reference or is exclusively owned by main target painting (and
+-    // multiple threads can't paint the main target at the same time).
+-  }
+-
+   if (guest_output_image) {
+     VkExtent2D max_framebuffer_extent =
+         util::GetMax2DFramebufferExtent(vulkan_device_->properties());

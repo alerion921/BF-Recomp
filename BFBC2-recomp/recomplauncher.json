@@ -28,6 +28,9 @@
       "file": [{ "path": "{install}/bfbc2_recomp.toml" }],
       "game_path": "game_data_root",
       "new": {
+        "bfbc2_gpu_system": "\"rexglue\"",
+        "gpu_backend": "\"vulkan\"",
+        "async_shader_compilation": "false",
         "resolution": "\"720p\"",
         "resolution_scale": "2",
         "draw_resolution_scale_x": "2",
@@ -45,15 +48,6 @@
   },
   "groups": [{ "id": "Advanced", "advanced": true }],
   "settings": [
-    {
-      "id": "renderer", "label": "Renderer", "group": "Display",
-      "help": "Choose ReXGlue for Vulkan or Direct3D 12. ReGPU uses Direct3D 12 with scene upscaling, frame generation and DXR. Both support F1. Restart after changes.",
-      "choices": [
-        { "label": "ReXGlue", "set": {"bfbc2_gpu_system":"\"rexglue\""} },
-        { "label": "ReGPU · DLSS / FSR 3", "set": {"bfbc2_gpu_system":"\"regpu\"","gpu_backend":"\"d3d12\""} }
-      ],
-      "defaults": {"bfbc2_gpu_system":"\"rexglue\""}
-    },
     {
       "id": "window", "label": "Window", "group": "Display",
       "help": "Fullscreen fills your screen. Windowed opens the game in a window.",
@@ -76,7 +70,6 @@
     },
     {
       "id": "render_scale", "label": "Render scale", "group": "Display",
-      "when": { "bfbc2_gpu_system": "\"rexglue\"" },
       "help": "Draws the 3D scene at a multiple of the console's resolution. 2x is sharp on most screens; 3x needs a fast graphics card.",
       "choices": [
         { "label": "1x (console)", "set": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" } },
@@ -96,7 +89,7 @@
     },
     {
       "id": "fps", "label": "Show FPS", "group": "Display",
-      "help": "The frame rate in a corner of the game.",
+      "help": "F2 shows rendered FPS, presented FPS (including generated frames), active upscaling and frame generation.",
       "choices": [
         { "label": "Off", "set": { "show_fps_counter": "false" } },
         { "label": "On", "set": { "show_fps_counter": "true" } }
@@ -140,7 +133,6 @@
     },
     {
       "id": "aspect", "label": "Aspect ratio", "group": "Display",
-      "when": { "bfbc2_gpu_system": "\"rexglue\"" },
       "help": "Keep 16:9 adds black bars on wider or taller screens. Stretch fills the whole window.",
       "choices": [
         { "label": "Keep 16:9", "set": { "present_letterbox": "true" } },
@@ -163,151 +155,79 @@
     },
     {
       "id": "render_preset", "label": "Rendering preset", "group": "Upscaling",
-      "help": "Changes draw scale and output filter together. Fast renders at 1× and uses FSR 1 when the window is larger.",
+      "help": "Changes draw scale and output filter together. Fast renders at 1Ã— and uses FSR 1 when the window is larger.",
       "choices": [
         { "label": "Fast", "set": {"resolution_scale":"1","draw_resolution_scale_x":"1","draw_resolution_scale_y":"1","present_effect":"\"fsr\""} },
         { "label": "Balanced", "set": {"resolution_scale":"2","draw_resolution_scale_x":"2","draw_resolution_scale_y":"2","present_effect":"\"bilinear\""} },
         { "label": "Sharp", "set": {"resolution_scale":"2","draw_resolution_scale_x":"2","draw_resolution_scale_y":"2","present_effect":"\"cas\""} },
         { "label": "Ultra", "set": {"resolution_scale":"3","draw_resolution_scale_x":"3","draw_resolution_scale_y":"3","present_effect":"\"bilinear\""} }
+      ]
+    },
+    {
+      "id": "bfbc2_vk_upscaler", "label": "Upscaling", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "ReXGlue Vulkan. Restart to apply. Native AA needs 2x render scale at 1440p or 3x at 4K. DLSS and DLAA require NVIDIA RTX. Missing scene inputs use the original frame.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_vk_upscaler":"\"off\""}},
+        {"label":"DLSS", "set":{"bfbc2_vk_upscaler":"\"dlss\""}},
+        {"label":"DLAA", "set":{"bfbc2_vk_upscaler":"\"dlaa\""}},
+        {"label":"FSR 3", "set":{"bfbc2_vk_upscaler":"\"fsr3\""}},
+        {"label":"FSR 3 Native AA", "set":{"bfbc2_vk_upscaler":"\"fsr3_native\""}}
       ],
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
+      "defaults": {"bfbc2_vk_upscaler":"\"off\""}
+    },
+    {
+      "id": "bfbc2_vk_quality", "label": "Upscale quality", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "DLSS and FSR 3 input size is limited by Render scale. Quality requests 67%, Balanced 59% and Performance 50% of output dimensions. Native AA ignores this preset.",
+      "choices": [
+        {"label":"Quality", "set":{"bfbc2_vk_quality":"1"}},
+        {"label":"Balanced", "set":{"bfbc2_vk_quality":"2"}},
+        {"label":"Performance", "set":{"bfbc2_vk_quality":"3"}}
+      ],
+      "defaults": {"bfbc2_vk_quality":"1"}
+    },
+    {
+      "id": "bfbc2_vk_sharpness", "label": "Scene sharpness", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "Sharpens the temporal result before the HUD is restored. Restart to apply.",
+      "slider": {"key":"bfbc2_vk_sharpness", "min":0, "max":1, "step":0.05, "format":"%.2f"},
+      "defaults": {"bfbc2_vk_sharpness":"0.3"}
+    },
+    {
+      "id": "bfbc2_vk_dlssg", "label": "Frame generation", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "Experimental 2x interpolation requires active temporal upscaling or native AA. FSR 3 also works on supported NVIDIA GPUs. Restart to apply. Press F2 for actual status. Motion and HUD artifacts are possible.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}},
+        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_vk_dlssg":"true","bfbc2_vk_fsr3fg":"false"}},
+        {"label":"Frame generation (FSR 3)", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"true"}}
+      ],
+      "defaults": {"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}
     },
     {
       "id": "present_effect", "label": "Output filter", "group": "Upscaling",
-      "help": "FSR 1 reconstructs a larger image from a smaller frame. CAS sharpens the finished picture. Set Render scale to 1× for 720p to 1440p upscaling.",
+      "help": "FSR 1 reconstructs a larger image from a smaller frame. CAS sharpens the finished picture. Set Render scale to 1Ã— for 720p to 1440p upscaling.",
       "choices": [
         { "label": "Bilinear", "set": {"present_effect":"\"bilinear\""} },
         { "label": "CAS", "set": {"present_effect":"\"cas\""} },
         { "label": "FSR 1", "set": {"present_effect":"\"fsr\""} }
       ],
-      "defaults": {"present_effect":"\"bilinear\""},
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
+      "defaults": {"present_effect":"\"bilinear\""}
     },
     {
       "id": "present_cas_additional_sharpness", "label": "CAS sharpness", "group": "Upscaling",
       "help": "Extra edge contrast applied to the finished image.",
       "slider": { "key": "present_cas_additional_sharpness", "min": 0, "max": 1, "step": 0.05, "format": "%.2f" },
       "defaults": {"present_cas_additional_sharpness":"0.0"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\"","present_effect":"\"cas\""}
+      "when": {"present_effect":"\"cas\""}
     },
     {
       "id": "present_fsr_sharpness_reduction", "label": "FSR 1 softness", "group": "Upscaling",
       "help": "Zero gives the strongest sharpening. Increase to reduce halos.",
       "slider": { "key": "present_fsr_sharpness_reduction", "min": 0, "max": 2, "step": 0.05, "format": "%.2f" },
       "defaults": {"present_fsr_sharpness_reduction":"0.2"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\"","present_effect":"\"fsr\""}
-    },
-    {
-      "id": "bfbc2_upscaler", "label": "Scene upscaler", "group": "Upscaling",
-      "help": "Experimental scene reconstruction before the HUD. DLSS requires an RTX card. Check the FPS panel for the active method. Unsupported frames can use FSR 1 or native output.",
-      "choices": [
-        { "label": "Off", "set": {"bfbc2_upscaler":"\"off\""} },
-        { "label": "FSR 1", "set": {"bfbc2_upscaler":"\"fsr1\""} },
-        { "label": "FSR 3", "set": {"bfbc2_upscaler":"\"fsr3\""} },
-        { "label": "DLSS", "set": {"bfbc2_upscaler":"\"dlss\""} }
-      ],
-      "defaults": {"bfbc2_upscaler":"\"off\""},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "bfbc2_upscale_quality", "label": "Upscale quality", "group": "Upscaling",
-      "help": "Quality uses 67% of output width and height. Performance uses 50%. Native AA enables DLAA with DLSS. FSR 1 uses Quality for Native AA.",
-      "choices": [
-        { "label": "Native AA (DLAA)", "set": {"bfbc2_upscale_quality":"0"} },
-        { "label": "Quality", "set": {"bfbc2_upscale_quality":"1"} },
-        { "label": "Balanced", "set": {"bfbc2_upscale_quality":"2"} },
-        { "label": "Performance", "set": {"bfbc2_upscale_quality":"3"} },
-        { "label": "Ultra perf.", "set": {"bfbc2_upscale_quality":"4"} }
-      ],
-      "defaults": {"bfbc2_upscale_quality":"1"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "bfbc2_upscale_sharpness", "label": "FSR sharpness", "group": "Upscaling",
-      "help": "Applies to FSR 1 and FSR 3. DLSS controls its own reconstruction.",
-      "slider": { "key": "bfbc2_upscale_sharpness", "min": 0, "max": 1, "step": 0.05, "format": "%.2f" },
-      "defaults": {"bfbc2_upscale_sharpness":"0.5"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "bfbc2_frame_generation", "label": "Frame generation (FSR 3, works with DLSS)", "group": "Upscaling",
-      "help": "AMD FidelityFX interpolates frames on ReGPU with DLSS or FSR 3. Off or FSR 1 switches to FSR 3 Native AA while enabled. The HUD can show artifacts. Base FPS measures real frames.",
-      "choices": [
-        { "label": "Off", "set": {"bfbc2_frame_generation":"false"} },
-        { "label": "On", "set": {"bfbc2_frame_generation":"true"} }
-      ],
-      "defaults": {"bfbc2_frame_generation":"false"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "bfbc2_ray_effects", "label": "Ray tracing", "group": "Graphics",
-      "help": "DXR 1.1 rays use visible scene geometry and a camera-relative light. Off-screen objects cannot cast shadows. Uses DLSS or FSR 3, selecting FSR 3 Native AA if necessary. Ambient occlusion costs more GPU time.",
-      "choices": [
-        { "label": "Off", "set": {"bfbc2_ray_effects":"0"} },
-        { "label": "Contact shadows", "set": {"bfbc2_ray_effects":"1"} },
-        { "label": "Ambient occlusion", "set": {"bfbc2_ray_effects":"2"} },
-        { "label": "Both", "set": {"bfbc2_ray_effects":"3"} }
-      ],
-      "defaults": {"bfbc2_ray_effects":"0"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "look", "label": "Look", "group": "Picture",
-      "help": "Colour grading affects the complete frame, including the HUD. Stock preserves the game's colours.",
-      "choices": [
-        { "label": "Stock", "set": { "bfbc2_look": "0" } },
-        { "label": "Enhanced", "set": { "bfbc2_look": "1" } },
-        { "label": "Vivid", "set": { "bfbc2_look": "2" } },
-        { "label": "Toon", "set": { "bfbc2_look": "3" } },
-        { "label": "Noir", "set": { "bfbc2_look": "4" } },
-        { "label": "WW2", "set": { "bfbc2_look": "5" } }
-      ],
-      "defaults": { "bfbc2_look": "0" },
-      "when": { "bfbc2_gpu_system": "\"regpu\"" }
-    },
-    {
-      "id": "brightness", "label": "Brightness", "group": "Picture",
-      "slider": { "key": "bfbc2_brightness", "min": 0.5, "max": 1.5, "step": 0.05, "format": "%.2f" },
-      "defaults": { "bfbc2_brightness": "1.0" },
-      "when": { "bfbc2_gpu_system": "\"regpu\"" }
-    },
-    {
-      "id": "saturation", "label": "Saturation", "group": "Picture",
-      "slider": { "key": "bfbc2_saturation", "min": 0, "max": 2, "step": 0.05, "format": "%.2f" },
-      "defaults": { "bfbc2_saturation": "1.0" },
-      "when": { "bfbc2_gpu_system": "\"regpu\"" }
-    },
-    {
-      "id": "bfbc2_enhance", "label": "Enhanced contrast", "group": "Picture",
-      "help": "Adds a local contrast pass to the finished image.",
-      "choices": [
-        { "label": "Off", "set": {"bfbc2_enhance":"false"} },
-        { "label": "On", "set": {"bfbc2_enhance":"true"} }
-      ],
-      "defaults": {"bfbc2_enhance":"false"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "bfbc2_msaa", "label": "Multisampling", "group": "Graphics",
-      "help": "Available with scene upscaling off. High sample counts increase GPU load and memory use.",
-      "choices": [
-        { "label": "Off", "set": {"bfbc2_msaa":"1"} },
-        { "label": "2×", "set": {"bfbc2_msaa":"2"} },
-        { "label": "4×", "set": {"bfbc2_msaa":"4"} },
-        { "label": "8×", "set": {"bfbc2_msaa":"8"} }
-      ],
-      "defaults": {"bfbc2_msaa":"1"},
-      "when": {"bfbc2_gpu_system":"\"regpu\"","bfbc2_upscaler":"\"off\"","bfbc2_frame_generation":"false","bfbc2_ray_effects":"0"}
-    },
-    {
-      "id": "bfbc2_lean_fetch", "label": "Simplified texture sampling", "group": "Graphics",
-      "help": "Uses lighter 2D texture shaders. Forcing texture filtering also enables this. The first launch builds a separate shader cache.",
-      "choices": [
-        { "label": "Off", "set": {"bfbc2_lean_fetch":"false"} },
-        { "label": "On", "set": {"bfbc2_lean_fetch":"true"} }
-      ],
-      "defaults": {"bfbc2_lean_fetch":"false"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
+      "when": {"present_effect":"\"fsr\""}
     },
     {
       "id": "present_dither", "label": "Output dithering", "group": "Graphics",
@@ -316,40 +236,7 @@
         { "label": "Off", "set": {"present_dither":"false"} },
         { "label": "On", "set": {"present_dither":"true"} }
       ],
-      "defaults": {"present_dither":"false"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
-    },
-    {
-      "id": "bfbc2_shader_scope", "label": "Prepare shaders", "group": "Performance",
-      "help": "Automatic restores recorded pipelines in the background and prepares shaders during level loading. The other choices compile whole shader databases at startup and can take a long time.",
-      "choices": [
-        { "label": "Automatic", "set": {"bfbc2_shader_scope":"0"} },
-        { "label": "Selected map", "set": {"bfbc2_shader_scope":"1"} },
-        { "label": "All multiplayer", "set": {"bfbc2_shader_scope":"2"} },
-        { "label": "All installed maps", "set": {"bfbc2_shader_scope":"3"} }
-      ],
-      "defaults": {"bfbc2_shader_scope":"0"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "bfbc2_async_shaders", "label": "Shader compilation", "group": "Performance",
-      "help": "Background: objects appear once their shaders are compiled, so joining a map never freezes. Wait: every draw waits for its shader (freezes on new maps until cached).",
-      "choices": [
-        { "label": "Background", "set": {"bfbc2_async_shaders":"true"} },
-        { "label": "Wait", "set": {"bfbc2_async_shaders":"false"} }
-      ],
-      "defaults": {"bfbc2_async_shaders":"true"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
-    },
-    {
-      "id": "bfbc2_optimize_shaders", "label": "Optimize shader bytecode", "group": "Performance",
-      "help": "Optimize Direct3D shader bytecode. First compilation takes longer and may cause stutter. Optimized shaders stay cached if you switch this off.",
-      "choices": [
-        { "label": "Standard", "set": {"bfbc2_optimize_shaders":"false"} },
-        { "label": "Optimized", "set": {"bfbc2_optimize_shaders":"true"} }
-      ],
-      "defaults": {"bfbc2_optimize_shaders":"false"},
-      "when": {"bfbc2_gpu_system":"\"regpu\""}
+      "defaults": {"present_dither":"false"}
     },
     {
       "id": "latency", "label": "Presentation queue", "group": "Performance",
@@ -359,8 +246,7 @@
         { "label": "1 frame", "set": {"d3d12_frame_latency_waitable_object":"true","d3d12_max_frame_latency":"1"} },
         { "label": "2 frames", "set": {"d3d12_frame_latency_waitable_object":"true","d3d12_max_frame_latency":"2"} }
       ],
-      "defaults": {"d3d12_frame_latency_waitable_object":"false"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
+      "defaults": {"d3d12_frame_latency_waitable_object":"false"}
     },
     {
       "id": "bfbc2_wait_previous_resolve", "label": "Reduce GPU waits", "group": "Performance",
@@ -369,8 +255,7 @@
         { "label": "Off", "set": {"bfbc2_wait_previous_resolve":"false"} },
         { "label": "On", "set": {"bfbc2_wait_previous_resolve":"true"} }
       ],
-      "defaults": {"bfbc2_wait_previous_resolve":"true"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
+      "defaults": {"bfbc2_wait_previous_resolve":"true"}
     },
     {
       "id": "d3d12_submit_on_primary_buffer_end", "label": "GPU submissions", "group": "Performance",
@@ -379,8 +264,7 @@
         { "label": "Per buffer", "set": {"d3d12_submit_on_primary_buffer_end":"true"} },
         { "label": "Batched", "set": {"d3d12_submit_on_primary_buffer_end":"false"} }
       ],
-      "defaults": {"d3d12_submit_on_primary_buffer_end":"true"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
+      "defaults": {"d3d12_submit_on_primary_buffer_end":"true"}
     },
     {
       "id": "d3d12_gpu_timestamp_buckets", "label": "Detailed GPU timings", "group": "Performance",
@@ -389,8 +273,7 @@
         { "label": "Off", "set": {"d3d12_gpu_timestamp_buckets":"false"} },
         { "label": "On", "set": {"d3d12_gpu_timestamp_buckets":"true"} }
       ],
-      "defaults": {"d3d12_gpu_timestamp_buckets":"false"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
+      "defaults": {"d3d12_gpu_timestamp_buckets":"false"}
     },
     {
       "id": "presenter_present_cadence_log", "label": "Frame pacing log", "group": "Performance",
@@ -399,8 +282,7 @@
         { "label": "Off", "set": {"presenter_present_cadence_log":"false"} },
         { "label": "On", "set": {"presenter_present_cadence_log":"true"} }
       ],
-      "defaults": {"presenter_present_cadence_log":"false"},
-      "when": {"bfbc2_gpu_system":"\"rexglue\""}
+      "defaults": {"presenter_present_cadence_log":"false"}
     },
     {
       "id": "filtering", "label": "Texture filtering", "group": "Graphics",
@@ -418,7 +300,6 @@
     },
     {
       "id": "aa", "label": "Anti-aliasing", "group": "Graphics",
-      "when": { "bfbc2_gpu_system": "\"rexglue\"" },
       "help": "Smooths jagged edges on the finished picture.",
       "choices": [
         { "label": "Off", "set": { "swap_post_effect": "\"none\"" } },
@@ -429,29 +310,18 @@
     },
     {
       "id": "backend", "label": "Graphics API", "group": "Display",
-      "when": { "bfbc2_gpu_system": "\"rexglue\"" },
-      "help": "Automatic picks Direct3D 12 on Windows. Vulkan supports background pipeline creation, level warmup and a local driver cache. Restart the game to switch.",
+      "help": "ReXGlue defaults to Vulkan. Automatic prefers Direct3D 12 on Windows. Restart the game to switch.",
       "choices": [
         { "label": "Automatic", "set": { "gpu_backend": "\"auto\"" } },
         { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"" } },
         { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"" } }
       ],
-      "defaults": { "gpu_backend": "\"auto\"" }
+      "defaults": { "gpu_backend": "\"vulkan\"" }
     },
     {
-      "id": "vk_pipeline_mode", "label": "Vulkan pipelines", "group": "Performance",
-      "help": "Background prioritizes live draws while restoring stored pipelines. Synchronous waits for each build. Switching modes takes full effect on restart.",
-      "when": {"bfbc2_gpu_system":"\"rexglue\"","gpu_backend":"\"vulkan\""},
-      "choices": [
-        { "label": "Background", "set": {"async_shader_compilation":"true"} },
-        { "label": "Synchronous", "set": {"async_shader_compilation":"false"} }
-      ],
-      "defaults": {"async_shader_compilation":"true"}
-    },
-    {
-      "id": "vk_workers", "label": "Vulkan pipeline workers", "group": "Performance",
-      "help": "Auto reserves CPU time for the game. A lower count can reduce CPU contention during shader preparation.",
-      "when": {"bfbc2_gpu_system":"\"rexglue\"","gpu_backend":"\"vulkan\"","async_shader_compilation":"true"},
+      "id": "vk_workers", "label": "Vulkan cache loading workers", "group": "Performance",
+      "help": "Sets how many workers rebuild saved pipelines during startup. Gameplay waits for new shaders. Restart to apply.",
+      "when": {"gpu_backend":"\"vulkan\""},
       "choices": [
         { "label": "Auto", "set": {"vulkan_pipeline_creation_threads":"-1"} },
         { "label": "2", "set": {"vulkan_pipeline_creation_threads":"2"} },
@@ -463,7 +333,6 @@
     {
       "id": "texture_budget", "label": "Texture cache", "group": "Performance",
       "help": "Soft and hard eviction limits in GiB. Higher limits can reduce repeated texture uploads if you have enough spare video memory.",
-      "when": {"bfbc2_gpu_system":"\"rexglue\""},
       "choices": [
         { "label": "1 / 2 GiB", "set": {"texture_cache_memory_limit_soft":"1024","texture_cache_memory_limit_hard":"2048"} },
         { "label": "2 / 4 GiB", "set": {"texture_cache_memory_limit_soft":"2048","texture_cache_memory_limit_hard":"4096"} },
@@ -473,7 +342,6 @@
     },
     {
       "id": "msaa", "label": "Native 2x MSAA", "group": "Advanced",
-      "when": { "bfbc2_gpu_system": "\"rexglue\"" },
       "help": "Uses your graphics card for the console's 2x MSAA. Turn off only to look into MSAA rendering problems.",
       "choices": [
         { "label": "On", "set": { "native_2x_msaa": "true" } },
@@ -483,7 +351,6 @@
     },
     {
       "id": "texture_overrides", "label": "Texture replacements", "group": "Advanced",
-      "when": { "bfbc2_gpu_system": "\"rexglue\"" },
       "help": "Loads replacement textures from mods/textures in the game's data folder. Direct3D 12 only.",
       "choices": [
         { "label": "On", "set": { "texture_overrides": "true" } },

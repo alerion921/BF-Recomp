@@ -332,11 +332,12 @@ const bfbc2 = (() => {
     id, title: GAMES.bfbc2.title, short: 'Bad Company 2', year: 2010,
     blurb: 'Arica Harbor, Valparaiso and Port Valdez. Frostbite 1.5 destruction, on the ReXGlue runtime.',
     tree: 'BFBC2-recomp', trees: ['BFBC2-recomp'],
-    tools: ['llvm', 'cmake', 'ninja', 'git', 'python', 'msvc', 'winsdk'],
+    tools: ['llvm', 'cmake', 'ninja', 'git', 'python', 'vulkan', 'msvc', 'winsdk'],
     source: { label: 'Disc image', help: 'Your Battlefield: Bad Company 2 disc image (.iso): USA/Korea or Europe (Limited Edition), or default.xex in an unpacked folder.',
       filters: [{ name: 'Disc image or default.xex', extensions: ['iso', 'xex'] }, { name: 'All files', extensions: ['*'] }] },
     steps: [
-      ['tools', 'Build tools'], ['files', 'Game files'], ['sdk', 'ReXGlue SDK'], ['dlc', 'DLC support'], ['code', 'Generate game code'],
+      ['tools', 'Build tools'], ['files', 'Game files'], ['sdk', 'ReXGlue SDK'], ['shaders', 'GPU shaders'],
+      ['dlc', 'DLC support'], ['code', 'Generate game code'],
       ['build', 'Build the game'], ['install', 'Install'],
     ],
     checkData: (dir) => checkXexIn(id, dir, ['Game.xex', 'Splash.xex']),
@@ -570,12 +571,24 @@ const bfbc2 = (() => {
     await step('tools', () => toolchain.ensure(job, root, rec.tools));
     const data = await step('files', () => prepareFiles(job, root, rec, opts.source));
     await step('sdk', () => ensureSdk(job, root, Math.min(jobs, 8)));
+    const shaderHeaders = path.join(B, 'bc2_vk_shaders');
+    await step('shaders', async () => {
+      const script = path.join(root, 'bf1943-recomp', 'tools', 'build_xenia_shaders.py');
+      const sources = path.join(sdk(root), 'src', 'graphics', 'vulkan', 'bc2');
+      // Run the incremental compiler every time. A global success stamp can
+      // outlive changes to shader sources or a newly patched SDK checkout.
+      job.progress(null, 'Compiling BC2 Vulkan upscaling and HUD shaders…');
+      await py(job, root, ['-I', script, sources, shaderHeaders], {}, (line) => job.log(line));
+      return null;
+    });
     linkGame(root, data);
     const dlcSha = await step('dlc', () => prepareDlc(job, root));
 
     const tc = toolchain.cmakeToolArgs(root, { cl: false });
     const configure = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
-      '-DBFBC2_ENABLE_REGPU=ON', '-DBFBC2_GRAPHICS_PACK=ON', ...tc], { cwd: T }, label);
+      '-DBFBC2_ENABLE_REGPU=OFF', '-DBFBC2_GRAPHICS_PACK=OFF',
+      `-DPython3_EXECUTABLE=${slash(toolchain.paths(root).python)}`,
+      `-DBC2_VK_HEADERS=${slash(shaderHeaders)}`, ...tc], { cwd: T }, label);
 
     await step('code', async () => {
       const stamp = path.join(T, 'generated', '.bfr-codegen.json');

@@ -58,8 +58,19 @@ REXCVAR_DEFINE_STRING(
     direct_campaign_settings_level, "", "BFBC2/Debug",
     "Use an in-memory XenonGameSettings.cfg that loads SP_01 through SP_04 directly");
 REXCVAR_DEFINE_STRING(bfbc2_gpu_system, "rexglue", "BFBC2/Debug",
-                      "Graphics system: rexglue (default) or regpu (experimental; needs a "
-                      "BFBC2_ENABLE_REGPU build and Direct3D 12)");
+                      "Graphics system: rexglue. Legacy regpu selections use ReXGlue.");
+// Separate keys keep old ReGPU profiles from silently enabling effects.
+REXCVAR_DEFINE_STRING(bfbc2_vk_upscaler, "off", "BFBC2/Graphics", "Vulkan temporal upscaler")
+    .allowed({"off", "dlss", "dlaa", "fsr3", "fsr3_native"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(bfbc2_vk_quality, 1, "BFBC2/Graphics", "1 quality, 2 balanced, 3 performance")
+    .range(1, 3).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(bfbc2_vk_sharpness, 0.3, "BFBC2/Graphics", "Vulkan scene sharpening")
+    .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(bfbc2_vk_fsr3fg, false, "BFBC2/Graphics", "Frame generation (FSR 3)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(bfbc2_vk_dlssg, false, "BFBC2/Graphics", "NVIDIA DLSS Frame Generation (2x)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace {
 
@@ -181,6 +192,12 @@ struct AbortDiagnostics {
 } // namespace
 
 void Bfbc2RecompApp::OnPostInitLogging() {
+  // Older launcher profiles enabled placeholder draws. Apply the BC2 policy
+  // before graphics setup, including when a legacy config explicitly opted in.
+  if (rex::cvar::Query<bool>("async_shader_compilation")) {
+    rex::cvar::SetFlagByName("async_shader_compilation", "false");
+    REXLOG_WARN("BC2 disabled async shader compilation to wait for complete draws");
+  }
 #ifdef _WIN32
   // Keep abort reports beside the runtime log: the --log_file folder, or
   // ReXGlue's default logs folder beside the executable.
@@ -199,6 +216,12 @@ void Bfbc2RecompApp::OnPostInitLogging() {
 void Bfbc2RecompApp::OnPreSetup(rex::RuntimeConfig &config) {
   const std::string gpu_system = REXCVAR_GET(bfbc2_gpu_system);
   const std::string gpu_backend = rex::cvar::Query<std::string>("gpu_backend");
+  if (REXCVAR_GET(bfbc2_vk_upscaler) == "off") {
+    if (REXCVAR_GET(bfbc2_vk_dlssg) || REXCVAR_GET(bfbc2_vk_fsr3fg))
+      REXLOG_INFO("BC2 frame generation inactive because temporal upscaling is off");
+  } else if (gpu_backend == "d3d12" || gpu_backend == "auto") {
+    REXLOG_WARN("BC2 temporal effects require Vulkan. Choose Vulkan explicitly in Graphics API.");
+  }
   const std::string native_render_mode =
       rex::cvar::Query<std::string>("bfbc2_native_render_mode");
   std::string error;
@@ -209,6 +232,10 @@ void Bfbc2RecompApp::OnPreSetup(rex::RuntimeConfig &config) {
     return;
   }
   gpu_system_ = *system;
+  if (gpu_system == "regpu" && gpu_system_ == bfbc2::GpuSystem::kReXGlue) {
+    REXLOG_WARN("Legacy bfbc2_gpu_system=regpu selected. Using ReXGlue instead.");
+    rex::cvar::SetFlagByName("bfbc2_gpu_system", "rexglue");
+  }
   if (gpu_system_ != bfbc2::GpuSystem::kReGpu) {
     return;
   }
