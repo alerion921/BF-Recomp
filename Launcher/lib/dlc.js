@@ -314,6 +314,58 @@ function support(root, id) {
   };
 }
 
+// The update packs carry the DLC data but grant no licenses: on a console those came from
+// separate small purchase packages whose package.mft is only "ProvideLicense <name>" lines
+// (the VIP code's pack is one: "ProvideLicense ciab"). Default.xex collects those lines from
+// every non-authoritative package and hands them to the game, which locks any level whose
+// LevelDescription "Licenses" isn't among them. So the launcher writes such a package itself,
+// granting the licenses of the levels the switched-on packs contain.
+const LICENSE_PKG = { bfbc2: '454108A8FFFFFFFF' };
+const LEVEL_LICENSES = [
+  ['nam', /^nam_/],
+  ['ons', /^ons_/],
+  ['sqr', /^mp_(001|002|005|012)sr$/],
+  ['ciab', /^(bc1_|mp_sp_)|^mp_(001sdm|003|003sr|005gr|006cq|007gr|008|008cq|008sdm|009gr|009sr|012cq)$/],
+];
+// SPECACT kits, shipped in the same packs.
+const KIT_LICENSES = ['ka', 'ke', 'km', 'kr'];
+
+function licensesFor(root, id) {
+  const D = dirs(root, id);
+  const got = new Set();
+  for (const p of list(root, id)) {
+    if (!p.enabled || p.update == null) continue;
+    let levels = [];
+    try { levels = fs.readdirSync(path.join(D.store, p.id, 'levels')).map((n) => n.toLowerCase()); } catch { /* none */ }
+    for (const [lic, re] of LEVEL_LICENSES) if (levels.some((n) => re.test(n))) got.add(lic);
+    if (levels.length) KIT_LICENSES.forEach((k) => got.add(k));
+  }
+  return [...got];
+}
+
+// Writes (or removes, when nothing is switched on) the launcher's license package.
+function syncLicenses(root, id) {
+  if (!LICENSE_PKG[id]) return [];
+  const D = dirs(root, id);
+  const pkg = LICENSE_PKG[id];
+  const dir = path.join(D.content, pkg);
+  const header = path.join(D.headers, `${pkg}.header`);
+  const lic = licensesFor(root, id);
+  if (!lic.length) {
+    rmrf(dir);
+    rmrf(header);
+    return lic;
+  }
+  // Same layout as a console license pack: CRLF lines, well under Default.xex's 512-byte read.
+  const mft = [`Signature ${'0'.repeat(40)}`, ...lic.map((l) => `ProvideLicense ${l}`)].join('\r\n') + '\r\n';
+  if (exists(dir) && fs.lstatSync(dir).isSymbolicLink()) fs.unlinkSync(dir);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(D.headers, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.mft'), mft, 'latin1');
+  fs.writeFileSync(header, headerBytes(id, pkg, Buffer.from('BF Recomp DLC licenses', 'utf16le').swap16(), 0));
+  return lic;
+}
+
 // Throws unless the game can start with the packs as they are switched now.
 function checkPlayable(root, id) {
   if (!TITLES[id]) return;
@@ -340,6 +392,8 @@ function enable(root, id, pkg) {
 }
 
 function disable(root, id, pkg) {
+  // path.join(D.content, '') is the whole content folder: never remove that.
+  if (!pkg) throw new Error('No downloadable content package given.');
   const D = dirs(root, id);
   const link = path.join(D.content, pkg);
   // A junction: remove the link only, never the files it points at.
@@ -351,15 +405,19 @@ function disable(root, id, pkg) {
 }
 
 // Switching a pack off can leave an older pack the newest one on; if the build can't run
-// that one's program either, it goes off too. Returns the packs switched off that way.
-function setEnabled(root, id, pkg, on) {
-  if (on) { enable(root, id, pkg); return list(root, id); }
-  disable(root, id, pkg);
+// that one's program either, it goes off too.
+function disableUnrunnable(root, id) {
   for (;;) {
     const r = runs(root, id, list(root, id));
     if (r.ok) break;
     disable(root, id, r.pack.id);
   }
+}
+
+function setEnabled(root, id, pkg, on) {
+  if (on) { enable(root, id, pkg); return list(root, id); }
+  disable(root, id, pkg);
+  disableUnrunnable(root, id);
   return list(root, id);
 }
 
@@ -368,7 +426,15 @@ function enableBuilt(root, id) {
   const n = newestXex(root, id);
   const sha = builtSha(root, id);
   if (n && sha && xexSha(n.xex) === sha) enable(root, id, n.pack.id);
-  setEnabled(root, id, '', false);
+  // Older launchers deleted every content link after a build but kept the headers:
+  // switch those packs back on (newest first, so the build's program stays the top one).
+  const D = dirs(root, id);
+  for (const p of list(root, id).reverse()) {
+    if (p.enabled || !exists(path.join(D.headers, `${p.id}.header`))) continue;
+    try { enable(root, id, p.id); } catch { /* the build can't run it: stays off */ }
+  }
+  disableUnrunnable(root, id);
+  syncLicenses(root, id);
 }
 
 function remove(root, id, pkg) {
@@ -522,4 +588,4 @@ function overview(root, id) {
   return { packs: s.packs, built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };
 }
 
-module.exports = { TITLES, list, overview, install, setEnabled, enableBuilt, checkPlayable, remove, findPackages, readPackage, headerBytes, newestXex, xexSha };
+module.exports = { TITLES, list, overview, install, setEnabled, enableBuilt, checkPlayable, syncLicenses, remove, findPackages, readPackage, headerBytes, newestXex, xexSha };

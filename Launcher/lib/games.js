@@ -403,11 +403,20 @@ const bfbc2 = (() => {
     let list = '';
     await run(job, toolchain.paths(root).git, ['config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
       { cwd: D, env: toolchain.buildEnv(root) }, (l) => { list += l + '\n'; });
-    const subs = list.split('\n').map((l) => l.trim().split(/\s+/)[1]).filter((p) => p && p !== 'thirdparty/imgui');
+    const subs = list.split('\n').map((l) => {
+      const [key, p] = l.trim().split(/\s+/);
+      return { name: key && key.replace(/^submodule\./, '').replace(/\.path$/, ''), path: p };
+    }).filter((s) => s.path && s.path !== 'thirdparty/imgui');
     let n = 0;
     for (const s of subs) {
-      job.progress(n++ / subs.length, `Library ${n} of ${subs.length}: ${s}`);
-      await git(job, root, ['submodule', 'update', '--init', '--recursive', '--jobs', String(jobs), '--', s], D);
+      job.progress(n++ / subs.length, `Library ${n} of ${subs.length}: ${s.path}`);
+      const update = ['submodule', 'update', '--init', '--recursive', '--jobs', String(jobs), '--', s.path];
+      if (await tryGit(job, root, update, D)) continue;
+      // An interrupted clone leaves a stub that every later update fails on; start that library over.
+      job.log(`Re-downloading ${s.path} (the previous download was incomplete)…`);
+      rmrf(path.join(D, ...s.path.split('/')));
+      rmrf(path.join(D, '.git', 'modules', ...s.name.split('/')));
+      await git(job, root, update, D);
     }
     const sdl = path.join(D, 'thirdparty', 'sdl3');
     if (exists(path.join(P, 'rexglue-sdl-miniz-apis.patch')) && exists(sdl)) await applyPatch(job, root, sdl, path.join(P, 'rexglue-sdl-miniz-apis.patch'));
@@ -639,19 +648,32 @@ const bfbc2 = (() => {
   rec.readSettings = (root) => readToml(root);
   rec.writeSettings = (root, values) => writeToml(root, values);
 
-  rec.play = async (root) => {
+  // The launcher's player name as an Xbox Live gamertag (15 characters, letters,
+  // digits and spaces) and a stable online XUID made from it (0x0009 prefix).
+  function liveIdentity(name) {
+    const tag = String(name || '').replace(/[^A-Za-z0-9 ]/g, '').trim().slice(0, 15) || 'Player';
+    const h = crypto.createHash('sha1').update(tag.toLowerCase()).digest('hex').slice(0, 12).toUpperCase();
+    return { tag, xuid: `0009${h}` };
+  }
+
+  rec.play = async (root, s = {}) => {
     const L = layout(root, id);
     const exe = path.join(L.app, 'bfbc2_recomp.exe');
     if (!exists(exe)) throw new Error('Bad Company 2 is not built yet.');
     const st = loadState(root, id);
     if (!st.data || !exists(path.join(st.data, 'default.xex'))) throw new Error('The game files are missing: choose them again.');
     dlc.checkPlayable(root, id);
+    dlc.syncLicenses(root, id);
     writeToml(root, {});
     fs.mkdirSync(L.user, { recursive: true });
     const m = rec.manifest(root) || {};
     const fill = (a) => a.replace(/\{data\}/g, L.user).replace(/\{install\}/g, L.app);
     const args = ((m.start && m.start.args) || ['--normal_frontend_settings=true', '--readback_resolve=fast', '--user_data_root={data}',
       '--log_flush_interval=1']).map(fill);
+    // Signed in to (emulated) Xbox Live as the launcher's player, so multiplayer is allowed.
+    const who = liveIdentity(s.name);
+    args.push('--user_profile_signed_in=true', '--user_live_signed_in=true',
+      `--user_profile_name=${who.tag}`, `--user_profile_xuid=${who.xuid}`);
     return { exe, args, cwd: L.app, env: process.env };
   };
   rec.folders = (root) => {

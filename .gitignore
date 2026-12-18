@@ -5,7 +5,9 @@
 /Games/
 BFBC2-recomp/game
 BFBC2-recomp/dlc/
-generated/
+**/generated/*
+# SDK helper the CMake build needs before rexglue exists to create it.
+!/BFBC2-recomp/generated/rexglue.cmake
 original/
 *.xex
 *.iso

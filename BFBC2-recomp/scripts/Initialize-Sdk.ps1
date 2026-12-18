@@ -44,6 +44,7 @@ $SdkSyntheticInputPacketNumbersPatch = Join-Path $RepoRoot "patches\rexglue-synt
 $SdkGraphicsSystemAbstractionPatch = Join-Path $RepoRoot "patches\rexglue-graphics-system-abstraction.patch"
 $SdkMemExportCensusPatch = Join-Path $RepoRoot "patches\rexglue-memexport-census.patch"
 $SdkDlcModuleVariantPatch = Join-Path $RepoRoot "patches\rexglue-dlc-module-variant.patch"
+$SdkXboxLiveEmulationPatch = Join-Path $RepoRoot "patches\rexglue-xbox-live-emulation.patch"
 
 function Invoke-Git {
     param([string[]]$Arguments)
@@ -247,6 +248,11 @@ Apply-GitPatch `
     -Repository $SdkPath `
     -PatchPath $SdkDlcModuleVariantPatch `
     -Description "ReXGlue DLC module variants"
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkXboxLiveEmulationPatch `
+    -Description "ReXGlue Xbox Live emulation (privileges, XNet, DNS)"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {
