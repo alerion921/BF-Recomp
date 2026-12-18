@@ -456,6 +456,30 @@ const bfbc2 = (() => {
     fs.symlinkSync(path.resolve(data), link, 'junction');
   }
 
+  // F1 and the hook implementations build even when the generated game code
+  // has no calls to them. Check the sources CMake actually compiles, ignoring
+  // declarations and leftover chunks from older versions of the game.
+  async function missingGameplayHook(T, hasDlc) {
+    for (const module of hasDlc ? ['game', 'gamedlc'] : ['game']) {
+      const dir = path.join(T, 'generated', module);
+      const list = path.join(dir, 'sources.cmake');
+      if (!exists(list)) return `generated/${module}/sources.cmake`;
+      const sources = await fs.promises.readFile(list, 'utf8');
+      const pending = new Set(['Bfbc2FrameTiming', 'Bfbc2MouseLook']);
+      for (const [file] of sources.matchAll(/bfbc2_recomp_recomp\.\d+\.cpp/g)) {
+        const source = path.join(dir, file);
+        if (!exists(source)) return `generated/${module}/${file}`;
+        const code = await fs.promises.readFile(source);
+        for (const hook of pending) {
+          if (code.includes(`${hook}(ctx.`)) pending.delete(hook);
+        }
+        if (!pending.size) break;
+      }
+      if (pending.size) return `${module} calls to ${[...pending].join(', ')}`;
+    }
+    return null;
+  }
+
   function codegenHash(root, data) {
     const T = tree(root);
     const h = crypto.createHash('sha256');
@@ -554,9 +578,13 @@ const bfbc2 = (() => {
       '-DBFBC2_ENABLE_REGPU=OFF', ...tc], { cwd: T }, label);
 
     await step('code', async () => {
-      const hash = codegenHash(root, data);
       const stamp = path.join(T, 'generated', '.bfr-codegen.json');
-      if (readJson(stamp, {}).hash === hash && exists(path.join(T, 'generated', 'default', 'sources.cmake'))) return 'skip';
+      if (readJson(stamp, {}).hash === codegenHash(root, data) &&
+          exists(path.join(T, 'generated', 'default', 'sources.cmake'))) {
+        const missing = await missingGameplayHook(T, dlcSha);
+        if (!missing) return 'skip';
+        job.log(`Cached game code is missing ${missing}. Regenerating…`);
+      }
       job.log('Configuring the ReXGlue SDK…');
       await configure('Configuring');
       job.log('Building the code generator (rexglue)…');
@@ -572,12 +600,26 @@ const bfbc2 = (() => {
       tick();
       const timer = setInterval(tick, 1000);
       try {
-        await cmake(job, root, ['--build', B, '--target', 'bfbc2_recomp_codegen'], { cwd: T }, 'Generating');
+        // Generating all modules takes minutes. Never stamp or compile output
+        // from an older hook configuration if the inputs changed meanwhile.
+        for (let attempt = 0; ; attempt++) {
+          const hash = codegenHash(root, data);
+          await cmake(job, root, ['--build', B, '--target', 'bfbc2_recomp_codegen'], { cwd: T }, 'Generating');
+          if (!exists(path.join(T, 'generated', 'default', 'sources.cmake'))) throw new Error('Code generation made no generated/default/sources.cmake.');
+          const missing = await missingGameplayHook(T, dlcSha);
+          if (hash !== codegenHash(root, data)) {
+            if (attempt) throw new Error('BC2 inputs changed again during generation. Rebuild once edits are complete.');
+            job.log('BC2 inputs changed during generation. Regenerating with the latest settings…');
+            continue;
+          }
+          if (missing) throw new Error(`Generated BC2 code is missing ${missing}. Check the hook addresses for this game version.`);
+          job.log(`Found frame timing and mouse calls in ${dlcSha ? 'Game and GameDlc' : 'Game'}.`);
+          writeJson(stamp, { hash, at: new Date().toISOString() });
+          break;
+        }
       } finally {
         clearInterval(timer);
       }
-      if (!exists(path.join(T, 'generated', 'default', 'sources.cmake'))) throw new Error('Code generation made no generated/default/sources.cmake.');
-      writeJson(stamp, { hash, at: new Date().toISOString() });
       return null;
     });
 

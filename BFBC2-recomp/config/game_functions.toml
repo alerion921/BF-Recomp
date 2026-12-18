@@ -12,6 +12,8 @@ registers = ["f12", "f31", "r30"]
 address = 0x82C6CFAC
 name = "Bfbc2FrameTiming"
 registers = ["r4", "r28"]
+# r4 must be changed before the call consumes the timing mode.
+after_instruction = false
 
 [functions]
 0x82B83998 = {}

@@ -7,6 +7,7 @@
 #include <thread>
 
 #include <rex/cvar.h>
+#include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/runtime.h>
 #include <rex/system/xmemory.h>
@@ -56,7 +57,16 @@ void PaceFrontend(int32_t fps) {
 }  // namespace
 
 void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
-  if (!rex::cvar::Query<bool>("bfbc2_realtime_frames")) {
+  const bool realtime = rex::cvar::Query<bool>("bfbc2_realtime_frames");
+  // Log from the game call site, so the log confirms the client actually
+  // reached the hook rather than just reporting the requested F1 setting.
+  static thread_local int last_setting = -1;
+  if (last_setting != static_cast<int>(realtime)) {
+    REXLOG_INFO("[FrameTiming] Client clock hook active, game mode {}, selected mode {}",
+                mode.u32, realtime ? 3u : mode.u32);
+    last_setting = static_cast<int>(realtime);
+  }
+  if (!realtime) {
     PaceFrontend(0);
     return;
   }
