@@ -60,6 +60,14 @@ REXCVAR_DEFINE_STRING(
 REXCVAR_DEFINE_STRING(bfbc2_gpu_system, "rexglue", "BFBC2/Debug",
                       "Graphics system: rexglue. Legacy regpu selections use ReXGlue.");
 // Separate keys keep old ReGPU profiles from silently enabling effects.
+REXCVAR_DEFINE_BOOL(bfbc2_dx_dlss, false, "BFBC2/Graphics", "DX12 NVIDIA DLSS Super Resolution")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(bfbc2_dx_dlssg, false, "BFBC2/Graphics", "DX12 NVIDIA frame generation (2x)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(bfbc2_dx_quality, 3, "BFBC2/Graphics", "DX12 DLSS quality")
+    .range(1, 3).lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(bfbc2_dx_sharpness, 0.3, "BFBC2/Graphics", "DX12 DLSS sharpening")
+    .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(bfbc2_vk_upscaler, "off", "BFBC2/Graphics", "Vulkan temporal upscaler")
     .allowed({"off", "dlss", "dlaa", "fsr3", "fsr3_native"})
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -216,16 +224,16 @@ void Bfbc2RecompApp::OnPostInitLogging() {
 void Bfbc2RecompApp::OnPreSetup(rex::RuntimeConfig &config) {
   const std::string gpu_system = REXCVAR_GET(bfbc2_gpu_system);
   const std::string gpu_backend = rex::cvar::Query<std::string>("gpu_backend");
-  if (gpu_backend == "vulkan") {
+  if (gpu_backend == "vulkan" || gpu_backend == "d3d12" || gpu_backend == "auto") {
     // Keep presentation on the UI thread with or without F1/F2. Otherwise
     // the interpolation delay stalls the next frame on the command processor.
     rex::cvar::SetFlagByName("host_present_from_non_ui_thread", "false");
   }
-  if (REXCVAR_GET(bfbc2_vk_upscaler) == "off") {
+  if (gpu_backend == "vulkan" && REXCVAR_GET(bfbc2_vk_upscaler) == "off") {
     if (REXCVAR_GET(bfbc2_vk_dlssg) || REXCVAR_GET(bfbc2_vk_fsr3fg))
       REXLOG_INFO("BC2 frame generation inactive because temporal upscaling is off");
-  } else if (gpu_backend == "d3d12" || gpu_backend == "auto") {
-    REXLOG_WARN("BC2 temporal effects require Vulkan. Choose Vulkan explicitly in Graphics API.");
+  } else if (gpu_backend == "d3d12" && REXCVAR_GET(bfbc2_dx_dlssg) && !REXCVAR_GET(bfbc2_dx_dlss)) {
+    REXLOG_INFO("BC2 DX12 frame generation inactive because DLSS is off");
   }
   const std::string native_render_mode =
       rex::cvar::Query<std::string>("bfbc2_native_render_mode");

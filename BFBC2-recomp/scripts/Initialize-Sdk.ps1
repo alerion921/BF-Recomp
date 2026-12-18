@@ -56,6 +56,8 @@ $SdkVulkanBaselinePatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-baseli
 $SdkVulkanUpscalersPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-upscalers.patch"
 $SdkFrameGenerationPatch = Join-Path $RepoRoot "patches\rexglue-bc2-frame-generation.patch"
 $SdkVulkanPresentationPatch = Join-Path $RepoRoot "patches\rexglue-bc2-vulkan-presentation.patch"
+$SdkDx12DlssPatch = Join-Path $RepoRoot "patches\rexglue-bc2-dx12-dlss.patch"
+$SdkFrameCadencePatch = Join-Path $RepoRoot "patches\rexglue-bc2-frame-cadence.patch"
 
 # The portable BF-Recomp tree vendors BC2 without a third_party SDK gitlink.
 # Its launcher reads the patch declarations above and owns the pinned checkout.
@@ -175,7 +177,8 @@ Apply-GitPatch `
 
 # The Vulkan follow-up extends RequestVertexBuffers in the memory patch.
 # On a repeated setup the original hunk no longer reverse-applies.
-$hasPresentation = Test-GitPatch -Repository $SdkPath -PatchPath $SdkVulkanPresentationPatch -Reverse
+$hasCadence = Test-GitPatch -Repository $SdkPath -PatchPath $SdkFrameCadencePatch -Reverse
+$hasPresentation = $hasCadence -or (Test-GitPatch -Repository $SdkPath -PatchPath $SdkVulkanPresentationPatch -Reverse)
 if (-not $hasPresentation -and -not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkVertexFetchPatch -Reverse)) {
     Apply-GitPatch `
         -Repository $SdkPath `
@@ -351,10 +354,22 @@ if (-not $hasPresentation) {
         -Description "BFBC2 FSR 3 frame generation and F2 presentation counters"
 }
 
+if (-not $hasCadence) {
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkVulkanPresentationPatch `
+        -Description "BFBC2 Vulkan pacing, live graphics settings, overlays and vertex streams"
+
+    Apply-GitPatch `
+        -Repository $SdkPath `
+        -PatchPath $SdkDx12DlssPatch `
+        -Description "BC2 DX12 DLSS, frame generation and timing"
+}
+
 Apply-GitPatch `
     -Repository $SdkPath `
-    -PatchPath $SdkVulkanPresentationPatch `
-    -Description "BFBC2 Vulkan pacing, live graphics settings, overlays and vertex streams"
+    -PatchPath $SdkFrameCadencePatch `
+    -Description "BC2 fresh frame timing, UI wakeups and Vulkan readback pacing"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

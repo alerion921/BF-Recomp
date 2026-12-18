@@ -116,7 +116,8 @@
         { "label": "120", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "120.0" } },
         { "label": "144", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "144.0" } },
         { "label": "165", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "165.0" } },
-        { "label": "240", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "240.0" } }
+        { "label": "240", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "240.0" } },
+        { "label": "300", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "300.0" } }
       ],
       "defaults": { "d3d12_present_frame_limiter": "false", "d3d12_present_frame_limiter_fps": "120.0" }
     },
@@ -155,13 +156,50 @@
     },
     {
       "id": "render_preset", "label": "Rendering preset", "group": "Upscaling",
-      "help": "Changes draw scale and output filter together. Fast renders at 1Ãƒâ€” and uses FSR 1 when the window is larger.",
+      "help": "Sets render scale and output filter together. Custom means your combination differs from the presets. Fast uses 1x scale and FSR 1.",
       "choices": [
         { "label": "Fast", "set": {"resolution_scale":"1","draw_resolution_scale_x":"1","draw_resolution_scale_y":"1","present_effect":"\"fsr\""} },
         { "label": "Balanced", "set": {"resolution_scale":"2","draw_resolution_scale_x":"2","draw_resolution_scale_y":"2","present_effect":"\"bilinear\""} },
         { "label": "Sharp", "set": {"resolution_scale":"2","draw_resolution_scale_x":"2","draw_resolution_scale_y":"2","present_effect":"\"cas\""} },
         { "label": "Ultra", "set": {"resolution_scale":"3","draw_resolution_scale_x":"3","draw_resolution_scale_y":"3","present_effect":"\"bilinear\""} }
       ]
+    },
+    {
+      "id": "bfbc2_dx_dlss", "label": "NVIDIA DLSS Super Resolution", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\""},
+      "help": "Experimental DX12 upscaling during gameplay. Uses the complete image including weapons and HUD. Motion is estimated from the camera. F2 shows actual status.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_dlss":"false"}},
+        {"label":"On", "set":{"bfbc2_dx_dlss":"true"}}
+      ],
+      "defaults": {"bfbc2_dx_dlss":"false"}
+    },
+    {
+      "id": "bfbc2_dx_quality", "label": "DLSS quality", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
+      "help": "At 1440p, 1x render scale provides 720p input. Higher quality modes need a higher render scale to receive more pixels.",
+      "choices": [
+        {"label":"Quality", "set":{"bfbc2_dx_quality":"1"}},
+        {"label":"Balanced", "set":{"bfbc2_dx_quality":"2"}},
+        {"label":"Performance", "set":{"bfbc2_dx_quality":"3"}}
+      ],
+      "defaults": {"bfbc2_dx_quality":"3"}
+    },
+    {
+      "id": "bfbc2_dx_sharpness", "label": "DLSS sharpness", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
+      "slider": {"key":"bfbc2_dx_sharpness","min":0,"max":1,"step":0.05,"format":"%.2f"},
+      "defaults": {"bfbc2_dx_sharpness":"0.3"}
+    },
+    {
+      "id": "bfbc2_dx_dlssg", "label": "NVIDIA DLSS Frame Generation", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
+      "help": "Requires active DX12 DLSS. A 165 FPS cap with 2x generation targets 82.5 rendered FPS. Turn this and the gameplay limit off to measure uncapped rendering.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_dlssg":"false"}},
+        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_dx_dlssg":"true"}}
+      ],
+      "defaults": {"bfbc2_dx_dlssg":"false"}
     },
     {
       "id": "bfbc2_vk_upscaler", "label": "Upscaling", "group": "Upscaling",
@@ -207,7 +245,7 @@
     },
     {
       "id": "present_effect", "label": "Output filter", "group": "Upscaling",
-      "help": "FSR 1 reconstructs a larger image from a smaller frame. CAS sharpens the finished picture. Set Render scale to 1Ãƒâ€” for 720p to 1440p upscaling.",
+      "help": "FSR 1 reconstructs a larger image from a smaller frame. CAS sharpens the finished picture. Set Render scale to 1x for 720p to 1440p upscaling.",
       "choices": [
         { "label": "Bilinear", "set": {"present_effect":"\"bilinear\""} },
         { "label": "CAS", "set": {"present_effect":"\"cas\""} },
@@ -277,7 +315,7 @@
     },
     {
       "id": "presenter_present_cadence_log", "label": "Frame pacing log", "group": "Performance",
-      "help": "Logs timing variation every 600 frames in the game log.",
+      "help": "Logs timing variation every 600 frames. DX12 also reports frame limits, fence waits, readbacks and presentation time every 240 frames.",
       "choices": [
         { "label": "Off", "set": {"presenter_present_cadence_log":"false"} },
         { "label": "On", "set": {"presenter_present_cadence_log":"true"} }

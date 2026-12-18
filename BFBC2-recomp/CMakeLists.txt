@@ -38,7 +38,9 @@ if(WIN32 AND REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/graphics/vulkan/scene_fx.c
     endif()
     if(NOT EXISTS "${BC2_NGX}/lib/nvsdk_ngx_d.lib" OR NOT EXISTS "${BC2_NGX}/bin/nvngx_dlss.dll"
        OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_vk.h"
-       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_vk.h")
+       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_vk.h"
+       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_d3d.h"
+       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_d3d.h")
         execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${BC2_REFERENCE}/tools/fetch_dlss.py"
             RESULT_VARIABLE bc2_ngx_result)
         if(NOT bc2_ngx_result EQUAL 0)
@@ -47,8 +49,8 @@ if(WIN32 AND REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/graphics/vulkan/scene_fx.c
         endif()
     endif()
     if(BC2_NGX)
-        # Use the pinned Streamline archive only for the NGX Vulkan DLSS-G
-        # feature DLL. ReXGlue owns presentation and needs no interposer.
+        # Use the pinned Streamline archive only for the NGX DLSS-G
+        # feature DLL for both APIs. ReXGlue owns presentation and needs no interposer.
         set(BC2_FG_DIR "${CMAKE_CURRENT_BINARY_DIR}/bc2_ngx")
         execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fetch_bc2_dlssg.py"
             --to "${BC2_FG_DIR}" RESULT_VARIABLE bc2_fg_result)
@@ -72,6 +74,10 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
         if(WIN32 AND BC2_FFX AND BC2_VK_HEADERS AND REXGLUE_USE_VULKAN
            AND EXISTS "${REXSDK_DIR}/include/rex/ui/bc2_video.h")
             target_compile_definitions(${module} PRIVATE BFBC2_VULKAN_PACING=1)
+            if(REXGLUE_USE_D3D12 AND BC2_NGX AND EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_d3d.h"
+               AND EXISTS "${REXSDK_DIR}/src/graphics/d3d12/bc2_temporal.cpp")
+                target_compile_definitions(${module} PRIVATE BFBC2_DX_PACING=1)
+            endif()
         endif()
         target_sources(${module} PRIVATE
             src/bfbc2_frame_timing.cpp

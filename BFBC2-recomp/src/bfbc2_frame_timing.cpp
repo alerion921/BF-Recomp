@@ -100,8 +100,13 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   const bool frontend = InFrontend(game.u32);
   ReportGameplayVblank(realtime && !frontend);
 #ifdef BFBC2_VULKAN_PACING
-  if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan") {
-    rex::ui::bc2::ReportFrontend(frontend);
+  rex::ui::bc2::ReportFrontend(frontend);
+  const auto backend = rex::cvar::Query<std::string>("gpu_backend");
+  bool paced = backend == "vulkan";
+#ifdef BFBC2_DX_PACING
+  paced = paced || backend == "d3d12" || backend == "auto";
+#endif
+  if (paced) {
     if (realtime) mode.u64 = 3;
     return;  // The renderer paces both real and generated presentations.
   }

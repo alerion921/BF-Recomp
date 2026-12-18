@@ -99,6 +99,8 @@ function renderGame() {
   const busy = S.busy === g.id;
   const otherBusy = S.busy && !busy;
   const pri = $('primary'), sec = $('secondary');
+  const uncapped = $('bc2-uncapped');
+  uncapped.classList.add('hidden');
   pri.className = 'btn primary big';
   pri.disabled = false;
   sec.classList.add('hidden');
@@ -125,6 +127,15 @@ function renderGame() {
     sec.textContent = 'Rebuild';
     sec.disabled = !!otherBusy;
     sec.onclick = () => install(g.id);
+    if (g.id === 'bfbc2') {
+      uncapped.classList.remove('hidden');
+      uncapped.disabled = !!otherBusy;
+      uncapped.onclick = () => tryDo(async () => {
+        await window.bfr.bc2Uncapped();
+        toast('DX12 with 1× rendering and unlimited gameplay FPS. DLSS and frame generation are off for this run.', 'ok');
+        refresh();
+      });
+    }
     if (st.builtAt) meta = `Built ${new Date(st.builtAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
   } else if (!st.dataOk && !picked[g.id]) {
     pri.textContent = 'Choose game files';
@@ -389,10 +400,10 @@ const seg = (options, isOn, onPick) => h('div', { class: 'seg' },
 const settingRow = (label, help, control) => h('div', { class: 'setting' },
   h('div', {}, h('div', { class: 's-label' }, label), help ? h('div', { class: 's-help' }, help) : null), control);
 
-async function renderSettings(g) {
+async function renderSettings(g, reload = false) {
   const body = $('settings-body');
   let data = settingsCache[g.id];
-  if (!data) {
+  if (!data || reload) {
     data = await tryDo(() => window.bfr.settings(g.id));
     if (!data) return;
     settingsCache[g.id] = data;
@@ -405,7 +416,7 @@ async function renderSettings(g) {
 
 async function saveSettings(g, patch) {
   const v = await tryDo(() => window.bfr.setSettings(g.id, patch));
-  if (v) { settingsCache[g.id].values = v; renderSettings(g); }
+  if (v && settingsCache[g.id]) { settingsCache[g.id].values = v; renderSettings(g); }
 }
 
 function renderBfSettings(g, data, body) {
@@ -440,11 +451,27 @@ function renderBfSettings(g, data, body) {
   body.append(fx);
 }
 
+// BC2 writes literal strings ('fxaa') and the manifest uses basic strings
+// ("fxaa"). Compare scalar values without changing the TOML used for saving.
+function manifestScalar(raw) {
+  if (typeof raw !== 'string') return raw;
+  const token = /^\s*('.*?'|"(?:\\.|[^"\\])*"|[^\s#]+)\s*(?:#.*)?$/.exec(raw)?.[1];
+  if (!token) return raw;
+  if (token.startsWith("'")) return token.slice(1, -1);
+  if (token.startsWith('"')) {
+    try { return JSON.parse(token); } catch { return token; }
+  }
+  if (token === 'true' || token === 'false') return token === 'true';
+  return Number.isFinite(Number(token)) ? Number(token) : token;
+}
+
 // Bad Company 2: the game's recomplauncher.json describes its settings (TOML values).
 function renderManifestSettings(g, data, body) {
   // A visibility condition can depend on another setting whose default
   // has not been written to the user's TOML yet.
   const vals = Object.assign({}, ...data.schema.map((s) => s.defaults), data.values);
+  const matches = (fields) => Object.entries(fields).every(([k, x]) =>
+    manifestScalar(vals[k]) === manifestScalar(x));
   if (!data.installed) {
     body.append(h('div', { class: 'alert warn', style: 'margin:0 0 14px' },
       'These are saved next to the game once it is built. Build it first, then change them here.'));
@@ -456,14 +483,20 @@ function renderManifestSettings(g, data, body) {
   for (const grp of groups) {
     if (grp === 'Advanced' && !showAdvanced) continue;
     const card = h('div', { class: 'card set-group' }, h('div', { class: 'set-group-head' }, h('h4', {}, grp)));
+    if (grp === 'Upscaling' && data.schema.some((s) => s.id === 'bfbc2_vk_upscaler') &&
+        manifestScalar(vals.gpu_backend) === 'auto') {
+      card.append(h('div', { class: 'alert warn' },
+        'Select Direct3D 12 or Vulkan under Display → Graphics API for DLSS and frame generation. FSR 3 requires Vulkan.'));
+    }
     let n = 0;
     for (const s of data.schema.filter((x) => (x.group || 'General') === grp)) {
       if (s.advanced && !showAdvanced) continue;
-      if (s.when && !Object.entries(s.when).every(([k, x]) => vals[k] === x)) continue;
+      if (s.when && !matches(s.when)) continue;
       let control;
       if (s.slider) {
         const sl = s.slider;
-        const num = Number(String(vals[sl.key]).replace(/"/g, '')) || sl.min;
+        const value = Number(manifestScalar(vals[sl.key]));
+        const num = Number.isFinite(value) ? value : sl.min;
         const digits = (/%\.(\d)f/.exec(sl.format || '') || [0, 2])[1];
         const out = h('output', {}, num.toFixed(digits));
         const input = h('input', { type: 'range', min: sl.min, max: sl.max, step: sl.step, value: num });
@@ -472,10 +505,19 @@ function renderManifestSettings(g, data, body) {
         input.disabled = !data.installed;
         control = h('div', { class: 'slider' }, input, out);
       } else {
-        const isOn = (c) => Object.entries(c.set).every(([k, x]) => vals[k] === x);
-        control = h('div', { class: 'seg' }, s.choices.map((c) => h('button', {
-          class: isOn(c) ? 'on' : '', disabled: !data.installed, onclick: () => saveSettings(g, c.set),
+        const selected = s.choices.find((c) => matches(c.set));
+        control = h('div', { class: 'seg', role: 'group', 'aria-label': s.label }, s.choices.map((c) => h('button', {
+          class: c === selected ? 'on accent' : '', 'aria-pressed': String(c === selected),
+          disabled: !data.installed, onclick: () => saveSettings(g, c.set),
         }, c.label)));
+        if (!selected) {
+          // A hand-edited value or a combination outside the presets is valid.
+          const keys = [...new Set(s.choices.flatMap((c) => Object.keys(c.set)))];
+          const current = keys.map((k) => manifestScalar(vals[k]));
+          const label = keys.length === 1 && current[0] != null ? 'Custom (' + current[0] + ')' : 'Custom';
+          control.append(h('span', { class: 'custom-value',
+            title: keys.map((k, i) => k + ' = ' + (current[i] ?? 'unset')).join('\n') }, label));
+        }
       }
       card.append(settingRow(s.label, s.help, control));
       n++;
@@ -603,7 +645,23 @@ window.bfr.onJob((m) => {
   }
   scheduleRender();
 });
-window.bfr.onState((s) => { S = s; scheduleRender(); });
+// F1 can update the TOML while the launcher stays on the Settings tab.
+function refreshBc2Settings() {
+  if (!S || !settingsCache.bfbc2) return;
+  if (page === 'game' && sel === 'bfbc2' && tab === 'settings') {
+    renderSettings(game(), true);
+  } else {
+    delete settingsCache.bfbc2;
+    if (settingsShown === 'bfbc2') settingsShown = null;
+  }
+}
+window.addEventListener('focus', refreshBc2Settings);
+window.bfr.onState((s) => {
+  const wasRunning = S && game('bfbc2')?.running;
+  S = s;
+  if (wasRunning && !game('bfbc2')?.running) refreshBc2Settings();
+  scheduleRender();
+});
 window.bfr.onToast((t) => toast(t.text, t.kind));
 
 function render() {

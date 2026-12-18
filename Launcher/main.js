@@ -270,6 +270,15 @@ handle('identify', (id, file) => ({ file, ...checkSource(id, file) }));
 handle('install', (id, opts) => startInstall(id, opts || {}));
 handle('cancel', () => { if (job) job.cancel(); return true; });
 handle('play', (id) => play(id));
+// A single launch with fixed overrides. Leave the regular Play profile alone.
+handle('bc2Uncapped', () => play('bfbc2', [
+  '--gpu_backend=d3d12', '--bfbc2_realtime_frames', '--bfbc2_menu_fps=30',
+  '--no-vsync', '--no-d3d12_strict_vsync_present', '--no-d3d12_present_frame_limiter',
+  '--no-bfbc2_dx_dlss', '--no-bfbc2_dx_dlssg', '--no-d3d12_gpu_timestamp_buckets',
+  '--resolution_scale=1', '--draw_resolution_scale_x=1', '--draw_resolution_scale_y=1',
+  '--present_effect=bilinear', '--swap_post_effect=none', '--no-async_shader_compilation',
+  '--show_fps_counter', '--presenter_present_cadence_log',
+]));
 handle('servers', (id) => servers.browse(id, master()));
 handle('join', (id, server) => play(id, servers.joinArgs(id, server || {})));
 handle('hostInfo', (id) => ({ ...servers.hostState(id), form: servers.cleanForm(id, (prefs().host || {})[id] || servers.defaults(id)),

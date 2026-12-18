@@ -1,0 +1,290 @@
+diff --git a/include/rex/ui/bc2_cadence.h b/include/rex/ui/bc2_cadence.h
+new file mode 100644
+index 0000000..9c310df
+--- /dev/null
++++ b/include/rex/ui/bc2_cadence.h
+@@ -0,0 +1,100 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <rex/logging.h>
++
++namespace rex::ui::bc2::cadence {
++// One serial per completed guest output, independent of UI repaints and FG.
++// Presentation is serialized by Presenter. Rendering and input run separately.
++inline thread_local uint64_t painting{};
++inline std::atomic<unsigned> fresh_hz{}, p99_us{}, look_calls{}, look_hz{};
++inline std::atomic<unsigned> valid_views{}, changed_views{};
++
++struct ViewProbe {
++  bool enabled{}, sampled{}, prior_valid{};
++  unsigned attempts{};
++  float prior[20]{};
++  void BeginNext(bool log) {
++    if (!sampled) prior_valid=false;
++    enabled=log;
++    sampled=false;
++    attempts=0;
++  }
++  void Observe(const uint32_t* view) {
++    // BC2 object constants c8-c11 contain the view rows and c12 the eye.
++    // Only count a pose if its orthogonal basis maps that eye to the origin.
++    if (!enabled || sampled || attempts>=48) return;
++    ++attempts;
++    float m[20];
++    std::memcpy(m,view,sizeof(m));
++    for (float v : m) if (!std::isfinite(v) || std::abs(v)>1.e7f) return;
++    for (int i=0;i<3;++i) {
++      for (int j=0;j<=i;++j) {
++        float dot=0;
++        for (int k=0;k<3;++k) dot+=m[4*i+k]*m[4*j+k];
++        if (std::abs(dot-float(i==j))>.015f) return;
++      }
++      float t=m[4*i+3];
++      for (int k=0;k<3;++k) t+=m[4*i+k]*m[16+k];
++      if (std::abs(t)>.1f) return;
++    }
++    bool changed=false;
++    for (int i=0;i<3;++i) {
++      changed |= std::abs(prior[16+i]-m[16+i])>.0001f;
++      for (int k=0;k<3;++k) changed |= std::abs(prior[4*i+k]-m[4*i+k])>.000001f;
++    }
++    valid_views.fetch_add(1,std::memory_order_relaxed);
++    if (prior_valid && changed) changed_views.fetch_add(1,std::memory_order_relaxed);
++    std::memcpy(prior,m,sizeof(m));
++    sampled=prior_valid=true;
++  }
++};
++inline ViewProbe view;
++
++class Window {
++  using Clock=std::chrono::steady_clock;
++  Clock::time_point start_{}, last_{};
++  uint64_t serial_{};
++  unsigned dropped_{}, repaints_{}, n_{};
++  std::array<unsigned,2048> intervals_{};
++ public:
++  void Presented(bool log) {
++    if (!painting) return;
++    if (painting==serial_) { ++repaints_; return; }
++    auto now=Clock::now();
++    if (!serial_ || painting<serial_ || now-last_>std::chrono::seconds(3)) {
++      start_=last_=now;
++      serial_=painting;
++      n_=dropped_=repaints_=0;
++      fresh_hz=look_hz=p99_us=0;
++      look_calls=valid_views=changed_views=0;
++      return;
++    }
++    dropped_+=unsigned(painting-serial_-1);
++    serial_=painting;
++    intervals_[n_++]=unsigned(std::chrono::duration_cast<std::chrono::microseconds>(now-last_).count());
++    last_=now;
++    const double seconds=std::chrono::duration<double>(now-start_).count();
++    if (seconds<1 && n_<intervals_.size()) return;
++    unsigned i=(99*n_-1)/100;
++    std::nth_element(intervals_.begin(),intervals_.begin()+i,intervals_.begin()+n_);
++    fresh_hz=unsigned(std::round(n_/seconds));
++    p99_us=intervals_[i];
++    look_hz=unsigned(std::round(look_calls.exchange(0)/seconds));
++    const unsigned views=valid_views.exchange(0), changes=changed_views.exchange(0);
++    if (log) {
++      REXLOG_INFO("BC2 cadence: fresh {:.1f}/s, p99 {:.2f} ms, skipped {}, repaints {}, "
++                  "look calls {:.1f}/s, camera samples {}, pose changes {} over {:.2f}s",
++                  n_/seconds,intervals_[i]/1000.,dropped_,repaints_,double(look_hz.load()),views,changes,seconds);
++    }
++    start_=now;
++    n_=dropped_=repaints_=0;
++  }
++};
++inline Window window;
++}  // namespace rex::ui::bc2::cadence
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+index 51e2248..e04b01a 100644
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -442,6 +442,7 @@ class Presenter {
+   static constexpr uint32_t kGuestOutputMailboxSize = 3;
+ 
+   struct GuestOutputProperties {
++    uint64_t refresh_serial = 0;
+     // At least any value being 0 here means the guest output is disabled for
+     // this frame.
+     uint32_t frontbuffer_width;
+@@ -1047,6 +1048,7 @@ class Presenter {
+   // happens as part of painting.
+   std::mutex guest_output_mailbox_consumer_mutex_;
+ 
++  uint64_t next_refresh_serial_ = 0;
+   std::array<GuestOutputProperties, kGuestOutputMailboxSize> guest_output_properties_;
+   // Accessible only by refreshing, whether the last refresh contained an image
+   // rather than being blank.
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index def2e38..6c87b2c 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -22,6 +22,7 @@
+ #include <rex/perf/counter.h>
+ #include <rex/graphics/d3d12/command_processor.h>
+ #include <rex/ui/bc2_dx_timing.h>
++#include <rex/ui/bc2_cadence.h>
+ #include <rex/ui/bc2_video.h>
+ #if BC2_DX_NGX
+ #include "bc2_temporal.h"
+@@ -2816,6 +2817,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+ #if BC2_DX_NGX
+     if (host_render_targets_used && is_rasterization_done && normalized_depth_control.z_enable &&
+         !viewport_info.xy_offset[0] && !viewport_info.xy_offset[1]) {
++      if (viewport_info.xy_extent[0] == 1280*draw_resolution_scale_x &&
++          viewport_info.xy_extent[1] == 720*draw_resolution_scale_y)
++        ui::bc2::cadence::view.Observe(&regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 8*4]);
+       temporal::Observe(frame_current_, viewport_info.xy_extent[0], viewport_info.xy_extent[1],
+                         &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 8*4]);
+     }
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index f79b710..fa5e636 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -47,6 +47,7 @@
+ #include <rex/graphics/pipeline/shader/spirv_translator.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/vulkan/command_processor.h>
++#include <rex/ui/bc2_cadence.h>
+ #include <rex/graphics/vulkan/pipeline_cache.h>
+ #include <rex/filesystem/vfs.h>
+ #include <rex/graphics/vulkan/render_target_cache.h>
+@@ -5009,6 +5010,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+         height = scissor.extent[1] * draw_resolution_scale_y;
+       }
+     }
++    if (normalized_depth_control.z_enable && width == 1280*draw_resolution_scale_x &&
++        height == 720*draw_resolution_scale_y)
++      ui::bc2::cadence::view.Observe(&regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 8*4]);
+     scene_fx::Observe(*this,*render_target_cache_,width,height,normalized_depth_control.z_enable,
+                       opaque_screen,pixel_shader ? pixel_shader->ucode_data_hash() : 0,
+                       &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 8*4]);
+@@ -5964,7 +5968,15 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   if (use_delayed_sync) {
+     read_index = 1 - write_index;
+     if (readback_mode == ReadbackResolveMode::kFast) {
+-      CheckSubmissionFenceAndDeviceLoss(0);
++      // Fast resolves consume the previous copy. Wait only for its submitted
++      // fence instead of flushing the current draw list on a late copy.
++      // Never wait on this open submission or read an undersized buffer.
++      const uint64_t prior = readback.submission_written[read_index];
++      const bool usable = readback.buffers[read_index] && readback.memories[read_index] &&
++          readback.mapped_data[read_index] && written_length <= readback.sizes[read_index] &&
++          written_length <= readback.written_size[read_index];
++      if (usable && prior > submission_completed_ && prior < GetCurrentSubmission())
++        CheckSubmissionFenceAndDeviceLoss(prior);
+       if (device_lost_) {
+         return false;
+       }
+diff --git a/src/ui/overlay/fps_overlay.cpp b/src/ui/overlay/fps_overlay.cpp
+index 1f526d7..e074188 100644
+--- a/src/ui/overlay/fps_overlay.cpp
++++ b/src/ui/overlay/fps_overlay.cpp
+@@ -18,6 +18,7 @@
+ #include <rex/ui/bc2_frame_stats.h>
+ #include <rex/ui/bc2_dx_timing.h>
+ #include <rex/ui/bc2_video.h>
++#include <rex/ui/bc2_cadence.h>
+ #include <rex/cvar.h>
+ 
+ namespace rex::ui {
+@@ -54,6 +55,10 @@ void FpsOverlayDialog::OnDraw(ImGuiIO& io) {
+     else
+       ImGui::TextUnformatted("FPS cap off");
+ #endif
++    if (auto fresh = bc2::cadence::fresh_hz.load()) {
++      ImGui::Text("Fresh %u/s  p99 %.1f ms", fresh, bc2::cadence::p99_us.load()/1000.);
++      if (auto look = bc2::cadence::look_hz.load()) ImGui::Text("Look updates %u/s", look);
++    }
+     const auto active_color = ImVec4(.58f, 1.f, .64f, 1.f);
+     const auto inactive_color = ImVec4(1.f, .8f, .4f, 1.f);
+     const auto off_color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 61584a8..00cb635 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/presenter.h>
++#include <rex/ui/bc2_cadence.h>
+ #include <rex/ui/window.h>
+ 
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+@@ -593,9 +594,10 @@ bool Presenter::RefreshGuestOutput(
+       return false;
+     }
+     guest_output_active_last_refresh_ = true;
+-    // Present-cadence telemetry: the interval between guest output refreshes
+-    // is the cadence the host presents at (painting is triggered per
+-    // refresh), which VRR displays turn directly into perceived smoothness.
++    writable_properties.refresh_serial = ++next_refresh_serial_;
++    bc2::cadence::view.BeginNext(REXCVAR_GET(presenter_present_cadence_log));
++    // Guest refresh intervals. The mailbox can replace a ready frame;
++    // measure fresh output separately after successful presentation.
+     // jitter = mean absolute successive frame-to-frame difference, the
+     // judder-relevant metric; sd and max catch slow drift and hitches.
+     if (REXCVAR_GET(presenter_present_cadence_log)) {
+@@ -1043,6 +1045,7 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
+   mailbox_index_or_max_if_inactive_out = properties.IsActive() ? mailbox_index : UINT32_MAX;
+   if (properties_out) {
+     *properties_out = properties;
++    bc2::cadence::painting = properties.IsActive() ? properties.refresh_serial : 0;
+   }
+   return std::move(consumer_lock);
+ }
+@@ -1704,7 +1707,10 @@ bool Presenter::InSurfaceOnMonitorFromUIThread() const {
+ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+   assert_false(execute_ui_drawers && !is_in_ui_thread_paint_);
+   assert_true(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
++  bc2::cadence::painting = 0;
+   PaintResult result = PaintAndPresentImpl(execute_ui_drawers);
++  if (result == PaintResult::kPresented || result == PaintResult::kPresentedSuboptimal)
++    bc2::cadence::window.Presented(REXCVAR_GET(presenter_present_cadence_log));
+   switch (result) {
+     case PaintResult::kPresented:
+       surface_paint_connection_was_optimal_at_successful_paint_ = true;
+@@ -1814,8 +1820,12 @@ void Presenter::WaitForUITickFromUIThread() {
+ 
+ void Presenter::ForceUIThreadPaintTick() {
+ #if REX_PLATFORM_WIN32
+-  std::scoped_lock<std::mutex> dxgi_ui_tick_lock(dxgi_ui_tick_mutex_);
+-  dxgi_ui_tick_force_requested_ = true;
++  {
++    std::scoped_lock<std::mutex> dxgi_ui_tick_lock(dxgi_ui_tick_mutex_);
++    dxgi_ui_tick_force_requested_ = true;
++  }
++  // The UI may already be sleeping in WaitForUITickFromUIThread.
++  dxgi_ui_tick_signal_condition_.notify_one();
+ #endif  // XE_PLATFORM
+ }
+ 
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index fa2fa84..a13f649 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -27,6 +27,7 @@
+ #include <rex/math.h>
+ #include <rex/platform.h>
+ #include <rex/ui/vulkan/presenter.h>
++#include <rex/ui/bc2_cadence.h>
+ #include <rex/ui/vulkan/util.h>
+ 
+ #if BC2_VK_TEMPORAL
+@@ -37,6 +38,7 @@ __declspec(dllexport) void ReportFrontend(bool value) {
+     REXLOG_INFO("BC2 frame pacing switched to {}", value ? "main menu" : "gameplay");
+ }
+ __declspec(dllexport) void ReportZoom(bool value) {
++  cadence::look_calls.fetch_add(1, std::memory_order_relaxed);
+   zoomed.store(value, std::memory_order_relaxed);
+ }
+ double OutputLimit() {

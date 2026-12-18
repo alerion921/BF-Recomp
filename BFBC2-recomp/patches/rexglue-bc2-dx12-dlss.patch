@@ -1,0 +1,1259 @@
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 1c8f625..6345a75 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -710,6 +710,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+     uint32_t query_count = 0;
+     uint32_t frame_start_query = UINT32_MAX;
+     uint32_t frame_end_query = UINT32_MAX;
++    uint32_t temporal_start_query = UINT32_MAX;
+     bool pending = false;
+     std::vector<rex::perf::DrawBucket> buckets;
+     std::vector<uint32_t> bucket_start_queries;
+diff --git a/include/rex/graphics/d3d12/render_target_cache.h b/include/rex/graphics/d3d12/render_target_cache.h
+index b9d2688..714dc56 100644
+--- a/include/rex/graphics/d3d12/render_target_cache.h
++++ b/include/rex/graphics/d3d12/render_target_cache.h
+@@ -59,6 +59,14 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+   void BeginSubmission();
+ 
+   Path GetPath() const override { return path_; }
++#if BC2_DX_NGX
++  ID3D12Resource* SceneDepth() const {
++    if (GetPath() != Path::kHostRenderTargets || !are_current_command_list_render_targets_valid_)
++      return nullptr;
++    const auto* depth = static_cast<const D3D12RenderTarget*>(last_update_accumulated_render_targets()[0]);
++    return depth ? depth->resource() : nullptr;
++  }
++#endif
+ 
+   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
+               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
+diff --git a/include/rex/ui/bc2_dx_timing.h b/include/rex/ui/bc2_dx_timing.h
+new file mode 100644
+index 0000000..2a4dbb3
+--- /dev/null
++++ b/include/rex/ui/bc2_dx_timing.h
+@@ -0,0 +1,64 @@
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <rex/cvar.h>
++#include <rex/logging.h>
++
++namespace rex::ui::bc2::dx {
++using Clock=std::chrono::steady_clock;
++inline uint64_t Us(Clock::time_point start) {
++  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
++}
++// Guest counters have a single writer. UI stalls overlap guest work and must
++// never be subtracted from the guest interval to estimate the CPU time.
++inline std::atomic<uint64_t> present_wait{}, present_call{}, present_count{};
++inline std::atomic<unsigned> last_pacer{}, last_resolve{}, temporal_us{};
++struct Profile {
++  uint64_t fence{}, readback{}, copies{}, bytes{}, drains{}, submissions{}, pipeline{}, pacer{};
++  uint64_t frames{}, peak{}, peak_wait{}, peak_read{}, peak_pace{}, peak_pipe{};
++  Clock::time_point start{}, previous{};
++  bool enabled{};
++  void Flush(bool paired) {
++    const auto now=Clock::now();
++    last_pacer.store(unsigned(pacer),std::memory_order_relaxed);
++    last_resolve.store(unsigned(readback),std::memory_order_relaxed);
++    const bool log=rex::cvar::Query<bool>("presenter_present_cadence_log");
++    if (log && enabled) {
++      const auto delta=Us(previous);
++      if(delta>peak) {
++        peak=delta; peak_wait=fence; peak_read=readback; peak_pace=pacer; peak_pipe=pipeline;
++      }
++      ++frames;
++      totals[0]+=fence; totals[1]+=readback; totals[2]+=pacer; totals[3]+=pipeline;
++      totals[4]+=copies; totals[5]+=bytes; totals[6]+=drains; totals[7]+=submissions;
++      if(frames==240) {
++        double n=double(frames);
++        auto presents=present_count.exchange(0);
++        double ui_n=double(presents ? presents : 1);
++        REXLOG_INFO("BC2 DX12 timing (240 frames) avg {:.2f}ms, fence {:.2f}ms "
++            "(readback {:.2f}ms), cap {:.2f}ms, pipeline submit {:.2f}ms, "
++            "{:.1f} copies {:.2f} MiB, {:.2f} full drains, {:.1f} submits/frame, "
++            "worst {:.2f}ms [fence {:.2f}, readback {:.2f}, cap {:.2f}, pipeline {:.2f}], "
++            "UI limiter {:.2f}ms/present, DXGI {:.2f}ms/present, paired {}, cap enabled {}, target {}",
++            Us(start)/n/1000.,totals[0]/n/1000.,totals[1]/n/1000.,totals[2]/n/1000.,
++            totals[3]/n/1000.,totals[4]/n,totals[5]/n/1048576.,totals[6]/n,totals[7]/n,
++            peak/1000.,peak_wait/1000.,peak_read/1000.,peak_pace/1000.,peak_pipe/1000.,
++            present_wait.exchange(0)/ui_n/1000.,present_call.exchange(0)/ui_n/1000.,paired,
++            rex::cvar::Query<bool>("d3d12_present_frame_limiter"),
++            rex::cvar::Query<double>("d3d12_present_frame_limiter_fps"));
++        *this={};
++      }
++    } else {
++      *this={};
++      present_wait=0; present_call=0; present_count=0;
++    }
++    if (!frames) start=now;
++    enabled=log;
++    previous=now;
++    fence=readback=copies=bytes=drains=submissions=pipeline=pacer=0;
++  }
++  uint64_t totals[8]{};
++};
++inline Profile profile;
++}  // namespace rex::ui::bc2::dx
+diff --git a/include/rex/ui/d3d12/d3d12_presenter.h b/include/rex/ui/d3d12/d3d12_presenter.h
+index 529c421..5345643 100644
+--- a/include/rex/ui/d3d12/d3d12_presenter.h
++++ b/include/rex/ui/d3d12/d3d12_presenter.h
+@@ -54,6 +54,12 @@ class D3D12Presenter final : public Presenter {
+   // The format used internally by Windows composition.
+   static constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+ 
++  // Keep the pair in the same mailbox as the unmodified guest image.
++  struct TemporalOutput {
++    Microsoft::WRL::ComPtr<ID3D12Resource> real, generated;
++    bool active = false;
++    float interval_ms = 0;
++  };
+   // The callback must use the main direct queue of the provider.
+   class D3D12GuestOutputRefreshContext final : public GuestOutputRefreshContext {
+    public:
+@@ -63,6 +69,7 @@ class D3D12Presenter final : public Presenter {
+     // kGuestOutputFormat, supports UAV. The initial state in the callback is
+     // kGuestOutputInternalState, and the callback must also transition it back
+     // to kGuestOutputInternalState before finishing.
++    TemporalOutput* temporal = nullptr;
+     ID3D12Resource* resource_uav_capable() const { return resource_.Get(); }
+ 
+    private:
+@@ -103,6 +110,11 @@ class D3D12Presenter final : public Presenter {
+                               bool& is_8bpc_out) override;
+ 
+   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
++  PaintResult PaintImage(bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
++                         const GuestOutputPaintConfig& guest_output_paint_config,
++                         Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource,
++                         bool active, bool generated, bool paired);
++  std::array<TemporalOutput, kGuestOutputMailboxSize> temporal_outputs_;
+ 
+  private:
+   struct GuestOutputPaintRectangleConstants {
+@@ -193,7 +205,7 @@ class D3D12Presenter final : public Presenter {
+ 
+       // Intermediate textures - the last usage is
+       // guest_output_intermediate_texture_paint_last_usage_.
+-      kViewIndexGuestOutputIntermediate0Srv = kViewIndexGuestOutput0Srv + kGuestOutputMailboxSize,
++      kViewIndexGuestOutputIntermediate0Srv = kViewIndexGuestOutput0Srv + 2 * kGuestOutputMailboxSize,
+ 
+       kViewCount = kViewIndexGuestOutputIntermediate0Srv + kMaxGuestOutputPaintEffects - 1,
+     };
+@@ -236,7 +248,7 @@ class D3D12Presenter final : public Presenter {
+     // the reference is not in this array yet, the most outdated reference, if
+     // needed, is replaced with the new one, awaiting the completion of the last
+     // paint usage.
+-    std::array<std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>, kGuestOutputMailboxSize>
++    std::array<std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>, 2 * kGuestOutputMailboxSize>
+         guest_output_resource_paint_refs;
+ 
+     // Current intermediate textures for guest output painting, refreshed when
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index e50d931..cf1d70e 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -138,6 +138,20 @@ if(REXGLUE_USE_VULKAN AND WIN32 AND BC2_VK_HEADERS AND BC2_FFX)
+         target_include_directories(rexui PRIVATE "${BC2_FFX_FG}")
+     endif()
+     if(BC2_NGX)
++        if(REXGLUE_USE_D3D12 AND EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_d3d.h")
++            find_package(Python3 COMPONENTS Interpreter REQUIRED)
++            set(dx_source "${CMAKE_CURRENT_SOURCE_DIR}/d3d12")
++            set(dx_header "${CMAKE_CURRENT_BINARY_DIR}/bc2_dx_shaders.h")
++            add_custom_command(OUTPUT "${dx_header}"
++                COMMAND "${Python3_EXECUTABLE}" -I "${dx_source}/bc2_compile.py"
++                        "${dx_source}/bc2_temporal.hlsl" "${dx_header}"
++                DEPENDS "${dx_source}/bc2_compile.py" "${dx_source}/bc2_temporal.hlsl"
++                VERBATIM)
++            target_sources(rexgraphics PRIVATE d3d12/bc2_temporal.cpp "${dx_header}")
++            target_include_directories(rexgraphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
++            target_compile_definitions(rexgraphics PRIVATE BC2_DX_NGX=1)
++            target_compile_definitions(rexui PRIVATE BC2_DX_NGX=1)
++        endif()
+         target_compile_definitions(rexgraphics PRIVATE BC2_VK_NGX=1)
+         target_include_directories(rexgraphics PRIVATE "${BC2_NGX}/include")
+     endif()
+diff --git a/src/graphics/d3d12/bc2_compile.py b/src/graphics/d3d12/bc2_compile.py
+new file mode 100644
+index 0000000..4984ce7
+--- /dev/null
++++ b/src/graphics/d3d12/bc2_compile.py
+@@ -0,0 +1,40 @@
++"""Compile the BC2 compute passes to DXBC headers on the Windows build host."""
++import ctypes as c
++from pathlib import Path
++import sys
++
++ptr = c.c_void_p
++size = c.c_size_t
++compile_shader = c.WinDLL("d3dcompiler_47.dll").D3DCompile
++compile_shader.restype = c.c_long
++compile_shader.argtypes = [c.c_char_p, size, c.c_char_p, ptr, ptr, c.c_char_p,
++                            c.c_char_p, c.c_uint, c.c_uint, c.POINTER(ptr), c.POINTER(ptr)]
++
++
++def read_blob(blob):
++    # ID3DBlob derives from IUnknown. Its two accessors follow Release.
++    table = c.cast(blob, c.POINTER(c.POINTER(ptr))).contents
++    data = c.WINFUNCTYPE(ptr, ptr)(table[3])(blob)
++    length = c.WINFUNCTYPE(size, ptr)(table[4])(blob)
++    result = c.string_at(data, length)
++    c.WINFUNCTYPE(c.c_ulong, ptr)(table[2])(blob)
++    return result
++
++
++source, target = map(Path, sys.argv[1:])
++header = ["#pragma once"]
++for mode in ("Depth", "DepthMS", "Composite"):
++    code = ("#define " + mode + " 1\n").encode() + source.read_bytes()
++    output, errors = ptr(), ptr()
++    result = compile_shader(code, len(code), source.name.encode(), None, None,
++                            b"main", b"cs_5_0", 1 << 15, 0, c.byref(output), c.byref(errors))
++    if errors:
++        print(read_blob(errors).decode(errors="replace"), file=sys.stderr)
++    if result < 0 or not output:
++        sys.exit("Failed to compile BC2 DX12 " + mode)
++    data = read_blob(output)
++    header.append("static constexpr unsigned char kBC2" + mode + "[] = {")
++    for offset in range(0, len(data), 32):
++        header.append(",".join(map(str, data[offset:offset + 32])) + ",")
++    header.append("};")
++target.write_text("\n".join(header) + "\n", encoding="ascii")
+diff --git a/src/graphics/d3d12/bc2_temporal.cpp b/src/graphics/d3d12/bc2_temporal.cpp
+new file mode 100644
+index 0000000..0c83f97
+--- /dev/null
++++ b/src/graphics/d3d12/bc2_temporal.cpp
+@@ -0,0 +1,504 @@
++// BC2 DX12 native output remains available on every frame. All NGX work
++// runs at the end of the guest direct list, before its submission fence.
++#include "bc2_temporal.h"
++#include <rex/graphics/d3d12/command_processor.h>
++#include <rex/ui/bc2_video.h>
++#include <rex/logging.h>
++#include <rex/cvar.h>
++#include <nvsdk_ngx_helpers.h>
++#include <nvsdk_ngx_helpers_dlssg_d3d.h>
++#include <bc2_dx_shaders.h>
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <filesystem>
++
++namespace rex::graphics::d3d12::temporal {
++namespace {
++using Microsoft::WRL::ComPtr;
++using Clock = std::chrono::steady_clock;
++using Texture = ComPtr<ID3D12Resource>;
++using List = ID3D12GraphicsCommandList;
++constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++constexpr auto paint = Presenter::kGuestOutputInternalState;
++constexpr auto format = Presenter::kGuestOutputFormat;
++constexpr auto fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
++constexpr char project[] = "af271eb4-7a92-48b8-a0da-34b57996002a";
++
++struct Camera {
++  float data[20]{};
++  bool valid = false;
++  void Read(const uint32_t* c) {
++    float a[20];
++    std::memcpy(a,c,sizeof(a));
++    for (float value : a) if (!std::isfinite(value)) return;
++    for (int i=0; i<3; ++i) {
++      for (int j=0; j<=i; ++j) {
++        float dot = 0;
++        for (int k=0; k<3; ++k) dot += a[i*4+k]*a[j*4+k];
++        if (std::abs(dot - float(i == j)) > .015f) return;
++      }
++      float error = a[i*4+3];
++      for (int k=0; k<3; ++k) error += a[i*4+k]*a[16+k];
++      if (std::abs(error) > .1f) return;
++    }
++    std::memcpy(data,a,sizeof(data));
++    valid = true;
++  }
++};
++
++struct Options {
++  bool on = false, fg = false;
++  int quality = 3;
++  bool operator==(const Options&) const = default;
++};
++Options Requested() {
++  return {rex::cvar::Query<bool>("bfbc2_dx_dlss"), rex::cvar::Query<bool>("bfbc2_dx_dlssg"),
++          std::clamp(rex::cvar::Query<int32_t>("bfbc2_dx_quality"),1,3)};
++}
++struct Constants {
++  UINT sw,sh,w,h,dw,dh,zw,zh;
++  float rotation[3][4], focal[2], sharp;
++  UINT reset;
++};
++static_assert(sizeof(Constants)==96);
++struct Frame {
++  UINT render_width{}, render_height{}, display_width{}, display_height{};
++  float jitter_x{}, jitter_y{}, frame_ms{}, fov_y=1, near_plane=.1f, far_plane=10000;
++  float rotation[4][4] = {{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}};
++  bool reset = true;
++};
++struct State {
++  Options opt;
++  bool failed{}, initialized{}, ready{}, resize{}, captured{}, previous{}, zoom{}, fg{}, used{};
++  UINT sw{},sh{},zw{},zh{},draws{},phase{},misses{};
++  uint64_t id=UINT64_MAX;
++  Camera camera{},prior{};
++  Clock::time_point last{};
++  Frame frame;
++  ID3D12Device* device{};
++  NVSDK_NGX_Parameter *params{}, *fg_params{};
++  NVSDK_NGX_Handle *feature{}, *fg_feature{};
++  Texture snapshot, color, z, mv, upscaled;
++  ComPtr<ID3D12RootSignature> root;
++  ComPtr<ID3D12PipelineState> depth, depth_ms, composite;
++  ComPtr<ID3D12DescriptorHeap> heaps[3]; // protected by closed_frame_submissions_
++  Presenter::D3D12GuestOutputRefreshContext* pending{};
++  void Fail(const char* why) {
++    if (!failed) REXLOG_WARN("BC2 DX12 DLSS unavailable ({}), using original frames",why);
++    failed=true;
++    previous=false;
++  }
++} s;
++
++void Transition(List* cmd, ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
++                D3D12_RESOURCE_STATES to) {
++  D3D12_RESOURCE_BARRIER b{};
++  b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++  b.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
++  cmd->ResourceBarrier(1,&b);
++}
++
++bool Allocate(Texture& tex, D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES state) {
++  D3D12_HEAP_PROPERTIES heap{};
++  heap.Type=D3D12_HEAP_TYPE_DEFAULT;
++  heap.CreationNodeMask=heap.VisibleNodeMask=1;
++  return SUCCEEDED(s.device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
++                                    state,nullptr,IID_PPV_ARGS(tex.ReleaseAndGetAddressOf())));
++}
++bool Image(Texture& tex,UINT w,UINT h,DXGI_FORMAT fmt,D3D12_RESOURCE_STATES state=write) {
++  if (tex && tex->GetDesc().Width==w && tex->GetDesc().Height==h) return true;
++  D3D12_RESOURCE_DESC desc{};
++  desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++  desc.Width=w; desc.Height=h;
++  desc.DepthOrArraySize=desc.MipLevels=1;
++  desc.Format=fmt;
++  desc.SampleDesc.Count=1;
++  desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++  return Allocate(tex,desc,state);
++}
++bool Pipelines() {
++  D3D12_DESCRIPTOR_RANGE ranges[2] = {
++    {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,0,0,0},
++    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,2}};
++  D3D12_ROOT_PARAMETER args[2]{};
++  args[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++  args[0].Constants={0,0,sizeof(Constants)/4};
++  args[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++  args[1].DescriptorTable={2,ranges};
++  D3D12_STATIC_SAMPLER_DESC sampler{};
++  sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++  sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_LINEAR;
++  sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
++  sampler.MaxAnisotropy=1;
++  sampler.MaxLOD=D3D12_FLOAT32_MAX;
++  D3D12_ROOT_SIGNATURE_DESC desc{2,args,1,&sampler,D3D12_ROOT_SIGNATURE_FLAG_NONE};
++  ComPtr<ID3DBlob> binary;
++  if (FAILED(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&binary,nullptr)) ||
++      FAILED(s.device->CreateRootSignature(0,binary->GetBufferPointer(),binary->GetBufferSize(),
++                                           IID_PPV_ARGS(&s.root)))) return false;
++  auto make=[](auto& code,ComPtr<ID3D12PipelineState>& pso) {
++    D3D12_COMPUTE_PIPELINE_STATE_DESC p{};
++    p.pRootSignature=s.root.Get();
++    p.CS={code,sizeof(code)};
++    return SUCCEEDED(s.device->CreateComputePipelineState(&p,IID_PPV_ARGS(&pso)));
++  };
++  for(auto& heap:s.heaps) {
++    D3D12_DESCRIPTOR_HEAP_DESC d{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,10,
++                                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
++    if(FAILED(s.device->CreateDescriptorHeap(&d,IID_PPV_ARGS(&heap)))) return false;
++  }
++  return make(kBC2Depth,s.depth) && make(kBC2DepthMS,s.depth_ms) && make(kBC2Composite,s.composite);
++}
++
++bool HasRuntime(const wchar_t* name) {
++  wchar_t exe[32768]{};
++  DWORD n=GetModuleFileNameW(nullptr,exe,32768);
++  std::error_code error;
++  return n && n<32768 && std::filesystem::is_regular_file(std::filesystem::path(exe).parent_path()/name,error);
++}
++bool Start() {
++  if (!HasRuntime(L"nvngx_dlss.dll") ||
++      NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_Init_with_ProjectID(project,NVSDK_NGX_ENGINE_TYPE_CUSTOM,
++                                                          "1.0",L".",s.device))) return false;
++  s.initialized=true;
++  if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_GetCapabilityParameters(&s.params)) || !s.params) return false;
++  int available=0, driver=0;
++  NVSDK_NGX_Parameter_GetI(s.params,NVSDK_NGX_Parameter_SuperSampling_Available,&available);
++  NVSDK_NGX_Parameter_GetI(s.params,NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,&driver);
++  if (!available || driver) return false;
++  if (s.opt.fg) {
++    if (HasRuntime(L"nvngx_dlssg.dll") &&
++        NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&s.fg_params)) && s.fg_params) {
++      available=driver=0;
++      NVSDK_NGX_Parameter_GetI(s.fg_params,NVSDK_NGX_Parameter_FrameGeneration_Available,&available);
++      NVSDK_NGX_Parameter_GetI(s.fg_params,NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,&driver);
++      s.fg=available && !driver;
++    }
++    if (!s.fg) REXLOG_WARN("BC2 DX12 DLSS-G unavailable, retaining DLSS and real frames");
++  }
++  auto w=s.frame.render_width, h=s.frame.render_height;
++  return Pipelines() && Image(s.color,w,h,fp16) && Image(s.z,w,h,DXGI_FORMAT_R32_FLOAT) &&
++         Image(s.mv,w,h,DXGI_FORMAT_R16G16_FLOAT) &&
++         Image(s.upscaled,s.frame.display_width,s.frame.display_height,fp16);
++}
++
++bool Upscale(List* cmd, const Frame& f) {
++  if (!s.feature) {
++    NVSDK_NGX_DLSS_Create_Params create{};
++    create.Feature.InWidth=f.render_width;
++    create.Feature.InHeight=f.render_height;
++    create.Feature.InTargetWidth=f.display_width;
++    create.Feature.InTargetHeight=f.display_height;
++    create.Feature.InPerfQualityValue=s.opt.quality==3 ? NVSDK_NGX_PerfQuality_Value_MaxPerf :
++        s.opt.quality==2 ? NVSDK_NGX_PerfQuality_Value_Balanced : NVSDK_NGX_PerfQuality_Value_MaxQuality;
++    create.InFeatureCreateFlags=NVSDK_NGX_DLSS_Feature_Flags_DepthInverted |
++                                NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++    auto r=NGX_D3D12_CREATE_DLSS_EXT(cmd,1,1,&s.feature,s.params,&create);
++    if (NVSDK_NGX_FAILED(r) || !s.feature) {
++      REXLOG_WARN("BC2 DX12 DLSS create failed ({:08X})",uint32_t(r));
++      return false;
++    }
++    REXLOG_INFO("BC2 DX12 DLSS created {}x{} -> {}x{}",f.render_width,f.render_height,
++                f.display_width,f.display_height);
++  }
++  NVSDK_NGX_D3D12_DLSS_Eval_Params e{};
++  e.Feature.pInColor=s.color.Get();
++  e.Feature.pInOutput=s.upscaled.Get();
++  e.pInDepth=s.z.Get();
++  e.pInMotionVectors=s.mv.Get();
++  e.InJitterOffsetX=f.jitter_x; e.InJitterOffsetY=f.jitter_y;
++  e.InRenderSubrectDimensions={f.render_width,f.render_height};
++  e.InReset=f.reset;
++  e.InMVScaleX=e.InMVScaleY=e.InPreExposure=e.InExposureScale=1.f;
++  e.InFrameTimeDeltaInMsec=f.frame_ms;
++  auto r=NGX_D3D12_EVALUATE_DLSS_EXT(cmd,s.feature,s.params,&e);
++  if (NVSDK_NGX_FAILED(r)) REXLOG_WARN("BC2 DX12 DLSS evaluation failed ({:08X})",uint32_t(r));
++  return NVSDK_NGX_SUCCEED(r);
++}
++bool Generate(List* cmd, const Frame& f, Presenter::TemporalOutput& out) {
++  if (!s.fg_feature) {
++    NVSDK_NGX_DLSSG_Create_Params create{};
++    create.Width=f.display_width; create.Height=f.display_height;
++    create.NativeBackbufferFormat=uint32_t(format);
++    create.RenderWidth=f.render_width; create.RenderHeight=f.render_height;
++    auto r=NGX_D3D12_CREATE_DLSSG(cmd,1,1,&s.fg_feature,s.fg_params,&create);
++    if (NVSDK_NGX_FAILED(r) || !s.fg_feature) {
++      REXLOG_WARN("BC2 DX12 DLSS-G create failed ({:08X})",uint32_t(r));
++      return false;
++    }
++    REXLOG_INFO("BC2 DX12 DLSS-G 2x created");
++  }
++  NVSDK_NGX_D3D12_DLSSG_Eval_Params eval{};
++  eval.pBackbuffer=out.real.Get();
++  eval.pOutputInterpFrame=out.generated.Get();
++  eval.pDepth=s.z.Get();
++  eval.pMVecs=s.mv.Get();
++  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
++  opt.cameraNear = f.near_plane;
++  opt.cameraFar = f.far_plane;
++  opt.cameraFOV = f.fov_y;
++  opt.cameraAspectRatio = float(f.display_width)/f.display_height;
++  opt.cameraRight[0] = opt.cameraUp[1] = 1;
++  opt.cameraFwd[2] = -1;
++  opt.depthInverted = true;
++  opt.cameraMotionIncluded = true;
++  opt.reset = f.reset;
++  opt.jitterOffset[0] = f.jitter_x;
++  opt.jitterOffset[1] = f.jitter_y;
++  opt.mvecScale[0] = 1.f/f.render_width;
++  opt.mvecScale[1] = 1.f/f.render_height;
++  opt.motionVectorsInvalidValue = -65504.f;
++  opt.depthSubrectSize = opt.mvecsSubrectSize = {f.render_width,f.render_height};
++  opt.outputInterpSubrectSize = opt.backbufferSubrectSize = {f.display_width,f.display_height};
++  // Infinite reversed-Z projection in row-vector form. As in the motion
++  // shader, only the view rotation is reconstructed from guest constants.
++  float y = 1.f/std::tan(.5f*f.fov_y), x = y/opt.cameraAspectRatio;
++  opt.cameraViewToClip[0][0]=x; opt.cameraViewToClip[1][1]=y;
++  opt.cameraViewToClip[2][3]=-1; opt.cameraViewToClip[3][2]=f.near_plane;
++  opt.clipToCameraView[0][0]=1.f/x; opt.clipToCameraView[1][1]=1.f/y;
++  opt.clipToCameraView[2][3]=1.f/f.near_plane; opt.clipToCameraView[3][2]=-1;
++  for (int i=0;i<4;++i) {
++    opt.clipToLensClip[i][i] = 1;
++    for (int j=0;j<4;++j) {
++      for (int a=0;a<4;++a) for (int b=0;b<4;++b) {
++        float weight = opt.clipToCameraView[i][a]*opt.cameraViewToClip[b][j];
++        opt.clipToPrevClip[i][j] += weight * f.rotation[b][a];
++        opt.prevClipToClip[i][j] += weight * f.rotation[a][b];
++      }
++    }
++  }
++
++  auto r=NGX_D3D12_EVALUATE_DLSSG(cmd,s.fg_feature,s.fg_params,&eval,&opt);
++  if (NVSDK_NGX_FAILED(r)) REXLOG_WARN("BC2 DX12 DLSS-G evaluation failed ({:08X})",uint32_t(r));
++  return NVSDK_NGX_SUCCEED(r);
++}
++float Halton(UINT n, UINT base) {
++  float f=1, r=0;
++  while(n) { f/=base; r+=f*(n%base); n/=base; }
++  return r-.5f;
++}
++}  // namespace
++
++bool PendingDispatch() { return s.pending!=nullptr; }
++bool PendingChange() { return s.resize || Requested()!=s.opt; }
++void Shutdown() {
++  if(s.fg_feature) NVSDK_NGX_D3D12_ReleaseFeature(s.fg_feature);
++  if(s.feature) NVSDK_NGX_D3D12_ReleaseFeature(s.feature);
++  if(s.fg_params && s.fg_params!=s.params) NVSDK_NGX_D3D12_DestroyParameters(s.fg_params);
++  if(s.params) NVSDK_NGX_D3D12_DestroyParameters(s.params);
++  if(s.initialized) NVSDK_NGX_D3D12_Shutdown1(s.device);
++  s=State{};
++}
++void Configure() {
++  Shutdown();  // Caller drained the queue before changing options or dimensions.
++  s.opt=Requested();
++  if (s.opt.on)
++    REXLOG_INFO("BC2 DX12 DLSS requested, quality {}, frame generation {}, waiting for scene depth",
++                s.opt.quality, s.opt.fg);
++}
++void Observe(uint64_t frame, UINT width, UINT height, const uint32_t* view) {
++  if (!s.opt.on || s.failed || s.captured || width!=s.zw || height!=s.zh || ui::bc2::frontend) return;
++  s.id=frame;
++  ++s.draws;
++  if(!s.camera.valid) s.camera.Read(view);
++}
++void Jitter(D3D12_VIEWPORT& viewport) {
++  if (!s.previous || s.failed || s.captured || ui::bc2::frontend ||
++      viewport.TopLeftX!=0 || viewport.TopLeftY!=0 ||
++      viewport.Width!=s.zw || viewport.Height!=s.zh ||
++      std::abs(viewport.MaxDepth-viewport.MinDepth)<.25f || s.zoom!=ui::bc2::zoomed.load()) return;
++  viewport.TopLeftX+=s.frame.jitter_x*s.zw/s.frame.render_width;
++  viewport.TopLeftY+=s.frame.jitter_y*s.zh/s.frame.render_height;
++}
++
++void Capture(D3D12CommandProcessor& cp, ID3D12Resource* depth) {
++  if (!s.opt.on || s.failed || s.captured || s.draws<12 || !depth ||
++      s.id!=cp.GetCurrentFrame() || ui::bc2::frontend) return;
++  const auto d=depth->GetDesc();
++  if (d.Width<s.zw || d.Height<s.zh ||
++      (d.Format!=DXGI_FORMAT_R24G8_TYPELESS && d.Format!=DXGI_FORMAT_R32G8X24_TYPELESS)) return;
++  if (!s.snapshot) {
++    s.device=cp.GetD3D12Provider().GetDevice();
++    auto desc=d;
++    desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
++    if (!Allocate(s.snapshot,desc,read)) return s.Fail("depth snapshot allocation");
++  }
++  auto stored=s.snapshot->GetDesc();
++  if (d.Width!=stored.Width || d.Height!=stored.Height || d.Format!=stored.Format ||
++      d.SampleDesc.Count!=stored.SampleDesc.Count || d.SampleDesc.Quality!=stored.SampleDesc.Quality)
++    return;
++  // Copy the full depth plane before the guest resolves/clears its depth.
++  // Restore the exact state expected by the host render target cache.
++  cp.PushTransitionBarrier(depth,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_COPY_SOURCE);
++  cp.PushTransitionBarrier(s.snapshot.Get(),read,D3D12_RESOURCE_STATE_COPY_DEST);
++  cp.SubmitBarriers();
++  D3D12_TEXTURE_COPY_LOCATION dst{},src{};
++  dst.pResource=s.snapshot.Get(); src.pResource=depth;
++  dst.Type=src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  cp.GetDeferredCommandList().D3DCopyTextureRegion(&dst,0,0,0,&src,nullptr);
++  cp.PushTransitionBarrier(s.snapshot.Get(),D3D12_RESOURCE_STATE_COPY_DEST,read);
++  cp.PushTransitionBarrier(depth,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_DEPTH_WRITE);
++  cp.SubmitBarriers();
++  s.captured=true;
++}
++
++void Prepare(Presenter::D3D12GuestOutputRefreshContext& context, uint64_t frame,
++             UINT width, UINT height, UINT scale_x, UINT scale_y) {
++  if(!s.opt.on || s.failed || ui::bc2::frontend || !context.temporal) return;
++  auto& f=s.frame;
++  const auto d=context.resource_uav_capable()->GetDesc();
++  if (!f.display_width) {
++    if(width<640 || height<360) return;
++    f.display_width=width; f.display_height=height;
++    s.sw=UINT(d.Width); s.sh=d.Height;
++    s.zw=1280*scale_x; s.zh=720*scale_y;
++    float ratio=s.opt.quality==1 ? 2.f/3.f : s.opt.quality==2 ? 1.f/1.7f : .5f;
++    f.render_width=std::min(s.sw,UINT(std::round(width*ratio)));
++    f.render_height=std::min(s.sh,UINT(std::round(height*ratio)));
++    return;
++  }
++  if (width!=f.display_width || height!=f.display_height || d.Width!=s.sw || d.Height!=s.sh ||
++      s.zw!=1280*scale_x || s.zh!=720*scale_y) {
++    s.resize=true;
++    return;
++  }
++  if (!s.captured || s.id!=frame) {
++    if (++s.misses==60)
++      REXLOG_WARN("BC2 DX12 DLSS waiting for {}x{} scene depth, matching draws {}, using original frames",
++                  s.zw,s.zh,s.draws);
++    return;
++  }
++  s.pending=&context;
++}
++
++void Execute(List* cmd, UINT index) {
++  auto* ctx=s.pending;
++  s.pending=nullptr;
++  if (!ctx) return;
++  if (!s.ready) {
++    if (!Start()) return s.Fail("NGX runtime, adapter support or compute initialization");
++    s.ready=true;
++  }
++  auto& out=*ctx->temporal;
++  auto& f=s.frame;
++  auto* raw=ctx->resource_uav_capable();
++  const UINT w=f.render_width,h=f.render_height,dw=f.display_width,dh=f.display_height;
++  if (!Image(out.real,dw,dh,format,paint)) return s.Fail("output allocation");
++  if (s.fg && !Image(out.generated,dw,dh,format,paint)) {
++    REXLOG_WARN("BC2 DX12 DLSS-G image unavailable, retaining real frames");
++    s.fg=false;
++  }
++
++  const auto now=Clock::now();
++  f.frame_ms=s.previous ? std::chrono::duration<float,std::milli>(now-s.last).count() : 16.67f;
++  const bool zoom=ui::bc2::zoomed.load();
++  f.reset=!s.previous || zoom!=s.zoom || f.frame_ms>100 || s.camera.valid!=s.prior.valid;
++  f.fov_y=zoom ? .65f : 1.f; // projection estimate, not a per-weapon lens model
++  float distance=0;
++  if(s.camera.valid && s.prior.valid) {
++    for(int i=0;i<3;++i) {
++      float diff=s.camera.data[16+i]-s.prior.data[16+i];
++      distance+=diff*diff;
++      for(int j=0;j<3;++j) {
++        float dot=0;
++        for(int k=0;k<3;++k) dot+=s.prior.data[i*4+k]*s.camera.data[j*4+k];
++        f.rotation[i][j]=dot;
++      }
++    }
++    f.reset|=distance>16.f || f.rotation[2][2]<.85f;
++  }
++  if(f.reset || !s.camera.valid) {
++    for(int i=0;i<3;++i) for(int j=0;j<3;++j) f.rotation[i][j]=float(i==j);
++  }
++  if(zoom!=s.zoom) f.jitter_x=f.jitter_y=0;
++  s.zoom=zoom;
++  s.prior=s.camera;
++  s.last=now;
++  Constants c{s.sw,s.sh,w,h,dw,dh,s.zw,s.zh};
++  std::memcpy(c.rotation,f.rotation,sizeof(c.rotation));
++  c.focal[1]=1.f/std::tan(.5f*f.fov_y);
++  c.focal[0]=c.focal[1]*dh/dw;
++  c.sharp=float(rex::cvar::Query<double>("bfbc2_dx_sharpness"));
++  c.reset=f.reset;
++  ID3D12DescriptorHeap* heap=s.heaps[index].Get();
++  UINT step=s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++  auto cpu=[&](UINT offset) {
++    auto p=heap->GetCPUDescriptorHandleForHeapStart(); p.ptr+=offset*step; return p;
++  };
++  auto dispatch=[&](ID3D12PipelineState* pipeline,UINT offset,UINT x,UINT y) {
++    cmd->SetDescriptorHeaps(1,&heap);
++    cmd->SetComputeRootSignature(s.root.Get());
++    cmd->SetPipelineState(pipeline);
++    cmd->SetComputeRoot32BitConstants(0,sizeof(c)/4,&c,0);
++    auto gpu=heap->GetGPUDescriptorHandleForHeapStart(); gpu.ptr+=offset*step;
++    cmd->SetComputeRootDescriptorTable(1,gpu);
++    cmd->Dispatch((x+7)/8,(y+7)/8,1);
++  };
++  auto depth_desc=s.snapshot->GetDesc();
++  bool ms=depth_desc.SampleDesc.Count>1;
++  D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
++  srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++  srv.Format=depth_desc.Format==DXGI_FORMAT_R24G8_TYPELESS ?
++      DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
++  srv.ViewDimension=ms ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
++  if(!ms) srv.Texture2D.MipLevels=1;
++  s.device->CreateShaderResourceView(raw,nullptr,cpu(0));
++  s.device->CreateShaderResourceView(s.snapshot.Get(),&srv,cpu(1));
++  s.device->CreateUnorderedAccessView(s.color.Get(),nullptr,nullptr,cpu(2));
++  s.device->CreateUnorderedAccessView(s.z.Get(),nullptr,nullptr,cpu(3));
++  s.device->CreateUnorderedAccessView(s.mv.Get(),nullptr,nullptr,cpu(4));
++  s.device->CreateShaderResourceView(raw,nullptr,cpu(5));
++  s.device->CreateShaderResourceView(s.upscaled.Get(),nullptr,cpu(6));
++  s.device->CreateUnorderedAccessView(out.real.Get(),nullptr,nullptr,cpu(7));
++  s.device->CreateUnorderedAccessView(s.z.Get(),nullptr,nullptr,cpu(8));
++  s.device->CreateUnorderedAccessView(s.mv.Get(),nullptr,nullptr,cpu(9));
++  Transition(cmd,raw,paint,read);
++  dispatch(ms?s.depth_ms.Get():s.depth.Get(),0,w,h);
++  for(auto* tex:{s.color.Get(),s.z.Get(),s.mv.Get()}) Transition(cmd,tex,write,read);
++  if (Upscale(cmd,f)) {
++    Transition(cmd,s.upscaled.Get(),write,read);
++    Transition(cmd,out.real.Get(),paint,write);
++    dispatch(s.composite.Get(),5,dw,dh);
++    Transition(cmd,s.upscaled.Get(),read,write);
++    Transition(cmd,out.real.Get(),write,read);
++    if(s.fg) {
++      Transition(cmd,out.generated.Get(),paint,write);
++      s.fg=Generate(cmd,f,out);
++      Transition(cmd,out.generated.Get(),write,paint);
++      if(s.fg && !f.reset) out.interval_ms=std::clamp(f.frame_ms*.5f,.5f,16.67f);
++    }
++    Transition(cmd,out.real.Get(),read,paint);
++    if (!s.previous && s.misses) {
++      REXLOG_INFO("BC2 DX12 DLSS resumed after {} frames without scene depth",s.misses);
++      s.misses=0;
++    }
++    s.used=out.active=true;
++  } else {
++    s.Fail("evaluation");
++  }
++  for(auto* tex:{s.color.Get(),s.z.Get(),s.mv.Get()}) Transition(cmd,tex,read,write);
++  Transition(cmd,raw,read,paint);
++  ui::bc2::pair_submitted=out.interval_ms>0;
++}
++
++void EndFrame() {
++  s.pending=nullptr;
++  s.previous=s.used;
++  if(!s.used) ui::bc2::pair_submitted=false;
++  s.draws=0;
++  s.camera={};
++  s.captured=s.used=false;
++  auto& f=s.frame;
++  if(s.previous) {
++    UINT i=(s.phase++ % 32)+1;
++    f.jitter_x=Halton(i,2);
++    f.jitter_y=Halton(i,3);
++  } else f.jitter_x=f.jitter_y=0;
++  // Keep a fast producer from overwriting frames in the presentation mailbox.
++  // With no cap the game remains free-running, even when interpolation is active.
++  const bool pair=ui::bc2::pair_submitted && !ui::bc2::frontend;
++  ui::bc2::producer.Wait(ui::bc2::OutputLimit()*(pair ? .5 : 1.));
++}
++}  // namespace rex::graphics::d3d12::temporal
+diff --git a/src/graphics/d3d12/bc2_temporal.h b/src/graphics/d3d12/bc2_temporal.h
+new file mode 100644
+index 0000000..a7ba1ff
+--- /dev/null
++++ b/src/graphics/d3d12/bc2_temporal.h
+@@ -0,0 +1,19 @@
++#pragma once
++#include <rex/ui/d3d12/d3d12_presenter.h>
++namespace rex::graphics::d3d12 {
++class D3D12CommandProcessor;
++namespace temporal {
++using Presenter = ui::d3d12::D3D12Presenter;
++bool PendingChange();
++bool PendingDispatch();
++void Configure();
++void Shutdown();
++void Observe(uint64_t frame, UINT width, UINT height, const uint32_t* view);
++void Capture(D3D12CommandProcessor& cp, ID3D12Resource* depth);
++void Jitter(D3D12_VIEWPORT& viewport);
++void Prepare(Presenter::D3D12GuestOutputRefreshContext& context, uint64_t frame,
++             UINT width, UINT height, UINT scale_x, UINT scale_y);
++void Execute(ID3D12GraphicsCommandList* list, UINT index);
++void EndFrame();
++}  // namespace temporal
++}  // namespace rex::graphics::d3d12
+diff --git a/src/graphics/d3d12/bc2_temporal.hlsl b/src/graphics/d3d12/bc2_temporal.hlsl
+new file mode 100644
+index 0000000..a42a392
+--- /dev/null
++++ b/src/graphics/d3d12/bc2_temporal.hlsl
+@@ -0,0 +1,66 @@
++// Compiled during Install & Build. Input is the completed DX12 frame, including UI.
++cbuffer Frame : register(b0) {
++  uint2 sourceSize;
++  uint2 renderSize;
++  uint2 outputSize;
++  uint2 depthSize;
++  float4 rotation[3];
++  float2 focal;
++  float sharpness;
++  uint resetHistory;
++};
++Texture2D<float4> currentFrame : register(t0);
++SamplerState linearClamp : register(s0);
++#ifdef Composite
++Texture2D<float4> reconstructed : register(t1);
++RWTexture2D<float4> result : register(u0);
++[numthreads(8,8,1)]
++void main(uint3 p : SV_DispatchThreadID) {
++  if (any(p.xy >= outputSize)) return;
++  float2 uv = (p.xy + .5) / outputSize;
++  float4 raw = currentFrame.SampleLevel(linearClamp, uv, 0);
++  float3 c = reconstructed.Load(int3(p.xy,0)).rgb;
++  // Keep strong current-frame detail (reticles, kit text and weapon edges)
++  // when the rotation-only motion estimate disagrees with the guest frame.
++  float3 delta = abs(c - raw.rgb);
++  float reject = smoothstep(.09, .28, max(delta.r, max(delta.g,delta.b)));
++  float2 d = 1.0 / outputSize;
++  float3 sum = reconstructed.SampleLevel(linearClamp,uv+float2(d.x,0),0).rgb +
++               reconstructed.SampleLevel(linearClamp,uv-float2(d.x,0),0).rgb +
++               reconstructed.SampleLevel(linearClamp,uv+float2(0,d.y),0).rgb +
++               reconstructed.SampleLevel(linearClamp,uv-float2(0,d.y),0).rgb;
++  c += clamp(c - .25*sum,-.06,.06)*sharpness;
++  if (!all(isfinite(c))) c = raw.rgb;
++  result[p.xy] = float4(lerp(saturate(c),raw.rgb,reject),raw.a);
++}
++#else
++#ifdef DepthMS
++Texture2DMS<float> sceneDepth : register(t1);
++#else
++Texture2D<float> sceneDepth : register(t1);
++#endif
++RWTexture2D<float4> scene : register(u0);
++RWTexture2D<float> depthOut : register(u1);
++RWTexture2D<float2> motion : register(u2);
++[numthreads(8,8,1)]
++void main(uint3 p : SV_DispatchThreadID) {
++  if (any(p.xy >= renderSize)) return;
++  float2 uv = (p.xy+.5)/renderSize;
++  int2 q = min(uint2(uv*depthSize),depthSize-1);
++#ifdef DepthMS
++  uint w,h,count;
++  sceneDepth.GetDimensions(w,h,count);
++  float z = 0;
++  for (uint i=0;i<count;i++) z = max(z,sceneDepth.Load(q,i));
++#else
++  float z = sceneDepth.Load(int3(q,0));
++#endif
++  depthOut[p.xy] = z;
++  scene[p.xy] = currentFrame.SampleLevel(linearClamp,uv,0);
++  float3 ray = float3((uv*float2(2,-2)+float2(-1,1))/focal,-1);
++  float3 prev = float3(dot(rotation[0].xyz, ray), dot(rotation[1].xyz, ray),
++                       dot(rotation[2].xyz, ray));
++  float2 last = .5 + float2(.5,-.5)*focal*prev.xy/max(.001,-prev.z);
++  motion[p.xy] = (resetHistory || prev.z > -.001) ? float2(0,0) : (last-uv)*renderSize;
++}
++#endif
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index f066a4a..def2e38 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -21,6 +21,11 @@
+ #include <rex/dbg.h>
+ #include <rex/perf/counter.h>
+ #include <rex/graphics/d3d12/command_processor.h>
++#include <rex/ui/bc2_dx_timing.h>
++#include <rex/ui/bc2_video.h>
++#if BC2_DX_NGX
++#include "bc2_temporal.h"
++#endif
+ #include <rex/graphics/d3d12/queue_fence.h>
+ #include <rex/graphics/d3d12/native_rhi_d3d12.h>
+ #include <rex/graphics/native_guest_renderer.h>
+@@ -1777,6 +1782,9 @@ bool D3D12CommandProcessor::SetupContext() {
+ 
+ void D3D12CommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
++#if BC2_DX_NGX
++  temporal::Shutdown();
++#endif
+   ShutdownGpuTimestampResources();
+   ShutdownOcclusionQueryResources();
+ 
+@@ -2456,13 +2464,26 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+           InvokeNativeGuestOutputPostProcessor(native_context);
+         }
+ 
+-        EndSubmission(true);
+-        return true;
++#if BC2_DX_NGX
++        temporal::Prepare(static_cast<ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context),
++                          frame_current_, display_width, display_height,
++                          texture_cache_->draw_resolution_scale_x(), texture_cache_->draw_resolution_scale_y());
++#endif
++        return EndSubmission(true);
+       });
+ 
+   // End the frame even if did not present for any reason (the image refresher
+   // was not called), to prevent leaking per-frame resources.
+   EndSubmission(true);
++#if BC2_DX_NGX
++  const auto limit_start=ui::bc2::dx::Clock::now();
++  temporal::EndFrame();
++  ui::bc2::dx::profile.pacer=ui::bc2::dx::Us(limit_start);
++  ui::bc2::dx::profile.Flush(ui::bc2::pair_submitted);
++  if (temporal::PendingChange() && AwaitAllQueueOperationsCompletion()) temporal::Configure();
++#else
++  ui::bc2::dx::profile.Flush(false);
++#endif
+ }
+ 
+ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+@@ -2679,6 +2700,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+                    : 0;
+   {
+     REX_D3D12_DRAW_STAGE_TIMER(kDrawStageRenderTargetUs);
++#if BC2_DX_NGX
++    if (!normalized_depth_control.z_enable)
++      temporal::Capture(*this, render_target_cache_->SceneDepth());
++#endif
+     if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                       normalized_color_mask, *vertex_shader)) {
+       return false;
+@@ -2788,6 +2813,13 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     scissor.extent[1] *= draw_resolution_scale_y;
+ 
+     // Update viewport, scissor, blend factor and stencil reference.
++#if BC2_DX_NGX
++    if (host_render_targets_used && is_rasterization_done && normalized_depth_control.z_enable &&
++        !viewport_info.xy_offset[0] && !viewport_info.xy_offset[1]) {
++      temporal::Observe(frame_current_, viewport_info.xy_extent[0], viewport_info.xy_extent[1],
++                        &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 8*4]);
++    }
++#endif
+     UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
+   }
+ 
+@@ -3272,6 +3304,9 @@ bool D3D12CommandProcessor::IssueCopy() {
+   if (!BeginSubmission(true)) {
+     return false;
+   }
++#if BC2_DX_NGX
++  temporal::Capture(*this, render_target_cache_->SceneDepth());
++#endif
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
+   const bool gameplay_state_active = IsGameplayStateActive(kernel_state_);
+   // The app layer arms this around CPU screenshot grabs (Skate 3 photo flow);
+@@ -3562,6 +3597,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+   rb.submission_written[write_index] = submission_current_;
+   rb.written_size[write_index] = written_length;
+ 
++  auto& timing=ui::bc2::dx::profile;
++  const auto fence_before=timing.fence;
+   bool use_delayed_sync =
+       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
+   uint32_t read_index = write_index;
+@@ -3579,8 +3616,9 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+       const bool usable = rb.buffers[read_index] && rb.mapped_data[read_index] &&
+                           written_length <= rb.sizes[read_index] &&
+                           written_length <= rb.written_size[read_index];
+-      CheckSubmissionFence(submitted && usable && REXCVAR_GET(bfbc2_wait_previous_resolve)
+-                               ? prior : 0);
++      // A completed copy needs no fence poll or reclamation pass.
++      if (submitted && usable)
++        CheckSubmissionFence(REXCVAR_GET(bfbc2_wait_previous_resolve) ? prior : 0);
+       if (device_removed_) {
+         return false;
+       }
+@@ -3595,6 +3633,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+             previous, written_length, readback_mode == ReadbackResolveMode::kFast) ==
+         rex::graphics::readback::DelayedReadbackAction::kWaitForCurrent) {
+       is_cache_miss = true;
++      ++timing.drains;
+       read_index = write_index;
+       if (!AwaitAllQueueOperationsCompletion()) {
+         REXGPU_ERROR("Failed to await completion of resolve readback");
+@@ -3606,11 +3645,15 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     return false;
+   }
+ 
++  if (!use_delayed_sync) ++timing.drains;
++  timing.readback+=timing.fence-fence_before;
+   bool should_copy = (readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true;
+   if (should_copy && rb.buffers[read_index] && written_length <= rb.sizes[read_index] &&
+       rb.mapped_data[read_index]) {
+     uint8_t* destination = memory_->TranslatePhysical(written_address);
+     if (destination) {
++      ++timing.copies;
++      timing.bytes+=written_length;
+       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
+     }
+   }
+@@ -3643,6 +3686,7 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+         const std::chrono::steady_clock::time_point wait_start = std::chrono::steady_clock::now();
+         const DWORD wait_result = WaitForSingleObject(fence_completion_event_, INFINITE);
+         const DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
++        ui::bc2::dx::profile.fence+=ui::bc2::dx::Us(wait_start);
+         if (ui::Presenter* wait_presenter = graphics_system_->presenter()) {
+           wait_presenter->AddGuestFrameWaitMicroseconds(
+               uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+@@ -3702,6 +3746,7 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+       const std::chrono::steady_clock::time_point wait_start = std::chrono::steady_clock::now();
+       const DWORD wait_result = WaitForSingleObject(fence_completion_event_, INFINITE);
+       const DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
++      ui::bc2::dx::profile.fence+=ui::bc2::dx::Us(wait_start);
+       if (ui::Presenter* wait_presenter = graphics_system_->presenter()) {
+         wait_presenter->AddGuestFrameWaitMicroseconds(
+             uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+@@ -4018,7 +4063,11 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+ 
+     {
+       PROFILE_SCOPE_COUNTER(kCpuD3D12PipelineEndUs);
++      auto& timing=ui::bc2::dx::profile;
++      ++timing.submissions;
++      const auto pipeline_start=ui::bc2::dx::Clock::now();
+       pipeline_cache_->EndSubmission();
++      timing.pipeline+=ui::bc2::dx::Us(pipeline_start);
+     }
+ 
+     // Submit barriers now because resources with the queued barriers may be
+@@ -4039,6 +4088,20 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+     {
+       PROFILE_SCOPE_COUNTER(kCpuD3D12DeferredExecuteUs);
+       deferred_command_list_.Execute(command_list_, command_list_1_);
++#if BC2_DX_NGX
++      static_assert(kQueueFrames == 3);
++      if (is_closing_frame && temporal::PendingDispatch()) {
++        const UINT index=UINT(frame_current_ % kQueueFrames);
++        auto& timings=gpu_timestamp_frames_[index];
++        if (gpu_timestamp_resources_available_ && timings.frame==frame_current_ &&
++            timings.frame_start_query!=UINT32_MAX && timings.query_count+2<=kMaxGpuTimestampQueriesPerFrame) {
++          timings.temporal_start_query=timings.query_count++;
++          command_list_->EndQuery(gpu_timestamp_query_heap_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,
++                                  timings.query_base+timings.temporal_start_query);
++        }
++        temporal::Execute(command_list_,index);
++      }
++#endif
+     }
+     if (is_closing_frame) {
+       ResolveGpuTimestampFrame(command_list_);
+@@ -4174,6 +4237,9 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
+   viewport.Height = float(viewport_info.xy_extent[1]);
+   viewport.MinDepth = viewport_info.z_min;
+   viewport.MaxDepth = viewport_info.z_max;
++#if BC2_DX_NGX
++  if (normalized_depth_control.z_enable) temporal::Jitter(viewport);
++#endif
+   SetViewport(viewport);
+ 
+   // Scissor.
+@@ -5539,7 +5605,12 @@ void D3D12CommandProcessor::BeginGpuTimestampFrame() {
+   frame.bucket_start_queries.clear();
+   frame.counter_ids.clear();
+   frame.counter_start_queries.clear();
+-  if (gpu_timestamp_draws_enabled_ && gpu_timestamp_query_heap_) {
++  frame.temporal_start_query=UINT32_MAX;
++  // Total GPU span and the optional NGX pass only need 2-3 timestamps per
++  // frame. Keep these available with per-draw profiling disabled.
++  const auto* presenter=graphics_system_->presenter();
++  if (gpu_timestamp_query_heap_ && (gpu_timestamp_draws_enabled_ ||
++                                    (presenter && presenter->GuestFrameStatsEnabled()))) {
+     frame.frame_start_query = frame.query_count++;
+     deferred_command_list_.D3DEndQuery(gpu_timestamp_query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                        frame.query_base + frame.frame_start_query);
+@@ -5593,6 +5664,12 @@ void D3D12CommandProcessor::ProcessGpuTimestampResults() {
+     if (frame.frame_start_query != UINT32_MAX && frame.frame_end_query != UINT32_MAX) {
+       uint64_t start = timestamps[frame.frame_start_query];
+       uint64_t end = timestamps[frame.frame_end_query];
++      unsigned temporal_us = 0;
++      if (frame.temporal_start_query != UINT32_MAX) {
++        const auto begin = timestamps[frame.temporal_start_query];
++        if (end > begin) temporal_us = unsigned((end-begin)*1000000ull/gpu_timestamp_frequency_);
++      }
++      ui::bc2::dx::temporal_us.store(temporal_us,std::memory_order_relaxed);
+       if (end > start) {
+         int64_t elapsed_us =
+             static_cast<int64_t>((end - start) * uint64_t(1000000) / gpu_timestamp_frequency_);
+diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
+index f49b150..5bd6cc5 100644
+--- a/src/ui/d3d12/d3d12_presenter.cpp
++++ b/src/ui/d3d12/d3d12_presenter.cpp
+@@ -10,6 +10,9 @@
+  */
+ 
+ #include <rex/ui/bc2_frame_stats.h>
++#include <rex/ui/bc2_video.h>
++#include <rex/ui/bc2_dx_timing.h>
++#include <thread>
+ #include <algorithm>
+ #include <atomic>
+ #include <climits>
+@@ -639,6 +642,10 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
+     }
+   }
+   D3D12GuestOutputRefreshContext context(is_8bpc_out_ref, guest_output_resource_ref.second.Get());
++  auto& temporal = temporal_outputs_[mailbox_index];
++  temporal.active = false;
++  temporal.interval_ms = 0;
++  context.temporal = &temporal;
+   bool refresher_succeeded = refresher(context);
+   // Even if the refresher has returned false, it still might have submitted
+   // some commands referencing the resource. It's better to put an excessive
+@@ -669,6 +676,58 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
+ }
+ 
+ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawers) {
++  TemporalOutput frame;
++  GuestOutputProperties guest_output_properties;
++  GuestOutputPaintConfig guest_output_paint_config;
++  Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
++  {
++    PROFILE_SCOPE_COUNTER(kCpuD3D12PaintConsumeUs);
++    uint32_t guest_output_mailbox_index;
++    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
++        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
++    if (guest_output_mailbox_index != UINT32_MAX) {
++      guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
++      auto& slot = temporal_outputs_[guest_output_mailbox_index];
++      if (slot.active && slot.real) {
++        frame = slot;
++        slot.interval_ms = 0;  // UI repaints must never replay an interpolated frame.
++        guest_output_resource = frame.real;
++        auto size = frame.real->GetDesc();
++        guest_output_properties.frontbuffer_width = UINT(size.Width);
++        guest_output_properties.frontbuffer_height = size.Height;
++      }
++    }
++    // Incremented the reference count of the guest output resource - safe to
++    // leave the consumer critical section now as everything here either will be
++    // using the new reference or is exclusively owned by main target painting
++    // (and multiple threads can't paint the main target at the same time).
++  }
++
++#if BC2_DX_NGX
++  if (frame.interval_ms > 0 && frame.generated) {
++    auto start = std::chrono::steady_clock::now();
++    auto result = PaintImage(execute_ui_drawers, guest_output_properties, guest_output_paint_config,
++                             frame.generated, true, true, true);
++    if (result != PaintResult::kPresented) return result;
++    if (!REXCVAR_GET(d3d12_present_frame_limiter) && !REXCVAR_GET(d3d12_strict_vsync_present))
++      std::this_thread::sleep_until(start + std::chrono::microseconds(int64_t(frame.interval_ms * 1000)));
++    struct Replay {
++      Replay() { bc2::replay_overlay = true; }
++      ~Replay() { bc2::replay_overlay = false; }
++    } replay;
++    return PaintImage(execute_ui_drawers, guest_output_properties, guest_output_paint_config,
++                      guest_output_resource, true, false, true);
++  }
++#endif
++  return PaintImage(execute_ui_drawers, guest_output_properties, guest_output_paint_config,
++                    guest_output_resource, frame.active, false, false);
++}
++
++Presenter::PaintResult D3D12Presenter::PaintImage(
++    bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
++    const GuestOutputPaintConfig& guest_output_paint_config,
++    Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource,
++    bool active, bool generated, bool paired) {
+   const uint64_t host_frequency = rex::chrono::Clock::QueryHostTickFrequency();
+   PROFILE_SCOPE_COUNTER(kCpuD3D12PaintTotalUs);
+   if (paint_context_.swap_chain_frame_latency_waitable &&
+@@ -707,23 +766,6 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+ 
+   // Draw the guest output.
+ 
+-  GuestOutputProperties guest_output_properties;
+-  GuestOutputPaintConfig guest_output_paint_config;
+-  Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
+-  {
+-    PROFILE_SCOPE_COUNTER(kCpuD3D12PaintConsumeUs);
+-    uint32_t guest_output_mailbox_index;
+-    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+-        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
+-    if (guest_output_mailbox_index != UINT32_MAX) {
+-      guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
+-    }
+-    // Incremented the reference count of the guest output resource - safe to
+-    // leave the consumer critical section now as everything here either will be
+-    // using the new reference or is exclusively owned by main target painting
+-    // (and multiple threads can't paint the main target at the same time).
+-  }
+-
+   rex::perf::ScopedCounterTimer paint_record_timer(
+       rex::perf::CounterId::kCpuD3D12PaintRecordUs);
+ 
+@@ -1292,7 +1334,9 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+     }
+     {
+       PROFILE_SCOPE_COUNTER(kCpuD3D12PresentWaitUs);
++      const auto limit_start=bc2::dx::Clock::now();
+       PreciseWaitUntilHostTick(paint_context_.frame_limiter_next_present_tick, host_frequency);
++      bc2::dx::present_wait.fetch_add(bc2::dx::Us(limit_start),std::memory_order_relaxed);
+     }
+     paint_context_.frame_limiter_next_present_tick += limiter_interval_ticks;
+   }
+@@ -1301,14 +1345,18 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+   UINT present_flags =
+       strict_vsync_present
+           ? 0
+-          : (DXGI_PRESENT_RESTART |
++          : ((paired ? 0 : DXGI_PRESENT_RESTART) |
+              (paint_context_.swap_chain_allows_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0));
+   HRESULT present_result;
+   {
+     PROFILE_SCOPE_COUNTER(kCpuD3D12PresentUs);
++    const auto present_start=bc2::dx::Clock::now();
+     present_result = paint_context_.swap_chain->Present(sync_interval, present_flags);
++    bc2::dx::present_call.fetch_add(bc2::dx::Us(present_start),std::memory_order_relaxed);
++    bc2::dx::present_count.fetch_add(1,std::memory_order_relaxed);
+     if (present_result == S_OK)
+-      bc2::presentation.Record(1, bc2::Upscaler::Off, bc2::Generator::Off, false);
++      bc2::presentation.Record(1, active ? bc2::Upscaler::DLSS : bc2::Upscaler::Off,
++                               paired ? bc2::Generator::NVIDIA : bc2::Generator::Off, generated);
+   }
+   // Even if presentation has failed, work might have been enqueued anyway
+   // internally before the failure according to Jesse Natalie from the DirectX
+diff --git a/src/ui/overlay/fps_overlay.cpp b/src/ui/overlay/fps_overlay.cpp
+index 8d55d04..1f526d7 100644
+--- a/src/ui/overlay/fps_overlay.cpp
++++ b/src/ui/overlay/fps_overlay.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include <imgui.h>
+ #include <rex/ui/bc2_frame_stats.h>
++#include <rex/ui/bc2_dx_timing.h>
++#include <rex/ui/bc2_video.h>
+ #include <rex/cvar.h>
+ 
+ namespace rex::ui {
+@@ -43,6 +45,15 @@ void FpsOverlayDialog::OnDraw(ImGuiIO& io) {
+     if (output.fps > 0) ImGui::Text("Presented FPS  %.0f", output.fps);
+     else ImGui::TextUnformatted("Presented FPS  --");
+     ImGui::PushFont(nullptr, 14.0f);
++#if BC2_VK_TEMPORAL
++    const double limit = bc2::OutputLimit();
++    if (limit > 0 && output.generator != bc2::Generator::Off)
++      ImGui::Text("Cap %.0f / render target %.1f", limit, limit * .5);
++    else if (limit > 0)
++      ImGui::Text("FPS cap %.0f", limit);
++    else
++      ImGui::TextUnformatted("FPS cap off");
++#endif
+     const auto active_color = ImVec4(.58f, 1.f, .64f, 1.f);
+     const auto inactive_color = ImVec4(1.f, .8f, .4f, 1.f);
+     const auto off_color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+@@ -63,12 +74,16 @@ void FpsOverlayDialog::OnDraw(ImGuiIO& io) {
+       else if (selected) ImGui::TextColored(inactive_color, "%s inactive", selected);
+       else ImGui::TextColored(off_color, "Off");
+     };
+-    // Preferences can change in F1 before restart. They may explain
+-    // inactivity but must never be used to infer a successful dispatch.
+-    const auto choice = up ? std::string() : rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
++    // A request is not evidence of a successful dispatch or presentation.
++    const bool dx12 = rex::cvar::Query<std::string>("gpu_backend") != "vulkan";
++    const auto choice = up ? std::string() : dx12 ?
++        (rex::cvar::Query<bool>("bfbc2_dx_dlss") ? "dlss" : "off") :
++        rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
+     status("Upscaler ", up, choice == "dlss" ? "DLSS" : choice == "dlaa" ? "DLAA" :
+            choice == "fsr3" ? "FSR 3" : choice == "fsr3_native" ? "FSR 3 Native AA" : nullptr);
+-    status("Frame gen", fg, fg ? nullptr : rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? "FSR 3" :
++    status("Frame gen", fg, fg ? nullptr : dx12 ?
++           (rex::cvar::Query<bool>("bfbc2_dx_dlssg") ? "DLSS-G" : nullptr) :
++           rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? "FSR 3" :
+            rex::cvar::Query<bool>("bfbc2_vk_dlssg") ? "DLSS-G" : nullptr);
+     ImGui::Separator();
+     if (rendered) {
+@@ -78,7 +93,13 @@ void FpsOverlayDialog::OnDraw(ImGuiIO& io) {
+       }
+       // Time the GPU emulation thread spent blocked on host GPU fences last
+       // frame: near the frame time = GPU-bound, near zero = thread-bound.
+-      ImGui::Text("wait %.2f ms", stats.wait_ms);
++      ImGui::Text("GPU wait %.2f ms", stats.wait_ms);
++      if (dx12) {
++        ImGui::Text("Readback wait %.2f ms", bc2::dx::last_resolve.load() / 1000.);
++        ImGui::Text("Limiter wait %.2f ms", bc2::dx::last_pacer.load() / 1000.);
++        if (output.upscaler == bc2::Upscaler::DLSS)
++          ImGui::Text("DLSS passes %.2f ms", bc2::dx::temporal_us.load() / 1000.);
++      }
+       if (stats.gpu_ms > 0.0) {
+         // Device-timeline span of a recent frame (first to last command,
+         // including idle gaps between submissions).

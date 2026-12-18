@@ -201,6 +201,7 @@ main::-webkit-scrollbar-thumb, .console::-webkit-scrollbar-thumb, .sidebar::-web
 .seg button:hover { color: var(--text); background: #1b2029; }
 .seg button.on { background: #262d39; color: var(--text); box-shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 1px 3px rgba(0,0,0,.3); }
 .seg button.on.accent { background: var(--accent); color: var(--accent-ink); }
+.seg .custom-value { padding: 5px 11px; border-radius: 6px; font-size: 13px; font-weight: 600; background: var(--accent); color: var(--accent-ink); cursor: help; overflow-wrap: anywhere; }
 .toggle { width: 40px; height: 22px; border-radius: 22px; background: var(--line2); border: 0; position: relative; flex: none; transition: background .15s; }
 .toggle::after { content: ''; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #cfd5df; transition: left .15s; }
 .toggle.on { background: var(--accent); }

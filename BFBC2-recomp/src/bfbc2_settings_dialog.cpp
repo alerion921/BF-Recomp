@@ -50,10 +50,10 @@ constexpr std::array<KeybindSpec, RuntimeSettingsView::kKeybindCount>
 
 constexpr std::array<const char*, 7> kAnisotropyLabels = {
     "Game default", "Off", "1x", "2x", "4x", "8x", "16x"};
-constexpr std::array<const char*, 7> kFrameRateLabels = {
-    "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "165 FPS", "240 FPS"};
-constexpr std::array<double, 7> kFrameRates = {
-    30.0, 60.0, 90.0, 120.0, 144.0, 165.0, 240.0};
+constexpr std::array<const char*, 8> kFrameRateLabels = {
+    "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "165 FPS", "240 FPS", "300 FPS"};
+constexpr std::array<double, 8> kFrameRates = {
+    30.0, 60.0, 90.0, 120.0, 144.0, 165.0, 240.0, 300.0};
 
 int ClosestFrameRateIndex(double value) {
   int closest = 0;
@@ -306,8 +306,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
           ImGui::EndCombo();
         }
         ImGui::TextDisabled("The lower of the gameplay and main menu limits applies in menus.");
-        if (rex::cvar::Query<std::string>("gpu_backend") == "vulkan")
-          ImGui::TextDisabled("The cap includes generated frames. At 2x, rendered FPS targets half the cap.");
+        ImGui::TextDisabled("The cap includes generated frames. At 2x, rendered FPS targets half the cap.");
       }
       ImGui::EndTabItem();
     }
@@ -415,6 +414,22 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
           ImGui::EndCombo();
         }
       } else {
+        ImGui::TextUnformatted("Direct3D 12 upscaling (live)");
+        DrawBool("bfbc2_dx_dlss", "NVIDIA DLSS Super Resolution",
+                 "Uses the completed DX12 frame. Requires an RTX GPU and scene depth.");
+        const bool dlss = rex::cvar::Query<bool>("bfbc2_dx_dlss");
+        ImGui::BeginDisabled(!dlss);
+        int quality = rex::cvar::Query<int32_t>("bfbc2_dx_quality") - 1;
+        if (ImGui::Combo("DLSS quality", &quality, "Quality\0Balanced\0Performance\0"))
+          Apply("bfbc2_dx_quality", std::to_string(quality + 1));
+        int sharp = int(std::round(20.0 * rex::cvar::Query<double>("bfbc2_dx_sharpness")));
+        if (ImGui::SliderInt("DLSS sharpness", &sharp, 0, 20, "%d / 20"))
+          Apply("bfbc2_dx_sharpness", std::to_string(sharp / 20.0));
+        DrawBool("bfbc2_dx_dlssg", "NVIDIA DLSS Frame Generation (2x)",
+                 "Includes generated frames in the FPS cap. Disable for a rendered FPS benchmark.");
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Gameplay only. F2 shows active effects. Camera motion is estimated.");
+        ImGui::Separator();
         ImGui::TextUnformatted("Direct3D 12 performance");
         DrawBool("bfbc2_wait_previous_resolve", "Reduce GPU waits",
                  "Wait for the previous GPU copy when available in fast readback mode.");
@@ -424,7 +439,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
                  "Enable the FPS counter to see GPU draw and resolve timings. Profiling adds overhead.");
       }
       DrawBool("presenter_present_cadence_log", "Log frame pacing",
-               "Write frame timing variation to the game log every 600 frames.");
+               "Log timing variation and DX12 frame limits, fence waits, readbacks and presentation time.");
       ImGui::EndTabItem();
     }
 
