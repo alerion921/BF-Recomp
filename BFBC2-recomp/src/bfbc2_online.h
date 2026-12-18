@@ -20,6 +20,9 @@ namespace bfbc2 {
 // address being joined); empty when neither hosting nor joining.
 std::vector<std::string> OnlineSettingsDirectives();
 
+// Defer the launcher request while the renderer prepares its first frame.
+void SetOnlineGraphicsPending(bool pending);
+
 class OnlineMode {
  public:
   ~OnlineMode() { Shutdown(); }

@@ -48,9 +48,10 @@ through without issues.
 
 - Rendering uses ReXGlue's emulated Xenos pipeline with D3D12 and Vulkan
   backends.
-- Optional and experimental: the ReGPU renderer, higher draw resolutions,
-  and local PC texture replacements (D3D12 only). The native static
-  renderer is a default-off diagnostic, not a play mode.
+- ReGPU is an experimental Direct3D 12 alternative with DLSS, FSR,
+  AMD frame generation and DXR contact shadows and ambient occlusion.
+  The default ReXGlue renderer supports local PC texture replacements on
+  Direct3D 12. The native static renderer is a separate diagnostic.
 - Not every level and setting combination has been tested. Remaining
   rough edges, such as errors when the game shuts down, are tracked in
   [Known issues and investigations](docs/Implementation/KnownIssues.md).
@@ -93,9 +94,10 @@ original file. It also enables fast resolve readback, which is required for
 SP_01's rendered scene rather than only its text and HUD overlays.
 
 Press **F1** while the game is running to open the in-game settings menu.
-It exposes only settings verified safe to change live, applies them
-immediately, and saves them automatically. Gameplay input is suppressed while
-the menu owns keyboard or mouse input, but the game simulation does not pause.
+On ReGPU the same controls open in an owned panel over the game. Video,
+controls and audio settings save as you change them. Changes under
+**ReGPU → Graphics** take effect on the next launch. Opening settings
+does not pause the simulation.
 See [Launcher and in-game settings](docs/Implementation/LauncherAndRuntimeSettings.md)
 for the complete startup/runtime split.
 
@@ -104,6 +106,9 @@ clock for client frames. It defaults to on. The Direct3D 12 gameplay limit
 sets a ceiling on presentation while the simulation keeps its original tick
 rate. The main menu defaults to 30 FPS. Choose 60 FPS or **Follow gameplay**
 to change it. Turn off **Unlock gameplay FPS** to restore console timing.
+
+See [Graphics and upscaling](docs/GraphicsOptions.md) for the differences
+between ReXGlue and ReGPU, the 1440p presets, and how to read the FPS overlay.
 
 Focus the game window and press Enter at the title screen. Mouse capture uses
 native relative motion on Win32 and SDL and releases automatically when the

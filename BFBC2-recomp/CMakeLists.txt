@@ -13,6 +13,11 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
     add_compile_options(-msse4.1)
 endif()
 
+# ReXGlue ships compiled CAS and FSR 1 shaders. Its public presenter types
+# depend on this define, so set it for the SDK and all its consumers.
+if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_easu_ps.h")
+    add_compile_definitions(REX_HAS_FIDELITYFX_SDK=1)
+endif()
 include(generated/rexglue.cmake)
 
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
@@ -26,6 +31,17 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
 endforeach()
 
 option(BFBC2_ENABLE_REGPU "Build the experimental ReGPU graphics system (Windows AMD64, D3D12)" OFF)
+# Existing portable launchers set BFBC2_ENABLE_REGPU=OFF and pass the
+# bundled Python path. Include the selectable renderer on those builds too.
+set(_bc2_pack_default OFF)
+if(WIN32 AND Python3_EXECUTABLE MATCHES "/Tools/python/python.exe$" AND
+   EXISTS "${CMAKE_SOURCE_DIR}/../bf1943-recomp/tools/fetch_dlss.py")
+    set(_bc2_pack_default ON)
+endif()
+option(BFBC2_GRAPHICS_PACK "Include ReGPU, NGX DLSS and FidelityFX upscaling" ${_bc2_pack_default})
+if(BFBC2_GRAPHICS_PACK)
+    set(BFBC2_ENABLE_REGPU ON)
+endif()
 if(BFBC2_ENABLE_REGPU)
     include(cmake/bfbc2_regpu.cmake)
 endif()
@@ -95,8 +111,19 @@ if(WIN32)
 endif()
 
 if(BFBC2_ENABLE_REGPU)
-    target_sources(bfbc2_recomp PRIVATE src/bfbc2_regpu_graphics_system.cpp)
-    target_link_libraries(bfbc2_recomp PRIVATE regpu)
+    target_sources(bfbc2_recomp PRIVATE src/bfbc2_regpu_graphics_system.cpp
+        src/bfbc2_regpu_menu.cpp
+        src/bfbc2_regpu_boot.cpp
+        "${REXSDK_DIR}/thirdparty/imgui/backends/imgui_impl_win32.cpp"
+        "${REXSDK_DIR}/thirdparty/imgui/backends/imgui_impl_dx11.cpp")
+    target_link_libraries(bfbc2_recomp PRIVATE regpu d3d11 d3dcompiler comctl32 dwmapi imm32 gdi32)
+    if(BFBC2_GRAPHICS_PACK)
+        target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_GRAPHICS_PACK=1)
+        add_custom_command(TARGET bfbc2_recomp POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${BFBC2_GRAPHICS_DLLS} "$<TARGET_FILE_DIR:bfbc2_recomp>"
+            VERBATIM)
+    endif()
     target_compile_definitions(bfbc2_recomp PRIVATE
         BFBC2_HAS_REGPU=1
         BFBC2_REGPU_REVISION="${BFBC2_REGPU_REVISION}"

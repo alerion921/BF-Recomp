@@ -1,0 +1,425 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e65d99a..ca49677 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -59,7 +59,7 @@ endif()
+ set(REGPU_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated")
+ file(MAKE_DIRECTORY "${REGPU_GENERATED}")
+ add_custom_command(OUTPUT "${REGPU_GENERATED}/fsr1_cs.h"
+-    COMMAND py -3 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_hlsl.py" "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/fsr1.hlsl" "${REGPU_GENERATED}/fsr1_cs.h"
++    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_hlsl.py" "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/fsr1.hlsl" "${REGPU_GENERATED}/fsr1_cs.h"
+             EasuMain,RcasMain,DepthCopyMain,GammaMain,EnhanceMain "${REGPU_FFX}/api/internal/gpu" "${REGPU_FFX}/upscalers/fsr3/include/gpu/fsr1"
+     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/fsr1.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_hlsl.py")
+ list(APPEND REGPU_SOURCES "${REGPU_GENERATED}/fsr1_cs.h")
+@@ -79,7 +79,8 @@ endif()
+ if(REGPU_DLSS)
+     target_compile_definitions(regpu PRIVATE REGPU_DLSS=1)
+     target_include_directories(regpu PRIVATE "${REGPU_DLSS_DIR}/include")
+-    target_link_libraries(regpu PUBLIC "${REGPU_DLSS_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
++    # The launcher uses the DLL CRT and the same pinned NGX package as BF1943.
++    target_link_libraries(regpu PUBLIC "${REGPU_DLSS_DIR}/lib/nvsdk_ngx_d.lib")
+ endif()
+ 
+ # Build check only: ReGPU linked with nothing else (no unresolved symbols from a game).
+diff --git a/include/regpu/regpu.h b/include/regpu/regpu.h
+index aef445f..17459f5 100644
+--- a/include/regpu/regpu.h
++++ b/include/regpu/regpu.h
+@@ -22,6 +22,10 @@ struct Config
+     bool vsync = true;
+     uint32_t maxFps = 60;                // frame cap
+     bool enhance = false;                // enhanced lighting post pass (experimental)
++    uint32_t colorGrade = 0;             // BC2 final image look
++    float saturation = 1.0f, brightness = 1.0f;
++    bool frameGeneration = false, showFps = false;
++    uint32_t rayEffects = 0; // bit 0 contact shadows, bit 1 ambient occlusion
+     uint32_t msaa = 1;                   // samples per pixel: 1 (off), 2, 4 or 8
+     // Upscaling: the 3D scene renders smaller and is upscaled before post-processing and the
+     // HUD, which stay at full resolution. Fsr3 and Dlss need REGPU_FSR3 / REGPU_DLSS builds.
+diff --git a/src/gpu/fsr1.hlsl b/src/gpu/fsr1.hlsl
+index e6979d5..fd9662d 100644
+--- a/src/gpu/fsr1.hlsl
++++ b/src/gpu/fsr1.hlsl
+@@ -95,7 +95,26 @@ void EnhanceMain(uint3 id : SV_DispatchThreadID)
+     const float4 u = src.Load(int3(p.x, max(p.y - 1, 0), 0));
+     const float4 d = src.Load(int3(p.x, min(p.y + 1, last.y), 0));
+     const float4 blur = (l + r + u + d) * 0.25;
+-    dst[id.xy] = float4(saturate(c.rgb + strength * (c.rgb - blur.rgb)), c.a);
++    float3 rgb = saturate(c.rgb + strength * (c.rgb - blur.rgb));
++    const float3 weights = float3(0.2126, 0.7152, 0.0722);
++    float y = dot(rgb, weights);
++    rgb = lerp(y.xxx, rgb, asfloat(rcasCon.z));
++    uint grade = rcasCon.y;
++    if (grade == 1u) // enhanced: lift dark detail, roll off highlights
++        rgb += 0.23 * rgb * (1.0 - rgb);
++    else if (grade == 2u)
++        rgb = (lerp(y.xxx, rgb, 1.25) - 0.5) * 1.08 + 0.5;
++    else if (grade == 3u)
++    {
++        float edge = length(c.rgb - blur.rgb);
++        rgb = floor(saturate(rgb) * 7.0 + 0.5) / 7.0;
++        rgb *= 1.0 - 0.72 * smoothstep(0.08, 0.28, edge);
++    }
++    else if (grade == 4u)
++        rgb = smoothstep(0.04, 0.93, y).xxx;
++    else if (grade == 5u)
++        rgb = lerp(rgb, y * float3(1.13, 1.01, 0.82), 0.72);
++    dst[id.xy] = float4(saturate(rgb * asfloat(rcasCon.w)), c.a);
+ }
+ 
+ // 64 threads, each a 2x2 quad of a 16x16 tile (the layout FSR 1 is written for).
+diff --git a/src/gpu/gpu.cpp b/src/gpu/gpu.cpp
+index a71d2b9..0f503ce 100644
+--- a/src/gpu/gpu.cpp
++++ b/src/gpu/gpu.cpp
+@@ -1610,14 +1610,16 @@ void CommandProcessorLoop(PPCContext& ctx)
+ uint32_t FrameCap()
+ {
+     static const uint32_t refresh = DisplayRefreshHz();
+-    const Settings& s = GetSettings();
+-    uint32_t c = s.maxFps;
+-    if (s.vsync)
++    Settings& s = GetSettings();
++    const auto limit = std::atomic_ref(s.maxFps).load();
++    const bool sync = std::atomic_ref(s.vsync).load();
++    uint32_t c = limit;
++    if (sync)
+         c = std::min(c, refresh);
+     c = std::max(c, 30u);
+     static std::atomic<uint32_t> logged{ 0 };
+     if (logged.exchange(c) != c)
+-        Log("gpu: frame cap %u fps (max %u, vsync %s)", c, s.maxFps, s.vsync ? "on" : "off");
++        Log("gpu: frame cap %u fps (max %u, vsync %s)", c, limit, sync ? "on" : "off");
+     return c;
+ }
+ 
+@@ -1770,8 +1772,8 @@ void PaceSwap(uint64_t frame)
+ void regpu::SetFrameLimit(uint32_t maxFps, bool vsync)
+ {
+     Settings& s = GetSettings();
+-    s.maxFps = maxFps;
+-    s.vsync = vsync;
++    std::atomic_ref(s.maxFps).store(maxFps);
++    std::atomic_ref(s.vsync).store(vsync);
+ }
+ 
+ // Driver entry points (include/regpu/driver.h) ------------------------------
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+index 2d23e1e..1b77a39 100644
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -40,6 +40,7 @@
+ #include "gpu/fsr3.h"
+ #include "gpu/recorded_list.h"
+ #include "fsr1_cs.h"
++#include "bc2_effects.h"
+ #include <DirectXPackedVector.h>
+ #include "live_switch.h"
+ #include "settings.h"
+@@ -99,6 +100,9 @@ float g_sceneScale = 1.0f;
+ // The scene of this frame is still being drawn and is upscaled when it is done (any
+ // upscaler; with a temporal one, also at native scale for anti-aliasing).
+ bool g_scenePhase = false;
++const char* g_bc2Scaler = "Native";
++bool g_bc2Traced = false;
++UINT g_bc2DepthRows = 0;
+ // A temporal upscaler this frame: the scene's main view draws with motion vectors and jitter.
+ bool g_temporal = false;
+ struct Upscale
+@@ -2646,9 +2650,18 @@ void BeginFrameIfNeeded()
+     // This frame's scene phase and scale (see UpscaleScene).
+     {
+         const Settings& st = GetSettings();
+-        const bool temporalUpscaler = st.upscaler == Settings::Upscaler::Dlss || st.upscaler == Settings::Upscaler::Fsr3;
++        // Skip jitter and motion-vector variants if the NVIDIA backend cannot run.
++        const bool dlss = st.upscaler == Settings::Upscaler::Dlss;
++        const bool temporalUpscaler = (dlss && DlssInit(g_r.device)) || st.upscaler == Settings::Upscaler::Fsr3;
++        if (dlss && !temporalUpscaler)
++        {
++            LOG_ONCE("BC2: DLSS unavailable, using spatial scaling or native output");
++        }
+         const float scale = st.SceneScale();
+         g_upscale.switchedThisFrame = false;
++        g_bc2Scaler = "Native";
++        g_bc2Traced = false;
++        g_bc2DepthRows = 0;
+         g_scenePhase = st.upscaler != Settings::Upscaler::Off && (temporalUpscaler || scale < 1.0f) && g_r.frame >= g_upscale.retryFrame &&
+             (!temporalUpscaler || TemporalInit());
+         g_temporal = g_scenePhase && temporalUpscaler;
+@@ -6473,6 +6486,8 @@ void CopySceneDepth(const D3D12_RECT& gameRect)
+     C().list->SetComputeRootSignature(g_upscale.root.Get());
+     C().list->SetComputeRoot32BitConstants(0, 24, c, 0);
+     C().list->SetPipelineState(g_upscale.depthCopy.Get());
++    if (r.left == 0 && UINT(r.right) >= g_upscale.renderWidth && UINT(r.top) <= g_bc2DepthRows)
++        g_bc2DepthRows = std::max(g_bc2DepthRows, UINT(r.bottom));
+     C().list->SetComputeRootDescriptorTable(1, Gpu(g_r.srvHeap.Get(), slots, g_r.srvStride));
+     C().list->SetComputeRootDescriptorTable(2, Gpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
+     C().list->Dispatch((c[20] + 7) / 8, (c[21] + 7) / 8, 1);
+@@ -6602,6 +6617,27 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
+     // NGX records into the real command list (after everything recorded so far).
+     const bool ok = dlss ? DlssEvaluate(C().list->Real(), setup, in)
+                          : Fsr3Evaluate(g_r.device, C().list->Real(), setup, in, GetSettings().sharpness);
++    // BlitResolve floors fractional sizes, while BeginTemporalFrame rounds.
++    // At 1440p Quality this can be 1706 vs 1707. Require coverage of the
++    // actual input, and reject unrelated or partial targets.
++    if (ok && g_bc2DepthRows >= inHeight &&
++        inWidth <= g_upscale.renderWidth && g_upscale.renderWidth - inWidth <= 1 &&
++        inHeight <= g_upscale.renderHeight && g_upscale.renderHeight - inHeight <= 1 &&
++        outWidth == OutputWidth() && outHeight == OutputHeight())
++    {
++        if (GetSettings().frameGeneration)
++            bc2fx::PrepareFrame(C().list->Real(), setup, in);
++#ifdef BC2_DXR
++        auto& f = Frame();
++        if (GetSettings().rayEffects && f.descriptorsUsed + 2 <= kDescriptorsPerFrame)
++        {
++            const UINT slot = f.descriptorBase + f.descriptorsUsed;
++            f.descriptorsUsed += 2;
++            g_bc2Traced = bc2fx::Trace(g_r.device, C().list->Real(), setup, in, g_r.srvHeap.Get(),
++                                        slot, g_r.srvStride, GetSettings().rayEffects);
++        }
++#endif
++    }
+     barrier(in.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read);
+     if (dlaa && ok)
+     {
+@@ -6627,7 +6663,7 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
+         dest.hostHeight = inHeight;
+         return false;
+     }
+-    return true;
++    return ok;
+ }
+ 
+ // The temporal upscale of the scene image at `base` (colour, depth, motion, jitter); FSR 1
+@@ -6636,8 +6672,17 @@ void TemporalEvaluate(uint32_t base)
+ {
+     const bool done = EvaluateTemporal(base, GetSettings().upscaler == Settings::Upscaler::Dlss);
+     if (!done)
++    {
++        LOG_ONCE("BC2: temporal evaluation failed, falling back to spatial scaling");
+         UpscaleResolved(base);
+-    g_upscale.reset = false;
++    }
++    else
++    {
++        LOG_ONCE("BC2: temporal upscale dispatched successfully");
++        g_bc2Scaler = GetSettings().upscaler == Settings::Upscaler::Dlss
++            ? (GetSettings().quality == 0 ? "DLAA" : "DLSS") : "FSR 3";
++    }
++    g_upscale.reset = !done;
+ }
+ 
+ // The scene (everything up to the full-screen resolve of the main view) renders at
+@@ -6807,7 +6852,10 @@ ID3D12Resource* GradeFrontBuffer(ID3D12Resource* image, bool pwl)
+ // in COPY_SOURCE and so is the result; returns null when the option is off.
+ ID3D12Resource* EnhanceFrontBuffer(ID3D12Resource* image)
+ {
+-    if (!GetSettings().enhance || !image || !InitUpscale())
++    const auto& options = GetSettings();
++    if (!options.enhance && options.colorGrade == 0 && options.saturation == 1.0f && options.brightness == 1.0f)
++        return nullptr;
++    if (!image || !InitUpscale())
+         return nullptr;
+     const D3D12_RESOURCE_DESC desc = image->GetDesc();
+     FrameResources& f = Frame();
+@@ -6848,10 +6896,13 @@ ID3D12Resource* EnhanceFrontBuffer(ID3D12Resource* image)
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     C().list->ResourceBarrier(2, b);
+ 
+-    // The strength (0.35) rides in the rcasCon slot of the constants (index 16), as float bits.
+-    const float strength = 0.35f;
++    // Combine the picture controls into this pass, after scene upscaling.
++    const float strength = options.enhance ? 0.35f : 0.0f;
+     uint32_t c[24] = {};
+     c[16] = std::bit_cast<uint32_t>(strength);
++    c[17] = options.colorGrade;
++    c[18] = std::bit_cast<uint32_t>(options.saturation);
++    c[19] = std::bit_cast<uint32_t>(options.brightness);
+     c[20] = uint32_t(desc.Width);
+     c[21] = desc.Height;
+     C().list->SetComputeRootSignature(g_upscale.root.Get());
+@@ -6981,6 +7032,7 @@ void UpscaleResolved(uint32_t base)
+     barrier(dest.resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read);
+     barrier(g_upscale.temp.Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+     g_drawState.Invalidate(); // the compute pipeline replaced the draw's
++    g_bc2Scaler = "FSR 1";
+ }
+ 
+ // The scene is complete (its full-screen image resolved): upscale it, and render the rest of
+@@ -7667,7 +7719,23 @@ bool OverlayWanted(std::vector<std::string>& lines)
+     const bool recentCold = g_stats.lastColdMs.load() && nowMs - g_stats.lastColdMs.load() < 4000;
+     const bool warming = g_stats.warmTotal.load() && g_stats.warmDone.load() < g_stats.warmTotal.load();
+     if (g_stats.busy.load() == 0 && !recentCold && !warming && !g_hold.active)
+-        return false;
++    {
++        if (!GetSettings().showFps)
++            return false;
++        static uint64_t start = nowMs, first = g_r.frame;
++        static double fps = 0;
++        if (nowMs - start >= 500)
++        {
++            fps = 1000.0 * double(g_r.frame - first) / double(nowMs - start);
++            start = nowMs;
++            first = g_r.frame;
++        }
++        char line[80];
++        snprintf(line, sizeof(line), "ReGPU  %.0f base FPS  %s%s%s", fps, g_bc2Scaler,
++                 bc2fx::RecentlyGenerated() ? " + FG" : "", g_bc2Traced ? " + DXR" : "");
++        lines.emplace_back(line);
++        return true;
++    }
+     char l[160];
+     lines.push_back(g_hold.active ? "Preparing shaders - please wait" : "Shader compiler");
+     if (g_stats.busy.load() > 0)
+@@ -7893,6 +7961,7 @@ void HoldPresent()
+     ID3D12CommandList* lists[] = { g_hold.list.Get() };
+     g_r.recorder.Real(); // (after what the replay stream still queues)
+     SubmitLists(1, lists);
++    bc2fx::BeforePresent(false);
+     PresenterPresent();
+     // Wait for it: the allocator and upload buffer are reused at the next hold.
+     const UINT64 value = g_r.nextFence++;
+@@ -7982,6 +8051,7 @@ void BootPresent(const std::vector<uint8_t>& rgba)
+     ID3D12CommandList* lists[] = { g_hold.list.Get() };
+     g_r.recorder.Real(); // (after what the replay stream still queues)
+     SubmitLists(1, lists);
++    bc2fx::BeforePresent(false);
+     PresenterPresent();
+     const UINT64 value = g_r.nextFence++;
+     g_r.queue->Signal(g_r.fence.Get(), value);
+@@ -11590,7 +11660,10 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
+     if (fromResolve)
+         if (ID3D12Resource* enhanced = EnhanceFrontBuffer(shown))
+             shown = enhanced;
+-    const bool presenting = fromResolve && PresenterRecordCopy(C().list->Real(), shown, overlay, kOverlayW, kOverlayH);
++    const bool compact = overlay && g_overlay.lastText.starts_with("ReGPU  ");
++    const bool presenting = fromResolve && PresenterRecordCopy(C().list->Real(), shown, overlay,
++        compact ? 410 : kOverlayW, compact ? 38 : kOverlayH);
++    bc2fx::BeforePresent(presenting);
+     {
+         const uint64_t traceFrame = TraceFrame();
+         if (traceFrame && g_r.frame + 1 == traceFrame)
+diff --git a/src/render/presenter.cpp b/src/render/presenter.cpp
+index 8ffeea7..53ad3e8 100644
+--- a/src/render/presenter.cpp
++++ b/src/render/presenter.cpp
+@@ -261,9 +261,14 @@ void CreateWindowAndDevice()
+     sd.BufferCount = kBuffers;
+     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+     sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+-    ComPtr<IDXGISwapChain1> sc1;
+-    Check(factory->CreateSwapChainForHwnd(g_p.queue.Get(), g_p.surface ? g_p.surface : g_p.window, &sd, nullptr, nullptr, &sc1), "CreateSwapChainForHwnd");
+-    Check(sc1.As(&g_p.swapChain), "IDXGISwapChain3");
++    HWND outputWindow = g_p.surface ? g_p.surface : g_p.window;
++    if (!settings.frameGeneration || !bc2fx::CreateSwapChain(g_p.device.Get(), factory.Get(), g_p.queue.Get(),
++            outputWindow, sd, g_p.swapChain.GetAddressOf()))
++    {
++        ComPtr<IDXGISwapChain1> sc1;
++        Check(factory->CreateSwapChainForHwnd(g_p.queue.Get(), outputWindow, &sd, nullptr, nullptr, &sc1), "CreateSwapChainForHwnd");
++        Check(sc1.As(&g_p.swapChain), "IDXGISwapChain3");
++    }
+     factory->MakeWindowAssociation(g_p.window, DXGI_MWA_NO_ALT_ENTER);
+ 
+     D3D12_DESCRIPTOR_HEAP_DESC hd{};
+@@ -423,6 +428,7 @@ void PresenterResize(uint32_t width, uint32_t height)
+ {
+     if (!g_p.swapChain)
+         return;
++    bc2fx::BeforePresent(false);
+     for (auto& b : g_p.backBuffers)
+         b.Reset();
+     if (FAILED(g_p.swapChain->ResizeBuffers(kBuffers, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)))
+@@ -540,14 +546,17 @@ bool PresenterRecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, I
+         const D3D12_BOX box{ 0, 0, 0, UINT(std::min(sd.Width, bd.Width)), std::min(sd.Height, bd.Height), 1 };
+         list->CopyTextureRegion(&dst, offsetX, offsetY, 0, &from, &box);
+     }
+-    if (overlay)
++    // A resized window may be too small for the panel and its margins.
++    if (overlay && overlayW && overlayH &&
++        offsetX + 24 + overlayW <= bd.Width && offsetY + 24 + overlayH <= bd.Height)
+     {
+         D3D12_TEXTURE_COPY_LOCATION dst{}, from{};
+         dst.pResource = backBuffer;
+         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         from.pResource = overlay;
+         from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+-        list->CopyTextureRegion(&dst, offsetX + 24, offsetY + 24, 0, &from, nullptr);
++        const D3D12_BOX panel{ 0, 0, 0, overlayW, overlayH, 1 };
++        list->CopyTextureRegion(&dst, offsetX + 24, offsetY + 24, 0, &from, &panel);
+     }
+     b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+@@ -561,7 +570,7 @@ void PresenterPresent()
+     // Vsync: wait for the display's refresh; off: present at once (tearing allowed).
+     if (g_p.ready)
+     {
+-        if (GetSettings().vsync)
++        if (std::atomic_ref(GetSettings().vsync).load())
+             g_p.swapChain->Present(1, 0);
+         else
+             g_p.swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+diff --git a/tools/embed_hlsl.py b/tools/embed_hlsl.py
+index d97676e..bca6fd2 100644
+--- a/tools/embed_hlsl.py
++++ b/tools/embed_hlsl.py
+@@ -2,12 +2,11 @@
+ # the given directories (flattened first, so fxc needs no include paths), and writes their
+ # bytecode into a C++ header as byte arrays.
+ # usage: embed_hlsl.py <input.hlsl> <output.h> <entry>[,<entry>...] <include dir>...
+-# Needs fxc on PATH (the Windows SDK; tools/vcenv.cmd sets it up).
++# BF Recomp's portable Windows SDK ships headers and libs without fxc.
++import ctypes as ct
+ import os
+ import re
+-import subprocess
+ import sys
+-import tempfile
+ 
+ src, out, entries = sys.argv[1], sys.argv[2], sys.argv[3].split(',')
+ dirs = [os.path.dirname(os.path.abspath(src))] + sys.argv[4:]
+@@ -39,17 +38,33 @@ def flatten(path):
+     return ''.join(text)
+ 
+ 
+-with tempfile.TemporaryDirectory() as tmp:
+-    flat = os.path.join(tmp, 'flat.hlsl')
+-    with open(flat, 'w', encoding='utf-8') as f:
+-        f.write(flatten(src))
+-    blobs = {}
+-    for entry in entries:
+-        cso = os.path.join(tmp, entry + '.cso')
+-        r = subprocess.run(['fxc', '/nologo', '/O3', '/T', 'cs_5_1', '/E', entry, '/Fo', cso, flat], capture_output=True, text=True)
+-        if r.returncode != 0:
+-            sys.exit('embed_hlsl: fxc failed for %s:\n%s%s' % (entry, r.stdout, r.stderr))
+-        blobs[entry] = open(cso, 'rb').read()
++def take_blob(blob):
++    if not blob.value:
++        return b''
++    methods = ct.cast(blob, ct.POINTER(ct.POINTER(ct.c_void_p)))[0]
++    def invoke(index, result):
++        return ct.WINFUNCTYPE(result, ct.c_void_p)(methods[index])(blob)
++    try:
++        return ct.string_at(invoke(3, ct.c_void_p), invoke(4, ct.c_size_t))
++    finally:
++        invoke(2, ct.c_uint32)  # IUnknown::Release
++
++
++compiler = ct.WinDLL('d3dcompiler_47.dll', winmode=0x800).D3DCompile
++compiler.restype = ct.c_int32
++compiler.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_char_p, ct.c_void_p, ct.c_void_p,
++                     ct.c_char_p, ct.c_char_p, ct.c_uint, ct.c_uint,
++                     ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
++flat = flatten(src).encode('utf-8')
++blobs = {}
++for entry in entries:
++    code, errors = ct.c_void_p(), ct.c_void_p()
++    hr = compiler(flat, len(flat), os.fsencode(src), None, None, entry.encode('ascii'),
++                  b'cs_5_1', 1 << 15, 0, ct.byref(code), ct.byref(errors))
++    info = take_blob(errors).decode('utf-8', 'replace')
++    blobs[entry] = take_blob(code)
++    if hr < 0 or not blobs[entry]:
++        sys.exit('D3DCompile failed for %s (0x%08x): %s' % (entry, hr & 0xffffffff, info))
+ 
+ os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+ with open(out, 'w', encoding='utf-8', newline='\n') as f:

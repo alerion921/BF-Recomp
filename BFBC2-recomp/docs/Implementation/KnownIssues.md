@@ -267,14 +267,19 @@ Broader routes remain part of R5.
 
 ## ReGPU first-boot shader cache cost and broader-route coverage
 
-ReGPU now scans BFBC2's active-level and shared startup UI shader databases
-behind its first-swap progress hold. On the current SP_02 test machine, a
+ReGPU scans the startup UI and the levels selected by
+[Prepare shaders](../GraphicsOptions.md#regpu-shader-preparation).
+Automatic hosting and joining now include all multiplayer levels in the
+active package manifest. Compilation time, disk use and warm startup time
+for this combined set with temporal shaders have not been measured.
+
+In the earlier single-level SP_02 measurements, a
 fresh level cache took 171.7 seconds to compile 2,726 shaders; the shared
 database contributed one additional unique shader. Before cache optimization,
 the final warmed cache used 497,630,476 bytes. The default balanced profile
 atomically migrated it to 196,138,702 bytes (187.05 MiB), a 60.6% reduction,
-without changing the cache namespace. Later launches still read and parse the
-two databases, but the verified warm prewarm completed in 5.4 seconds,
+without changing the cache namespace. The single-level run read and parsed
+both databases. The verified warm prewarm completed in 5.4 seconds,
 compiled no shader, and did not change the cache file count or byte total.
 
 Run `scripts/Start-ReGPUPrewarm.ps1 -Level SP_02` to pay this cost before

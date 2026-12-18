@@ -1,0 +1,110 @@
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -52,6 +52,10 @@
+ 
+ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
+                     "Submit command list when PM4 primary buffer ends")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(bfbc2_wait_previous_resolve, true, "BFBC2/Graphics",
++                    "In fast readback mode, wait only for the previous submitted resolve")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ REXCVAR_DEFINE_BOOL(d3d12_gpu_timestamp_buckets, false, "GPU/D3D12",
+@@ -3565,7 +3569,18 @@
+   if (use_delayed_sync) {
+     read_index = 1 - write_index;
+     if (readback_mode == ReadbackResolveMode::kFast) {
+-      CheckSubmissionFence(0);
++      // Fast mode already consumes the previous copy. If it is still on
++      // the queue, wait for that fence instead of flushing the open list
++      // and waiting for the entire GPU queue to drain. Never wait on a
++      // slot from the currently open submission here. Cold, resized or
++      // unusable slots still use the full synchronization path below.
++      const uint64_t prior = rb.submission_written[read_index];
++      const bool submitted = prior > submission_completed_ && prior < submission_current_;
++      const bool usable = rb.buffers[read_index] && rb.mapped_data[read_index] &&
++                          written_length <= rb.sizes[read_index] &&
++                          written_length <= rb.written_size[read_index];
++      CheckSubmissionFence(submitted && usable && REXCVAR_GET(bfbc2_wait_previous_resolve)
++                               ? prior : 0);
+       if (device_removed_) {
+         return false;
+       }
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -68,14 +68,14 @@
+ REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
+                       "Guest output effect: bilinear, cas, fsr, fsr2, fsr3")
+     .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3"})
+-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
+                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
+                       "UI/Presenter", "Additional CAS sharpness in [0, 1]")
+     .range(rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessMin,
+            rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessMax)
+-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ REXCVAR_DEFINE_INT32(present_fsr_max_upsampling_passes,
+                      rex::ui::Presenter::GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax,
+@@ -88,7 +88,7 @@
+                       "UI/Presenter", "FSR RCAS sharpness reduction in stops")
+     .range(rex::ui::Presenter::GuestOutputPaintConfig::kFsrSharpnessReductionMin,
+            rex::ui::Presenter::GuestOutputPaintConfig::kFsrSharpnessReductionMax)
+-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ REXCVAR_DEFINE_STRING(
+     present_fsr_quality_mode, "auto", "UI/Presenter",
+@@ -103,7 +103,7 @@
+ 
+ REXCVAR_DEFINE_BOOL(present_dither, false, "UI/Presenter",
+                     "Enable output dithering in the final present pass")
+-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ REXCVAR_DEFINE_BOOL(present_allow_overscan_cutoff, false, "UI/Presenter",
+                     "Allow overscan cutoff based on safe area settings")
+@@ -799,6 +799,11 @@
+     }
+     if (!frames_in_window) {
+       newest_in_window = timestamp;
++    } else {
++      // We scan newest first. Only count complete inter-frame intervals.
++      const double gap_ms =
++          std::chrono::duration<double, std::milli>(oldest_in_window - timestamp).count();
++      stats.worst_frame_ms = std::max(stats.worst_frame_ms, gap_ms);
+     }
+     oldest_in_window = timestamp;
+     ++frames_in_window;
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -349,6 +349,7 @@
+     // Averaged over the sampling window (zero when no recent frames).
+     double fps = 0.0;
+     double frame_time_ms = 0.0;
++    double worst_frame_ms = 0.0;
+     // Time the guest output producer (GPU emulation thread) reported spending
+     // blocked on host GPU waits during the last frame, via
+     // AddGuestFrameWaitMicroseconds. Near frame_time_ms = host GPU bound,
+diff --git a/src/ui/overlay/fps_overlay.cpp b/src/ui/overlay/fps_overlay.cpp
+--- a/src/ui/overlay/fps_overlay.cpp
++++ b/src/ui/overlay/fps_overlay.cpp
+@@ -37,7 +37,10 @@
+     if (stats.frame_count > 0 && stats.fps > 0.0) {
+       ImGui::Text("%.0f FPS", stats.fps);
+       ImGui::PushFont(nullptr, 14.0f);
+-      ImGui::Text("%.2f ms", stats.frame_time_ms);
++      ImGui::Text("avg %.2f ms", stats.frame_time_ms);
++      if (stats.worst_frame_ms > 0.0) {
++        ImGui::Text("max %.2f ms", stats.worst_frame_ms);
++      }
+       // Time the GPU emulation thread spent blocked on host GPU fences last
+       // frame: near the frame time = GPU-bound, near zero = thread-bound.
+       ImGui::Text("wait %.2f ms", stats.wait_ms);

@@ -37,6 +37,8 @@
 #include "bfbc2_regpu_settings.h"
 #if BFBC2_HAS_REGPU
 #include "bfbc2_regpu_graphics_system.h"
+#include "bfbc2_regpu_menu.h"
+#include <rex/ui/window.h>
 #endif
 
 REXCVAR_DEFINE_STRING(campaign_level, "", "BFBC2/Debug",
@@ -351,6 +353,15 @@ void Bfbc2RecompApp::OnPostLaunchModule(rex::system::XThread *thread) {
   gameplay_test_.Start(runtime(), thread);
 }
 
+void Bfbc2RecompApp::OnPreLaunchModule() {
+#if BFBC2_HAS_REGPU
+  if (gpu_system_ == bfbc2::GpuSystem::kReGpu && window()) {
+    bfbc2::InstallReGpuMenu(window()->GetNativeWindowHandle(),
+        rex::filesystem::GetAppRootFolder() / "bfbc2_recomp.toml");
+  }
+#endif
+}
+
 void Bfbc2RecompApp::OnCreateDialogs(rex::ui::ImGuiDrawer *drawer) {
   if (drawer) {
     const auto config_path =
@@ -375,6 +386,7 @@ void Bfbc2RecompApp::OnCreateDialogs(rex::ui::ImGuiDrawer *drawer) {
 
 void Bfbc2RecompApp::OnShutdown() {
 #if BFBC2_HAS_REGPU
+  bfbc2::RemoveReGpuMenu();
   // Before the window goes away: stop and join ReGPU while its guest runtime,
   // D3D12 device, and swap chain are still valid.
   if (auto *regpu = runtime() ? dynamic_cast<bfbc2::ReGpuGraphicsSystem *>(

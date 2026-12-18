@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -43,9 +44,15 @@
 
 #include "bfbc2_fbrb.h"
 #include "bfbc2_host_diagnostics.h"
+#include "bfbc2_online.h"
+#include "bfbc2_regpu_boot.h"
 #include "bfbc2_package_manifest.h"
 #include "bfbc2_regpu_settings.h"
 #include "bfbc2_shader_database.h"
+
+// ReGPU graphics-thread entry points used during Host::staticShaders.
+void BootPresent(const std::vector<uint8_t>& rgba);
+bool ReGpuStopping();
 
 REXCVAR_DEFINE_INT32(bfbc2_regpu_force_terminate_after_swaps, 0, "BFBC2/Debug",
                      "ReGPU only: call std::terminate after this many presented frames "
@@ -55,7 +62,43 @@ REXCVAR_DEFINE_DOUBLE(
     "ReGPU guest vblank rate override in Hz (0 = use the guest video mode)")
     .range(0.0, 1000.0);
 
+REXCVAR_DEFINE_STRING(bfbc2_upscaler, "off", "BFBC2/Graphics",
+                      "ReGPU scene scaler before post-processing and HUD")
+    .allowed({"off", "fsr1", "fsr3", "dlss"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(bfbc2_upscale_quality, 1, "BFBC2/Graphics",
+                     "0 native AA, 1 quality, 2 balanced, 3 performance, 4 ultra performance")
+    .range(0, 4).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(bfbc2_upscale_sharpness, 0.5, "BFBC2/Graphics", "FSR sharpening")
+    .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(bfbc2_look, 0, "BFBC2/Graphics", "Stock, enhanced, vivid, toon, noir or WW2")
+    .range(0, 5).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(bfbc2_saturation, 1.0, "BFBC2/Graphics", "Final image color saturation")
+    .range(0.0, 2.0).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(bfbc2_brightness, 1.0, "BFBC2/Graphics", "Final image brightness")
+    .range(0.5, 1.5).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(bfbc2_enhance, false, "BFBC2/Graphics", "ReGPU local contrast pass")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(bfbc2_msaa, 1, "BFBC2/Graphics", "ReGPU samples per pixel")
+    .range(1, 8).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(bfbc2_lean_fetch, false, "BFBC2/Graphics", "Use simplified 2D texture sampling")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(bfbc2_shader_scope, 0, "BFBC2/Graphics",
+                     "ReGPU startup shaders: automatic, selected map, multiplayer, or all maps")
+    .range(0, 3).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(bfbc2_optimize_shaders, false, "BFBC2/Graphics",
+                    "Optimize ReGPU shader bytecode at build time while retaining the pipeline library")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(bfbc2_frame_generation, false, "BFBC2/Graphics", "FidelityFX frame generation")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(bfbc2_ray_effects, 0, "BFBC2/Graphics", "DXR contact shadows (1), AO (2), or both (3)")
+    .range(0, 3).lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace bfbc2 {
+// Only the command processor writes the running ReGPU configuration.
+static std::atomic<bool> refresh_display_settings{false};
+void RefreshReGpuSettings() { refresh_display_settings.store(true); }
+
 namespace {
 
 // Battlefield: Bad Company 2. Default.xex, Splash.xex, and Game.xex share it.
@@ -84,6 +127,8 @@ std::mutex g_static_shader_mutex;
 std::optional<EffectivePackageView> g_static_shader_packages;
 std::filesystem::path g_static_shader_shared_package;
 std::string g_static_shader_level;
+enum class ShaderScope { Automatic, Selected, Multiplayer, All };
+ShaderScope g_static_shader_scope = ShaderScope::Selected;
 
 // Ring lifecycle, for the R4 check that a module's new ring replaces the old
 // one without stale packets. The generation counts VdInitializeRingBuffer
@@ -133,10 +178,72 @@ uint64_t ReGpuShaderHash(const regpu::ScannedShader& shader) {
   return hash ^ uint64_t(shader.pixel);
 }
 
+// Reuse the deduplicated Xbox microcode across launches, independent of GPU,
+// upscaler and compiler settings. ReGPU owns the separate compiled caches.
+constexpr uint64_t kShaderIndexVersion = 0x4243325348445201ULL;
+constexpr uint64_t kMaxIndexBytes = 256ull << 20;
+
+bool LoadShaderIndex(const std::filesystem::path& path, uint64_t revision,
+                     std::vector<regpu::ScannedShader>& shaders) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file || file.tellg() > std::streamoff(kMaxIndexBytes)) return false;
+  file.seekg(0);
+  auto read = [&](auto& value) {
+    return bool(file.read(reinterpret_cast<char*>(&value), sizeof(value)));
+  };
+  uint64_t version, saved_revision, count;
+  if (!read(version) || version != kShaderIndexVersion || !read(saved_revision) ||
+      saved_revision != revision || !read(count) || !count || count > 100000) return false;
+
+  std::vector<regpu::ScannedShader> loaded;
+  loaded.reserve(count);
+  for (uint64_t i = 0; i < count; ++i) {
+    uint64_t hash;
+    uint32_t words, pixel;
+    if (!read(hash) || !read(pixel) || pixel > 1 || !read(words) || !words || words > 65536)
+      return false;
+    regpu::ScannedShader shader;
+    shader.pixel = pixel != 0;
+    shader.code.resize(words);
+    if (!file.read(reinterpret_cast<char*>(shader.code.data()), words * sizeof(uint32_t)) ||
+        ReGpuShaderHash(shader) != hash) return false;
+    loaded.push_back(std::move(shader));
+  }
+  if (file.peek() != std::char_traits<char>::eof()) return false;
+  shaders = std::move(loaded);
+  return true;
+}
+
+bool SaveShaderIndex(const std::filesystem::path& path, uint64_t revision,
+                     const std::vector<regpu::ScannedShader>& shaders) {
+  auto temp = path;
+  temp += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+  std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+  if (!file) return false;
+  auto write = [&](auto value) {
+    file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  write(kShaderIndexVersion);
+  write(revision);
+  write(uint64_t(shaders.size()));
+  for (const auto& shader : shaders) {
+    write(ReGpuShaderHash(shader));
+    write(uint32_t(shader.pixel));
+    write(uint32_t(shader.code.size()));
+    file.write(reinterpret_cast<const char*>(shader.code.data()), shader.code.size() * sizeof(uint32_t));
+  }
+  file.close();
+  if (file && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+  std::error_code ec;
+  std::filesystem::remove(temp, ec);
+  return false;
+}
+
 std::vector<regpu::ScannedShader> HostStaticShaders() {
   EffectivePackageView package_view;
   std::filesystem::path shared_package;
   std::string level_directory;
+  ShaderScope scope;
   {
     std::lock_guard lock(g_static_shader_mutex);
     if (!g_static_shader_packages || g_static_shader_level.empty()) {
@@ -146,10 +253,9 @@ std::vector<regpu::ScannedShader> HostStaticShaders() {
     package_view = *g_static_shader_packages;
     shared_package = g_static_shader_shared_package;
     level_directory = g_static_shader_level;
+    scope = g_static_shader_scope;
   }
 
-  const std::string shader_path = level_directory + "/shaders/single.res";
-  const std::string source_prefix = level_directory + "/";
   constexpr std::string_view shared_shader_path =
       "scenes/uibackground/shaders/single.res";
   constexpr std::string_view shared_shader_source = "async/startup-00.fbrb";
@@ -158,19 +264,62 @@ std::vector<regpu::ScannedShader> HostStaticShaders() {
         {.logical_path = std::string(shared_shader_source),
          .host_path = std::move(shared_package)});
   }
+  // Discover levels from the active manifest including DLC replacements.
+  // Keep a stable order across hosts, joins and rotations for the same set.
+  constexpr std::string_view suffix = "/level-00.fbrb";
+  std::vector<const EffectivePackageSource*> sources;
+  uint64_t revision = package_view.dlc_version;
+  bool cacheable = scope != ShaderScope::Selected;
+  for (const auto& source : package_view.sources) {
+    const auto path = FoldPackagePath(source.logical_path);
+    if (path != shared_shader_source) {
+      if (!path.starts_with("levels/") || !path.ends_with(suffix)) continue;
+      const auto level = path.substr(0, path.size() - suffix.size());
+      if (level.ends_with("_common")) continue;
+      if (scope == ShaderScope::Selected && level != level_directory) continue;
+      if (scope == ShaderScope::Multiplayer && level.starts_with("levels/sp_")) continue;
+    }
+    sources.push_back(&source);
+    auto stamp = source.revision;
+    if (!stamp) {
+      // The disc startup archive can be outside the package manifest.
+      std::error_code ec;
+      stamp = uint64_t(std::filesystem::last_write_time(source.host_path, ec).time_since_epoch().count());
+      if (ec) cacheable = false;
+      stamp ^= std::filesystem::file_size(source.host_path, ec);
+      if (ec) cacheable = false;
+    }
+    revision = (revision ^ stamp) * 1099511628211ULL;
+  }
+  const auto index = regpu::GetConfig().userDir /
+      (scope == ShaderScope::All ? "bc2-all-shaders.bin" : "bc2-mp-shaders.bin");
   std::vector<regpu::ScannedShader> result;
+  if (cacheable && LoadShaderIndex(index, revision, result)) {
+    REXLOG_INFO("ReGPU: reused {} unique shaders from {} packages ({})",
+                result.size(), sources.size(), index.filename().string());
+    return result;
+  }
   std::unordered_set<uint64_t> seen;
   size_t databases = 0;
   size_t level_databases = 0;
   size_t containers = 0;
   size_t malformed = 0;
 
-  for (const EffectivePackageSource& source : package_view.sources) {
-    const std::string source_path = FoldPackagePath(source.logical_path);
-    if (!source_path.starts_with(source_prefix) &&
-        source_path != shared_shader_source) {
-      continue;
+  std::vector<uint8_t> progress;
+  auto last_update = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+  for (size_t i = 0; i < sources.size(); ++i) {
+    if (ReGpuStopping()) return {};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_update >= std::chrono::milliseconds(200)) {
+      last_update = now;
+      if (DrawReGpuBootScreen(L"READING MAP SHADERS", uint32_t(i), uint32_t(sources.size()), progress))
+        BootPresent(progress);
     }
+    const auto& source = *sources[i];
+    const auto source_path = FoldPackagePath(source.logical_path);
+    const bool shared = source_path == shared_shader_source;
+    const auto shader_path = shared ? std::string(shared_shader_path) :
+        source_path.substr(0, source_path.size() - suffix.size()) + "/shaders/single.res";
 
     FbrbArchive archive;
     std::string error;
@@ -186,12 +335,13 @@ std::vector<regpu::ScannedShader> HostStaticShaders() {
         continue;
       }
       const std::string entry_path = FoldPackagePath(entry.path);
-      if (entry_path == shader_path || entry_path == shared_shader_path) {
+      if (entry_path == shader_path) {
         database_entry = &entry;
         break;
       }
     }
     if (!database_entry) {
+      REXLOG_WARN("ReGPU: missing active shader database '{}' in {}", shader_path, source_path);
       continue;
     }
     if (FoldPackagePath(database_entry->resource_type) != "dx9shaderdatabase") {
@@ -224,7 +374,7 @@ std::vector<regpu::ScannedShader> HostStaticShaders() {
       continue;
     }
     ++databases;
-    if (FoldPackagePath(database_entry->path) == shader_path) {
+    if (!shared) {
       ++level_databases;
     }
 
@@ -261,14 +411,25 @@ std::vector<regpu::ScannedShader> HostStaticShaders() {
   }
 
   if (!level_databases) {
-    REXLOG_ERROR("ReGPU shader precache found no '{}' in {} level package sources",
-                 shader_path, level_directory);
-    return {};
+    REXLOG_ERROR("ReGPU shader precache found no level databases (selected {})", level_directory);
+    return result;
+  }
+  if (scope == ShaderScope::Selected) {
+    // Start-ReGPUTest.ps1 checks the selected level and malformed count.
+    REXLOG_INFO(
+        "ReGPU shader precache found {} unique shaders in {} database(s) "
+        "({} containers, {} malformed) for '{}'",
+        result.size(), databases, containers, malformed, level_directory);
+    return result;
+  }
+  if (cacheable && databases == sources.size() && !malformed && !result.empty() &&
+      !ReGpuStopping() && !SaveShaderIndex(index, revision, result)) {
+    REXLOG_WARN("ReGPU: cannot save shader index '{}'", index.string());
   }
   REXLOG_INFO(
-      "ReGPU shader precache found {} unique shaders in {} database(s) "
-      "({} containers, {} malformed) for '{}'",
-      result.size(), databases, containers, malformed, level_directory);
+      "ReGPU shader precache found {} unique shaders in {} of {} packages "
+      "({} level databases, {} containers, {} malformed)",
+      result.size(), databases, sources.size(), level_databases, containers, malformed);
   return result;
 }
 
@@ -491,13 +652,30 @@ void CheckNewRing(uint64_t swaps) {
 }
 
 void HostOnSwap(uint64_t frame) {
+  if (refresh_display_settings.exchange(false)) {
+    const auto cap = rex::cvar::Query<bool>("d3d12_present_frame_limiter")
+        ? uint32_t(std::lround(std::clamp(
+              rex::cvar::Query<double>("d3d12_present_frame_limiter_fps"), 30.0, 1000.0)))
+        : 1000u;
+    regpu::SetFrameLimit(cap, rex::cvar::Query<bool>("vsync"));
+    regpu::GetConfig().showFps = rex::cvar::Query<bool>("show_fps_counter");
+    const int filter = std::clamp(rex::cvar::Query<int32_t>("anisotropic_override"), -1, 5);
+    regpu::SetAnisotropy(filter < 0 ? -1 : filter < 2 ? 0 : 1 << (filter - 1));
+  }
   const uint64_t n = g_swaps.fetch_add(1) + 1;
   // Swaps come from the command processor alone, so these need no lock.
   static auto last_time = std::chrono::steady_clock::now();
   static uint64_t last_vblanks = 0, last_cp = 0;
   CheckNewRing(n);
   if (n == 1) {
-    REXLOG_INFO("ReGPU: first frame presented (frame {})", frame);
+    REXLOG_INFO("ReGPU: first guest swap received (frame {}), preparing graphics", frame);
+  } else if (n == 2) {
+    // The first onSwap runs before PrecompileAll on this same thread.
+    SetOnlineGraphicsPending(false);
+    REXLOG_INFO("ReGPU: first swap finished, online startup enabled");
+    last_time = std::chrono::steady_clock::now();
+    last_vblanks = g_vblank_interrupts.load(std::memory_order_relaxed);
+    last_cp = g_cp_interrupts.load(std::memory_order_relaxed);
   } else if (n % 600 == 0) {
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now - last_time).count();
@@ -505,7 +683,7 @@ void HostOnSwap(uint64_t frame) {
     const uint64_t cp = g_cp_interrupts.load(std::memory_order_relaxed);
     REXLOG_INFO("ReGPU: {} frames presented; last {:.1f} s: {:.1f} fps, vblank interrupts "
                 "{:.1f} Hz, command-processor interrupts {:.1f} Hz",
-                n, seconds, 600 / seconds, (vblanks - last_vblanks) / seconds,
+                n, seconds, (n == 600 ? 598 : 600) / seconds, (vblanks - last_vblanks) / seconds,
                 (cp - last_cp) / seconds);
     last_time = now;
     last_vblanks = vblanks;
@@ -581,6 +759,31 @@ void ConfigureReGpuStaticShaderScan(const EffectivePackageView& package_view,
   g_static_shader_shared_package =
       game_data_root / "dist" / "xenon" / "async" / "startup-00.fbrb";
   g_static_shader_level = FoldPackagePath(level_directory);
+  // The package overlay defaults to SP_01 even when hosting multiplayer.
+  // Select the shader database independently of the game's mounted aliases.
+  auto map = rex::cvar::Query<std::string>("online_host_map");
+  const bool joining = !rex::cvar::Query<std::string>("online_join").empty();
+  auto scope = static_cast<ShaderScope>(REXCVAR_GET(bfbc2_shader_scope));
+  if (scope == ShaderScope::Automatic)
+    scope = joining || !map.empty() ? ShaderScope::Multiplayer : ShaderScope::Selected;
+  // The inventory script explicitly requests one cache group per run.
+  g_static_shader_scope = std::getenv("REGPU_SHADER_CACHE_GROUP") ? ShaderScope::Selected : scope;
+  if (map.empty() && joining)
+    map = rex::cvar::Query<std::string>("online_join_map");
+  if (!map.empty() && map.size() <= 32 &&
+      map.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") ==
+          std::string::npos) {
+    const auto level = "levels/" + FoldPackagePath(map);
+    if (package_view.Find(level + "/level-00.fbrb")) {
+      g_static_shader_level = level;
+    } else {
+      REXLOG_WARN("ReGPU: no installed level package for {}, keeping {}", map,
+                  g_static_shader_level);
+    }
+  }
+  const auto label = g_static_shader_scope == ShaderScope::Multiplayer ? "installed multiplayer maps" :
+                     g_static_shader_scope == ShaderScope::All ? "all installed maps" : "selected map";
+  REXLOG_INFO("ReGPU: preparing shaders for {} (selected {})", label, g_static_shader_level);
 }
 
 ReGpuGraphicsSystem::ReGpuGraphicsSystem() {
@@ -649,8 +852,14 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
   rex::kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
   const uint32_t width = video_mode.display_width;
   const uint32_t height = video_mode.display_height;
+  // The ReXGlue draw scale is relative to console pixels. ReGPU starts at
+  // the requested display size. Multiplying both made 1440p at 2x run at 5K.
+#if BFBC2_GRAPHICS_PACK
+  constexpr uint32_t resolution_scale = 1;
+#else
   const uint32_t resolution_scale =
       uint32_t(std::clamp(rex::cvar::Query<int32_t>("resolution_scale"), 1, 7));
+#endif
   const uint32_t render_width = width * resolution_scale;
   const uint32_t render_height = height * resolution_scale;
   const double refresh_hz = float(video_mode.refresh_rate);
@@ -659,8 +868,20 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
   const double guest_vblank_hz =
       configured_guest_vblank_hz > 0.0 ? configured_guest_vblank_hz : refresh_hz;
 
+  const int filter = std::clamp(rex::cvar::Query<int32_t>("anisotropic_override"), -1, 5);
+  if ((REXCVAR_GET(bfbc2_lean_fetch) || filter >= 0) && !std::getenv("REGPU_LEAN_FETCH")) {
+    _putenv_s("REGPU_LEAN_FETCH", "1");
+  }
+  const bool lean = std::getenv("REGPU_LEAN_FETCH") != nullptr;
+  if (REXCVAR_GET(bfbc2_optimize_shaders) && !std::getenv("REGPU_BC2_OPTIMIZE")) {
+    _putenv_s("REGPU_BC2_OPTIMIZE", "1");
+  }
+  if (std::getenv("REGPU_BC2_OPTIMIZE")) {
+    REXLOG_INFO("ReGPU: optimized shader compilation enabled. Initial preparation may take longer.");
+  }
   const std::filesystem::path user_dir = runtime->cache_root() / "regpu" /
                                          BFBC2_REGPU_CACHE_REVISION /
+                                         (lean ? "lean" : "full") /
                                          fmt::format("{:08X}", kTitleId);
   std::error_code error;
   std::filesystem::create_directories(user_dir, error);
@@ -684,9 +905,43 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
                             rex::cvar::Query<double>("d3d12_present_frame_limiter_fps"), 30.0,
                             1000.0)))
                       : 1000;
-  config.enhance = false;
-  config.msaa = 1;
-  config.upscaler = regpu::Config::Upscaler::Off;
+  using Upscaler = regpu::Config::Upscaler;
+  const std::string scaler = REXCVAR_GET(bfbc2_upscaler);
+  config.upscaler = scaler == "dlss" ? Upscaler::Dlss :
+                    scaler == "fsr3" ? Upscaler::Fsr3 :
+                    scaler == "fsr1" ? Upscaler::Fsr1 : Upscaler::Off;
+  config.quality = uint32_t(REXCVAR_GET(bfbc2_upscale_quality));
+#if BFBC2_GRAPHICS_PACK
+  config.frameGeneration = REXCVAR_GET(bfbc2_frame_generation);
+#if BFBC2_HAS_DXR
+  config.rayEffects = uint32_t(REXCVAR_GET(bfbc2_ray_effects));
+#else
+  if (REXCVAR_GET(bfbc2_ray_effects)) REXLOG_WARN("BC2 built without DXR support");
+#endif
+  if ((config.frameGeneration || config.rayEffects) &&
+      config.upscaler != Upscaler::Dlss && config.upscaler != Upscaler::Fsr3) {
+    REXLOG_INFO("BC2 effects require temporal scene data. Using FSR 3 native AA.");
+    config.upscaler = Upscaler::Fsr3;
+    config.quality = 0;
+  }
+#endif
+  if (config.upscaler == Upscaler::Fsr1 && !config.quality) {
+    config.quality = 1;  // No native-AA mode for spatial FSR.
+  }
+  config.sharpness = float(REXCVAR_GET(bfbc2_upscale_sharpness));
+  config.enhance = REXCVAR_GET(bfbc2_enhance);
+  config.colorGrade = uint32_t(REXCVAR_GET(bfbc2_look));
+  config.saturation = float(REXCVAR_GET(bfbc2_saturation));
+  config.brightness = float(REXCVAR_GET(bfbc2_brightness));
+  const int samples = REXCVAR_GET(bfbc2_msaa);
+  config.msaa = config.upscaler == Upscaler::Off &&
+                        (samples == 2 || samples == 4 || samples == 8)
+                    ? uint32_t(samples) : 1u;
+  regpu::SetAnisotropy(filter < 0 ? -1 : filter < 2 ? 0 : 1 << (filter - 1));
+  config.showFps = rex::cvar::Query<bool>("show_fps_counter");
+  REXLOG_INFO("ReGPU: requested {}, quality {}, scene scale {:.3f}, MSAA {}x, "
+              "local contrast {}, lean fetch {}. See regpu.log for actual dispatch.",
+              scaler, config.quality, config.SceneScale(), config.msaa, config.enhance, lean);
   config.uploadRingMB = 0;
   config.userDir = user_dir;
   config.windowTitle = L"Battlefield: Bad Company 2";
@@ -709,13 +964,14 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
   host.currentStack = &HostCurrentStack;
   host.slowFrame = &HostSlowFrame;
   host.staticShaders = &HostStaticShaders;
+  host.bootScreen = &DrawReGpuBootScreen;
   // ReGPU evaluates its explicit diagnostic size list only when the host
   // callback is null, so let that opt-in override the BFBC2 policy.
   if (GetEnvironmentVariableW(L"REGPU_RESOLVE_WRITEBACK", nullptr, 0) == 0) {
     host.resolveWriteback = &HostResolveWriteback;
   }
   // Left unset until BFBC2 evidence asks for them: rewriteShader, onDraw,
-  // clearBeforeDraw, pipelineSeed, bootScreen.
+  // clearBeforeDraw, pipelineSeed.
 
   std::string adapter, driver;
   DefaultAdapter(adapter, driver);
@@ -729,11 +985,9 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* fu
       resolution_scale, width, height, config.vsync ? "on" : "off",
       config.maxFps, refresh_hz, guest_vblank_hz, user_dir.string(),
       ReGpuSwitchesInEffect());
-  if (width != 1280 || height != 720) {
-    REXLOG_WARN("ReGPU assumes the title draws at 1280x720; the guest video mode is {}x{}",
-                width, height);
-  }
 
+  g_swaps.store(0);
+  SetOnlineGraphicsPending(true);
   regpu::Start();
   regpu::driver::SetRefreshRate(guest_vblank_hz);
   EnsureTerminateHandler();

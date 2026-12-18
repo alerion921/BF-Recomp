@@ -1,0 +1,548 @@
+diff --git a/src/gpu/renderer.cpp b/src/gpu/renderer.cpp
+--- a/src/gpu/renderer.cpp
++++ b/src/gpu/renderer.cpp
+@@ -44,6 +44,7 @@
+ #include "gpu/recorded_list.h"
+ #include "fsr1_cs.h"
+ #include "bc2_effects.h"
++#include "lifecycle.h"
+ #include <DirectXPackedVector.h>
+ #include "live_switch.h"
+ #include "settings.h"
+@@ -132,10 +133,10 @@
+     struct DrawConstants
+     {
+         uint32_t frame = 0;                    // the temporal frame that last drew it
++        uint32_t occurrences = 0;              // repeats of the first draw in this frame
+         D3D12_GPU_VIRTUAL_ADDRESS address[2]{}; // its vertex constants in that frame's ring, by frame parity
+     };
+     std::unordered_map<uint64_t, DrawConstants> constants;
+-    std::unordered_map<uint64_t, uint32_t> occurrences;
+     uint32_t constantsFrame = 0;
+ } g_upscale;
+ 
+@@ -458,6 +459,7 @@
+ {
+     ComPtr<ID3D12CommandAllocator> allocator;
+     ComPtr<ID3D12Resource> ring;
++    D3D12_GPU_VIRTUAL_ADDRESS ringAddress = 0;
+     uint8_t* ringCpu = nullptr;
+     UINT64 ringSize = 0; // this slot's ring (grows, see RingAlloc)
+     std::atomic<UINT64> ringUsed{ 0 }; // draw workers allocate concurrently
+@@ -915,6 +917,7 @@
+ uint64_t g_passFrames = 0;
+ ComPtr<ID3D12Resource> g_timestampReadback;
+ double g_gpuFrameMs = 0, g_gpuFrameMaxMs = 0;
++double g_bc2BuildMs = 0, g_bc2GpuAvg = 0, g_bc2BuildAvg = 0, g_bc2Worst = 0;
+ uint32_t g_gpuFrames = 0;
+ uint32_t g_waitBlend = 0;
+ std::map<std::string, uint64_t> g_created; // REGPU_PERF: committed resources created, by kind
+@@ -2102,6 +2105,7 @@
+         FrameResources& f = g_r.frames[i];
+         Check(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocator)), "CreateCommandAllocator");
+         f.ring = CreateBuffer(kRingSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++        f.ringAddress = f.ring->GetGPUVirtualAddress();
+         f.ring->Map(0, nullptr, reinterpret_cast<void**>(&f.ringCpu));
+         f.ringSize = kRingSize;
+         f.descriptorBase = i * kDescriptorsPerFrame;
+@@ -2600,7 +2604,7 @@
+         }
+         g_occlusionPending[frameIndex].clear();
+     }
+-    if (perf && !g_timestamps)
++    if ((perf || GetSettings().showFps) && !g_timestamps)
+     {
+         D3D12_QUERY_HEAP_DESC qd{};
+         qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+@@ -2661,7 +2665,7 @@
+         }
+     }
+     g_passMarks[frameIndex].clear();
+-    if (perf && f.timed && g_timestampReadback)
++    if (f.timed && g_timestampReadback)
+     {
+         // This slot's previous frame has completed (waited for above).
+         uint64_t* t = nullptr;
+@@ -2709,7 +2713,7 @@
+             BeginTemporalFrame();
+     }
+     PassMark("frame start %u%u", 0, 0);
+-    if (perf && g_timestamps)
++    if (g_timestamps && g_timestampReadback)
+         C().list->EndQuery(g_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frameIndex * 2);
+     if (const UINT64 used = f.ringUsed.load(); used > g_ringPeak)
+     {
+@@ -2721,6 +2725,7 @@
+     {
+         f.garbage.push_back(f.ring); // the old ring may still be referenced by views until this frame's end
+         f.ring = CreateBuffer(want, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++        f.ringAddress = f.ring->GetGPUVirtualAddress();
+         f.ring->Map(0, nullptr, reinterpret_cast<void**>(&f.ringCpu));
+         f.ringSize = want;
+         Log("renderer: upload ring grown to %llu MB", (unsigned long long)(want >> 20));
+@@ -3330,7 +3335,7 @@
+             memcpy(dst + i * 2, &v, 2);
+         }
+     // This frame draws from the upload ring; the arena gets the copy at the end of the frame.
+-    e.staged = Frame().ring->GetGPUVirtualAddress() + offset;
++    e.staged = Frame().ringAddress + offset;
+     e.stagedFrame = g_r.frame;
+     view.BufferLocation = e.staged;
+     arena.pending.push_back({ Frame().ring.Get(), offset, e.offset, bytes });
+@@ -3895,12 +3900,18 @@
+ 
+ // The stored bytecode for cs.cacheKey, optimised first. Maximum mode deliberately
+ // ignores unoptimised entries so prewarm replaces them rather than preserving both.
++bool OptimizeBc2Shaders()
++{
++    static const bool optimize = getenv("REGPU_BC2_OPTIMIZE") != nullptr;
++    return optimize;
++}
++
+ bool LoadCachedBytecode(CompiledShader& cs)
+ {
+     const ShaderCacheProfile profile = GetShaderCacheProfile();
+     for (const bool optimized : { true, false })
+     {
+-        if (!optimized && profile == ShaderCacheProfile::Maximum)
++        if (!optimized && (profile == ShaderCacheProfile::Maximum || OptimizeBc2Shaders()))
+             continue;
+         std::vector<uint8_t> bytes;
+         if (!LoadShaderCacheFile(cs.cacheKey, optimized, bytes))
+@@ -4284,7 +4295,7 @@
+     static void Compile(CompiledShader& cs)
+     {
+         ComPtr<ID3DBlob> errors;
+-        const bool optimized = GetShaderCacheProfile() == ShaderCacheProfile::Maximum;
++        const bool optimized = GetShaderCacheProfile() == ShaderCacheProfile::Maximum || OptimizeBc2Shaders();
+         const auto start = std::chrono::steady_clock::now();
+         // The translated source picks its sampling form per stage (see hlsl.cpp: a vertex
+         // shader cannot sample with an implicit LOD).
+@@ -4741,6 +4752,7 @@
+         return nullptr;
+     }
+     cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), source.pixel ? 1 : 2);
++    TrackSessionCacheKey(cs.cacheKey);
+     if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
+     {
+         cs.code = b->second;
+@@ -5163,7 +5175,12 @@
+ {
+     g_pipelineLibrary.Init(device);
+     g_manifest.Load();
+-    ShaderScanStart();
++    // With package databases, scan at boot rather than repeatedly walking
++    // the entire guest address range during gameplay. Unknown draws still
++    // request their own shaders directly.
++    if (!regpu::GetHost().staticShaders || getenv("REGPU_NO_STATIC_SHADERS") ||
++        getenv("REGPU_NO_PRECOMPILE") || getenv("REGPU_BC2_CONTINUOUS_SCAN"))
++        ShaderScanStart();
+ }
+ 
+ struct PipelinePool
+@@ -5322,10 +5339,19 @@
+     }
+     auto entry = std::make_shared<PipelineEntry>();
+     g_r.pipelines[key] = entry;
+-    if (!motion && !IsPsEditAlias(key.ps) && !IsPsEditAlias(key.vs)) // the manifest rebuilds pipelines from the base shaders (not live edits)
+-    {
+-        g_manifest.RecordShader(false, key.vs, vs.ucodeBE);
+-        g_manifest.RecordShader(true, key.ps, ps.ucodeBE);
++    // Manifest entries need the original guest code for temporal variants.
++    const auto* baseVs = &vs;
++    const auto* basePs = &ps;
++    if (motion)
++    {
++        const auto v = g_r.shaders.find(key.vs), p = g_r.shaders.find(key.ps);
++        baseVs = v == g_r.shaders.end() ? nullptr : v->second.get();
++        basePs = p == g_r.shaders.end() ? nullptr : p->second.get();
++    }
++    if (baseVs && basePs && !IsPsEditAlias(key.ps) && !IsPsEditAlias(key.vs))
++    {
++        g_manifest.RecordShader(false, key.vs, baseVs->ucodeBE);
++        g_manifest.RecordShader(true, key.ps, basePs->ucodeBE);
+         g_manifest.RecordPipeline(key);
+     }
+     if (!g_pipelinePool)
+@@ -5368,7 +5394,11 @@
+     // for its pipeline waited for all of them: on the FX (a cold cache entering FH1's world) over 20 s,
+     // and the title never queued work again. REGPU_NO_INLINE_PIPELINE=1: wait in the queue, as before.
+     if (static LiveSwitch noInline("REGPU_NO_INLINE_PIPELINE"); !noInline)
++    {
++        const auto start = std::chrono::steady_clock::now();
+         entry->Build();
++        g_frameEvents.waitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    }
+     WaitHoldingImpl([&] { return entry->state.load(std::memory_order_acquire) != 0; });
+     return entry->state.load() == 1 ? entry->pso.Get() : nullptr;
+ }
+@@ -7245,7 +7275,7 @@
+     g_upscale.jitterNdc[0] = 2.0f * g_upscale.jitterPx[0] / float(std::max(1u, g_upscale.renderWidth));
+     g_upscale.jitterNdc[1] = -2.0f * g_upscale.jitterPx[1] / float(std::max(1u, g_upscale.renderHeight));
+     g_upscale.constantsFrame++;
+-    g_upscale.occurrences.clear();
++    if (g_upscale.constants.empty()) g_upscale.constants.reserve(4096);
+     if (g_upscale.constantsFrame % 600 == 0) // draws not seen for a while
+         std::erase_if(g_upscale.constants, [](const auto& e) { return e.second.frame + 2 < g_upscale.constantsFrame; });
+     const float zero[4] = {};
+@@ -8115,6 +8145,8 @@
+ }
+ }
+ 
++void BootPresent(const std::vector<uint8_t>& rgba);
++
+ namespace
+ {
+ // ---- Lookahead: pipelines the command stream will need, found by GpuLookahead.
+@@ -8196,7 +8228,10 @@
+         if (finished && !g_look[i].dropped)
+             g_lookFinished++;
+         if (!finished)
+-            g_look[keep++] = std::move(g_look[i]);
++        {
++            if (keep != i) g_look[keep] = std::move(g_look[i]);
++            ++keep;
++        }
+     }
+     g_look.resize(keep);
+     return pending || !g_look.empty();
+@@ -8215,7 +8250,7 @@
+     while (true)
+     {
+         found.clear();
+-        if (!ShaderScanTake(found, 8))
++        if (!ShaderScanTake(found, budgetMs > 0.0 ? 1 : 8))
+             return;
+         for (ScannedShader& s : found)
+         {
+@@ -8272,8 +8307,7 @@
+             g_frameEvents.waits++;
+         }
+     } countWait{ waitStart };
+-    // A stall: look at everything queued behind this draw and build it all at once
+-    // (in parallel), then wait for the whole set, not just this draw's pipeline.
++    // Predict upcoming pipelines while this draw is waiting.
+     static auto lastLook = std::chrono::steady_clock::time_point{};
+     const auto start = std::chrono::steady_clock::now();
+     bool announced = false;
+@@ -8286,13 +8320,17 @@
+     for (;;)
+     {
+         const auto now = std::chrono::steady_clock::now();
+-        if (now - lastLook > std::chrono::milliseconds(400))
++        if (done() || ReGpuStopping())
++            break;
++        if (g_look.empty() && now - lastLook > std::chrono::milliseconds(400))
+         {
+             lastLook = now;
+             GpuLookahead();
+         }
+-        const bool lookPending = AdvanceLookahead(4.0);
+-        if (done() && !lookPending && g_compiler.jobs.load() == 0)
++        // Run predictions in spare time. Only the dependency of this draw
++        // gates its submission, even if other workers are still compiling.
++        const bool lookPending = AdvanceLookahead(0.5);
++        if (done())
+             break;
+         if (now - start > std::chrono::seconds(180))
+             break;
+@@ -8320,8 +8358,16 @@
+         {
+             g_hold.active = true;
+             announced = true;
+-            DrainScan(0);
+-            if (now - g_hold.lastPresent > std::chrono::milliseconds(33))
++            DrainScan(0.4);
++            if (!g_hold.image && regpu::GetHost().bootScreen &&
++                now - g_hold.lastPresent > std::chrono::milliseconds(250))
++            {
++                g_hold.lastPresent = now;
++                std::vector<uint8_t> frame;
++                if (regpu::GetHost().bootScreen(L"STARTING RENDERER", 0, 0, frame))
++                    BootPresent(frame);
++            }
++            else if (g_hold.image && now - g_hold.lastPresent > std::chrono::milliseconds(33))
+                 HoldPresent();
+         }
+         Sleep(1);
+@@ -8380,7 +8426,10 @@
+ // background (on this thread a few ms per frame) while the game boots and sits in menus.
+ void WarmupStep()
+ {
+-    DrainScan(3.0);
++    // Avoid spending up to 3 ms of each gameplay frame on speculative work.
++    DrainScan(0.3);
++    if (!g_look.empty())
++        AdvanceLookahead(0.3);
+     SeedStep();
+     static LiveSwitch off("REGPU_NO_WARMUP");
+     if (off || g_manifest.next >= g_manifest.pending.size())
+@@ -8389,10 +8438,12 @@
+     int skipped = 0;
+     while (g_manifest.next < g_manifest.pending.size() && g_stats.busy.load() < 12)
+     {
+-        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > 4.0)
++        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > 0.5)
+             break;
+         const PipelineKey key = g_manifest.pending[g_manifest.next];
+-        if (g_r.pipelines.count(key))
++        // The full prewarm recreates motion pipelines using translated variants.
++        // Never build a two-target pipeline with the original single-target pair.
++        if ((key.flags & 4) || g_r.pipelines.count(key))
+         {
+             g_manifest.next++;
+             g_stats.warmDone++;
+@@ -8456,6 +8507,9 @@
+         char line[80];
+         snprintf(line, sizeof(line), "ReGPU  %.0f base FPS  %s%s%s", fps, g_bc2Scaler,
+                  bc2fx::RecentlyGenerated() ? " + FG" : "", g_bc2Traced ? " + DXR" : "");
++        lines.emplace_back(line);
++        snprintf(line, sizeof(line), "GPU %.1f  Build %.1f  Max %.1f ms",
++                 g_bc2GpuAvg, g_bc2BuildAvg, g_bc2Worst);
+         lines.emplace_back(line);
+         return true;
+     }
+@@ -10708,12 +10762,19 @@
+                 key = (key ^ gpureg::Get(gpureg::FetchConstants + k * 2)) * 0xFF51AFD7ED558CCDull;
+                 break; // the first vertex buffer is enough to tell draws apart
+             }
+-            key ^= uint64_t(g_upscale.occurrences[key]++) * 0xC2B2AE3D27D4EB4Full;
++            // The first occurrence already has an entry in the history table.
++            // Reuse its frame stamp and avoid allocating another hash table on
++            // every frame. Repeated draws retain their original numbered keys.
++            auto& firstDraw = g_upscale.constants[key];
++            if (firstDraw.frame != g_upscale.constantsFrame)
++                firstDraw.occurrences = 0;
++            const uint32_t occurrence = firstDraw.occurrences++;
++            key ^= uint64_t(occurrence) * 0xC2B2AE3D27D4EB4Full;
+             // Last frame's constants are still in last frame's ring (it is reused only after
+             // kFrames): the draw reads them there (b2).
+-            auto& entry = g_upscale.constants[key];
++            auto& entry = occurrence ? g_upscale.constants[key] : firstDraw;
+             const uint32_t parity = g_upscale.constantsFrame & 1;
+-            const D3D12_GPU_VIRTUAL_ADDRESS now = f.ring->GetGPUVirtualAddress() + vsOffset;
++            const D3D12_GPU_VIRTUAL_ADDRESS now = f.ringAddress + vsOffset;
+             const bool known = entry.frame + 1 == g_upscale.constantsFrame && !g_upscale.reset;
+             motionPrevious = known ? entry.address[parity ^ 1] : now;
+             entry.address[parity] = now;
+@@ -11526,8 +11587,8 @@
+             put(pcRing, pc, offsetof(PSConstants, tbias), offsetof(PSConstants, tbias) + slots * sizeof(pc->tbias[0]));
+         }
+     }
+-    C().list->SetGraphicsRootConstantBufferView(0, f.ring->GetGPUVirtualAddress() + vsOffset);
+-    C().list->SetGraphicsRootConstantBufferView(1, f.ring->GetGPUVirtualAddress() + psOffset);
++    C().list->SetGraphicsRootConstantBufferView(0, f.ringAddress + vsOffset);
++    C().list->SetGraphicsRootConstantBufferView(1, f.ringAddress + psOffset);
+     if (motion)
+         C().list->SetGraphicsRootConstantBufferView(LeanFetch() ? 5 : 4, motionPrevious);
+     if (const D3D12_GPU_DESCRIPTOR_HANDLE t2 = Gpu(g_r.srvHeap.Get(), f.descriptorBase, g_r.srvStride); t2.ptr != ds.table2.ptr)
+@@ -11930,6 +11991,7 @@
+                 (unsigned long long)frameNumber, dt, frameDrawMs, g_frameEvents.worstDrawMs, g_frameEvents.section[0], g_frameEvents.section[1],
+                 g_frameEvents.section[2], g_frameEvents.section[3], g_frameEvents.section[4], g_frameEvents.section[5], g_frameEvents.waitMs,
+                 g_frameEvents.waits, g_frameEvents.pipelines, g_frameEvents.created);
++        g_bc2BuildMs += g_frameEvents.waitMs;
+         g_frameEvents = {};
+     }
+     const double window = std::chrono::duration<double>(now - g_perf.windowStart).count();
+@@ -11957,6 +12019,22 @@
+         if (perf && g_perf.frames)
+             Log("perf:   waiting on host GPU %.2f ms/frame | GPU time %.2f ms/frame (worst %.1f)", g_gpuWaitSeconds * 1000.0 / g_perf.frames,
+                 g_gpuFrames ? g_gpuFrameMs / g_gpuFrames : 0.0, g_gpuFrameMaxMs);
++        g_bc2GpuAvg = g_gpuFrames ? g_gpuFrameMs / g_gpuFrames : 0;
++        g_bc2BuildAvg = g_perf.frames ? g_bc2BuildMs / g_perf.frames : 0;
++        g_bc2Worst = g_perf.maxFrame;
++        if (GetSettings().showFps && g_perf.frames)
++        {
++            static uint32_t previous = 0;
++            const uint32_t compiled = g_stats.shadersBuilt.load();
++            Log("BC2 timing: %.1f base fps, %.2f ms/frame, max %.2f, GPU span %.2f, fence wait %.2f, "
++                "shader/PSO wait %.2f, swap %.2f ms/frame, %.0f draws/frame, %u shaders compiled",
++                g_perf.frames / window, 1000.0 * window / g_perf.frames, g_bc2Worst, g_bc2GpuAvg,
++                1000.0 * g_gpuWaitSeconds / g_perf.frames, g_bc2BuildAvg,
++                1000.0 * g_perf.swapSeconds / g_perf.frames, double(g_perf.draws) / g_perf.frames,
++                compiled - previous);
++            previous = compiled;
++        }
++        g_bc2BuildMs = 0;
+         g_gpuFrameMs = g_gpuFrameMaxMs = 0;
+         g_gpuFrames = 0;
+         if (perf && g_perf.frames)
+@@ -12142,7 +12220,11 @@
+         return;
+     const auto start = std::chrono::steady_clock::now();
+     // Only the shaders stored pipelines use: older caches also hold scan finds that never drew.
++    const bool temporal = GetSettings().upscaler == Settings::Upscaler::Fsr3 ||
++        (GetSettings().upscaler == Settings::Upscaler::Dlss && DlssInit(g_r.device));
+     std::vector<PipelineKey> keys = g_manifest.pending;
++    if (!temporal)
++        std::erase_if(keys, [](const PipelineKey& key) { return (key.flags & 4) != 0; });
+     std::vector<std::pair<bool, uint64_t>> shaders;
+     {
+         std::set<std::pair<bool, uint64_t>> used;
+@@ -12159,6 +12241,7 @@
+     auto lastPresent = std::chrono::steady_clock::time_point{};
+     for (;;)
+     {
++        if (ReGpuStopping()) return;
+         // Phase 1: load and translate shaders a batch at a time (compiles run on worker threads).
+         for (int batch = 0; batch < 64 && nextShader < shaders.size(); batch++, nextShader++)
+         {
+@@ -12196,6 +12279,13 @@
+                 if (!ps && Manifest::LoadShader(true, key.ps, code))
+                     ps = &GetShader(key.ps, code, true);
+             }
++            if ((key.flags & 4) && vs && ps && vs->IsReady() && ps->IsReady())
++            {
++                vs = MotionShader(*vs);
++                ps = MotionShader(*ps);
++                if (vs) TrackManifestCacheKey(vs->cacheKey);
++                if (ps) TrackManifestCacheKey(ps->cacheKey);
++            }
+             // A shader not stored (a static one from Host::staticShaders, installed after this): skip the
+             // pipeline. Waiting for it, as before, waited for good (FH1 on the FX: a black screen).
+             if (vs && ps && (vs->state.load() == CompiledShader::Pending || ps->state.load() == CompiledShader::Pending))
+@@ -12220,7 +12310,7 @@
+         if (allSent && g_compiler.jobs.load() == 0 && building == 0)
+             break;
+         const auto now = std::chrono::steady_clock::now();
+-        if (now - lastPresent > std::chrono::milliseconds(33))
++        if (now - lastPresent > std::chrono::milliseconds(200))
+         {
+             lastPresent = now;
+             // Past a moment the stored set's shaders are compiling (a first boot after a translator
+@@ -12228,7 +12318,7 @@
+             // phase's progress, not a held black frame.
+             const regpu::Host& host = regpu::GetHost();
+             std::vector<uint8_t> frame;
+-            if (now - start > std::chrono::seconds(2) && host.bootScreen &&
++            if (now - start > std::chrono::milliseconds(300) && host.bootScreen &&
+                 host.bootScreen(L"COMPILING SHADERS", uint32_t(nextKey), uint32_t(keys.size()), frame))
+                 BootPresent(frame);
+             else
+@@ -12249,11 +12339,11 @@
+     // The shipped pipeline list last, once the static shaders below are compiled (whichever way this returns).
+     struct SeedAfter
+     {
+-        ~SeedAfter() { BuildSeedPipelines(); }
++        ~SeedAfter() { if (!ReGpuStopping()) BuildSeedPipelines(); }
+     } seedAfter;
+ 
+     // Every shader in the game data (Host::staticShaders) goes to the compile queue as well. Compiles
+-    // run on the background workers and the game doesn't wait for them; cached bytecode loads
++    // run on the worker pool and finish before play. Cached bytecode loads
+     // straight away, so only the first boot pays (REGPU_NO_STATIC_SHADERS=1 skips this).
+     const regpu::Host& host = regpu::GetHost();
+     if (getenv("REGPU_NO_STATIC_SHADERS") || !host.staticShaders)
+@@ -12268,8 +12358,37 @@
+     std::vector<uint8_t> bootFrame;
+     if (!(host.staticShadersSaved && host.staticShadersSaved()) && BootScreenCompose(L"PREPARING SHADERS", 0, 0, bootFrame))
+         BootPresent(bootFrame);
+-    for (const regpu::ScannedShader& s : host.staticShaders())
+-    {
++    std::unordered_set<const CompiledShader*> tracked;
++    auto prepare = [&](const CompiledShader& shader) {
++        TrackStaticCacheKey(shader.cacheKey);
++        if (shader.state.load() == CompiledShader::Pending && tracked.insert(&shader).second)
++            compiling.push_back(&shader);
++        // The temporal path generates different HLSL for the velocity target.
++        // Build these variants before play too. Reuse the same bytecode cache
++        // and generation code as the draw path.
++        if (temporal && shader.info.ok && shader.state.load() != CompiledShader::Failed)
++        {
++            if (const auto* mv = MotionShader(shader))
++            {
++                TrackStaticCacheKey(mv->cacheKey);
++                if (mv->state.load() == CompiledShader::Pending && tracked.insert(mv).second)
++                    compiling.push_back(mv);
++            }
++        }
++    };
++    const auto scanned = host.staticShaders();
++    size_t scannedCount = 0;
++    for (const regpu::ScannedShader& s : scanned)
++    {
++        if (ReGpuStopping()) return;
++        ++scannedCount;
++        const auto now = std::chrono::steady_clock::now();
++        if (now - lastPresent > std::chrono::milliseconds(250))
++        {
++            lastPresent = now;
++            if (BootScreenCompose(L"PREPARING SHADERS", uint32_t(scannedCount), uint32_t(scanned.size()), bootFrame))
++                BootPresent(bootFrame);
++        }
+         // The scanner accepts a candidate on control flow alone, and a few of what it finds in
+         // the mesh files is not a shader (ucode::Plausible). Translating one fails on an opcode
+         // the ISA doesn't define, after paying a translation on every boot.
+@@ -12280,16 +12399,16 @@
+             VertexPatch::AddShipped(hash, s.code);
+         if (auto existing = g_r.shaders.find(hash); existing != g_r.shaders.end())
+         {
+-            TrackStaticCacheKey(existing->second->cacheKey);
++            prepare(*existing->second);
+             continue;
+         }
+         g_scanKnown.insert(hash);
+         const CompiledShader& cs = GetShader(hash, s.code, s.pixel, true);
+-        TrackStaticCacheKey(cs.cacheKey);
+-        if (cs.state.load() == CompiledShader::Pending)
+-            compiling.push_back(&cs);
++        prepare(cs);
+         queued++;
+     }
++    Log("BC2 prewarm: %zu map and UI shaders, %zu temporal variants in memory, %zu pending",
++        scanned.size(), g_motionShaders.size(), compiling.size());
+     // The vertex shaders the game makes from them (VertexPatch), as the seed lists them.
+     size_t variants = 0, variantLines = 0, fitting = 0;
+     if (host.pipelineSeed && !getenv("REGPU_NO_SEED_PIPELINES"))
+@@ -12342,6 +12461,7 @@
+     auto lastShown = std::chrono::steady_clock::time_point{}, lastScan = std::chrono::steady_clock::now();
+     for (size_t next = 0;;)
+     {
++        if (ReGpuStopping()) return;
+         while (next < compiling.size() && compiling[next]->state.load() != CompiledShader::Pending)
+             next++;
+         if (next == compiling.size())
+@@ -12349,7 +12469,7 @@
+         const auto now = std::chrono::steady_clock::now();
+         // The game keeps running meanwhile and builds the shaders it makes at runtime (the
+         // title's among them): compile those in the same wait.
+-        if (now - lastScan > std::chrono::milliseconds(1500))
++        if (now - lastScan > std::chrono::seconds(5))
+         {
+             lastScan = now;
+             ShaderScanNow(2);
+@@ -12359,7 +12479,7 @@
+                 TrackStaticCacheKey(compiling[i]->cacheKey);
+             g_stats.staticTotal += uint32_t(compiling.size() - before);
+         }
+-        if (now - lastShown > std::chrono::milliseconds(100))
++        if (now - lastShown > std::chrono::milliseconds(250))
+         {
+             lastShown = now;
+             g_stats.staticDone = uint32_t(std::count_if(compiling.begin(), compiling.end(),
+@@ -12388,6 +12508,7 @@
+     if (!g_r.ok)
+         return;
+     PrecompileAll();
++    if (ReGpuStopping()) return;
+     WarmupStep();
+     BeginFrameIfNeeded();
+     // A frame that rendered small but never resolved a scene (a menu): upscale what it shows
+@@ -12431,7 +12552,7 @@
+             shown = enhanced;
+     const bool compact = overlay && g_overlay.lastText.starts_with("ReGPU  ");
+     const bool presenting = fromResolve && PresenterRecordCopy(C().list->Real(), shown, overlay,
+-        compact ? 410 : kOverlayW, compact ? 38 : kOverlayH);
++        compact ? 430 : kOverlayW, compact ? 60 : kOverlayH);
+     bc2fx::BeforePresent(presenting);
+     {
+         const uint64_t traceFrame = TraceFrame();
+@@ -12597,7 +12718,7 @@
+         C().list->ResolveQueryData(g_passQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frameIndex * kPassMarks, n, g_passReadback.Get(),
+             UINT64(frameIndex) * kPassMarks * 8);
+     }
+-    if (g_timestamps)
++    if (g_timestamps && g_timestampReadback)
+     {
+         const UINT frameIndex = UINT(&Frame() - g_r.frames);
+         C().list->EndQuery(g_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frameIndex * 2 + 1);

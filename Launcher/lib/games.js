@@ -575,7 +575,7 @@ const bfbc2 = (() => {
 
     const tc = toolchain.cmakeToolArgs(root, { cl: false });
     const configure = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
-      '-DBFBC2_ENABLE_REGPU=OFF', ...tc], { cwd: T }, label);
+      '-DBFBC2_ENABLE_REGPU=ON', '-DBFBC2_GRAPHICS_PACK=ON', ...tc], { cwd: T }, label);
 
     await step('code', async () => {
       const stamp = path.join(T, 'generated', '.bfr-codegen.json');

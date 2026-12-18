@@ -32,6 +32,7 @@ public:
   void OnPostInitLogging() override;
   void OnPreSetup(rex::RuntimeConfig &config) override;
   void OnPostLoadXexImage() override;
+  void OnPreLaunchModule() override;
   void OnPostLaunchModule(rex::system::XThread *thread) override;
   void OnCreateDialogs(rex::ui::ImGuiDrawer *drawer) override;
   void OnShutdown() override;

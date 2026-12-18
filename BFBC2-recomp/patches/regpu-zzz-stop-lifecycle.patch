@@ -1361,11 +1361,12 @@ index 3055166..c516517 100644
  #include <thread>
  
  #include <d3d12.h>
-@@ -14,6 +15,7 @@
+@@ -14,6 +15,8 @@
  #include <wrl/client.h>
  
  #include "log.h"
 +#include "lifecycle.h"
++#include "bc2_effects.h"
  #include "render/presenter.h"
  #include "settings.h"
  
@@ -1419,7 +1420,7 @@ index 3055166..c516517 100644
  }
  }
  
-@@ -367,11 +387,33 @@ void PresenterInit()
+@@ -367,11 +388,34 @@ void PresenterInit()
  {
      if (getenv("REGPU_HEADLESS"))
          return;
@@ -1432,6 +1433,7 @@ index 3055166..c516517 100644
 +    g_p.cv.notify_all();
 +    if (g_presenterThread.joinable())
 +        g_presenterThread.join();
++    bc2fx::Shutdown();
 +    if (g_p.fenceEvent)
 +    {
 +        CloseHandle(g_p.fenceEvent);

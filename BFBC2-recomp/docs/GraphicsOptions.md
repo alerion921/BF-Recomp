@@ -1,0 +1,161 @@
+# BC2 graphics and upscaling
+
+Use **Bad Company 2 → Settings → Display → Renderer** in BF Recomp Launcher.
+Exit the game before changing launcher settings. Saved settings take effect
+on the next launch. ReXGlue remains the default.
+
+| Feature | ReXGlue | ReGPU (experimental) |
+| --- | --- | --- |
+| API | Direct3D 12 or Vulkan | Direct3D 12 |
+| Scaling | Bilinear, CAS, FSR 1 on the final picture | FSR 1, FSR 3 or DLSS before the HUD when a scene is detected |
+| Anti-aliasing | Game MSAA handling and optional FXAA | 1×, 2×, 4× or 8× with scaling off, subject to device support |
+| Image controls | Dithering, sharpening, texture filtering | Local contrast, six looks, brightness, saturation, texture filtering |
+| Settings | Launcher and F1 | Launcher and F1 in an owned window above the game |
+| Frame generation | Unavailable | AMD FidelityFX with DLSS or FSR 3 |
+| Ray tracing | Unavailable | DXR 1.1 contact shadows and ambient occlusion |
+| Texture replacements | Direct3D 12 | Unavailable |
+| FPS overlay | Average and worst frame time, GPU waits, optional breakdown | Base FPS, upscaler, FG and DXR activity between shader compilation messages |
+
+## Two starting points for 1440p
+
+* **ReXGlue** — choose 1440p output and the **Fast** rendering preset.
+  This requests 1× console rendering with FSR 1 on smaller images.
+  **Balanced** restores 2× with bilinear presentation. **Sharp** uses
+  2× with CAS. **Ultra** requests 3×. Changing only the output filter
+  does not reduce the scene's draw resolution.
+* **ReGPU** — choose 1440p output, **DLSS** and **Quality** on RTX.
+  **Balanced** and **Performance** lower scene resolution further.
+  **Native AA** requests DLAA with DLSS or native-scale AA with FSR 3.
+  FSR 1 uses Quality for that option. Scene upscaling disables extra MSAA.
+  ReGPU uses the output dimensions directly, independent of ReXGlue's
+  draw scale. Its first launch may take longer while it caches shaders.
+
+Turn on **Show FPS** to see the actual scaling path. ReGPU identifies
+the end of the 3D scene from Xbox render-target copies. BC2 may have several
+full-screen passes. The first one may be wrong for some levels or effects.
+Motion vectors are reconstructed from matching draws. Watch for ghosting,
+missing effects and HUD artifacts. The renderer can fall back to FSR 1
+or native output on unsupported frames. The active method is shown after
+dispatch, and `regpu.log` records initialization and fallback messages.
+Look and picture adjustments affect the entire finished frame, including
+the HUD. Stock at 1.0 brightness and saturation with contrast disabled
+skips that pass.
+
+## ReGPU shader preparation
+
+Set **Prepare shaders** under **Performance** in the launcher or **F1 → Graphics**
+in the game. F1 changes take effect at the next launch.
+
+| Setting | What BC2 reads before play |
+| --- | --- |
+| Automatic (default) | All installed multiplayer levels when hosting or joining from the launcher. Otherwise the selected campaign or package level. |
+| Selected map | The hosted map, the advertised map when available, or the configured package level (normally SP_01). This shortens first startup but can leave the next map cold. |
+| All multiplayer | Every multiplayer level in the active package manifest, even when opening the game without a server address. |
+| All installed maps | Multiplayer and campaign levels in the active package manifest. |
+
+The scan includes mode variants, Onslaught, Vietnam and other installed DLC.
+It skips common archives and deduplicates identical shaders across levels.
+The multi-map index uses the active package revisions. BC2 rebuilds it when
+the set changes or the index fails to load. The per-level prewarm script
+continues to prepare just its requested cache group.
+
+Budget extra time and disk space on the first launch. A cold cache across
+many levels could take hours and several GiB, especially with DLSS or FSR 3
+motion shaders. The combined set has not been benchmarked. Hosting and joining
+wait for the renderer to finish its first swap. Later launches reuse
+compiled shaders and recorded pipelines. The game can still generate new
+shader variants and pipeline combinations during play.
+
+**Optimize shader bytecode** asks the Direct3D compiler to optimize
+shaders, including replacements for standard cached bytecode. This can
+take substantially longer on the first run and defaults to off.
+
+**Show FPS** reports base FPS before frame generation. **GPU** is the mean
+time between GPU timestamps, which can include gaps between submissions.
+**Build** measures time spent waiting for shaders or building and waiting
+for pipelines on the rendering thread. **Max** is the slowest frame in
+the last sampling window. The times overlap. The `BC2 timing` lines in
+`regpu.log` also include fence waits, swaps, draw counts and new compiles.
+
+## ReGPU effects and F1
+
+Press **F1** to bring up the settings panel. **F1** or **Escape** closes
+it. The panel takes keyboard and mouse focus and uses its own surface so
+frame generation does not interpolate the controls. The game continues
+running. Video controls such as V-Sync and the gameplay limit update on
+the next swap. **F1 → Graphics** saves settings for the next game launch.
+
+Both effects default to off. Use **DLSS → Quality** or **FSR 3 → Quality**
+as a starting point. If you select Off or FSR 1, enabling either effect
+requests FSR 3 Native AA for that session and disables extra MSAA. Your
+saved upscaler selection remains intact. Effects require a successful
+temporal pass with depth covering the entire render area.
+
+* **Upscaling → Frame generation** uses the AMD FidelityFX Direct3D 12
+  swap chain. **FG** indicates a recent successful interpolation callback.
+  The number in the panel measures real game frames. Input and simulation
+  still run at the base rate. Interpolation uses the final frame, including
+  the HUD, so text and crosshairs may show artifacts. Loading screens and
+  missing scene inputs can interrupt generation.
+* **Graphics → Ray tracing** builds a view-space triangle mesh from the
+  current depth image. The GPU traces rays against it before the HUD.
+  **Contact shadows** uses a camera-relative light. **Ambient occlusion**
+  traces four directions per pixel and can reduce base FPS. **Both** enables
+  both passes. **DXR** indicates that the commands were recorded. Hidden
+  geometry cannot cast shadows. Depth edges, thin objects and changes to
+  the camera can cause missing or unstable shadows.
+
+## Comparison with BF1943 and Bad Company 1
+
+BF1943 and Bad Company 1 share a Xenia Vulkan renderer and launcher
+settings. BC2 uses different rendering code. Some settings rely on
+recognizing specific game shaders, which even varies between 1943 and BC1.
+
+| Launcher feature | BF1943 and BC1 | BC2 |
+| --- | --- | --- |
+| Upscaling | FSR, FSR 3, DLSS, Auto, CAS, Off | Choose the method directly on the appropriate renderer above |
+| Frame generation | FSR 3.1 on Vulkan | AMD FidelityFX on ReGPU Direct3D 12 |
+| Picture | Stock, Enhanced, Vivid, Toon, Noir, WW2 | Same six choices with BC2-specific filters on ReGPU |
+| Camera and display | FOV, motion blur, HDR and ultrawide HUD controls | These controls have not been ported |
+| Shadows and atmosphere | Shadow detail and distance, fog, clouds, light shafts and more | Optional visible-surface DXR. The game handles atmosphere and world shadows |
+
+BC1 retains the game's world sun shadows because BF1943's ray tracing
+uses different mesh shaders. It also hides BF1943's plant wind control.
+The BC2 integration does not include those ray tracing or wind shaders.
+
+## Diagnosing uneven frames
+
+With ReXGlue and Direct3D 12 use **F1 → Graphics**. The FPS overlay
+reports mean and maximum complete frame intervals over the last second.
+**Wait** covers GPU fence waits on the graphics thread for the latest
+frame. It can overlap other work. **Detailed GPU timings** adds draw
+and resolve information and has some overhead. **Log frame pacing**
+records timing variation every 600 swaps.
+
+**Reduce GPU waits** is on by default. In fast resolve mode, when the
+previous copy is still queued, BC2 waits for that copy's fence. Newly
+allocated, undersized or unsubmitted slots retain the existing fallback.
+Turn the option off to compare. **Submit each command buffer** retains
+the original submission frequency. Clearing it batches work and can
+increase latency. The launcher also offers an optional one- or two-frame
+DXGI presentation queue. These controls are independent of simulation
+timing and the gameplay FPS limit.
+
+## Build integration
+
+The Windows launcher enables `BFBC2_GRAPHICS_PACK`. The build uses the
+pinned ReGPU and AMD FidelityFX revisions and BF1943's hash-checked NGX
+fetcher. It uses the Windows D3DCompiler library through the launcher's
+Python environment. No standalone fxc executable is required. DXR shaders
+use a local DXC or a hash-verified Microsoft DXC archive. Set
+`BFBC2_DXC` to a current dxc.exe to override discovery. If DXC is
+unavailable, CMake warns and omits ray tracing. The AMD loader,
+upscaler and frame generation DLLs, plus the NVIDIA runtime when acquired, are staged
+beside the executable. The NVIDIA SDK and runtime stay outside source
+control. If the NVIDIA fetch fails, CMake warns and the build continues
+with spatial fallback for DLSS requests.
+
+For a ReXGlue-only manual build set both `BFBC2_GRAPHICS_PACK` and
+`BFBC2_ENABLE_REGPU` to `OFF` and keep the renderer set to ReXGlue.
+The SDK patches and generated source must be current. Rebuild through
+the launcher after pulling changes to the patch series.

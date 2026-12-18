@@ -312,7 +312,12 @@ function joinArgs(id, s) {
   if (!isIp(address)) throw new Error('That is not a server address.');
   const port = parseInt(s.port, 10) || GAMES[id].port;
   if (GAMES[id].listen) {
-    return [`--online_join=${address}:${port}`, ...(/^ons_/i.test(s.map || '') ? ['--online_join_onslaught=true'] : [])];
+    // The master may display ONS_MP_008 as "ONS MP 008". Only forward a
+    // recognized map id to the renderer, never arbitrary server text.
+    const map = String(s.map || '').trim().toUpperCase().replace(/\s+/g, '_');
+    return [`--online_join=${address}:${port}`,
+      ...(bc2Map(map) ? [`--online_join_map=${map}`] : []),
+      ...(/^ONS_/.test(map) ? ['--online_join_onslaught=true'] : [])];
   }
   const args = ['--join', `${address}:${port}`];
   if (/^[\w-]+$/.test(s.map || '')) args.push('--host-map', s.map);

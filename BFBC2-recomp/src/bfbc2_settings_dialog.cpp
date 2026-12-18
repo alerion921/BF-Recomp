@@ -9,8 +9,12 @@
 
 #include <imgui.h>
 #include <rex/cvar.h>
+#include <rex/ui/presenter.h>
 
 #include "bfbc2_live_settings.h"
+#if BFBC2_HAS_REGPU
+#include "bfbc2_regpu_menu.h"
+#endif
 
 namespace bfbc2 {
 namespace {
@@ -20,7 +24,7 @@ struct KeybindSpec {
   const char* label;
 };
 
-constexpr std::array<KeybindSpec, RuntimeSettingsDialog::kKeybindCount>
+constexpr std::array<KeybindSpec, RuntimeSettingsView::kKeybindCount>
     kKeybinds = {{
         {"keybind_lstick_up", "Move forward"},
         {"keybind_lstick_down", "Move backward"},
@@ -68,35 +72,33 @@ int ClosestFrameRateIndex(double value) {
 
 RuntimeSettingsDialog::RuntimeSettingsDialog(
     rex::ui::ImGuiDrawer* drawer, std::filesystem::path config_path)
-    : ImGuiDialog(drawer), config_path_(std::move(config_path)) {
-  ReloadKeybinds();
+    : ImGuiDialog(drawer), view_(std::move(config_path)) {
   SetDrawActive(false);
 }
 
-RuntimeSettingsDialog::~RuntimeSettingsDialog() = default;
+void RuntimeSettingsDialog::Show() { view_.Show(); SetDrawActive(true); }
+void RuntimeSettingsDialog::Hide() { view_.Hide(); SetDrawActive(false); }
+void RuntimeSettingsDialog::Toggle() { visible() ? Hide() : Show(); }
+void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
+  view_.Draw(io, imgui_drawer());
+  if (!visible()) SetDrawActive(false);
+}
 
-void RuntimeSettingsDialog::Show() {
+RuntimeSettingsView::RuntimeSettingsView(std::filesystem::path config_path)
+    : config_path_(std::move(config_path)) {}
+
+void RuntimeSettingsView::Show() {
   visible_ = true;
   just_shown_ = true;
   status_.clear();
   ReloadKeybinds();
-  SetDrawActive(true);
 }
 
-void RuntimeSettingsDialog::Hide() {
+void RuntimeSettingsView::Hide() {
   visible_ = false;
-  SetDrawActive(false);
 }
 
-void RuntimeSettingsDialog::Toggle() {
-  if (visible_) {
-    Hide();
-  } else {
-    Show();
-  }
-}
-
-void RuntimeSettingsDialog::ReloadKeybinds() {
+void RuntimeSettingsView::ReloadKeybinds() {
   for (size_t i = 0; i < kKeybinds.size(); ++i) {
     const std::string value =
         rex::cvar::GetFlagByName(kKeybinds[i].cvar);
@@ -105,7 +107,7 @@ void RuntimeSettingsDialog::ReloadKeybinds() {
   }
 }
 
-bool RuntimeSettingsDialog::Apply(std::string_view name,
+bool RuntimeSettingsView::Apply(std::string_view name,
                                   std::string_view value) {
   std::string error;
   if (!SetLiveSetting(config_path_, name, value, error)) {
@@ -113,10 +115,15 @@ bool RuntimeSettingsDialog::Apply(std::string_view name,
     return false;
   }
   status_ = "Saved " + std::string(name) + ".";
+#if BFBC2_HAS_REGPU
+  if (name == "vsync" || name == "show_fps_counter" || name == "anisotropic_override" ||
+      name == "d3d12_present_frame_limiter" || name == "d3d12_present_frame_limiter_fps")
+    RefreshReGpuSettings();
+#endif
   return true;
 }
 
-bool RuntimeSettingsDialog::DrawBool(std::string_view name, const char* label,
+bool RuntimeSettingsView::DrawBool(std::string_view name, const char* label,
                                      const char* description) {
   if (!IsLiveSetting(name)) {
     return false;
@@ -131,7 +138,78 @@ bool RuntimeSettingsDialog::DrawBool(std::string_view name, const char* label,
   return true;
 }
 
-void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
+void RuntimeSettingsView::SaveRestart(std::string_view name, std::string_view value) {
+  const auto* entry = rex::cvar::GetFlagInfo(name);
+  if (!entry || entry->lifecycle != rex::cvar::Lifecycle::kRequiresRestart) return;
+  const auto old = entry->getter();
+  if (!rex::cvar::SetFlagByName(name, value)) {
+    status_ = "Could not set " + std::string(name);
+  } else if (!rex::cvar::SaveConfigValues(config_path_, {name})) {
+    rex::cvar::SetFlagByName(name, old);
+    status_ = "Could not save " + std::string(name);
+  } else {
+    status_ = "Saved. Restart BC2 to apply graphics changes.";
+  }
+}
+
+void RuntimeSettingsView::ReGpuGraphics() {
+  ImGui::TextColored(ImVec4(1, .72f, .24f, 1), "ReGPU  /  Direct3D 12");
+  ImGui::TextDisabled("These settings take effect after restarting BC2.");
+  auto combo = [&](const char* key, const char* label, const char* items, int max) {
+    int value = std::clamp(rex::cvar::Query<int32_t>(key), 0, max);
+    if (ImGui::Combo(label, &value, items)) SaveRestart(key, std::to_string(value));
+  };
+  auto option = [&](const char* key, const char* label) {
+    bool value = rex::cvar::Query<bool>(key);
+    if (ImGui::Checkbox(label, &value)) SaveRestart(key, value ? "true" : "false");
+  };
+  auto slider = [&](const char* key, const char* label, float low, float high) {
+    float value = float(rex::cvar::Query<double>(key));
+    if (ImGui::SliderFloat(label, &value, low, high, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+      SaveRestart(key, std::to_string(value));
+  };
+#if BFBC2_GRAPHICS_PACK
+  constexpr const char* scalers[] = {"off", "fsr1", "fsr3", "dlss"};
+  auto scaler = rex::cvar::Query<std::string>("bfbc2_upscaler");
+  int selected = scaler == "dlss" ? 3 : scaler == "fsr3" ? 2 : scaler == "fsr1" ? 1 : 0;
+  if (ImGui::Combo("Scene upscaler", &selected, "Off\0FSR 1\0FSR 3\0DLSS\0"))
+    SaveRestart("bfbc2_upscaler", scalers[selected]);
+  combo("bfbc2_upscale_quality", "Quality", "Native AA\0Quality\0Balanced\0Performance\0Ultra performance\0", 4);
+  if (selected != 3) slider("bfbc2_upscale_sharpness", "FSR sharpness", 0.f, 1.f);
+  option("bfbc2_frame_generation", "AMD frame generation");
+#if BFBC2_HAS_DXR
+  combo("bfbc2_ray_effects", "DXR", "Off\0Contact shadows\0Ambient occlusion\0Both\0", 3);
+  ImGui::TextDisabled("DXR uses visible surfaces and a camera-relative light.");
+#else
+  ImGui::TextDisabled("DXR unavailable in this build.");
+#endif
+  ImGui::TextWrapped("Frame generation and DXR use DLSS or FSR 3. With Off or FSR 1 selected, "
+                     "enabling either effect selects FSR 3 Native AA and disables MSAA.");
+#endif
+  if (rex::cvar::Query<std::string>("bfbc2_upscaler") == "off" &&
+      !rex::cvar::Query<bool>("bfbc2_frame_generation") &&
+      !rex::cvar::Query<int32_t>("bfbc2_ray_effects")) {
+    const auto samples = rex::cvar::Query<int32_t>("bfbc2_msaa");
+    int index = samples == 8 ? 3 : samples == 4 ? 2 : samples == 2 ? 1 : 0;
+    if (ImGui::Combo("Multisampling", &index, "Off\0" "2x\0" "4x\0" "8x\0"))
+      SaveRestart("bfbc2_msaa", std::to_string(1 << index));
+  }
+  ImGui::Separator();
+  combo("bfbc2_look", "Look", "Stock\0Enhanced\0Vivid\0Toon\0Noir\0WW2\0", 5);
+  option("bfbc2_enhance", "Enhanced contrast");
+  slider("bfbc2_brightness", "Brightness", .5f, 1.5f);
+  slider("bfbc2_saturation", "Saturation", 0.f, 2.f);
+  ImGui::Separator();
+  combo("bfbc2_shader_scope", "Prepare shaders", "Automatic\0Selected map\0All multiplayer\0All installed maps\0", 3);
+  ImGui::TextWrapped("Automatic prepares all multiplayer maps when hosting or joining from the "
+                     "launcher and the selected level otherwise. Preparing many maps can take a "
+                     "long time on first launch.");
+  option("bfbc2_optimize_shaders", "Optimize shader bytecode");
+  ImGui::TextWrapped("Can take much longer to prepare on the first launch. "
+                     "Optimized shaders remain cached. Show FPS reports GPU and shader wait times.");
+}
+
+void RuntimeSettingsView::Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer) {
   if (!visible_) {
     return;
   }
@@ -150,11 +228,16 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
       ImVec2((io.DisplaySize.x - window_size.x) * 0.5f,
              (io.DisplaySize.y - window_size.y) * 0.5f),
       ImGuiCond_FirstUseEver);
+  if (!drawer) {
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+  }
   ImGui::SetNextWindowBgAlpha(0.96f);
 
   bool open = true;
   if (!ImGui::Begin("BFBC2 Settings##runtime", &open,
-                    ImGuiWindowFlags_NoCollapse)) {
+                    ImGuiWindowFlags_NoCollapse | (drawer ? 0 : ImGuiWindowFlags_NoMove |
+                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings))) {
     ImGui::End();
     if (!open) {
       Hide();
@@ -162,11 +245,7 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
     return;
   }
 
-  ImGui::TextUnformatted(
-      "Only settings verified safe for live changes are shown here.");
-  ImGui::TextDisabled(
-      "Use bfbc2_launcher.exe for renderer, resolution, fullscreen, device, "
-      "and audio-buffer changes.");
+  ImGui::TextDisabled("Use BF Recomp Launcher for renderer and resolution changes.");
   ImGui::Separator();
 
   if (ImGui::BeginTabBar("##settings-tabs")) {
@@ -224,6 +303,68 @@ void RuntimeSettingsDialog::OnDraw(ImGuiIO& io) {
         }
         ImGui::TextDisabled("The lower of the gameplay and main menu limits applies in menus.");
       }
+      ImGui::EndTabItem();
+    }
+
+    if (!drawer && ImGui::BeginTabItem("Graphics")) {
+      ReGpuGraphics();
+      ImGui::EndTabItem();
+    }
+    if (drawer && ImGui::BeginTabItem("Graphics")) {
+      auto* presenter = drawer->presenter();
+      if (presenter) {
+        using Paint = rex::ui::Presenter::GuestOutputPaintConfig;
+        auto paint = presenter->GetGuestOutputPaintConfigFromUIThread();
+        bool changed = false;
+#if defined(REX_HAS_FIDELITYFX_SDK)
+        constexpr const char* labels[] = {"Bilinear", "CAS", "FSR 1"};
+        constexpr const char* values[] = {"bilinear", "cas", "fsr"};
+        constexpr Paint::Effect effects[] = {
+            Paint::Effect::kBilinear, Paint::Effect::kCas, Paint::Effect::kFsr};
+        int filter = paint.GetEffect() == Paint::Effect::kCas ? 1 :
+                     paint.GetEffect() == Paint::Effect::kFsr ? 2 : 0;
+        if (ImGui::Combo("Output filter", &filter, labels, 3) &&
+            Apply("present_effect", values[filter])) {
+          paint.SetEffect(effects[filter]);
+          changed = true;
+        }
+        if (paint.GetEffect() == Paint::Effect::kCas) {
+          float sharp = paint.GetCasAdditionalSharpness();
+          if (ImGui::SliderFloat("CAS sharpness", &sharp, 0.f, 1.f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp) &&
+              Apply("present_cas_additional_sharpness", std::to_string(sharp))) {
+            paint.SetCasAdditionalSharpness(sharp);
+            changed = true;
+          }
+        } else if (paint.GetEffect() == Paint::Effect::kFsr) {
+          float stops = paint.GetFsrSharpnessReduction();
+          if (ImGui::SliderFloat("FSR softness", &stops, 0.f, 2.f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp) &&
+              Apply("present_fsr_sharpness_reduction", std::to_string(stops))) {
+            paint.SetFsrSharpnessReduction(stops);
+            changed = true;
+          }
+          ImGui::TextDisabled("For 720p to 1440p, choose 1x render scale in the launcher.");
+        }
+#endif
+        bool dither = paint.GetDither();
+        if (ImGui::Checkbox("Output dithering", &dither) &&
+            Apply("present_dither", dither ? "true" : "false")) {
+          paint.SetDither(dither);
+          changed = true;
+        }
+        if (changed) presenter->SetGuestOutputPaintConfigFromUIThread(paint);
+      }
+      ImGui::Separator();
+      ImGui::TextUnformatted("Direct3D 12 performance");
+      DrawBool("bfbc2_wait_previous_resolve", "Reduce GPU waits",
+               "Wait for the previous GPU copy when available in fast readback mode.");
+      DrawBool("d3d12_submit_on_primary_buffer_end", "Submit each command buffer",
+               "Turn off to batch GPU work. This can increase latency.");
+      DrawBool("d3d12_gpu_timestamp_buckets", "Detailed GPU timings",
+               "Enable the FPS counter to see GPU draw and resolve timings. Profiling adds overhead.");
+      DrawBool("presenter_present_cadence_log", "Log frame pacing",
+               "Write frame timing variation to the game log every 600 frames.");
       ImGui::EndTabItem();
     }
 

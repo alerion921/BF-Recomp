@@ -1,0 +1,45 @@
+# Inline RayQuery requires SM 6.5. Use an installed DXC or fetch Microsoft's
+# pinned x64 compiler into the build directory. No runtime compiler dependency.
+find_program(BFBC2_DXC NAMES dxc.exe)
+if(NOT BFBC2_DXC)
+    set(_dxc_root "${CMAKE_BINARY_DIR}/_deps/bc2-dxc-1.8.2505.1")
+    set(_dxc_sha "9ad895a6b039e3a8f8c22a1009f866800b840a74b50db9218d13319e215ea8a4")
+    if(NOT EXISTS "${_dxc_root}/bin/x64/dxc.exe")
+        file(MAKE_DIRECTORY "${_dxc_root}")
+        set(_zip "${_dxc_root}/compiler.zip")
+        file(DOWNLOAD "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/dxc_2025_07_14.zip"
+             "${_zip}" STATUS _status TLS_VERIFY ON TIMEOUT 120)
+        list(GET _status 0 _code)
+        if(_code EQUAL 0)
+            file(SHA256 "${_zip}" _digest)
+            if(_digest STREQUAL _dxc_sha)
+                file(ARCHIVE_EXTRACT INPUT "${_zip}" DESTINATION "${_dxc_root}")
+            else()
+                message(WARNING "DXC archive hash mismatch. Ignoring the download.")
+            endif()
+        endif()
+    endif()
+    set(BFBC2_DXC "${_dxc_root}/bin/x64/dxc.exe")
+endif()
+if(NOT EXISTS "${BFBC2_DXC}")
+    message(WARNING "No DXC. Building BC2 without DXR. Set BFBC2_DXC to a recent dxc.exe to enable it.")
+    return()
+endif()
+
+set(_fx "${CMAKE_SOURCE_DIR}/src/regpu_effects")
+set(_headers "${CMAKE_BINARY_DIR}/bc2-shaders")
+file(MAKE_DIRECTORY "${_headers}")
+foreach(_pass IN ITEMS BuildGrid TraceScene)
+    add_custom_command(OUTPUT "${_headers}/${_pass}.h"
+        COMMAND "${BFBC2_DXC}" -T cs_6_5 -E "${_pass}" -O3 -Vn "k${_pass}"
+                -Fh "${_headers}/${_pass}.h" "${_fx}/scene_rays.hlsl"
+        DEPENDS "${_fx}/scene_rays.hlsl" VERBATIM)
+    list(APPEND _bc2_shaders "${_headers}/${_pass}.h")
+endforeach()
+# regpu is defined in a different CMake directory from the custom commands.
+add_custom_target(bfbc2_dxr_shaders DEPENDS ${_bc2_shaders})
+add_dependencies(regpu bfbc2_dxr_shaders)
+target_sources(regpu PRIVATE "${_fx}/ray_tracing.cpp")
+target_include_directories(regpu PRIVATE "${_headers}")
+target_compile_definitions(regpu PRIVATE BC2_DXR=1)
+target_compile_definitions(regpu PUBLIC BFBC2_HAS_DXR=1)

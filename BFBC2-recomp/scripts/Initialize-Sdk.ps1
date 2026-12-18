@@ -48,6 +48,7 @@ $SdkXboxLiveEmulationPatch = Join-Path $RepoRoot "patches\rexglue-xbox-live-emul
 $SdkSocketByteOrderPatch = Join-Path $RepoRoot "patches\rexglue-socket-byte-order.patch"
 $SdkMnkPcControlsPatch = Join-Path $RepoRoot "patches\rexglue-mnk-pc-controls.patch"
 $SdkMnkRawLookPatch = Join-Path $RepoRoot "patches\rexglue-mnk-raw-look.patch"
+$SdkResolvePacingPatch = Join-Path $RepoRoot "patches\rexglue-bc2-resolve-pacing.patch"
 
 function Invoke-Git {
     param([string[]]$Arguments)
@@ -273,6 +274,11 @@ if (-not (Test-GitPatch -Repository $SdkPath -PatchPath $SdkMnkRawLookPatch -Rev
         -PatchPath $SdkMnkRawLookPatch `
         -Description "ReXGlue direct mouse look"
 }
+
+Apply-GitPatch `
+    -Repository $SdkPath `
+    -PatchPath $SdkResolvePacingPatch `
+    -Description "BFBC2 fast D3D12 resolve pacing"
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {

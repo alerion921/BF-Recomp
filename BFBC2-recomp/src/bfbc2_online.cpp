@@ -50,6 +50,8 @@ REXCVAR_DEFINE_STRING(online_host_map, "", "BFBC2/Online",
                       "listen server once the main menu is up");
 REXCVAR_DEFINE_STRING(online_join, "", "BFBC2/Online",
                       "Join the server at this address (ip or ip:port) once the main menu is up");
+REXCVAR_DEFINE_STRING(online_join_map, "", "BFBC2/Online",
+                      "Advertised multiplayer level for ReGPU shader preparation");
 REXCVAR_DEFINE_BOOL(online_join_onslaught, false, "BFBC2/Online",
                     "The joined server plays Onslaught (co-op)");
 REXCVAR_DEFINE_INT32(online_port, 19567, "BFBC2/Online",
@@ -135,6 +137,7 @@ struct State {
   std::string map;      // hosting: the level folder (MP_001)
   std::string address;  // joining: ip:port
   std::atomic<bool> trigger{false};
+  std::atomic<bool> graphics_pending{false};
   std::atomic<bool> auto_done{false};
   std::atomic<bool> hosting{false};
   std::atomic<uint32_t> menu_this{0};
@@ -337,7 +340,9 @@ void FrontendPumpHook(PPCContext& ctx, uint8_t* base) {
   if (PPCFunc* original = g_pump.original.load()) {
     original(ctx, base);
   }
-  if (g.mode == Mode::kNone) {
+  // The guest can already be pumping menu events while ReGPU compiles.
+  // Keep F9 queued and start the automatic delay after preparation.
+  if (g.mode == Mode::kNone || g.graphics_pending.load()) {
     return;
   }
   const int64_t now = NowMs();
@@ -349,7 +354,7 @@ void FrontendPumpHook(PPCContext& ctx, uint8_t* base) {
   if (!fire && !g.auto_done.load()) {
     const int64_t delay = REXCVAR_GET(online_auto_delay_ms);
     const int64_t menu_seen = g.menu_seen_ms.load();
-    if (menu_seen && now - menu_seen >= delay) {
+    if (menu_seen && now - std::max(menu_seen, g.first_pump_ms.load()) >= delay) {
       fire = true;
       reason = "the main menu is up";
     } else if (!menu_seen && now - g.first_pump_ms.load() >= delay + 12000) {
@@ -591,6 +596,10 @@ bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
 #endif
 
 }  // namespace
+
+void SetOnlineGraphicsPending(bool pending) {
+  g.graphics_pending.store(pending);
+}
 
 std::vector<std::string> OnlineSettingsDirectives() {
   std::vector<std::string> out;
