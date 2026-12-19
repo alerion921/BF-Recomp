@@ -257,6 +257,35 @@ const handle = (ch, fn) => ipcMain.handle(ch, async (_e, ...a) => {
 });
 
 handle('state', () => state());
+handle('bc2Save', async (reset) => {
+  const game = games.byId.bfbc2;
+  const name = prefs().name;
+  const check = () => {
+    if (job || running.has('bfbc2')) throw new Error('Close BC2 and finish the build first.');
+    if (prefs().name !== name) throw new Error('The player name changed. Select the save again.');
+  };
+  check();
+  if (reset) return game.chooseSave(ROOT, name, null);
+  const picked = await dialog.showOpenDialog(win, {
+    title: 'Select the old Games / bfbc2 / userdata folder or one profile inside it',
+    properties: ['openDirectory'],
+  });
+  if (picked.canceled) return null;
+  const saves = game.listSaves(picked.filePaths[0]);
+  if (!saves.length) throw new Error('No BC2 PROF_SAVE found. Choose the userdata folder or a profile inside it.');
+  const choice = await dialog.showMessageBox(win, {
+    type: 'question', title: 'Bad Company 2 saves',
+    message: 'Choose the save profile for ' + (name || 'Player'),
+    detail: 'BC2 will use this profile ID for local play and multiplayer. External saves are copied into this installation. Existing saves are never replaced.',
+    buttons: ['Cancel', ...saves.map(s => s.date.toLocaleString() + '  (' + s.xuid + ')')],
+    defaultId: 0, cancelId: 0, noLink: true,
+  });
+  const save = saves[choice.response - 1];
+  if (!save) return null;
+  check();
+  return game.chooseSave(ROOT, name, save.dir);
+});
+
 handle('pick', async (id, kind) => {
   const g = games.byId[id];
   const r = await dialog.showOpenDialog(win, kind === 'folder'
@@ -272,6 +301,7 @@ handle('cancel', () => { if (job) job.cancel(); return true; });
 handle('play', (id) => play(id));
 // A single launch with fixed overrides. Leave the regular Play profile alone.
 handle('bc2Uncapped', () => play('bfbc2', [
+  '--bfbc2.bfbc2_dx_dlss=false', '--bfbc2.bfbc2_dx_dlssg=false',
   '--gpu.driver=d3d12', '--bfbc2.bfbc2_realtime_frames=true', '--bfbc2.bfbc2_menu_fps=30',
   '--gpu.vsync=false', '--gpu.frame_limit=0', '--gpu.resolution_scale_x=1', '--gpu.resolution_scale_y=1',
   '--gpu.xenos.swap_post_effect=none', '--bfbc2.show_fps_counter=true',

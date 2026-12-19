@@ -12,26 +12,21 @@ $SdkPath = Join-Path $RepoRoot "third_party\rexglue-sdk"
 $ImGuiRelativePath = "thirdparty/imgui"
 $ImGuiPath = Join-Path $SdkPath "thirdparty\imgui"
 $SdlPath = Join-Path $SdkPath "thirdparty\sdl3"
-$ImGuiFallbackCommit = "93bd4f0adb7bb9c18c397cdc3e7abbf5c4744dc1"
-$SdkDlcVariantPatch = Join-Path $RepoRoot "patches\rexglue-v015-bc2-dlc-variant.patch"
-$SdkLocalProfilePatch = Join-Path $RepoRoot "patches\rexglue-v015-bc2-local-profile.patch"
-$SdkMenuTimingPatch = Join-Path $RepoRoot "patches\rexglue-v015-bc2-menu-timing.patch"
-$SdkPackageLinksPatch = Join-Path $RepoRoot "patches\rexglue-v015-bc2-package-links.patch"
-$SdkRingHandoffPatch = Join-Path $RepoRoot "patches\rexglue-v015-bc2-ring-handoff.patch"
-$SdkPromptWidthPatch = Join-Path $RepoRoot "patches\rexglue-v015-bc2-prompt-width.patch"
-$ImGuiPatch = Join-Path $RepoRoot "patches\rexglue-imgui-rasterizer-gamma.patch"
-$SdlMinizPatch = Join-Path $RepoRoot "patches\rexglue-sdl-miniz-apis.patch"
+$PatchDir = Join-Path $RepoRoot "patches"
+$SdkSpec = Get-Content -LiteralPath (Join-Path $PatchDir "rexglue-sdk.json") -Raw | ConvertFrom-Json
+$SdkPatches = @($SdkSpec.patches | ForEach-Object { Join-Path $PatchDir $_ })
+$ImGuiPatch = Join-Path $PatchDir $SdkSpec.imgui.patch
+$SdlMinizPatch = Join-Path $PatchDir $SdkSpec.sdlPatch
+foreach ($patch in ($SdkPatches + @($ImGuiPatch, $SdlMinizPatch))) {
+    if (-not (Test-Path -LiteralPath $patch -PathType Leaf)) {
+        throw "Missing SDK patch: $patch"
+    }
+}
 
-# The portable BF-Recomp tree vendors BC2 without a third_party SDK gitlink.
-# Its launcher reads the patch declarations above and owns the pinned checkout.
+# The portable launcher owns SDK\rexglue-sdk and reads the same ordered manifest.
 if ((Test-Path -LiteralPath (Join-Path $RepoRoot "..\Launcher\lib\games.js")) -and
     -not (Test-Path -LiteralPath (Join-Path $RepoRoot ".gitmodules"))) {
-    foreach ($patch in (Get-Variable -Scope Script -Name "Sdk*Patch", "ImGuiPatch", "SdlMinizPatch")) {
-        if (-not (Test-Path -LiteralPath $patch.Value -PathType Leaf)) {
-            throw "Missing SDK patch: $($patch.Value)"
-        }
-    }
-    Write-Host "Portable BF-Recomp patch files found. Install & Build will initialize and patch SDK\rexglue-sdk."
+    Write-Host "ReXGlue $($SdkSpec.commit) patch files found. Install & Build will initialize and patch SDK\rexglue-sdk."
     return
 }
 
@@ -93,35 +88,9 @@ Invoke-Git @(
     "third_party/rexglue-sdk"
 )
 
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkDlcVariantPatch `
-    -Description "BC2 0.15 DLC executable selection"
-
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkLocalProfilePatch `
-    -Description "BC2 0.15 local multiplayer profile"
-
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkMenuTimingPatch `
-    -Description "BC2 0.15 startup and menu pacing"
-
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkPackageLinksPatch `
-    -Description "BC2 0.15 full-path package aliases"
-
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkRingHandoffPatch `
-    -Description "BC2 0.15 splash to game GPU ring handoff"
-
-Apply-GitPatch `
-    -Repository $SdkPath `
-    -PatchPath $SdkPromptWidthPatch `
-    -Description "BC2 0.15 readable error dialogs"
+foreach ($patch in $SdkPatches) {
+    Apply-GitPatch -Repository $SdkPath -PatchPath $patch -Description ([System.IO.Path]::GetFileName($patch))
+}
 
 $moduleLines = & git -C $SdkPath config -f .gitmodules --get-regexp "^submodule\..*\.path$"
 if ($LASTEXITCODE -ne 0) {
@@ -156,7 +125,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $ImGuiPath ".git"))) {
 
     Invoke-Git @(
         "clone",
-        "https://github.com/ocornut/imgui.git",
+        $SdkSpec.imgui.repo,
         $ImGuiPath
     )
     Invoke-Git @(
@@ -168,12 +137,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $ImGuiPath ".git"))) {
 
 Invoke-Git @(
     "-C", $ImGuiPath,
-    "fetch", "origin", "docking"
+    "fetch", "origin", $SdkSpec.imgui.branch
 )
 Invoke-Git @(
     "-C", $ImGuiPath,
     "checkout", "--detach",
-    $ImGuiFallbackCommit
+    $SdkSpec.imgui.commit
 )
 
 Apply-GitPatch `

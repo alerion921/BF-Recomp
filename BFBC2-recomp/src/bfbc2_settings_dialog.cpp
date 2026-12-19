@@ -103,7 +103,16 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
       if (cap > 0) ImGui::Text("%s cap %.0f FPS", stage, cap);
       else ImGui::Text("%s uncapped", stage);
       if (stats.fps > 1 && stats.frame_time_ms > 0) {
-        ImGui::Text("Guest FPS %.1f", stats.fps);
+        ImGui::Text("Rendered FPS %.1f", stats.fps);
+        const double output = rex::cvar::Query<double>("presented_fps");
+        if (output > 0) ImGui::Text("Presented FPS %.1f", output);
+        else ImGui::TextDisabled("Presented FPS --");
+        const char* upscalers[] = {"Off", "DLSS", "DLAA", "FSR 3", "FSR 3 Native AA"};
+        const char* generators[] = {"Off", "NVIDIA 2x", "FSR 3"};
+        const int up = std::clamp(rex::cvar::Query<int32_t>("active_upscaler"), 0, 4);
+        const int fg = std::clamp(rex::cvar::Query<int32_t>("active_generator"), 0, 2);
+        ImGui::Text("Upscaler  %s", upscalers[up]);
+        ImGui::Text("Frame gen  %s", generators[fg]);
         ImGui::Text("%.2f ms", stats.frame_time_ms);
       } else {
         ImGui::TextUnformatted("Waiting for game frames");
@@ -417,9 +426,90 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
     if (embedded && ImGui::BeginTabItem("Graphics")) {
       DrawBool("present_dither", "Output dithering");
       DrawBool("present_letterbox", "Preserve aspect ratio");
-      DrawBool("d3d12_submit_on_primary_buffer_end", "Submit each command buffer");
-      ImGui::TextWrapped("This ReXGlue 0.15 build uses the SDK renderer. The previous "
-                         "DLSS, FSR 3 and frame generation extensions are unavailable.");
+      const auto* driver = REX_GRAPHICS();
+      if (driver && driver->GetDriverName() == "vulkan") {
+#if BC2_VK_TEMPORAL
+        ImGui::TextUnformatted("Vulkan upscaling (live)");
+        constexpr const char* modes[] = {"off", "dlss", "dlaa", "fsr3", "fsr3_native"};
+        const auto currentMode = rex::cvar::Query<std::string>("bfbc2_vk_upscaler");
+        int mode = 0;
+        for (int i = 1; i < 5; ++i) if (currentMode == modes[i]) mode = i;
+        if (ImGui::Combo("Upscaling", &mode, "Off\0DLSS\0DLAA\0FSR 3\0FSR 3 Native AA\0"))
+          Apply("bfbc2_vk_upscaler", modes[mode]);
+        if (mode) {
+          if (mode == 1 || mode == 3) {
+            int quality = rex::cvar::Query<int32_t>("bfbc2_vk_quality") - 1;
+            if (ImGui::Combo("Upscale quality", &quality, "Quality\0Balanced\0Performance\0"))
+              Apply("bfbc2_vk_quality", std::to_string(quality + 1));
+          } else {
+            ImGui::TextDisabled("Native AA needs 2x render scale for 1440p or 3x for 4K.");
+          }
+          int sharp = int(std::round(20.0 * rex::cvar::Query<double>("bfbc2_vk_sharpness")));
+          if (ImGui::SliderInt("Scene sharpness", &sharp, 0, 20, "%d / 20"))
+            Apply("bfbc2_vk_sharpness", std::to_string(sharp / 20.0));
+          int fg = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg") ? 2 :
+                   rex::cvar::Query<bool>("bfbc2_vk_dlssg") ? 1 : 0;
+          if (ImGui::Combo("Frame generation", &fg, "Off\0NVIDIA DLSS 2x\0FSR 3 2x\0")) {
+            const auto oldNvidia = rex::cvar::Query<bool>("bfbc2_vk_dlssg");
+            const auto oldAmd = rex::cvar::Query<bool>("bfbc2_vk_fsr3fg");
+            if (rex::cvar::SetFlagByName("bfbc2_vk_dlssg", fg == 1 ? "true" : "false") &&
+                rex::cvar::SetFlagByName("bfbc2_vk_fsr3fg", fg == 2 ? "true" : "false") &&
+                rex::cvar::SaveConfigValues(config_path_, {"bfbc2_vk_dlssg", "bfbc2_vk_fsr3fg"})) {
+              status_ = "Frame generation saved. Check F2 for active effects.";
+            } else {
+              rex::cvar::SetFlagByName("bfbc2_vk_dlssg", oldNvidia ? "true" : "false");
+              rex::cvar::SetFlagByName("bfbc2_vk_fsr3fg", oldAmd ? "true" : "false");
+              status_ = "Could not save frame generation.";
+            }
+          }
+          ImGui::TextDisabled("F2 shows active effects and FPS. Switching modes may briefly pause rendering.");
+          ImGui::TextDisabled("Motion is estimated from camera rotation.");
+        }
+        ImGui::Separator();
+        ImGui::TextUnformatted("Vulkan performance");
+        ImGui::TextDisabled("Draws wait for their shaders. New shaders can cause brief pauses.");
+        const auto threads = rex::cvar::Query<int32_t>("vulkan_pipeline_creation_threads");
+        const auto current = threads < 0 ? std::string("Auto") : std::to_string(threads);
+        if (ImGui::BeginCombo("Cache loading workers (restart)", current.c_str())) {
+          for (int n : {-1, 2, 4, 8}) {
+            const auto label = n < 0 ? std::string("Auto") : std::to_string(n);
+            if (ImGui::Selectable(label.c_str(), threads == n))
+              SaveRestart("vulkan_pipeline_creation_threads", std::to_string(n));
+          }
+          ImGui::EndCombo();
+        }
+#else
+        ImGui::TextDisabled("This build lacks Vulkan upscaling support.");
+#endif
+      } else {
+        DrawBool("d3d12_submit_on_primary_buffer_end", "Submit each command buffer");
+        const int budget = rex::cvar::Query<int32_t>("bfbc2_dx_map_warmup");
+        int warmup = budget <= 0 ? 0 : budget <= 384 ? 1 : 2;
+        if (ImGui::Combo("Map warmup (next start)", &warmup, "Off\0Standard\0Extended\0"))
+          Apply("bfbc2_dx_map_warmup", warmup == 0 ? "0" : warmup == 1 ? "384" : "1024");
+#if BC2_DX_NGX
+        ImGui::TextUnformatted("Direct3D 12 upscaling (live)");
+        DrawBool("bfbc2_dx_dlss", "NVIDIA DLSS Super Resolution",
+                 "Uses the completed DX12 frame. Requires an RTX GPU and scene depth.");
+        const bool dlss = rex::cvar::Query<bool>("bfbc2_dx_dlss");
+        ImGui::BeginDisabled(!dlss);
+        int quality = rex::cvar::Query<int32_t>("bfbc2_dx_quality") - 1;
+        if (ImGui::Combo("DLSS quality", &quality, "Quality\0Balanced\0Performance\0"))
+          Apply("bfbc2_dx_quality", std::to_string(quality + 1));
+        int sharp = int(std::round(20.0 * rex::cvar::Query<double>("bfbc2_dx_sharpness")));
+        if (ImGui::SliderInt("DLSS sharpness", &sharp, 0, 20, "%d / 20"))
+          Apply("bfbc2_dx_sharpness", std::to_string(sharp / 20.0));
+        DrawBool("bfbc2_dx_dlssg", "NVIDIA DLSS Frame Generation (2x)",
+                 "Includes generated frames in the FPS cap. Disable for a rendered FPS benchmark.");
+        if (rex::cvar::Query<bool>("bfbc2_dx_dlssg"))
+          DrawBool("bfbc2_dx_adaptive_fg", "Adaptive frame generation",
+                   "With a cap, use 2x only when sustained rendered FPS falls below half the cap.");
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Gameplay only. F2 shows active effects. Camera motion is estimated.");
+#else
+        ImGui::TextDisabled("The NVIDIA SDK was unavailable at build time.");
+#endif
+      }
       ImGui::EndTabItem();
     }
 

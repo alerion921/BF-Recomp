@@ -48,7 +48,7 @@ diff --git a/src/xam/user_profile.cpp b/src/xam/user_profile.cpp
 +  const auto tag = setting("bfbc2.user_profile_name");
 +  const auto id = setting("bfbc2.user_profile_xuid");
 +  if (!tag.empty() && tag.size() <= 15) name_ = tag;
-+  if (id.size() == 16 && id.starts_with("0009")) {
++  if ((id.size() == 16 && id.starts_with("0009")) || id == "B13E07DFF9AB6772" || id == "B13EBABEBABEBABE") {
 +    u64 parsed{};
 +    const auto end = id.data() + id.size();
 +    auto result = std::from_chars(id.data(), end, parsed, 16);

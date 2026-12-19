@@ -1,0 +1,23 @@
+{
+  "repo": "https://github.com/rexglue/rexglue-sdk.git",
+  "commit": "0a5135fadf3befbf7782a7417cef68c730c5b443",
+  "patches": [
+    "rexglue-v015-bc2-dlc-variant.patch",
+    "rexglue-v015-bc2-local-profile.patch",
+    "rexglue-v015-bc2-menu-timing.patch",
+    "rexglue-v015-bc2-package-links.patch",
+    "rexglue-v015-bc2-ring-handoff.patch",
+    "rexglue-v015-bc2-prompt-width.patch",
+    "rexglue-v015-bc2-dx12-temporal.patch",
+    "rexglue-v015-bc2-vulkan-temporal.patch",
+    "rexglue-v015-bc2-dx12-map-warmup.patch",
+    "rexglue-v015-bc2-vulkan-vertices.patch"
+  ],
+  "imgui": {
+    "repo": "https://github.com/ocornut/imgui.git",
+    "branch": "docking",
+    "commit": "93bd4f0adb7bb9c18c397cdc3e7abbf5c4744dc1",
+    "patch": "rexglue-imgui-rasterizer-gamma.patch"
+  },
+  "sdlPatch": "rexglue-sdl-miniz-apis.patch"
+}

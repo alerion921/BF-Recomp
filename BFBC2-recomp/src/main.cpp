@@ -57,18 +57,45 @@ REXCVAR_DEFINE_STRING(bfbc2_gpu_system, "rexglue", "BFBC2/Debug",
 REXCVAR_DEFINE_STRING(user_profile_xuid, "", "BFBC2/Online", "Local launcher profile ID");
 REXCVAR_DEFINE_BOOL(user_live_signed_in, false, "BFBC2/Online", "Emulate a local multiplayer profile");
 REXCVAR_DEFINE_BOOL(mnk_capture_mouse, true, "BFBC2/Input", "Capture mouse during gameplay");
-REXCVAR_DEFINE_BOOL(show_fps_counter, false, "BFBC2/Graphics", "Show the guest frame counter");
+REXCVAR_DEFINE_BOOL(show_fps_counter, false, "BFBC2/Graphics", "Show rendered and presented FPS and active graphics effects");
 REXCVAR_DEFINE_STRING(user_profile_name, "", "BFBC2/Online", "Launcher player name");
 REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 0.65, "BFBC2/Input", "Aim-down-sights multiplier")
     .range(0.0, 5.0);
 REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "BFBC2/Input", "Invert mouse pitch");
 REXCVAR_DEFINE_BOOL(mnk_raw_aim, true, "BFBC2/Input", "Use raw infantry mouse aim");
 
+REXCVAR_DEFINE_INT32(bfbc2_dx_map_warmup, 384, "BFBC2/Graphics", "Maximum additional DX12 pipelines at startup")
+    .range(0, 1024);
+REXCVAR_DEFINE_BOOL(bfbc2_dx_dlss, false, "BFBC2/Graphics", "DX12 NVIDIA DLSS Super Resolution")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(bfbc2_dx_dlssg, false, "BFBC2/Graphics", "DX12 NVIDIA frame generation (2x)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(bfbc2_dx_adaptive_fg, false, "BFBC2/Graphics", "Prefer real frames above half the output cap")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(bfbc2_dx_quality, 3, "BFBC2/Graphics", "DX12 DLSS quality")
+    .range(1, 3).lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(bfbc2_dx_sharpness, 0.3, "BFBC2/Graphics", "DX12 DLSS sharpening")
+    .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(bfbc2_vk_upscaler, "off", "BFBC2/Graphics", "Vulkan temporal upscaler")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(bfbc2_vk_quality, 1, "BFBC2/Graphics", "1 quality, 2 balanced, 3 performance")
+    .range(1, 3).lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(bfbc2_vk_sharpness, 0.3, "BFBC2/Graphics", "Vulkan scene sharpening")
+    .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(bfbc2_vk_fsr3fg, false, "BFBC2/Graphics", "Frame generation (FSR 3)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(bfbc2_vk_dlssg, false, "BFBC2/Graphics", "NVIDIA DLSS Frame Generation (2x)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace {
 
 // Shared across the host and both gameplay DLLs through the SDK registry.
 // This state must never be restored from a previous session.
 rex::SettingOwner timing_owner("bfbc2");
+rex::Setting<bool> zoomed(&timing_owner, "zoomed", false, "ADS transition", rex::kNoSave);
+rex::Setting<int32_t> active_upscaler(&timing_owner, "active_upscaler", 0, "Last presented upscaler", rex::kNoSave);
+rex::Setting<int32_t> active_generator(&timing_owner, "active_generator", 0, "Last active generator", rex::kNoSave);
+rex::Setting<double> presented_fps(&timing_owner, "presented_fps", 0, "Measured presentation rate", rex::kNoSave);
 rex::Setting<int32_t> client_phase(&timing_owner, "client_phase", 0,
     "0 startup, 1 main menu, 2 gameplay or loading", rex::kNoSave);
 
@@ -238,7 +265,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
     rex::cvar::SetFlagByName("package_overlay_level", overlay);
   }
 
-  const auto has_module = [](std::string_view variant) {
+  const auto has_module = []([[maybe_unused]] std::string_view variant) {
 #ifdef BFBC2_DLC_ENTRY
     return variant == "game.xex#" BFBC2_DLC_ENTRY;
 #else

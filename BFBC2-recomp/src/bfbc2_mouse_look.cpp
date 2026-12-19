@@ -8,6 +8,7 @@
 #include <numbers>
 
 #include "bfbc2_settings_access.h"
+#include "graphics/bc2_video.h"
 #include <rex/hid/input_system.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/guest_memory.h>
@@ -19,6 +20,7 @@ void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
   const auto zoom_value = memory->Load<rex::be_u32>(input.u32 + 0xb0);
   if (!zoom_value) return;
   const uint32_t zoom = *zoom_value;
+  bc2::Publish("bfbc2.zoomed", zoom != 0);
   auto* controls = REX_INPUT();
   if (!controls || !controls->GetSettings().mnk_mode.Get() ||
       !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true)) return;

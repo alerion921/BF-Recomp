@@ -70,7 +70,7 @@
     },
     {
       "id": "render_scale", "label": "Render scale", "group": "Display",
-      "help": "Scales supported render targets. Some DX12 scenes still present at 720p. NVIDIA DLSS, AMD FSR and frame generation are unavailable in this 0.15 build.",
+      "help": "Scales supported render targets. Some DX12 scenes still present at 720p. Select Direct3D 12 or Vulkan to see its upscaling options.",
       "choices": [
         { "label": "1x (console)", "set": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" } },
         { "label": "2x", "set": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" } },
@@ -89,7 +89,7 @@
     },
     {
       "id": "fps", "label": "Show FPS", "group": "Display",
-      "help": "F2 shows the active cap, guest FPS and average frame time. During startup it waits for fresh game frames.",
+      "help": "F2 shows rendered and presented FPS, the active cap, upscaler and frame generation status.",
       "choices": [
         { "label": "Off", "set": { "show_fps_counter": "false" } },
         { "label": "On", "set": { "show_fps_counter": "true" } }
@@ -154,6 +154,95 @@
       "defaults": { "monitor": "0" }
     },
     {
+      "id": "bfbc2_dx_dlss", "label": "NVIDIA DLSS Super Resolution", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\""},
+      "help": "Experimental DX12 upscaling during gameplay. Uses the complete image including weapons and HUD. Motion is estimated from the camera. F2 shows actual status.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_dlss":"false"}},
+        {"label":"On", "set":{"bfbc2_dx_dlss":"true"}}
+      ],
+      "defaults": {"bfbc2_dx_dlss":"false"}
+    },
+    {
+      "id": "bfbc2_dx_quality", "label": "DLSS quality", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
+      "help": "At 1440p, 1x render scale provides 720p input. Higher quality modes need a higher render scale to receive more pixels.",
+      "choices": [
+        {"label":"Quality", "set":{"bfbc2_dx_quality":"1"}},
+        {"label":"Balanced", "set":{"bfbc2_dx_quality":"2"}},
+        {"label":"Performance", "set":{"bfbc2_dx_quality":"3"}}
+      ],
+      "defaults": {"bfbc2_dx_quality":"3"}
+    },
+    {
+      "id": "bfbc2_dx_sharpness", "label": "DLSS sharpness", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
+      "slider": {"key":"bfbc2_dx_sharpness","min":0,"max":1,"step":0.05,"format":"%.2f"},
+      "defaults": {"bfbc2_dx_sharpness":"0.3"}
+    },
+    {
+      "id": "bfbc2_dx_dlssg", "label": "NVIDIA DLSS Frame Generation", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
+      "help": "Requires active DX12 DLSS. A 165 FPS cap with 2x generation targets 82.5 rendered FPS. Turn this and the gameplay limit off to measure uncapped rendering.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_dlssg":"false"}},
+        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_dx_dlssg":"true"}}
+      ],
+      "defaults": {"bfbc2_dx_dlssg":"false"}
+    },
+    {
+      "id": "bfbc2_dx_adaptive_fg", "label": "Adaptive frame generation", "group": "Upscaling",
+      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true", "bfbc2_dx_dlssg":"true"},
+      "help": "Prefer real frames when performance is high. Enable 2x for sustained drops below half your FPS cap. Uncapped gameplay keeps fixed 2x.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_adaptive_fg":"false"}},
+        {"label":"On", "set":{"bfbc2_dx_adaptive_fg":"true"}}
+      ],
+      "defaults": {"bfbc2_dx_adaptive_fg":"false"}
+    },
+    {
+      "id": "bfbc2_vk_upscaler", "label": "Upscaling", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "ReXGlue Vulkan. Change live with F1. Native AA needs 2x render scale at 1440p or 3x at 4K. DLSS and DLAA require NVIDIA RTX. Missing scene inputs use the original frame.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_vk_upscaler":"\"off\""}},
+        {"label":"DLSS", "set":{"bfbc2_vk_upscaler":"\"dlss\""}},
+        {"label":"DLAA", "set":{"bfbc2_vk_upscaler":"\"dlaa\""}},
+        {"label":"FSR 3", "set":{"bfbc2_vk_upscaler":"\"fsr3\""}},
+        {"label":"FSR 3 Native AA", "set":{"bfbc2_vk_upscaler":"\"fsr3_native\""}}
+      ],
+      "defaults": {"bfbc2_vk_upscaler":"\"off\""}
+    },
+    {
+      "id": "bfbc2_vk_quality", "label": "Upscale quality", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "DLSS and FSR 3 input size is limited by Render scale. Quality requests 67%, Balanced 59% and Performance 50% of output dimensions. Native AA ignores this preset.",
+      "choices": [
+        {"label":"Quality", "set":{"bfbc2_vk_quality":"1"}},
+        {"label":"Balanced", "set":{"bfbc2_vk_quality":"2"}},
+        {"label":"Performance", "set":{"bfbc2_vk_quality":"3"}}
+      ],
+      "defaults": {"bfbc2_vk_quality":"1"}
+    },
+    {
+      "id": "bfbc2_vk_sharpness", "label": "Scene sharpness", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "Sharpens the temporal result before the HUD is restored.",
+      "slider": {"key":"bfbc2_vk_sharpness", "min":0, "max":1, "step":0.05, "format":"%.2f"},
+      "defaults": {"bfbc2_vk_sharpness":"0.3"}
+    },
+    {
+      "id": "bfbc2_vk_dlssg", "label": "Frame generation", "group": "Upscaling",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "Experimental 2x interpolation requires active temporal upscaling or native AA. FSR 3 also works on supported NVIDIA GPUs. Press F2 for actual status. Motion and HUD artifacts are possible.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}},
+        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_vk_dlssg":"true","bfbc2_vk_fsr3fg":"false"}},
+        {"label":"Frame generation (FSR 3)", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"true"}}
+      ],
+      "defaults": {"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}
+    },
+    {
       "id": "present_dither", "label": "Output dithering", "group": "Graphics",
       "help": "Adds fine noise to reduce banding in gradients.",
       "choices": [
@@ -161,6 +250,17 @@
         { "label": "On", "set": {"present_dither":"true"} }
       ],
       "defaults": {"present_dither":"false"}
+    },
+    {
+      "id": "bfbc2_dx_map_warmup", "label": "DX12 map pipeline warmup", "group": "Performance",
+      "when": {"gpu_backend":"\"d3d12\""},
+      "help": "Use installed map shader pairs and previously recorded draw states to prepare likely pipelines at startup. Extended can increase startup time and memory. Recorded pipelines are loaded even when Off.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_dx_map_warmup":"0"}},
+        {"label":"Standard", "set":{"bfbc2_dx_map_warmup":"384"}},
+        {"label":"Extended", "set":{"bfbc2_dx_map_warmup":"1024"}}
+      ],
+      "defaults": {"bfbc2_dx_map_warmup":"384"}
     },
     {
       "id": "d3d12_submit_on_primary_buffer_end", "label": "GPU submissions", "group": "Performance",

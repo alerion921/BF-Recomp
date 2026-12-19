@@ -1,2 +1,3 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+BFBC2-recomp/patches/rexglue-v015-*.patch text eol=lf

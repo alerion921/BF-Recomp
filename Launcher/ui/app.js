@@ -480,20 +480,9 @@ function renderManifestSettings(g, data, body) {
   for (const s of data.schema) {
     if (!groups.includes(s.group || 'General')) groups.push(s.group || 'General');
   }
-  const stockBc2 = g.id === 'bfbc2' && data.schema.some((s) => s.id === 'render_scale') &&
-    !data.schema.some((s) => s.id === 'bfbc2_vk_upscaler' || s.id === 'bfbc2_dx_dlss');
-  if (stockBc2) groups.splice(1, 0, 'Upscaling and frame generation');
   for (const grp of groups) {
     if (grp === 'Advanced' && !showAdvanced) continue;
     const card = h('div', { class: 'card set-group' }, h('div', { class: 'set-group-head' }, h('h4', {}, grp)));
-    if (stockBc2 && grp === 'Upscaling and frame generation') {
-      const unavailable = () => h('span', { class: 'custom-value' }, 'Unavailable');
-      card.append(
-        settingRow('NVIDIA DLSS and AMD FSR', 'BC2 on ReXGlue 0.15 uses render scale under Display. Your earlier upscaler preferences are inactive.', unavailable()),
-        settingRow('NVIDIA DLSS and AMD FSR 3 frame generation', 'Both Direct3D 12 and Vulkan currently present game frames only.', unavailable()));
-      body.append(card);
-      continue;
-    }
     if (grp === 'Upscaling' && data.schema.some((s) => s.id === 'bfbc2_vk_upscaler') &&
         manifestScalar(vals.gpu_backend) === 'auto') {
       card.append(h('div', { class: 'alert warn' },
@@ -559,6 +548,15 @@ function renderFolders(g) {
       h('button', { class: 'btn small', onclick: () => tryDo(() => window.bfr.open(g.id, which)) }, 'Open')));
   }
   if (g.id === 'bfbc2') {
+    const choose = (reset) => tryDo(async () => {
+      const id = await window.bfr.bc2Save(reset);
+      if (id) toast('BC2 profile ' + id + ' selected.', 'ok');
+    });
+    list.append(h('div', { class: 'li' },
+      h('div', { class: 'li-main' }, h('div', { class: 'li-title' }, 'BC2 save profile'),
+        h('div', { class: 'li-sub' }, 'Choose an old userdata folder to copy a save. Default uses your current player name and keeps all files.')),
+      h('button', { class: 'btn small', onclick: () => choose(false) }, 'Choose save'),
+      h('button', { class: 'btn small', onclick: () => choose(true) }, 'Default')));
     list.append(h('div', { class: 'li' },
       h('div', { class: 'li-main' }, h('div', { class: 'li-title' }, 'Shader cache'),
         h('div', { class: 'li-sub' }, 'Clear only if graphics look wrong after an update.')),

@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('bfr', {
   install: (id, opts) => call('install', id, opts),
   cancel: () => call('cancel'),
   play: (id) => call('play', id),
+  bc2Save: (reset) => call('bc2Save', !!reset),
   bc2Uncapped: () => call('bc2Uncapped'),
   stop: (id) => call('stop', id),
   open: (id, which) => call('open', id, which),

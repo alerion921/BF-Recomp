@@ -1,4 +1,4 @@
-"""Reuse the existing verified Streamline download for Vulkan NGX only."""
+"""Reuse the existing verified Streamline download for DX12 and Vulkan NGX."""
 import importlib.util
 from pathlib import Path
 

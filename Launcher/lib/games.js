@@ -298,35 +298,25 @@ const bfbc1 = xenonGame({
 
 // ---- Battlefield: Bad Company 2 (ReXGlue) ----
 
-const REX = {
-  repo: 'https://github.com/rexglue/rexglue-sdk.git',
-  commit: '0a5135fadf3befbf7782a7417cef68c730c5b443',
-  imgui: {
-    repo: 'https://github.com/ocornut/imgui.git',
-    branch: 'docking',
-    commit: '93bd4f0adb7bb9c18c397cdc3e7abbf5c4744dc1'
-  },
-};
-
-// The SDK patches, in scripts/Initialize-Sdk.ps1's order.
-function sdkPatches(tree) {
-  const ps = fs.readFileSync(path.join(tree, 'scripts', 'Initialize-Sdk.ps1'), 'utf8');
-  const names = [];
-  const re = /patches[\\/]([\w.-]+\.patch)/g;
-  let m;
-  while ((m = re.exec(ps))) if (!names.includes(m[1])) names.push(m[1]);
-  return names;
+// The portable launcher and Initialize-Sdk.ps1 use one ordered patch list.
+function sdkSpec(tree) {
+  const file = path.join(tree, 'patches', 'rexglue-sdk.json');
+  const spec = readJson(file, null);
+  if (!spec || !Array.isArray(spec.patches) || !spec.patches.length ||
+      !/^[a-f0-9]{40}$/.test(spec.commit) || !/^[a-f0-9]{40}$/.test(spec.imgui?.commit))
+    throw new Error('Missing or invalid ReXGlue revision in ' + file);
+  const patches = [...spec.patches, spec.imgui.patch, spec.sdlPatch];
+  if (new Set(patches).size !== patches.length || patches.some(n => !/^rexglue-[\w.-]+\.patch$/.test(n)))
+    throw new Error('Invalid or duplicate SDK patch in ' + file);
+  return spec;
 }
 
 function patchesHash(tree) {
+  const spec = sdkSpec(tree);
   const h = crypto.createHash('sha256');
-  h.update(REX.commit);
-  const dir = path.join(tree, 'patches');
-  for (const n of sdkPatches(tree)) {
-    const f = path.join(dir, n);
-    h.update(n);
-    if (exists(f)) h.update(fs.readFileSync(f));
-  }
+  h.update(JSON.stringify(spec));
+  for (const n of [...spec.patches, spec.imgui.patch, spec.sdlPatch])
+    h.update(fs.readFileSync(path.join(tree, 'patches', n)));
   return h.digest('hex').slice(0, 16);
 }
 
@@ -385,6 +375,7 @@ const bfbc2 = (() => {
   async function ensureSdk(job, root, jobs) {
     const T = tree(root), D = sdk(root);
     const stampFile = path.join(D, '.bfr-sdk.json');
+    const REX = sdkSpec(T);
     const want = patchesHash(T);
     if (readJson(stampFile, {}).hash === want) return 'skip';
     if (!exists(path.join(D, '.git'))) {
@@ -398,8 +389,10 @@ const bfbc2 = (() => {
     await git(job, root, ['checkout', '--force', '--detach', REX.commit], D);
     await git(job, root, ['clean', '-fdq', '-e', 'thirdparty/'], D);
     const P = path.join(T, 'patches');
-    for (const n of sdkPatches(T)) {
-      if (/^rexglue-(sdl-miniz-apis|imgui-rasterizer-gamma)\.patch$/.test(n)) continue;
+    // Report drift before applying any part of the driver patch series.
+    const patches = REX.patches.map(n => path.join(P, n));
+    await git(job, root, ['apply', '--check', '--ignore-space-change', ...patches], D);
+    for (const n of REX.patches) {
       job.check();
       await applyPatch(job, root, D, path.join(P, n));
     }
@@ -424,7 +417,7 @@ const bfbc2 = (() => {
       await git(job, root, update, D);
     }
     const sdl = path.join(D, 'thirdparty', 'sdl3');
-    if (exists(path.join(P, 'rexglue-sdl-miniz-apis.patch')) && exists(sdl)) await applyPatch(job, root, sdl, path.join(P, 'rexglue-sdl-miniz-apis.patch'));
+    if (exists(path.join(P, REX.sdlPatch)) && exists(sdl)) await applyPatch(job, root, sdl, path.join(P, REX.sdlPatch));
     const imgui = path.join(D, 'thirdparty', 'imgui');
     if (!exists(path.join(imgui, '.git'))) {
       rmrf(imgui);
@@ -434,7 +427,7 @@ const bfbc2 = (() => {
     }
     if (!(await tryGit(job, root, ['cat-file', '-e', `${REX.imgui.commit}^{commit}`], imgui))) await git(job, root, ['fetch', 'origin', REX.imgui.branch], imgui);
     await git(job, root, ['checkout', '--force', '--detach', REX.imgui.commit], imgui);
-    if (exists(path.join(P, 'rexglue-imgui-rasterizer-gamma.patch'))) await applyPatch(job, root, imgui, path.join(P, 'rexglue-imgui-rasterizer-gamma.patch'));
+    if (exists(path.join(P, REX.imgui.patch))) await applyPatch(job, root, imgui, path.join(P, REX.imgui.patch));
     writeJson(stampFile, { hash: want, commit: REX.commit, at: new Date().toISOString() });
     return null;
   }
@@ -576,7 +569,10 @@ const bfbc2 = (() => {
     const data = await step('files', () => prepareFiles(job, root, rec, opts.source));
     await step('sdk', () => ensureSdk(job, root, Math.min(jobs, 8)));
     await step('shaders', async () => {
-      job.log('ReXGlue 0.15 uses its bundled GPU shaders. BC2 temporal extensions are unavailable.');
+      job.progress(null, 'Compiling BC2 Vulkan shaders…');
+      await py(job, root, ['-I', path.join(root, 'bf1943-recomp', 'tools', 'build_xenia_shaders.py'),
+        path.join(T, 'src', 'graphics', 'vulkan', 'shaders'), path.join(B, 'bc2_vk_shaders')],
+        {}, (line) => job.log(line));
       return null;
     });
     linkGame(root, data);
@@ -586,7 +582,7 @@ const bfbc2 = (() => {
     const configure = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
       '-DBFBC2_ENABLE_REGPU=OFF', '-DBFBC2_GRAPHICS_PACK=OFF',
       `-DPython3_EXECUTABLE=${slash(toolchain.paths(root).python)}`,
-      '-DBC2_VK_HEADERS=', ...tc], { cwd: T }, label);
+      ...tc], { cwd: T }, label);
 
     await step('code', async () => {
       const stamp = path.join(T, 'generated', '.bfr-codegen.json');
@@ -679,6 +675,9 @@ const bfbc2 = (() => {
     mnk_capture_mouse: 'bfbc2.mnk_capture_mouse', mnk_raw_aim: 'bfbc2.mnk_raw_aim',
     mnk_ads_sensitivity: 'bfbc2.mnk_ads_sensitivity', mnk_invert_y: 'bfbc2.mnk_invert_y',
   };
+  for (const k of ['bfbc2_dx_map_warmup', 'bfbc2_dx_dlss', 'bfbc2_dx_quality', 'bfbc2_dx_sharpness', 'bfbc2_dx_dlssg',
+    'bfbc2_dx_adaptive_fg', 'bfbc2_vk_upscaler', 'bfbc2_vk_quality', 'bfbc2_vk_sharpness',
+    'bfbc2_vk_dlssg', 'bfbc2_vk_fsr3fg']) keys[k] = 'bfbc2.' + k;
   for (const k of ['present_letterbox', 'present_dither', 'swap_post_effect', 'native_2x_msaa',
     'texture_cache_memory_limit_hard', 'texture_cache_memory_limit_soft', 'async_shader_compilation'])
     keys[k] = 'gpu.xenos.' + k;
@@ -772,6 +771,64 @@ const bfbc2 = (() => {
     return { tag, xuid: `0009${h}` };
   }
 
+  // 0.8 used a fixed offline ID before it derived IDs from launcher names.
+  // Keep the package and its header under the same ID that created them.
+  const profileId = /^(?:0009[0-9A-F]{12}|B13E07DFF9AB6772|B13EBABEBABEBABE)$/;
+  const saveFile = path.join('454108A8', '00000001', 'PROF_SAVE', 'PROF_SAVE');
+  const headerFile = path.join('454108A8', 'Headers', '00000001', 'PROF_SAVE.header');
+  function saveInfo(dir) {
+    const xuid = path.basename(dir).toUpperCase();
+    if (!profileId.test(xuid)) return null;
+    const file = path.join(dir, saveFile);
+    if (!exists(file)) return null;
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || !info.size) return null;
+    return { dir, xuid, date: info.mtime };
+  }
+  rec.listSaves = (dir) => {
+    const one = saveInfo(dir);
+    if (one) return [one];
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter(e => e.isDirectory() && profileId.test(e.name.toUpperCase()))
+      .map(e => saveInfo(path.join(dir, e.name))).filter(Boolean)
+      .sort((a, b) => b.date - a.date);
+  };
+  rec.chooseSave = (root, name, source) => {
+    const key = liveIdentity(name).xuid;
+    const bindings = { ...loadState(root, id).saveProfiles };
+    if (!source) {
+      delete bindings[key];
+    } else {
+      const info = saveInfo(source);
+      if (!info) throw new Error('The selected BC2 save is missing or empty.');
+      const dest = path.join(layout(root, id).user, info.xuid);
+      const same = exists(dest) && fs.realpathSync(dest) === fs.realpathSync(source);
+      if (!same) {
+        // Copy just the save and optional content header. Never import the
+        // public DLC mount, cache, or any other profile or executable.
+        const files = exists(path.join(source, headerFile)) ? [headerFile, saveFile] : [saveFile];
+        if (exists(path.join(dest, saveFile)) || exists(path.join(dest, headerFile)))
+          throw new Error('That profile already has local data. Select the local userdata folder to use it. No files were replaced.');
+        const created = [];
+        try {
+          for (const file of files) {
+            const from = path.join(source, file), to = path.join(dest, file);
+            if (!fs.lstatSync(from).isFile()) throw new Error('Unexpected BC2 save file type.');
+            fs.mkdirSync(path.dirname(to), { recursive: true });
+            fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+            created.push(to);
+          }
+        } catch (error) {
+          for (const file of created) fs.unlinkSync(file);
+          throw error;
+        }
+      }
+      bindings[key] = info.xuid;
+    }
+    saveState(root, id, { saveProfiles: bindings });
+    return bindings[key] || key;
+  };
+
   rec.play = async (root, s = {}) => {
     const L = layout(root, id);
     const exe = path.join(L.app, 'bfbc2_recomp.exe');
@@ -788,6 +845,12 @@ const bfbc2 = (() => {
       '--app.user_root={data}', '--gpu.xenos.async_shader_compilation=false']).map(fill);
     // Preserve the portable app, title and profile locations across SDK upgrades.
     const who = liveIdentity(s.name);
+    const selected = st.saveProfiles?.[who.xuid];
+    if (selected && profileId.test(selected)) {
+      if (!saveInfo(path.join(L.user, selected)))
+        throw new Error('Selected BC2 save is missing. Choose a save or reset the selection in Folders.');
+      who.xuid = selected;
+    }
     args.push(`--app.root=${L.app}`, `--app.config_file=${configFile(root)}`,
       `--title.game_root=${st.data}`, '--bfbc2.user_live_signed_in=true',
       `--bfbc2.user_profile_name=${who.tag}`, `--bfbc2.user_profile_xuid=${who.xuid}`);
