@@ -11,8 +11,8 @@
 #include <thread>
 #include <vector>
 
-namespace rex {
-class Runtime;
+namespace rex::kernel {
+class TitleRuntime;
 }
 
 namespace bfbc2 {
@@ -37,7 +37,7 @@ class OnlineMode {
   ~OnlineMode() { Shutdown(); }
 
   // Hooks the downloadable content's Game.xex (dlc_version != 0) once it loads.
-  void Start(rex::Runtime* runtime, const EffectivePackageView& packages,
+  void Start(rex::kernel::TitleRuntime* runtime, const EffectivePackageView& packages,
              std::function<void(PrivatePage)> show_private);
   const std::vector<PrivateLevel>& private_levels() const { return levels_; }
   bool PrivateReady() const;

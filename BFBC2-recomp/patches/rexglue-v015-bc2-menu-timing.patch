@@ -1,0 +1,101 @@
+diff --git a/src/gpu/bc2_frontend.h b/src/gpu/bc2_frontend.h
+new file mode 100644
+--- /dev/null
++++ b/src/gpu/bc2_frontend.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <rex/setting.h>
++#include <rex/settings_registry.h>
++
++namespace rex::gpu {
++
++// These process-lifetime settings are registered by the BC2 app before the
++// presentation and guest vblank threads start. Other titles retain SDK timing.
++struct Bc2Frontend {
++  static const Setting<i32>* Find(const char* name) {
++    auto found = REX_SETTINGS().Find(name);
++    return found && (*found)->GetType() == rex::detail::TypeOf<i32>()
++               ? static_cast<const Setting<i32>*>(*found) : nullptr;
++  }
++  const Setting<i32>* phase = Find("bfbc2.client_phase");
++  const Setting<i32>* menu = Find("bfbc2.bfbc2_menu_fps");
++
++  // 0 = splash or launcher, 1 = menu, 2 = gameplay or level loading.
++  i32 MenuLimit() const {
++    return phase && menu && phase->Get() != 2 ? menu->Get() : 0;
++  }
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/present_thread.cpp b/src/gpu/present_thread.cpp
+--- a/src/gpu/present_thread.cpp
++++ b/src/gpu/present_thread.cpp
+@@ -13,6 +13,7 @@
+ #include <thread>
+ 
+ #include "gpu/graphics_state.h"
++#include "gpu/bc2_frontend.h"
+ 
+ namespace rex::gpu {
+ 
+@@ -36,6 +37,8 @@
+ }  // namespace
+ 
+ void GraphicsSystem::State::PresentLoop(const std::stop_token& stop) {
++  const Bc2Frontend bc2;
++  f64 last_limit = -1.0;
+   auto next_present = std::chrono::steady_clock::now();
+   while (!stop.stop_requested()) {
+     const rex::gpu::FrameStatus status = driver->WaitForFrame(kFrameWaitMs);
+@@ -69,8 +72,18 @@
+     }
+     driver->EndPresent();
+ 
+-    const f64 limit = owner.GetSettings().frame_limit.Get();
++    f64 limit = owner.GetSettings().frame_limit.Get();
++    // The client loop paces the main menu itself. The splash and launcher
++    // have no client loop yet. Never persist their cap as the gameplay rate.
++    if (bc2.phase && bc2.phase->Get() == 0) {
++      const auto menu = bc2.MenuLimit();
++      if (menu > 0 && (limit <= 0.0 || menu < limit)) limit = menu;
++    }
+     const auto now = std::chrono::steady_clock::now();
++    if (bc2.phase && limit != last_limit) {
++      next_present = now;
++      last_limit = limit;
++    }
+     if (limit > 0.0) {
+       const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+           std::chrono::duration<f64>(1.0 / limit));
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -24,6 +24,7 @@
+ #include <rex/string/text.h>
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/vblank_pacing.h"
++#include "gpu/bc2_frontend.h"
+ #include <rex/assert.h>
+ #include <rex/chrono.h>
+ #include <rex/logging/log_category.h>
+@@ -157,14 +158,18 @@
+   auto thread = guest_interrupts_->StartHostThread("GPU VSync", [this](const std::stop_token&) {
+     f64 refresh_rate_hz = std::max(1.0, static_cast<f64>(title_info_.video_mode.refresh_rate));
+     u64 guest_tick_frequency = Clock::GetGuestTickFrequency();
++    const rex::gpu::Bc2Frontend bc2;
+     u64 no_vsync_interval_ticks = std::max(static_cast<u64>(1), guest_tick_frequency / 1000);
+     const f64 nanoseconds_per_tick = 1e9 / static_cast<f64>(guest_tick_frequency);
+     constexpr std::chrono::milliseconds kLongestSleep{50};
+     u64 last_frame_time = Clock::QueryGuestTickCount();
+     u64 scheduled_interval = 0;
+     while (vsync_worker_running_) {
++      // BC2 splash movies and menu animation use guest vblanks. Even with
++      // host vsync disabled, keep their clock at the title's video rate.
++      const auto menu = bc2.MenuLimit();
+       const u64 interval_ticks =
+-          IsVSyncEnabled()
++          (IsVSyncEnabled() || (menu > 0 && menu <= 60))
+               ? GetVblankIntervalTicks(
+                     graphics_settings_ != nullptr ? graphics_settings_->vblank_rate.Get() : 0.0,
+                     refresh_rate_hz, guest_tick_frequency)

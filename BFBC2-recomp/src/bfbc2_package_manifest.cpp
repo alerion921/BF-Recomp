@@ -23,11 +23,10 @@
 #include <vector>
 
 #include <rex/cvar.h>
-#include <rex/filesystem/devices/host_path_device.h>
-#include <rex/filesystem/vfs.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/mount.h>
 #include <rex/logging.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
+
 
 #include "bfbc2_fbrb.h"
 #include "bfbc2_gzip.h"
@@ -958,14 +957,18 @@ EffectivePackageView::Find(std::string_view logical_path) const {
   return source == sources.end() ? nullptr : &*source;
 }
 
-bool RegisterPackageManifestAliases(rex::Runtime& runtime,
+bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
+                                    const std::filesystem::path& game_root,
+                                    const std::filesystem::path& user_root,
+                                    const std::filesystem::path& cache_root,
+                                    const std::function<bool(std::string_view)>& has_module,
                                     EffectivePackageView *effective_view) {
-  PackageRoots roots{runtime.game_data_root(), {}};
+  PackageRoots roots{game_root, {}};
   std::filesystem::path manifest_path = roots.game_data_root / "package.mft";
   bool dlc = false;
   uint32_t dlc_version = 0;
   // Default.xex runs the executable of any installed package, so its data must be used too.
-  if (FindNewestDlcPackage(runtime.user_data_root(), roots.dlc_root, dlc_version)) {
+  if (FindNewestDlcPackage(user_root, roots.dlc_root, dlc_version)) {
     dlc = true;
     manifest_path = roots.dlc_root / "package.mft";
     const auto known = std::find_if(
@@ -978,8 +981,7 @@ bool RegisterPackageManifestAliases(rex::Runtime& runtime,
     }
     char variant[32];
     std::snprintf(variant, sizeof(variant), "game.xex#%08x", known->entry_point);
-    auto* kernel_state = runtime.kernel_state();
-    if (!kernel_state || !kernel_state->FindRecompiledModule(variant)) {
+    if (!has_module || !has_module(variant)) {
       REXLOG_ERROR(
           "Downloadable content package version {} at '{}' runs its own game.xex, but this "
           "build has no recompiled '{}'. Build DLC support in the launcher, or disable the "
@@ -1004,37 +1006,28 @@ bool RegisterPackageManifestAliases(rex::Runtime& runtime,
   size_t physical_source_count = 0;
   size_t overlay_count = 0;
   size_t partial_source_count = 0;
-  const std::filesystem::path cache_directory = runtime.cache_root() / kPackageCacheDirectory;
+  const std::filesystem::path cache_directory = cache_root / kPackageCacheDirectory;
   if (!PlanAliases(roots, groups, dlc, aliases, effective_sources, cache_directory,
                    physical_source_count, overlay_count, partial_source_count, error)) {
     REXLOG_ERROR("Cannot use BFBC2 package manifest '{}': {}", manifest_path.string(), error);
     return false;
   }
 
-  auto* file_system = runtime.file_system();
-  if (!file_system) {
-    REXLOG_ERROR("Cannot register BFBC2 package aliases without a VFS");
-    return false;
-  }
-  if (overlay_count != 0) {
-    auto cache_device = std::make_unique<rex::filesystem::HostPathDevice>(kPackageCacheDevice,
-                                                                          cache_directory, true);
-    if (!cache_device->Initialize() || !file_system->RegisterDevice(std::move(cache_device))) {
-      REXLOG_ERROR("Cannot mount BFBC2 package overlay cache '{}'", cache_directory.string());
-      return false;
-    }
-  }
-  if (dlc) {
-    auto dlc_device =
-        std::make_unique<rex::filesystem::HostPathDevice>(kDlcDevice, roots.dlc_root, true);
-    if (!dlc_device->Initialize() || !file_system->RegisterDevice(std::move(dlc_device))) {
-      REXLOG_ERROR("Cannot mount BFBC2 downloadable content '{}'", roots.dlc_root.string());
-      return false;
-    }
-  }
+  auto mount_host = [&](std::string_view path, const std::filesystem::path& source) {
+    rex::filesystem::MountEntry entry;
+    entry.path = path;
+    entry.source = source;
+    entry.type = rex::filesystem::ProviderType::kHostDirectory;
+    auto result = file_system.Mount(entry);
+    if (!result) REXLOG_ERROR("Cannot mount '{}': {}", source.string(), result.error().GetDescription());
+    return result.has_value();
+  };
+  if (overlay_count != 0 && !mount_host(kPackageCacheDevice, cache_directory)) return false;
+  if (dlc && !mount_host(kDlcDevice, roots.dlc_root)) return false;
   for (const PackageAlias& alias : aliases) {
-    if (!file_system->RegisterSymbolicLink(alias.source, alias.target)) {
-      REXLOG_ERROR("Cannot register BFBC2 package alias '{}' -> '{}'", alias.source, alias.target);
+    auto result = file_system.Link(alias.source, alias.target);
+    if (!result) {
+      REXLOG_ERROR("Cannot register BFBC2 package alias '{}' -> '{}': {}", alias.source, alias.target, result.error().GetDescription());
       return false;
     }
   }

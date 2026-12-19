@@ -132,7 +132,7 @@ function renderGame() {
       uncapped.disabled = !!otherBusy;
       uncapped.onclick = () => tryDo(async () => {
         await window.bfr.bc2Uncapped();
-        toast('DX12 with 1× rendering and unlimited gameplay FPS. DLSS and frame generation are off for this run.', 'ok');
+        toast('DX12 with 1× rendering, V-Sync off and no gameplay FPS cap.', 'ok');
         refresh();
       });
     }
@@ -480,9 +480,20 @@ function renderManifestSettings(g, data, body) {
   for (const s of data.schema) {
     if (!groups.includes(s.group || 'General')) groups.push(s.group || 'General');
   }
+  const stockBc2 = g.id === 'bfbc2' && data.schema.some((s) => s.id === 'render_scale') &&
+    !data.schema.some((s) => s.id === 'bfbc2_vk_upscaler' || s.id === 'bfbc2_dx_dlss');
+  if (stockBc2) groups.splice(1, 0, 'Upscaling and frame generation');
   for (const grp of groups) {
     if (grp === 'Advanced' && !showAdvanced) continue;
     const card = h('div', { class: 'card set-group' }, h('div', { class: 'set-group-head' }, h('h4', {}, grp)));
+    if (stockBc2 && grp === 'Upscaling and frame generation') {
+      const unavailable = () => h('span', { class: 'custom-value' }, 'Unavailable');
+      card.append(
+        settingRow('NVIDIA DLSS and AMD FSR', 'BC2 on ReXGlue 0.15 uses render scale under Display. Your earlier upscaler preferences are inactive.', unavailable()),
+        settingRow('NVIDIA DLSS and AMD FSR 3 frame generation', 'Both Direct3D 12 and Vulkan currently present game frames only.', unavailable()));
+      body.append(card);
+      continue;
+    }
     if (grp === 'Upscaling' && data.schema.some((s) => s.id === 'bfbc2_vk_upscaler') &&
         manifestScalar(vals.gpu_backend) === 'auto') {
       card.append(h('div', { class: 'alert warn' },

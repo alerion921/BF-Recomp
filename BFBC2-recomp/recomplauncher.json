@@ -14,10 +14,10 @@
   "start": {
     "program": ["bfbc2_recomp.exe"],
     "args": [
-      "--normal_frontend_settings=true",
-      "--readback_resolve=fast",
-      "--user_data_root={data}",
-      "--log_flush_interval=1"
+      "--bfbc2.normal_frontend_settings=true",
+      "--gpu.xenos.readback_resolve=fast",
+      "--app.user_root={data}",
+      "--gpu.xenos.async_shader_compilation=false"
     ]
   },
   "saves": ["{data}"],
@@ -29,7 +29,7 @@
       "game_path": "game_data_root",
       "new": {
         "bfbc2_gpu_system": "\"rexglue\"",
-        "gpu_backend": "\"vulkan\"",
+        "gpu_backend": "\"d3d12\"",
         "async_shader_compilation": "false",
         "resolution": "\"720p\"",
         "resolution_scale": "2",
@@ -70,7 +70,7 @@
     },
     {
       "id": "render_scale", "label": "Render scale", "group": "Display",
-      "help": "Draws the 3D scene at a multiple of the console's resolution. 2x is sharp on most screens; 3x needs a fast graphics card.",
+      "help": "Scales supported render targets. Some DX12 scenes still present at 720p. NVIDIA DLSS, AMD FSR and frame generation are unavailable in this 0.15 build.",
       "choices": [
         { "label": "1x (console)", "set": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" } },
         { "label": "2x", "set": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" } },
@@ -89,7 +89,7 @@
     },
     {
       "id": "fps", "label": "Show FPS", "group": "Display",
-      "help": "F2 shows rendered FPS, presented FPS (including generated frames), active upscaling and frame generation.",
+      "help": "F2 shows the active cap, guest FPS and average frame time. During startup it waits for fresh game frames.",
       "choices": [
         { "label": "Off", "set": { "show_fps_counter": "false" } },
         { "label": "On", "set": { "show_fps_counter": "true" } }
@@ -107,7 +107,7 @@
     },
     {
       "id": "frame_limit", "label": "Gameplay FPS limit", "group": "Display",
-      "help": "Caps presented FPS including generated frames. Enable Unlock gameplay FPS for rates above the console limit.",
+      "help": "Limit gameplay FPS. Unlock gameplay FPS to go above console timing.",
       "choices": [
         { "label": "Off", "set": { "d3d12_present_frame_limiter": "false" } },
         { "label": "30", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "30.0" } },
@@ -123,14 +123,13 @@
     },
     {
       "id": "menu_fps", "label": "Main menu FPS limit", "group": "Display",
-      "help": "The lower of the gameplay and main menu limits applies in the main menu.",
+      "help": "Startup and the main menu use the lower of the menu and gameplay limits. Follow gameplay removes the extra cap.",
       "choices": [
         { "label": "30", "set": { "bfbc2_menu_fps": "30" } },
         { "label": "60", "set": { "bfbc2_menu_fps": "60" } },
         { "label": "Follow gameplay", "set": { "bfbc2_menu_fps": "0" } }
       ],
-      "defaults": { "bfbc2_menu_fps": "30" },
-      "when": { "bfbc2_realtime_frames": "true" }
+      "defaults": { "bfbc2_menu_fps": "30" }
     },
     {
       "id": "aspect", "label": "Aspect ratio", "group": "Display",
@@ -155,129 +154,6 @@
       "defaults": { "monitor": "0" }
     },
     {
-      "id": "render_preset", "label": "Rendering preset", "group": "Upscaling",
-      "help": "Sets render scale and output filter together. Custom means your combination differs from the presets. Fast uses 1x scale and FSR 1.",
-      "choices": [
-        { "label": "Fast", "set": {"resolution_scale":"1","draw_resolution_scale_x":"1","draw_resolution_scale_y":"1","present_effect":"\"fsr\""} },
-        { "label": "Balanced", "set": {"resolution_scale":"2","draw_resolution_scale_x":"2","draw_resolution_scale_y":"2","present_effect":"\"bilinear\""} },
-        { "label": "Sharp", "set": {"resolution_scale":"2","draw_resolution_scale_x":"2","draw_resolution_scale_y":"2","present_effect":"\"cas\""} },
-        { "label": "Ultra", "set": {"resolution_scale":"3","draw_resolution_scale_x":"3","draw_resolution_scale_y":"3","present_effect":"\"bilinear\""} }
-      ]
-    },
-    {
-      "id": "bfbc2_dx_dlss", "label": "NVIDIA DLSS Super Resolution", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\""},
-      "help": "Experimental DX12 upscaling during gameplay. Uses the complete image including weapons and HUD. Motion is estimated from the camera. F2 shows actual status.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_dlss":"false"}},
-        {"label":"On", "set":{"bfbc2_dx_dlss":"true"}}
-      ],
-      "defaults": {"bfbc2_dx_dlss":"false"}
-    },
-    {
-      "id": "bfbc2_dx_quality", "label": "DLSS quality", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "help": "At 1440p, 1x render scale provides 720p input. Higher quality modes need a higher render scale to receive more pixels.",
-      "choices": [
-        {"label":"Quality", "set":{"bfbc2_dx_quality":"1"}},
-        {"label":"Balanced", "set":{"bfbc2_dx_quality":"2"}},
-        {"label":"Performance", "set":{"bfbc2_dx_quality":"3"}}
-      ],
-      "defaults": {"bfbc2_dx_quality":"3"}
-    },
-    {
-      "id": "bfbc2_dx_sharpness", "label": "DLSS sharpness", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "slider": {"key":"bfbc2_dx_sharpness","min":0,"max":1,"step":0.05,"format":"%.2f"},
-      "defaults": {"bfbc2_dx_sharpness":"0.3"}
-    },
-    {
-      "id": "bfbc2_dx_dlssg", "label": "NVIDIA DLSS Frame Generation", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "help": "Requires active DX12 DLSS. A 165 FPS cap with 2x generation targets 82.5 rendered FPS. Turn this and the gameplay limit off to measure uncapped rendering.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_dlssg":"false"}},
-        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_dx_dlssg":"true"}}
-      ],
-      "defaults": {"bfbc2_dx_dlssg":"false"}
-    },
-    {
-      "id": "bfbc2_dx_adaptive_fg", "label": "Adaptive frame generation", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true", "bfbc2_dx_dlssg":"true"},
-      "help": "Prefer real frames when performance is high. Enable 2x for sustained drops below half your FPS cap. Uncapped gameplay keeps fixed 2x.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_adaptive_fg":"false"}},
-        {"label":"On", "set":{"bfbc2_dx_adaptive_fg":"true"}}
-      ],
-      "defaults": {"bfbc2_dx_adaptive_fg":"false"}
-    },
-    {
-      "id": "bfbc2_vk_upscaler", "label": "Upscaling", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "ReXGlue Vulkan. Change live with F1. Native AA needs 2x render scale at 1440p or 3x at 4K. DLSS and DLAA require NVIDIA RTX. Missing scene inputs use the original frame.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_vk_upscaler":"\"off\""}},
-        {"label":"DLSS", "set":{"bfbc2_vk_upscaler":"\"dlss\""}},
-        {"label":"DLAA", "set":{"bfbc2_vk_upscaler":"\"dlaa\""}},
-        {"label":"FSR 3", "set":{"bfbc2_vk_upscaler":"\"fsr3\""}},
-        {"label":"FSR 3 Native AA", "set":{"bfbc2_vk_upscaler":"\"fsr3_native\""}}
-      ],
-      "defaults": {"bfbc2_vk_upscaler":"\"off\""}
-    },
-    {
-      "id": "bfbc2_vk_quality", "label": "Upscale quality", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "DLSS and FSR 3 input size is limited by Render scale. Quality requests 67%, Balanced 59% and Performance 50% of output dimensions. Native AA ignores this preset.",
-      "choices": [
-        {"label":"Quality", "set":{"bfbc2_vk_quality":"1"}},
-        {"label":"Balanced", "set":{"bfbc2_vk_quality":"2"}},
-        {"label":"Performance", "set":{"bfbc2_vk_quality":"3"}}
-      ],
-      "defaults": {"bfbc2_vk_quality":"1"}
-    },
-    {
-      "id": "bfbc2_vk_sharpness", "label": "Scene sharpness", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Sharpens the temporal result before the HUD is restored.",
-      "slider": {"key":"bfbc2_vk_sharpness", "min":0, "max":1, "step":0.05, "format":"%.2f"},
-      "defaults": {"bfbc2_vk_sharpness":"0.3"}
-    },
-    {
-      "id": "bfbc2_vk_dlssg", "label": "Frame generation", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Experimental 2x interpolation requires active temporal upscaling or native AA. FSR 3 also works on supported NVIDIA GPUs. Press F2 for actual status. Motion and HUD artifacts are possible.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}},
-        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_vk_dlssg":"true","bfbc2_vk_fsr3fg":"false"}},
-        {"label":"Frame generation (FSR 3)", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"true"}}
-      ],
-      "defaults": {"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}
-    },
-    {
-      "id": "present_effect", "label": "Output filter", "group": "Upscaling",
-      "help": "FSR 1 reconstructs a larger image from a smaller frame. CAS sharpens the finished picture. Set Render scale to 1x for 720p to 1440p upscaling.",
-      "choices": [
-        { "label": "Bilinear", "set": {"present_effect":"\"bilinear\""} },
-        { "label": "CAS", "set": {"present_effect":"\"cas\""} },
-        { "label": "FSR 1", "set": {"present_effect":"\"fsr\""} }
-      ],
-      "defaults": {"present_effect":"\"bilinear\""}
-    },
-    {
-      "id": "present_cas_additional_sharpness", "label": "CAS sharpness", "group": "Upscaling",
-      "help": "Extra edge contrast applied to the finished image.",
-      "slider": { "key": "present_cas_additional_sharpness", "min": 0, "max": 1, "step": 0.05, "format": "%.2f" },
-      "defaults": {"present_cas_additional_sharpness":"0.0"},
-      "when": {"present_effect":"\"cas\""}
-    },
-    {
-      "id": "present_fsr_sharpness_reduction", "label": "FSR 1 softness", "group": "Upscaling",
-      "help": "Zero gives the strongest sharpening. Increase to reduce halos.",
-      "slider": { "key": "present_fsr_sharpness_reduction", "min": 0, "max": 2, "step": 0.05, "format": "%.2f" },
-      "defaults": {"present_fsr_sharpness_reduction":"0.2"},
-      "when": {"present_effect":"\"fsr\""}
-    },
-    {
       "id": "present_dither", "label": "Output dithering", "group": "Graphics",
       "help": "Adds fine noise to reduce banding in gradients.",
       "choices": [
@@ -287,36 +163,6 @@
       "defaults": {"present_dither":"false"}
     },
     {
-      "id": "bfbc2_dx_map_warmup", "label": "DX12 map pipeline warmup", "group": "Performance",
-      "when": {"gpu_backend":"\"d3d12\""},
-      "help": "Use installed map shader pairs and previously recorded draw states to prepare likely pipelines at startup. Extended can increase startup time and memory. Recorded pipelines are loaded even when Off.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_map_warmup":"0"}},
-        {"label":"Standard", "set":{"bfbc2_dx_map_warmup":"384"}},
-        {"label":"Extended", "set":{"bfbc2_dx_map_warmup":"1024"}}
-      ],
-      "defaults": {"bfbc2_dx_map_warmup":"384"}
-    },
-    {
-      "id": "latency", "label": "Presentation queue", "group": "Performance",
-      "help": "Direct3D 12 only. A smaller queue can lower latency. Switch back to Default if frame times become uneven.",
-      "choices": [
-        { "label": "Default", "set": {"d3d12_frame_latency_waitable_object":"false"} },
-        { "label": "1 frame", "set": {"d3d12_frame_latency_waitable_object":"true","d3d12_max_frame_latency":"1"} },
-        { "label": "2 frames", "set": {"d3d12_frame_latency_waitable_object":"true","d3d12_max_frame_latency":"2"} }
-      ],
-      "defaults": {"d3d12_frame_latency_waitable_object":"false"}
-    },
-    {
-      "id": "bfbc2_wait_previous_resolve", "label": "Reduce GPU waits", "group": "Performance",
-      "help": "In Direct3D 12 fast readback mode, wait for the previous copy when available. Turn off to compare with the original behavior.",
-      "choices": [
-        { "label": "Off", "set": {"bfbc2_wait_previous_resolve":"false"} },
-        { "label": "On", "set": {"bfbc2_wait_previous_resolve":"true"} }
-      ],
-      "defaults": {"bfbc2_wait_previous_resolve":"true"}
-    },
-    {
       "id": "d3d12_submit_on_primary_buffer_end", "label": "GPU submissions", "group": "Performance",
       "help": "Direct3D 12 only. Batching reduces submission overhead but may delay GPU work.",
       "choices": [
@@ -324,24 +170,6 @@
         { "label": "Batched", "set": {"d3d12_submit_on_primary_buffer_end":"false"} }
       ],
       "defaults": {"d3d12_submit_on_primary_buffer_end":"true"}
-    },
-    {
-      "id": "d3d12_gpu_timestamp_buckets", "label": "Detailed GPU timings", "group": "Performance",
-      "help": "Adds draw and resolve timing to the Direct3D 12 FPS overlay. Profiling has a cost.",
-      "choices": [
-        { "label": "Off", "set": {"d3d12_gpu_timestamp_buckets":"false"} },
-        { "label": "On", "set": {"d3d12_gpu_timestamp_buckets":"true"} }
-      ],
-      "defaults": {"d3d12_gpu_timestamp_buckets":"false"}
-    },
-    {
-      "id": "presenter_present_cadence_log", "label": "Frame pacing log", "group": "Performance",
-      "help": "Logs timing variation every 600 frames. DX12 also reports frame limits, fence waits, readbacks and presentation time every 240 frames.",
-      "choices": [
-        { "label": "Off", "set": {"presenter_present_cadence_log":"false"} },
-        { "label": "On", "set": {"presenter_present_cadence_log":"true"} }
-      ],
-      "defaults": {"presenter_present_cadence_log":"false"}
     },
     {
       "id": "filtering", "label": "Texture filtering", "group": "Graphics",
@@ -369,13 +197,13 @@
     },
     {
       "id": "backend", "label": "Graphics API", "group": "Display",
-      "help": "ReXGlue defaults to Vulkan. Automatic prefers Direct3D 12 on Windows. Restart the game to switch.",
+      "help": "Automatic selects Direct3D 12 on Windows. Restart the game to switch.",
       "choices": [
         { "label": "Automatic", "set": { "gpu_backend": "\"auto\"" } },
         { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"" } },
         { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"" } }
       ],
-      "defaults": { "gpu_backend": "\"vulkan\"" }
+      "defaults": { "gpu_backend": "\"d3d12\"" }
     },
     {
       "id": "vk_workers", "label": "Vulkan cache loading workers", "group": "Performance",
@@ -409,15 +237,6 @@
       "defaults": { "native_2x_msaa": "true" }
     },
     {
-      "id": "texture_overrides", "label": "Texture replacements", "group": "Advanced",
-      "help": "Loads replacement textures from mods/textures in the game's data folder. Direct3D 12 only.",
-      "choices": [
-        { "label": "On", "set": { "texture_overrides": "true" } },
-        { "label": "Off", "set": { "texture_overrides": "false" } }
-      ],
-      "defaults": { "texture_overrides": "true" }
-    },
-    {
       "id": "mouse", "label": "Mouse and keyboard", "group": "Controls",
       "help": "Plays with mouse and keyboard as well as a controller. Capture keeps the cursor in the game while you play.",
       "choices": [
@@ -429,7 +248,7 @@
     },
     {
       "id": "raw_aim", "label": "1:1 infantry mouse aim", "group": "Controls",
-      "help": "Use a fixed angle per mouse count when aiming on foot. Mouse capture gives raw relative movement. Other views keep stick controls.",
+      "help": "Use raw mouse counts for infantry aim during mouse capture. Disable to use mouse-to-stick translation.",
       "choices": [
         { "label": "On", "set": { "mnk_raw_aim": "true" } },
         { "label": "Off", "set": { "mnk_raw_aim": "false" } }
@@ -452,20 +271,6 @@
       "when": { "mnk_mode": "true", "mnk_raw_aim": "true" }
     },
     {
-      "id": "aim_deadzone", "label": "Aim deadzone compensation", "group": "Controls",
-      "help": "Applies to stick emulation only. Raise it if the stick deadzone hides small movements.",
-      "slider": { "key": "mnk_aim_deadzone", "min": 0, "max": 0.6, "step": 0.01, "format": "%.2f" },
-      "defaults": { "mnk_aim_deadzone": "0.2" },
-      "when": { "mnk_mode": "true" }
-    },
-    {
-      "id": "aim_curve", "label": "Aim response curve", "group": "Controls",
-      "help": "Applies to stick emulation only. Adjusts the response to small movements.",
-      "slider": { "key": "mnk_aim_curve", "min": 0.25, "max": 4, "step": 0.05, "format": "%.2f" },
-      "defaults": { "mnk_aim_curve": "1.0" },
-      "when": { "mnk_mode": "true" }
-    },
-    {
       "id": "invert_y", "label": "Invert mouse Y", "group": "Controls",
       "help": "Moving the mouse forward looks down.",
       "choices": [
@@ -474,26 +279,6 @@
       ],
       "defaults": { "mnk_invert_y": "false" },
       "when": { "mnk_mode": "true" }
-    },
-    {
-      "id": "input_backend", "label": "Controller support", "group": "Controls",
-      "help": "XInput is the usual choice on Windows. SDL may help with controllers XInput doesn't see.",
-      "choices": [
-        { "label": "XInput", "set": { "input_backend": "\"xinput\"" } },
-        { "label": "SDL", "set": { "input_backend": "\"sdl\"" } }
-      ],
-      "defaults": { "input_backend": "\"xinput\"" }
-    },
-    {
-      "id": "audio_buffer", "label": "Audio buffer", "group": "Advanced",
-      "help": "Smaller can lower sound delay but may crackle. Larger is steadier. Automatic lets your sound driver choose.",
-      "choices": [
-        { "label": "Automatic", "set": { "audio_device_sample_frames": "0" } },
-        { "label": "512 (low latency)", "set": { "audio_device_sample_frames": "512" } },
-        { "label": "1024", "set": { "audio_device_sample_frames": "1024" } },
-        { "label": "2048", "set": { "audio_device_sample_frames": "2048" } }
-      ],
-      "defaults": { "audio_device_sample_frames": "0" }
     }
   ],
   "actions": [

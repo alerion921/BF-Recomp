@@ -1,0 +1,44 @@
+diff --git a/src/xam/content_manager.cpp b/src/xam/content_manager.cpp
+--- a/src/xam/content_manager.cpp
++++ b/src/xam/content_manager.cpp
+@@ -51,7 +51,9 @@
+                                const kernel::XCONTENT_AGGREGATE_DATA& data,
+                                const std::filesystem::path& package_path)
+     : file_system_(file_system), root_name_(root_name), package_path_(package_path), license_(0) {
+-  device_path_ = std::format("\\Device\\Content\\{0}\\", device_index);
++  // OpenFrom resolves the parent of a root-level file without its final
++  // separator. Use the same spelling for Mount, Link and Unmount.
++  device_path_ = std::format("\\Device\\Content\\{0}", device_index);
+   content_data_ = data;
+ 
+   auto* fs = &file_system_;
+diff --git a/src/kernel/module_registry.cpp b/src/kernel/module_registry.cpp
+--- a/src/kernel/module_registry.cpp
++++ b/src/kernel/module_registry.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <algorithm>
+ #include <filesystem>
++#include <format>
+ #include <mutex>
+ #include <ranges>
+ #include <utility>
+@@ -436,7 +437,17 @@
+     return Err<X_HANDLE>(StatusError(imports));
+   }
+ 
+-  auto recomp = FindRecompiledModule(path);
++  // BC2 can load Game.xex by DLC drive or by its resolved content path.
++  // Prefer the entry-specific DLL and keep the SDK image checks below.
++  const auto normalized = rex::string::NormalizeGuestPath(path);
++  const auto key = normalized.starts_with("device/content/") && normalized.ends_with("/game.xex")
++                       ? std::string("game.xex") : path;
++  auto recomp = FindRecompiledModule(std::format("{}#{:08x}", key, module->user.entry_point));
++  if (!recomp) {
++    recomp = FindRecompiledModule(path);
++  } else {
++    REXSYS_INFO("Selected '{}' for '{}'", recomp->guest_path, path);
++  }
+   if (recomp) {
+     module->user.recompiled_key = recomp->guest_path;
+   }

@@ -299,9 +299,13 @@ const bfbc1 = xenonGame({
 // ---- Battlefield: Bad Company 2 (ReXGlue) ----
 
 const REX = {
-  repo: 'https://github.com/mchughalex/rexglue-skate3.git',
-  commit: '7eb0faf7787f5e01333c228b8e3f03c32f7295ea',
-  imgui: { repo: 'https://github.com/ocornut/imgui.git', branch: 'docking', commit: '93bd4f0adb7bb9c18c397cdc3e7abbf5c4744dc1' },
+  repo: 'https://github.com/rexglue/rexglue-sdk.git',
+  commit: '0a5135fadf3befbf7782a7417cef68c730c5b443',
+  imgui: {
+    repo: 'https://github.com/ocornut/imgui.git',
+    branch: 'docking',
+    commit: '93bd4f0adb7bb9c18c397cdc3e7abbf5c4744dc1'
+  },
 };
 
 // The SDK patches, in scripts/Initialize-Sdk.ps1's order.
@@ -389,7 +393,7 @@ const bfbc2 = (() => {
       job.progress(null, 'Cloning the ReXGlue SDK…');
       await git(job, root, ['clone', '--no-checkout', REX.repo, D], root);
     }
-    if (!(await tryGit(job, root, ['cat-file', '-e', `${REX.commit}^{commit}`], D))) await git(job, root, ['fetch', 'origin'], D);
+    if (!(await tryGit(job, root, ['cat-file', '-e', `${REX.commit}^{commit}`], D))) await git(job, root, ['fetch', REX.repo, REX.commit], D);
     // A changed patch set starts from the pinned commit again.
     await git(job, root, ['checkout', '--force', '--detach', REX.commit], D);
     await git(job, root, ['clean', '-fdq', '-e', 'thirdparty/'], D);
@@ -571,14 +575,8 @@ const bfbc2 = (() => {
     await step('tools', () => toolchain.ensure(job, root, rec.tools));
     const data = await step('files', () => prepareFiles(job, root, rec, opts.source));
     await step('sdk', () => ensureSdk(job, root, Math.min(jobs, 8)));
-    const shaderHeaders = path.join(B, 'bc2_vk_shaders');
     await step('shaders', async () => {
-      const script = path.join(root, 'bf1943-recomp', 'tools', 'build_xenia_shaders.py');
-      const sources = path.join(sdk(root), 'src', 'graphics', 'vulkan', 'bc2');
-      // Run the incremental compiler every time. A global success stamp can
-      // outlive changes to shader sources or a newly patched SDK checkout.
-      job.progress(null, 'Compiling BC2 Vulkan upscaling and HUD shaders…');
-      await py(job, root, ['-I', script, sources, shaderHeaders], {}, (line) => job.log(line));
+      job.log('ReXGlue 0.15 uses its bundled GPU shaders. BC2 temporal extensions are unavailable.');
       return null;
     });
     linkGame(root, data);
@@ -588,7 +586,7 @@ const bfbc2 = (() => {
     const configure = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
       '-DBFBC2_ENABLE_REGPU=OFF', '-DBFBC2_GRAPHICS_PACK=OFF',
       `-DPython3_EXECUTABLE=${slash(toolchain.paths(root).python)}`,
-      `-DBC2_VK_HEADERS=${slash(shaderHeaders)}`, ...tc], { cwd: T }, label);
+      '-DBC2_VK_HEADERS=', ...tc], { cwd: T }, label);
 
     await step('code', async () => {
       const stamp = path.join(T, 'generated', '.bfr-codegen.json');
@@ -666,35 +664,98 @@ const bfbc2 = (() => {
   rec.manifest = (root) => readJson(path.join(tree(root), 'recomplauncher.json'), null)
     || readJson(path.join(layout(root, id).app, 'recomplauncher.json'), null);
 
-  // bfbc2_recomp.toml: flat "key = value"; values kept as TOML text.
+  // The UI uses the original BC2 option IDs. ReXGlue 0.15 saves nested
+  // tables (including F1 edits) and reads a single numeric frame limit.
+  const keys = {
+    game_data_root: 'title.game_root', fullscreen: 'ui.fullscreen', resolution: 'ui.resolution',
+    monitor: 'ui.monitor', vsync: 'gpu.vsync', gpu_backend: 'gpu.driver',
+    draw_resolution_scale_x: 'gpu.resolution_scale_x', draw_resolution_scale_y: 'gpu.resolution_scale_y',
+    anisotropic_override: 'gpu.anisotropic_override', mnk_mode: 'hid.mnk_mode',
+    mnk_sensitivity: 'hid.mnk_sensitivity', audio_mute: 'apu.mute',
+    d3d12_submit_on_primary_buffer_end: 'gpu.d3d12.submit_on_primary_buffer_end',
+    vulkan_pipeline_creation_threads: 'gpu.vulkan.pipeline_creation_threads',
+    show_fps_counter: 'bfbc2.show_fps_counter', bfbc2_realtime_frames: 'bfbc2.bfbc2_realtime_frames',
+    bfbc2_menu_fps: 'bfbc2.bfbc2_menu_fps', bfbc2_gpu_system: 'bfbc2.bfbc2_gpu_system',
+    mnk_capture_mouse: 'bfbc2.mnk_capture_mouse', mnk_raw_aim: 'bfbc2.mnk_raw_aim',
+    mnk_ads_sensitivity: 'bfbc2.mnk_ads_sensitivity', mnk_invert_y: 'bfbc2.mnk_invert_y',
+  };
+  for (const k of ['present_letterbox', 'present_dither', 'swap_post_effect', 'native_2x_msaa',
+    'texture_cache_memory_limit_hard', 'texture_cache_memory_limit_soft', 'async_shader_compilation'])
+    keys[k] = 'gpu.xenos.' + k;
+
+  function configLines(root) {
+    try { return fs.readFileSync(configFile(root), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; return []; }
+  }
+  function fields(lines) {
+    const found = new Map();
+    let table = '';
+    lines.forEach((line, index) => {
+      const header = /^\s*\[([^\]]+)\]/.exec(line);
+      if (header) { table = header[1].trim() + '.'; return; }
+      const m = /^\s*([\w.-]+)\s*=\s*("(?:\\.|[^"\\])*"|'[^']*'|[^#]*?)\s*(?:#.*)?$/.exec(line);
+      if (m) found.set(table + m[1], { index, value: m[2][0] === "'" ? JSON.stringify(m[2].slice(1,-1)) : m[2] });
+    });
+    return found;
+  }
   function readToml(root) {
-    const out = {};
-    try {
-      for (const line of fs.readFileSync(configFile(root), 'utf8').split(/\r?\n/)) {
-        if (/^\s*\[/.test(line)) break;
-        const m = /^\s*([A-Za-z0-9_.-]+)\s*=\s*(.*?)\s*$/.exec(line);
-        if (m) out[m[1]] = m[2];
-      }
-    } catch { /* none yet */ }
+    const all = fields(configLines(root)), out = {};
+    for (const [key, field] of all) if (!key.includes('.')) out[key] = field.value;
+    for (const [k, full] of Object.entries(keys)) if (all.has(full)) out[k] = all.get(full).value;
+    if (out.gpu_backend === '"any"') out.gpu_backend = '"auto"';
+    if (out.draw_resolution_scale_x) out.resolution_scale = out.draw_resolution_scale_x;
+    if (all.has('gpu.frame_limit')) {
+      const rate = Number(all.get('gpu.frame_limit').value);
+      out.d3d12_present_frame_limiter = String(rate > 0);
+      if (rate > 0) out.d3d12_present_frame_limiter_fps = rate.toFixed(1);
+    }
     return out;
   }
-  function tomlString(s) { return `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`; }
   function writeToml(root, values) {
-    const file = configFile(root);
-    const m = rec.manifest(root) || {};
-    const cfg = (m.config || [])[0] || {};
-    let lines = [];
-    try { lines = fs.readFileSync(file, 'utf8').split(/\r?\n/); } catch { /* new */ }
-    const fresh = !lines.length;
-    const set = { ...(fresh ? cfg.new || {} : {}), ...values };
+    const file = configFile(root), cfg = rec.manifest(root)?.config?.[0] || {};
+    let lines = configLines(root);
+    const all = fields(lines), set = { ...(!lines.length ? cfg.new || {} : {}), ...values };
     const st = loadState(root, id);
-    if (st.data) set[cfg.game_path || 'game_data_root'] = tomlString(path.resolve(st.data));
-    let end = lines.findIndex((l) => /^\s*\[/.test(l));
-    if (end < 0) end = lines.length;
-    for (const [k, v] of Object.entries(set)) {
-      const i = lines.slice(0, end).findIndex((l) => new RegExp(`^\\s*${k.replace(/[.]/g, '\\.')}\\s*=`).test(l));
-      if (i >= 0) lines[i] = `${k} = ${v}`;
-      else { lines.splice(end, 0, `${k} = ${v}`); end++; }
+    if (st.data) set.game_data_root = JSON.stringify(path.resolve(st.data));
+    // Retire migrated flat keys so they cannot override later F1 saves.
+    const remove = new Set(), pending = new Map();
+    const scale = set.resolution_scale ?? all.get('resolution_scale')?.value;
+    if (scale != null) {
+      for (const axis of ['draw_resolution_scale_x', 'draw_resolution_scale_y']) {
+        if (!(axis in set) && ('resolution_scale' in set || (!all.has(axis) && !all.has(keys[axis]))))
+          set[axis] = scale;
+      }
+    }
+    for (const [k, full] of Object.entries(keys)) {
+      if (all.has(k)) {
+        remove.add(all.get(k).index);
+        if (!all.has(full) && !(k in set)) set[k] = all.get(k).value;
+      }
+      if (k in set) pending.set(full, k === 'gpu_backend' && set[k] === '"auto"' ? '"any"' : set[k]);
+    }
+    const enabled = 'd3d12_present_frame_limiter', rate = enabled + '_fps';
+    if (enabled in set || rate in set || (!all.has('gpu.frame_limit') && all.has(enabled))) {
+      const old = readToml(root);
+      pending.set('gpu.frame_limit', (set[enabled] ?? old[enabled]) === 'true'
+        ? (set[rate] ?? old[rate] ?? '120.0') : '0.0');
+    }
+    for (const k of [enabled, rate, 'resolution_scale']) if (all.has(k)) remove.add(all.get(k).index);
+    const additions = new Map();
+    for (const [full, value] of pending) {
+      const split = full.lastIndexOf('.'), section = full.slice(0, split), name = full.slice(split + 1);
+      if (all.has(full)) {
+        const i = all.get(full).index;
+        lines[i] = lines[i].split('=')[0].trimEnd() + ' = ' + value;
+      } else {
+        if (!additions.has(section)) additions.set(section, []);
+        additions.get(section).push(name + ' = ' + value);
+      }
+    }
+    lines = lines.filter((_, i) => !remove.has(i));
+    for (const [section, entries] of additions) {
+      const i = lines.findIndex(l => l.trim().split('#')[0].trim() === '[' + section + ']');
+      if (i >= 0) lines.splice(i + 1, 0, ...entries);
+      else lines.push('', '[' + section + ']', ...entries);
     }
     while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -703,7 +764,7 @@ const bfbc2 = (() => {
   rec.readSettings = (root) => readToml(root);
   rec.writeSettings = (root, values) => writeToml(root, values);
 
-  // The launcher's player name as an Xbox Live gamertag (15 characters, letters,
+  // Local emulated player name (15 characters, letters,
   // digits and spaces) and a stable online XUID made from it (0x0009 prefix).
   function liveIdentity(name) {
     const tag = String(name || '').replace(/[^A-Za-z0-9 ]/g, '').trim().slice(0, 15) || 'Player';
@@ -723,12 +784,13 @@ const bfbc2 = (() => {
     fs.mkdirSync(L.user, { recursive: true });
     const m = rec.manifest(root) || {};
     const fill = (a) => a.replace(/\{data\}/g, L.user).replace(/\{install\}/g, L.app);
-    const args = ((m.start && m.start.args) || ['--normal_frontend_settings=true', '--readback_resolve=fast', '--user_data_root={data}',
-      '--log_flush_interval=1']).map(fill);
-    // Signed in to (emulated) Xbox Live as the launcher's player, so multiplayer is allowed.
+    const args = ((m.start && m.start.args) || ['--bfbc2.normal_frontend_settings=true', '--gpu.xenos.readback_resolve=fast',
+      '--app.user_root={data}', '--gpu.xenos.async_shader_compilation=false']).map(fill);
+    // Preserve the portable app, title and profile locations across SDK upgrades.
     const who = liveIdentity(s.name);
-    args.push('--user_profile_signed_in=true', '--user_live_signed_in=true',
-      `--user_profile_name=${who.tag}`, `--user_profile_xuid=${who.xuid}`);
+    args.push(`--app.root=${L.app}`, `--app.config_file=${configFile(root)}`,
+      `--title.game_root=${st.data}`, '--bfbc2.user_live_signed_in=true',
+      `--bfbc2.user_profile_name=${who.tag}`, `--bfbc2.user_profile_xuid=${who.xuid}`);
     return { exe, args, cwd: L.app, env: process.env };
   };
   rec.folders = (root) => {

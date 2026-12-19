@@ -1,6 +1,6 @@
 # bfbc2_recomp - ReXGlue Recompiled Project
 #
-# SDK boilerplate lives in generated/rexglue.cmake.
+# ReXGlue 0.15 loads the generated module registry through rexglue_project.
 
 cmake_minimum_required(VERSION 3.25)
 project(bfbc2_recomp LANGUAGES CXX)
@@ -60,7 +60,21 @@ if(WIN32 AND REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/graphics/vulkan/scene_fx.c
         endif()
     endif()
 endif()
-include(generated/rexglue.cmake)
+# ReXGlue 0.15 SDK integration
+set(REXSDK_VERSION "" CACHE STRING "Override SDK version")
+set(REXSDK_DIR "" CACHE PATH "Path to rexglue-sdk source tree")
+
+if(REXSDK_DIR)
+    add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
+else()
+    if(REXSDK_VERSION)
+        find_package(rexglue ${REXSDK_VERSION} EXACT REQUIRED CONFIG)
+    else()
+        find_package(rexglue 0.15.0 REQUIRED CONFIG)
+    endif()
+endif()
+
+rexglue_project(bfbc2_recomp OUTPUT_DIR generated/default)
 if(WIN32 AND TARGET rexgraphics AND BC2_FFX AND BC2_VK_HEADERS)
     # FidelityFX's loader checks _WINDOWS, which clang++ doesn't define
     # automatically. Without it ffxLoadFunctions compiles to an empty body.
@@ -115,25 +129,16 @@ else()
 endif()
 set_source_files_properties(src/bfbc2_gzip.cpp PROPERTIES INCLUDE_DIRECTORIES "${BFBC2_MINIZ_DIR}")
 
+# ReXGlue 0.15 owns the guest GPU. The 0.8-only native renderer,
+# survey/capture observers and synthetic gameplay-test hooks require a
+# separate port. None are used by the normal guest renderer.
 set(BFBC2_RECOMP_SOURCES
-    src/bfbc2_draw_coverage.cpp
-    src/bfbc2_frame_capture.cpp
     src/bfbc2_frontend_settings.cpp
-    src/bfbc2_gameplay_test.cpp
     src/bfbc2_live_settings.cpp
-    src/bfbc2_measurement_digest.cpp
-    src/bfbc2_measurement_report.cpp
-    src/bfbc2_native_content.cpp
-    src/bfbc2_native_renderer.cpp
     src/bfbc2_online.cpp
     src/bfbc2_package_manifest.cpp
-    src/bfbc2_pass_census.cpp
     src/bfbc2_regpu_settings.cpp
-    src/bfbc2_scene_snapshot.cpp
     src/bfbc2_settings_dialog.cpp
-    src/bfbc2_static_scene.cpp
-    src/bfbc2_survey.cpp
-    src/bfbc2_xenos_camera.cpp
     src/main.cpp
 )
 if(WIN32)
@@ -148,12 +153,19 @@ endif()
 
 rexglue_setup_target(bfbc2_recomp)
 target_link_libraries(bfbc2_recomp PRIVATE bfbc2_formats)
+if(TARGET bfbc2_recomp_GameDlc)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/module_registry.cpp"
+         BC2_DLC_LINES REGEX "game[.]xex#[a-fA-F0-9]+")
+    string(REGEX MATCH "game[.]xex#[a-fA-F0-9]+" BC2_DLC_VARIANT "${BC2_DLC_LINES}")
+    string(REPLACE "game.xex#" "" BC2_DLC_ENTRY "${BC2_DLC_VARIANT}")
+    target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_DLC_ENTRY="${BC2_DLC_ENTRY}")
+endif()
 
 # The launcher links "game" to the selected disc and keeps extracted DLC
 # alongside userdata. Index those packages at install time, never on Play.
 set(BFBC2_INSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Games/bfbc2" CACHE PATH
     "BC2 installation containing dlc and userdata")
-if(WIN32 AND IS_DIRECTORY "${BFBC2_INSTALL_DIR}" AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/game/dist/xenon")
+if(WIN32 AND TARGET rexgraphics AND IS_DIRECTORY "${BFBC2_INSTALL_DIR}" AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/game/dist/xenon")
     add_executable(bfbc2_dx_index tools/bfbc2_dx_index.cpp)
     set_target_properties(bfbc2_dx_index PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tools")
     target_link_libraries(bfbc2_dx_index PRIVATE bfbc2_formats)
@@ -202,7 +214,7 @@ add_custom_target(bfbc2_recomplauncher_manifest ALL
     VERBATIM
 )
 if(WIN32)
-    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp)
+    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt dbghelp)
 endif()
 
 if(BFBC2_ENABLE_REGPU)
@@ -274,7 +286,7 @@ add_executable(bfbc2_measurement_digest_test EXCLUDE_FROM_ALL
     src/bfbc2_measurement_report.cpp
 )
 target_include_directories(bfbc2_measurement_digest_test PRIVATE src)
-target_link_libraries(bfbc2_measurement_digest_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_measurement_digest_test PRIVATE rex::sdk)
 if(WIN32)
     target_sources(bfbc2_measurement_digest_test PRIVATE src/bfbc2_host_diagnostics.cpp)
     target_link_libraries(bfbc2_measurement_digest_test PRIVATE dxgi)
@@ -298,7 +310,7 @@ add_executable(bfbc2_frontend_settings_test EXCLUDE_FROM_ALL
     src/bfbc2_frontend_settings.cpp
 )
 target_include_directories(bfbc2_frontend_settings_test PRIVATE src)
-target_link_libraries(bfbc2_frontend_settings_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_frontend_settings_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_native_renderer_test EXCLUDE_FROM_ALL tests/bfbc2_native_renderer_test.cpp)
 target_include_directories(bfbc2_native_renderer_test PRIVATE src)
@@ -362,11 +374,11 @@ add_executable(bfbc2_guest_memory_test EXCLUDE_FROM_ALL tests/bfbc2_guest_memory
 target_include_directories(bfbc2_guest_memory_test PRIVATE src)
 
 add_executable(bfbc2_synthetic_input_test EXCLUDE_FROM_ALL tests/bfbc2_synthetic_input_test.cpp)
-target_link_libraries(bfbc2_synthetic_input_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_synthetic_input_test PRIVATE rex::sdk)
 target_include_directories(bfbc2_synthetic_input_test PRIVATE src)
 
 add_executable(bfbc2_mnk_input_test EXCLUDE_FROM_ALL tests/bfbc2_mnk_input_test.cpp)
-target_link_libraries(bfbc2_mnk_input_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_mnk_input_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_launcher_config_test EXCLUDE_FROM_ALL
     tests/bfbc2_launcher_config_test.cpp
@@ -380,7 +392,7 @@ add_executable(bfbc2_live_settings_test EXCLUDE_FROM_ALL
     src/bfbc2_live_settings.cpp
 )
 target_include_directories(bfbc2_live_settings_test PRIVATE src)
-target_link_libraries(bfbc2_live_settings_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_live_settings_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_storage_result_lookup_test EXCLUDE_FROM_ALL
     tests/bfbc2_storage_result_lookup_test.cpp
@@ -388,48 +400,42 @@ add_executable(bfbc2_storage_result_lookup_test EXCLUDE_FROM_ALL
 target_include_directories(bfbc2_storage_result_lookup_test PRIVATE src)
 
 add_executable(bfbc2_ppc_fpscr_test EXCLUDE_FROM_ALL tests/bfbc2_ppc_fpscr_test.cpp)
-target_link_libraries(bfbc2_ppc_fpscr_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_ppc_fpscr_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_thread_fpscr_test EXCLUDE_FROM_ALL tests/bfbc2_thread_fpscr_test.cpp)
-target_link_libraries(bfbc2_thread_fpscr_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_thread_fpscr_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_shared_memory_test EXCLUDE_FROM_ALL tests/bfbc2_shared_memory_test.cpp)
-target_link_libraries(bfbc2_shared_memory_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_shared_memory_test PRIVATE rex::sdk)
 if(WIN32)
-    set_property(TARGET bfbc2_shared_memory_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_shared_memory_test POST_BUILD
+
+add_custom_command(TARGET bfbc2_shared_memory_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_shared_memory_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_shared_memory_test>;$<TARGET_FILE_DIR:bfbc2_shared_memory_test>>"
         COMMAND_EXPAND_LISTS
     )
 endif()
 
 add_executable(bfbc2_readback_policy_test EXCLUDE_FROM_ALL tests/bfbc2_readback_policy_test.cpp)
-target_link_libraries(bfbc2_readback_policy_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_readback_policy_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_texture_override_test EXCLUDE_FROM_ALL tests/bfbc2_texture_override_test.cpp)
-target_link_libraries(bfbc2_texture_override_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_texture_override_test PRIVATE rex::sdk)
 if(WIN32)
-    set_property(TARGET bfbc2_texture_override_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_texture_override_test POST_BUILD
+
+add_custom_command(TARGET bfbc2_texture_override_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_texture_override_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_texture_override_test>;$<TARGET_FILE_DIR:bfbc2_texture_override_test>>"
         COMMAND_EXPAND_LISTS
     )
 endif()
 
 add_executable(bfbc2_texture_invalidation_test EXCLUDE_FROM_ALL tests/bfbc2_texture_invalidation_test.cpp)
-target_link_libraries(bfbc2_texture_invalidation_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_texture_invalidation_test PRIVATE rex::sdk)
 if(TARGET xxHash::xxhash)
     target_link_libraries(bfbc2_texture_invalidation_test PRIVATE xxHash::xxhash)
 endif()
 if(WIN32)
-    set_property(TARGET bfbc2_texture_invalidation_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_texture_invalidation_test POST_BUILD
+
+add_custom_command(TARGET bfbc2_texture_invalidation_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_texture_invalidation_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_texture_invalidation_test>;$<TARGET_FILE_DIR:bfbc2_texture_invalidation_test>>"
         COMMAND_EXPAND_LISTS
     )
@@ -437,15 +443,15 @@ endif()
 
 if(WIN32)
     add_executable(bfbc2_d3d12_fence_test EXCLUDE_FROM_ALL tests/bfbc2_d3d12_fence_test.cpp)
-    target_link_libraries(bfbc2_d3d12_fence_test PRIVATE rex::runtime d3d12 dxgi)
+    target_link_libraries(bfbc2_d3d12_fence_test PRIVATE rex::sdk d3d12 dxgi)
 
     add_executable(bfbc2_d3d12_texture_override_test EXCLUDE_FROM_ALL tests/bfbc2_d3d12_texture_override_test.cpp)
-    target_link_libraries(bfbc2_d3d12_texture_override_test PRIVATE rex::runtime d3d12 dxgi d3dcompiler)
-    set_property(TARGET bfbc2_d3d12_texture_override_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_d3d12_texture_override_test POST_BUILD
+    target_link_libraries(bfbc2_d3d12_texture_override_test PRIVATE rex::sdk d3d12 dxgi d3dcompiler)
+
+add_custom_command(TARGET bfbc2_d3d12_texture_override_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_d3d12_texture_override_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_d3d12_texture_override_test>;$<TARGET_FILE_DIR:bfbc2_d3d12_texture_override_test>>"
         COMMAND_EXPAND_LISTS
     )
 endif()
+
+

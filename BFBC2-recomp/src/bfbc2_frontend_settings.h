@@ -6,7 +6,7 @@
 #include <vector>
 
 namespace rex::filesystem {
-class VirtualFileSystem;
+class IFileSystem;
 }
 
 namespace bfbc2 {
@@ -24,17 +24,17 @@ bool BuildDirectCampaignSettings(std::string_view source,
                                  std::string_view campaign_level,
                                  std::string& settings, std::string& error);
 
-bool MountNormalFrontendSettings(rex::filesystem::VirtualFileSystem& file_system,
+bool MountNormalFrontendSettings(rex::filesystem::IFileSystem& file_system,
                                  const std::filesystem::path& game_data_root,
                                  std::string& error);
 
-bool MountNormalFrontendSettings(rex::filesystem::VirtualFileSystem& file_system,
+bool MountNormalFrontendSettings(rex::filesystem::IFileSystem& file_system,
                                  const std::filesystem::path& game_data_root,
                                  const std::vector<std::string>& extra,
                                  std::string& error);
 
 bool MountDirectCampaignSettings(
-    rex::filesystem::VirtualFileSystem& file_system,
+    rex::filesystem::IFileSystem& file_system,
     const std::filesystem::path& game_data_root,
     std::string_view campaign_level, std::string& error);
 

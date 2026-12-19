@@ -7,40 +7,31 @@
 #include <cmath>
 #include <numbers>
 
-#include <rex/cvar.h>
-#ifdef BFBC2_VULKAN_PACING
-#include <rex/ui/bc2_video.h>
-#endif
-#include <rex/input/input_system.h>
-#include <rex/memory.h>
-#include <rex/runtime.h>
-#include <rex/system/xmemory.h>
+#include "bfbc2_settings_access.h"
+#include <rex/hid/input_system.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
 
 void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
                     PPCRegister& input) {
-  auto* runtime = rex::Runtime::instance();
-  if (!runtime || !runtime->memory() || !input.u32) return;
-  // The soldier update copies the current zoom level to input+0xb0.
-  // Use the same selector as the game, including toggle zoom and rebinds.
-  const uint32_t zoom = *runtime->memory()->TranslateVirtual<rex::be<uint32_t>*>(
-      input.u32 + 0xb0);
-#ifdef BFBC2_VULKAN_PACING
-  // A stationary mouse can still trigger a change in projection.
-  rex::ui::bc2::ReportZoom(zoom != 0);
-#endif
-  auto* controls = dynamic_cast<rex::input::InputSystem*>(runtime->input_system());
-  double dx = 0.0, dy = 0.0;
-  if (!controls || !controls->TakeRawMouseDelta(dx, dy) ||
-      (dx == 0.0 && dy == 0.0)) {
-    return;
-  }
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !input.u32) return;
+  const auto zoom_value = memory->Load<rex::be_u32>(input.u32 + 0xb0);
+  if (!zoom_value) return;
+  const uint32_t zoom = *zoom_value;
+  auto* controls = REX_INPUT();
+  if (!controls || !controls->GetSettings().mnk_mode.Get() ||
+      !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true)) return;
+  const auto motion = controls->TakeMotion();
+  double dx = motion.dx, dy = motion.dy;
+  if (dx == 0.0 && dy == 0.0) return;
 
   constexpr double kRadiansPerCount = 0.07 * std::numbers::pi / 180.0;
-  double scale = kRadiansPerCount * rex::cvar::Query<double>("mnk_sensitivity");
+  double scale = kRadiansPerCount * bfbc2::ReadSetting<double>("hid.mnk_sensitivity", 1.0);
   if (zoom != 0) {
-    scale *= rex::cvar::Query<double>("mnk_ads_sensitivity");
+    scale *= bfbc2::ReadSetting<double>("bfbc2.mnk_ads_sensitivity", 1.0);
   }
-  if (!rex::cvar::Query<bool>("mnk_invert_y")) dy = -dy;
+  if (!bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false)) dy = -dy;
 
   // Mouse counts are distances, independent of frame duration. Preserve
   // controller input and reduce even a multi-turn flick to one revolution.

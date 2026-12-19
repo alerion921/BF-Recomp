@@ -9,15 +9,14 @@
 #include <system_error>
 #include <utility>
 
-#include <rex/filesystem/device.h>
-#include <rex/filesystem/entry.h>
-#include <rex/filesystem/file.h>
-#include <rex/filesystem/vfs.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/file_system_provider.h>
+#include <rex/filesystem/file_system_error.h>
 
 namespace bfbc2 {
 namespace {
 
-using rex::X_STATUS;
+namespace fs = rex::filesystem;
 
 constexpr std::string_view kSettingsFileName = "XenonGameSettings.cfg";
 constexpr std::string_view kSettingsDevice = "\\Device\\Bfbc2NormalFrontendSettings";
@@ -112,111 +111,53 @@ bool ReadSourceSettings(const std::filesystem::path& game_data_root,
   return true;
 }
 
-class SettingsFile final : public rex::filesystem::File {
+class SettingsReader final : public fs::IFileReader {
  public:
-  SettingsFile(uint32_t access, rex::filesystem::Entry* entry,
-               std::string_view contents)
-      : File(access, entry), contents_(contents) {}
-
-  void Destroy() override { delete this; }
-
-  X_STATUS ReadSync(std::span<uint8_t> buffer, size_t offset,
-                    size_t* bytes_read) override {
-    if (bytes_read) {
-      *bytes_read = 0;
-    }
-    if (!(file_access_ & (rex::filesystem::FileAccess::kGenericRead |
-                          rex::filesystem::FileAccess::kFileReadData))) {
-      return X_STATUS_ACCESS_DENIED;
-    }
-    if (buffer.empty()) {
-      return X_STATUS_SUCCESS;
-    }
-    if (offset >= contents_.size()) {
-      return X_STATUS_END_OF_FILE;
-    }
-    const size_t count = std::min(buffer.size(), contents_.size() - offset);
-    std::memcpy(buffer.data(), contents_.data() + offset, count);
-    if (bytes_read) {
-      *bytes_read = count;
-    }
-    return X_STATUS_SUCCESS;
+  explicit SettingsReader(std::shared_ptr<const std::string> contents)
+      : contents_(std::move(contents)) {}
+  rex::u64 GetSize() const override { return contents_->size(); }
+  rex::Result<size_t> Read(std::span<rex::u8> buffer, rex::u64 offset) override {
+    if (offset >= contents_->size() || buffer.empty()) return size_t{0};
+    const size_t count = std::min(buffer.size(), contents_->size() - static_cast<size_t>(offset));
+    std::memcpy(buffer.data(), contents_->data() + static_cast<size_t>(offset), count);
+    return count;
   }
-
-  X_STATUS WriteSync(std::span<const uint8_t>, size_t,
-                     size_t* bytes_written) override {
-    if (bytes_written) {
-      *bytes_written = 0;
-    }
-    return X_STATUS_ACCESS_DENIED;
-  }
-
  private:
-  std::string_view contents_;
+  std::shared_ptr<const std::string> contents_;
 };
 
-class SettingsEntry final : public rex::filesystem::Entry {
+class SettingsProvider final : public fs::IFileSystemProvider {
  public:
-  SettingsEntry(rex::filesystem::Device* device, std::string contents)
-      : Entry(device, nullptr, "") {
-    attributes_ = rex::filesystem::kFileAttributeDirectory;
-    children_.push_back(
-        std::make_unique<SettingsEntry>(device, this, std::move(contents)));
-  }
-
-  SettingsEntry(rex::filesystem::Device* device, rex::filesystem::Entry* parent,
-                std::string contents)
-      : Entry(device, parent, kSettingsFileName),
-        contents_(std::move(contents)) {
-    attributes_ = rex::filesystem::kFileAttributeNormal |
-                  rex::filesystem::kFileAttributeReadOnly;
-    size_ = contents_.size();
-    allocation_size_ = size_;
-  }
-
-  X_STATUS Open(uint32_t desired_access,
-                rex::filesystem::File** out_file) override {
-    if (desired_access & (rex::filesystem::FileAccess::kGenericWrite |
-                          rex::filesystem::FileAccess::kGenericAll |
-                          rex::filesystem::FileAccess::kFileWriteData |
-                          rex::filesystem::FileAccess::kFileAppendData)) {
-      return X_STATUS_ACCESS_DENIED;
+  explicit SettingsProvider(std::string contents)
+      : contents_(std::make_shared<const std::string>(std::move(contents))) {}
+  rex::Result<fs::FileStat> Stat(std::string_view path) override {
+    fs::FileStat stat;
+    if (path.empty()) {
+      stat.attributes = fs::FileAttributes::kDirectory;
+      return stat;
     }
-    *out_file = new SettingsFile(desired_access, this, contents_);
-    return X_STATUS_SUCCESS;
+    if (!EqualAsciiIgnoreCase(path, kSettingsFileName))
+      return std::unexpected(fs::BuildError(fs::FileSystemError::kNotFound, std::string(path)));
+    stat.name = kSettingsFileName;
+    stat.path = kSettingsFileName;
+    stat.attributes = fs::FileAttributes::kReadOnly;
+    stat.size = contents_->size();
+    stat.allocation_size = (stat.size + 511) / 512 * 512;
+    return stat;
   }
-
+  rex::Result<std::vector<fs::FileStat>> List(std::string_view path) override {
+    if (!path.empty()) return std::unexpected(fs::BuildError(fs::FileSystemError::kNotDirectory, std::string(path)));
+    auto stat = Stat(kSettingsFileName);
+    if (!stat) return std::unexpected(stat.error());
+    return std::vector<fs::FileStat>{*stat};
+  }
+  rex::Result<std::unique_ptr<fs::IFileReader>> Open(std::string_view path) override {
+    if (!EqualAsciiIgnoreCase(path, kSettingsFileName))
+      return std::unexpected(fs::BuildError(path.empty() ? fs::FileSystemError::kIsDirectory : fs::FileSystemError::kNotFound, std::string(path)));
+    return std::unique_ptr<fs::IFileReader>(std::make_unique<SettingsReader>(contents_));
+  }
  private:
-  std::string contents_;
-};
-
-class SettingsDevice final : public rex::filesystem::Device {
- public:
-  explicit SettingsDevice(std::string contents)
-      : Device(kSettingsDevice), contents_(std::move(contents)) {}
-
-  bool Initialize() override {
-    root_ = std::make_unique<SettingsEntry>(this, std::move(contents_));
-    return true;
-  }
-  void Dump(rex::string::StringBuffer* buffer) override {
-    root_->Dump(buffer, 0);
-  }
-  rex::filesystem::Entry* ResolvePath(std::string_view path) override {
-    return root_->ResolvePath(path);
-  }
-  const std::string& name() const override { return name_; }
-  uint32_t attributes() const override { return 0; }
-  uint32_t component_name_max_length() const override { return 255; }
-  uint32_t total_allocation_units() const override { return 128 * 1024; }
-  uint32_t available_allocation_units() const override { return 128 * 1024; }
-  uint32_t sectors_per_allocation_unit() const override { return 1; }
-  uint32_t bytes_per_sector() const override { return 0x200; }
-
- private:
-  std::string name_ = "Bfbc2NormalFrontendSettings";
-  std::string contents_;
-  std::unique_ptr<SettingsEntry> root_;
+  std::shared_ptr<const std::string> contents_;
 };
 
 bool BuildSettingsOverlay(std::string_view source,
@@ -258,30 +199,13 @@ bool BuildSettingsOverlay(std::string_view source,
   return true;
 }
 
-bool MountSettingsOverlay(rex::filesystem::VirtualFileSystem& file_system,
+bool MountSettingsOverlay(fs::IFileSystem& file_system,
                           std::string settings, std::string& error) {
-  std::string existing_target;
-  if (file_system.FindSymbolicLink(kGameSettingsPath, existing_target)) {
-    error = "A game-settings VFS alias is already registered";
-    return false;
-  }
-
-  auto device = std::make_unique<SettingsDevice>(std::move(settings));
-  auto* device_pointer = device.get();
-  if (!device->Initialize() || !file_system.RegisterDevice(std::move(device))) {
-    error = "Cannot register the in-memory settings device";
-    return false;
-  }
-  if (!file_system.RegisterSymbolicLink(kGameSettingsPath, kMountedSettingsPath)) {
-    file_system.UnregisterDevice(kSettingsDevice);
-    error = "Cannot register the in-memory settings alias";
-    return false;
-  }
-  const auto* entry = file_system.ResolvePath("game:\\XenonGameSettings.cfg");
-  if (!entry || entry->device() != device_pointer) {
-    file_system.UnregisterSymbolicLink(kGameSettingsPath);
-    file_system.UnregisterDevice(kSettingsDevice);
-    error = "The in-memory settings alias did not resolve to its device";
+  fs::MountSource source;
+  source.provider = std::make_shared<SettingsProvider>(std::move(settings));
+  auto mounted = file_system.AddVFSOverlay("game:", std::move(source));
+  if (!mounted) {
+    error = mounted.error().GetDescription();
     return false;
   }
   return true;
@@ -324,13 +248,13 @@ bool BuildDirectCampaignSettings(std::string_view source,
   return BuildSettingsOverlay(source, directives, settings, error);
 }
 
-bool MountNormalFrontendSettings(rex::filesystem::VirtualFileSystem& file_system,
+bool MountNormalFrontendSettings(rex::filesystem::IFileSystem& file_system,
                                  const std::filesystem::path& game_data_root,
                                  std::string& error) {
   return MountNormalFrontendSettings(file_system, game_data_root, {}, error);
 }
 
-bool MountNormalFrontendSettings(rex::filesystem::VirtualFileSystem& file_system,
+bool MountNormalFrontendSettings(rex::filesystem::IFileSystem& file_system,
                                  const std::filesystem::path& game_data_root,
                                  const std::vector<std::string>& extra,
                                  std::string& error) {
@@ -345,7 +269,7 @@ bool MountNormalFrontendSettings(rex::filesystem::VirtualFileSystem& file_system
 }
 
 bool MountDirectCampaignSettings(
-    rex::filesystem::VirtualFileSystem& file_system,
+    rex::filesystem::IFileSystem& file_system,
     const std::filesystem::path& game_data_root,
     std::string_view campaign_level, std::string& error) {
   error.clear();

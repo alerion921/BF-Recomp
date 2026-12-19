@@ -41,9 +41,13 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
-#include <rex/runtime.h>
-#include <rex/system/function_dispatcher.h>
-#include <rex/system/xmemory.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/title_paths.h>
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/module.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/object/module_object.h>
 
 #include "generated/default/bfbc2_recomp_init.h"
 
@@ -185,60 +189,50 @@ void Announce(const std::string& line) {
 }
 
 bool Committed(uint32_t address, uint32_t size) {
-  auto* memory = rex::Runtime::instance()->memory();
-  if (address < 0x1000 || !size || size - 1 > UINT32_MAX - address) {
-    return false;
-  }
-  for (uint32_t page = address & ~0xFFFu;; page += 0x1000) {
-    auto* heap = memory->LookupHeap(page);
-    rex::memory::HeapAllocationInfo info{};
-    if (!heap || !heap->QueryRegionInfo(page, &info) ||
-        !(info.state & rex::memory::kMemoryAllocationCommit)) {
-      return false;
-    }
-    if (page == ((address + size - 1) & ~0xFFFu)) return true;
-  }
+  auto* memory = REX_GUEST_MEMORY();
+  return memory && address >= 0x1000 && size &&
+         size - 1 <= UINT32_MAX - address &&
+         memory->GetReadOnlySpan(address, size).has_value();
 }
 
 uint32_t LoadWord(uint32_t address) {
-  if (!Committed(address & ~3u, 4)) {
-    return 0;
-  }
-  return *rex::Runtime::instance()->memory()->TranslateVirtual<rex::be<uint32_t>*>(address &
-                                                                                   ~3u);
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory) return 0;
+  auto word = memory->Load<rex::be_u32>(address & ~3u);
+  return word ? static_cast<uint32_t>(*word) : 0;
 }
 
 std::string LoadString(uint32_t address, size_t max = 96) {
   std::string out;
-  if (!address) {
-    return out;
-  }
-  auto* memory = rex::Runtime::instance()->memory();
-  for (size_t i = 0; i < max; ++i) {
-    const uint32_t at = address + static_cast<uint32_t>(i);
-    if ((i == 0 || (at & 0xFFF) == 0) && !Committed(at, 1)) {
-      break;
-    }
-    const char c = *memory->TranslateVirtual<const char*>(at);
-    if (!c) {
-      break;
-    }
-    out.push_back(std::isprint(static_cast<unsigned char>(c)) ? c : '?');
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !address) return out;
+  for (size_t i = 0; i < max && i <= UINT32_MAX - address; ++i) {
+    auto byte = memory->Load<uint8_t>(address + static_cast<uint32_t>(i));
+    if (!byte || !*byte) break;
+    out.push_back(std::isprint(*byte) ? static_cast<char>(*byte) : '?');
   }
   return out;
 }
 
-// A NUL-terminated copy in guest memory (kept: the game may keep the pointer).
 uint32_t GuestString(std::string_view text) {
-  auto* memory = rex::Runtime::instance()->memory();
-  const uint32_t address = memory->SystemHeapAlloc(static_cast<uint32_t>(text.size() + 1));
-  if (!address) {
-    return 0;
-  }
-  char* host = memory->TranslateVirtual<char*>(address);
-  std::memcpy(host, text.data(), text.size());
-  host[text.size()] = '\0';
-  return address;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || text.size() >= UINT32_MAX) return 0;
+  auto size = static_cast<uint32_t>(text.size() + 1);
+  auto address = memory->Allocate(size, 4096, rex::kernel::GuestProtect::kReadWrite,
+                                  rex::kernel::GuestHeap::kSystem);
+  if (!address) return 0;
+  auto span = memory->GetWritableSpan(*address, size);
+  if (!span) return 0;
+  std::memcpy(span->data(), text.data(), text.size());
+  (*span)[text.size()] = std::byte{0};
+  return *address;
+}
+
+// Keep the module pinned while accessing its dispatcher.
+auto PinGameModule(rex::kernel::TitleRuntime& runtime) {
+  auto handle = runtime.GetModuleRegistry().FindUserModule("Game.xex");
+  return handle ? runtime.GetObjectTable().Get<rex::kernel::ModuleObject>(*handle)
+                : rex::kernel::Pinned<rex::kernel::ModuleObject>{};
 }
 
 // The Game.xex this was written against: the downloadable content's, loaded.
@@ -272,7 +266,12 @@ uint32_t CallGuest(PPCContext& ctx, uint8_t* base, PPCFunc* function, uint32_t r
 }
 
 PPCFunc* Guest(uint32_t address) {
-  return rex::Runtime::instance()->function_dispatcher()->GetFunction(address);
+  auto* runtime = REX_RUNTIME();
+  if (!runtime) return nullptr;
+  auto module = PinGameModule(*runtime);
+  auto* dispatcher = module && module->processor_module
+      ? module->processor_module->GetFunctionDispatcher() : nullptr;
+  return dispatcher ? dispatcher->GetFunction(address) : nullptr;
 }
 
 std::string ModeName(const std::string& map) {
@@ -636,10 +635,10 @@ void ClientListenerHook(PPCContext& ctx, uint8_t* base) {
 }
 
 // Match the launcher's level IDs, including maps available only on disc.
-std::vector<PrivateLevel> InstalledLevels(rex::Runtime& runtime,
+std::vector<PrivateLevel> InstalledLevels(rex::kernel::TitleRuntime& runtime,
                                           const EffectivePackageView& packages) {
   std::vector<PrivateLevel> levels;
-  const auto disc = runtime.game_data_root() / "dist/xenon/levels";
+  const auto disc = runtime.GetTitlePaths().game_root.Get() / "dist/xenon/levels";
   auto add = [&](std::string id, std::string label) {
     const auto file = "levels/" + id + "/level-00.fbrb";
     std::error_code ec;
@@ -807,7 +806,7 @@ std::vector<std::string> OnlineSettingsDirectives() {
   return out;
 }
 
-void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packages,
+void OnlineMode::Start(rex::kernel::TitleRuntime* runtime, const EffectivePackageView& packages,
                        std::function<void(PrivatePage)> show_private) {
   g.trace = REXCVAR_GET(online_trace);
   g.map = HostMap();
@@ -844,7 +843,6 @@ void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packag
   g.owner = this;
   stop_ = false;
   install_ = std::thread([this, runtime] {
-    auto* dispatcher = runtime->function_dispatcher();
     std::array<Hook*, 8> hooks = {&g_menu,           &g_pump,        &g_server,
                                   &g_listener,       &g_socket,      &g_socket_destroy,
                                   &g_socket_send,    &g_socket_receive};
@@ -863,6 +861,10 @@ void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packag
       if (g.mode != Mode::kNone && NowMs() - ready_since < 3000) {
         continue;
       }
+      auto module = PinGameModule(*runtime);
+      auto* dispatcher = module && module->processor_module
+          ? module->processor_module->GetFunctionDispatcher() : nullptr;
+      if (!dispatcher) continue;
       for (Hook* hook : hooks) {
         if (g.mode == Mode::kNone && !g.trace && hook != &g_menu && hook != &g_pump &&
             hook != &g_socket) {

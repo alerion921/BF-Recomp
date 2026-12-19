@@ -1,0 +1,75 @@
+diff --git a/include/rex/xam/user_profile.h b/include/rex/xam/user_profile.h
+--- a/include/rex/xam/user_profile.h
++++ b/include/rex/xam/user_profile.h
+@@ -265,9 +265,9 @@
+   std::string GetName() const { return name_; }
+ 
+   /**
+-   * @return Always 1.
+-   */
+-  u32 GetSigninState() const { return 1; }
++   * @return The local profile state supplied by the host.
++   */
++  u32 GetSigninState() const { return local_multiplayer_ ? 2u : 1u; }
+ 
+   /**
+    * Returns the profile type bits that the XUID query matches against its type mask. It is always
+@@ -289,6 +289,7 @@
+   REX_XAM_API Setting* GetSetting(u32 setting_id);
+ 
+  private:
++  bool local_multiplayer_ = false;
+   u64 xuid_;
+   std::string name_;
+   std::vector<std::unique_ptr<Setting>> setting_list_;
+diff --git a/src/xam/user_profile.cpp b/src/xam/user_profile.cpp
+--- a/src/xam/user_profile.cpp
++++ b/src/xam/user_profile.cpp
+@@ -12,6 +12,9 @@
+ #include <sstream>
+ 
+ #include <format>
++#include <charconv>
++#include <rex/settings_registry.h>
++#include <rex/setting.h>
+ #include <system_error>
+ 
+ #include <rex/logging/log_category.h>
+@@ -25,6 +28,24 @@
+   // A title rejects any XUID with bits 54 or 55 set (mask 0x00C0000000000000).
+   xuid_ = 0xB13EBABEBABEBABE;
+   name_ = "User";
++  // The BC2 launcher supplies a local profile. Never contact an account
++  // service or reuse another title's profile when the settings are absent.
++  auto setting = [](const char* name) -> std::string {
++    auto value = REX_SETTINGS().Find(name);
++    return value ? (*value)->GetText() : std::string{};
++  };
++  const auto tag = setting("bfbc2.user_profile_name");
++  const auto id = setting("bfbc2.user_profile_xuid");
++  if (!tag.empty() && tag.size() <= 15) name_ = tag;
++  if (id.size() == 16 && id.starts_with("0009")) {
++    u64 parsed{};
++    const auto end = id.data() + id.size();
++    auto result = std::from_chars(id.data(), end, parsed, 16);
++    if (result.ec == std::errc{} && result.ptr == end) {
++      xuid_ = parsed;
++      local_multiplayer_ = setting("bfbc2.user_live_signed_in") == "true";
++    }
++  }
+ 
+   // XPROFILE_GAMER_YAXIS_INVERSION
+   AddSetting(std::make_unique<Int32Setting>(0x10040002, 0));
+diff --git a/src/xam/xam_user.cpp b/src/xam/xam_user.cpp
+--- a/src/xam/xam_user.cpp
++++ b/src/xam/xam_user.cpp
+@@ -338,7 +338,8 @@
+     }
+   }
+ 
+-  *out_value = 0;
++  // Multiplayer on the local emulator profile. Leave other privileges unchanged.
++  *out_value = mask == 254 && CurrentXAM().GetUserProfile().GetSigninState() == 2 ? 1 : 0;
+   return kernel::X_ERROR_SUCCESS;
+ }
+ 

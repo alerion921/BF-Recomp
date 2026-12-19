@@ -1,16 +1,16 @@
 {
   "tools": [
     {
-      "id": "llvm",
-      "title": "Clang 19.1.7",
-      "dir": "Tools/llvm",
-      "kind": "tar.xz",
-      "url": "https://github.com/papand7/nightfire-recomp/releases/download/tools-llvm-19.1.7-slim/clang%2Bllvm-19.1.7-x86_64-pc-windows-msvc-slim.tar.xz",
-      "sha256": "f0c0bc0ec0e196b17298baeba5193ec6c43f27e67ef68f87a50f6f205c1b7cc6",
-      "size": 38640936,
-      "strip": 1,
-      "check": "bin/clang-cl.exe"
-    },
+  	"id": "llvm",
+  	"title": "Clang 22.1.8",
+  	"dir": "Tools/llvm",
+  	"kind": "tar.xz",
+  	"url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang%2Bllvm-22.1.8-x86_64-pc-windows-msvc.tar.xz",
+  	"sha256": "d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234",
+  	"size": 0,
+  	"strip": 1,
+  	"check": "bin/clang-cl.exe"
+	},
     {
       "id": "cmake",
       "title": "CMake 3.31.12",

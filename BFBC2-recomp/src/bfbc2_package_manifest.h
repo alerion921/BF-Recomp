@@ -4,12 +4,13 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-namespace rex {
-class Runtime;
+namespace rex::filesystem {
+class IFileSystem;
 }
 
 namespace bfbc2 {
@@ -32,7 +33,11 @@ struct EffectivePackageView {
   const EffectivePackageSource *Find(std::string_view logical_path) const;
 };
 
-bool RegisterPackageManifestAliases(rex::Runtime &runtime,
+bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
+                                    const std::filesystem::path& game_root,
+                                    const std::filesystem::path& user_root,
+                                    const std::filesystem::path& cache_root,
+                                    const std::function<bool(std::string_view)>& has_module,
                                     EffectivePackageView *effective_view = nullptr);
 
 } // namespace bfbc2

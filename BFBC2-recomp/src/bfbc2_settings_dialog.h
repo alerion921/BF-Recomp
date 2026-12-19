@@ -4,7 +4,8 @@
 #include <filesystem>
 #include <string>
 
-#include <rex/ui/imgui_dialog.h>
+#include <rex/ui/ui_system.h>
+#include <string_view>
 #include "bfbc2_online.h"
 
 namespace bfbc2 {
@@ -16,7 +17,7 @@ class RuntimeSettingsView {
   void Show();
   void Hide();
   bool visible() const { return visible_; }
-  void Draw(ImGuiIO& io, rex::ui::ImGuiDrawer* drawer);
+  void Draw(ImGuiIO& io, bool embedded);
 
  private:
   void ReloadKeybinds();
@@ -33,18 +34,20 @@ class RuntimeSettingsView {
   std::array<std::array<char, 64>, kKeybindCount> keybind_values_{};
 };
 
-class RuntimeSettingsDialog final : public rex::ui::ImGuiDialog {
+class RuntimeSettingsDialog final : public rex::ui::DialogBase {
  public:
-  RuntimeSettingsDialog(rex::ui::ImGuiDrawer* drawer, std::filesystem::path config_path);
+  RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online);
   void Toggle();
   void Show();
   void Hide();
   void ShowPrivate(OnlineMode& online, PrivatePage page);
   bool visible() const { return private_mode_ || view_.visible(); }
- protected:
-  void OnDraw(ImGuiIO& io) override;
+  bool Draw(ImGuiIO& io) override;
+  bool WantsExclusiveInput() const override { return visible(); }
+  bool NeedsContinuousPaint() const override { return true; }
  private:
   void DrawPrivate(ImGuiIO& io);
+  OnlineMode& online_;
   OnlineMode* private_mode_ = nullptr;
   PrivatePage private_page_ = PrivatePage::kPicker;
   int level_ = 0;

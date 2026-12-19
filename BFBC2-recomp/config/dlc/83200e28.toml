@@ -20,13 +20,13 @@ after_instruction = false
 [[midasm_hook]]
 address = 0x82BF3DD4
 name = "Bfbc2ConnectName"
-registers = ["r4", "r1"]
+registers = ["r4", "ctx"]
 after_instruction = false
 
 [[midasm_hook]]
 address = 0x82BF3DE0
 name = "Bfbc2ConnectProfile"
-registers = ["r3", "r1"]
+registers = ["r3", "ctx"]
 after_instruction = false
 
 [functions]
