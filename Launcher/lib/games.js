@@ -676,11 +676,18 @@ const bfbc2 = (() => {
     mnk_ads_sensitivity: 'bfbc2.mnk_ads_sensitivity', mnk_invert_y: 'bfbc2.mnk_invert_y',
   };
   for (const k of ['bfbc2_dx_map_warmup', 'bfbc2_dx_dlss', 'bfbc2_dx_quality', 'bfbc2_dx_sharpness', 'bfbc2_dx_dlssg',
-    'bfbc2_dx_adaptive_fg', 'bfbc2_vk_upscaler', 'bfbc2_vk_quality', 'bfbc2_vk_sharpness',
+    'bfbc2_dx_adaptive_fg', 'bfbc2_vk_upscaler', 'bfbc2_vk_quality', 'bfbc2_vk_readback', 'bfbc2_vk_sharpness',
     'bfbc2_vk_dlssg', 'bfbc2_vk_fsr3fg']) keys[k] = 'bfbc2.' + k;
   for (const k of ['present_letterbox', 'present_dither', 'swap_post_effect', 'native_2x_msaa',
     'texture_cache_memory_limit_hard', 'texture_cache_memory_limit_soft', 'async_shader_compilation'])
     keys[k] = 'gpu.xenos.' + k;
+  keys['native_x_renderer'] = 'native_x_renderer.enabled';
+  for (const k of ['native_x_renderer_antialiasing', 'native_x_renderer_dlss_model',
+    'native_x_renderer_frame_generation', 'native_x_renderer_scaling', 'native_x_renderer_sharpness',
+    'native_x_renderer_resolution_scale', 'native_x_renderer_scene_scale', 'native_x_renderer_ao',
+    'native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale',
+    'native_x_renderer_present_mode', 'native_x_renderer_window_present_mode'])
+    keys[k] = k.replace(/^native_x_renderer_/, 'native_x_renderer.');
 
   function configLines(root) {
     try { return fs.readFileSync(configFile(root), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/); }
@@ -841,7 +848,7 @@ const bfbc2 = (() => {
     fs.mkdirSync(L.user, { recursive: true });
     const m = rec.manifest(root) || {};
     const fill = (a) => a.replace(/\{data\}/g, L.user).replace(/\{install\}/g, L.app);
-    const args = ((m.start && m.start.args) || ['--bfbc2.normal_frontend_settings=true', '--gpu.xenos.readback_resolve=fast',
+    const args = ((m.start && m.start.args) || ['--bfbc2.normal_frontend_settings=true',
       '--app.user_root={data}', '--gpu.xenos.async_shader_compilation=false']).map(fill);
     // Preserve the portable app, title and profile locations across SDK upgrades.
     const who = liveIdentity(s.name);

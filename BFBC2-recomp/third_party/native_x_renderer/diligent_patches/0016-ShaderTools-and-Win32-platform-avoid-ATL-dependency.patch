@@ -1,0 +1,120 @@
+diff --git a/Graphics/ShaderTools/src/DXCompiler.cpp b/Graphics/ShaderTools/src/DXCompiler.cpp
+index 645633690..98313f7a4 100644
+--- a/Graphics/ShaderTools/src/DXCompiler.cpp
++++ b/Graphics/ShaderTools/src/DXCompiler.cpp
+@@ -37,7 +37,10 @@
+ 
+ #if PLATFORM_WIN32 || PLATFORM_UNIVERSAL_WINDOWS
+ #    include "WinHPreface.h"
+-#    include <atlbase.h>
++#    include <wrl/client.h>
++#    ifndef CComPtr
++#        define CComPtr Microsoft::WRL::ComPtr
++#    endif
+ #    include "WinHPostface.h"
+ #endif
+ 
+@@ -368,7 +371,7 @@ bool DXCompilerImpl::Compile(const CompileAttribs& Attribs)
+ 
+         CComPtr<IDxcOperationResult> pdxcResult;
+         hr = pdxcCompiler->Compile(
+-            pSourceBlob,
++            pSourceBlob.Get(),
+             Attribs.SourceName != nullptr ? Attribs.SourceName : L"",
+             Attribs.EntryPoint,
+             Attribs.Profile,
+@@ -388,7 +391,7 @@ bool DXCompilerImpl::Compile(const CompileAttribs& Attribs)
+         {
+             CComPtr<IDxcBlobEncoding> pErrorsBlob;
+             CComPtr<IDxcBlobEncoding> pErrorsBlobUtf8;
+-            if (SUCCEEDED(pdxcResult->GetErrorBuffer(&pErrorsBlob)) && SUCCEEDED(pdxcLibrary->GetBlobAsUtf8(pErrorsBlob, &pErrorsBlobUtf8)))
++            if (SUCCEEDED(pdxcResult->GetErrorBuffer(&pErrorsBlob)) && SUCCEEDED(pdxcLibrary->GetBlobAsUtf8(pErrorsBlob.Get(), &pErrorsBlobUtf8)))
+             {
+                 pErrorsBlobUtf8->QueryInterface(IID_PPV_ARGS(Attribs.ppCompilerOutput));
+             }
+@@ -405,7 +408,7 @@ bool DXCompilerImpl::Compile(const CompileAttribs& Attribs)
+         // Validate and sign
+         if (m_Library.GetTarget() == DXCompilerTarget::Direct3D12)
+         {
+-            return ValidateAndSign(CreateInstance, pdxcLibrary, pCompiledBlob, Attribs.ppBlobOut);
++            return ValidateAndSign(CreateInstance, pdxcLibrary.Get(), pCompiledBlob, Attribs.ppBlobOut);
+         }
+         else
+         {
+@@ -425,7 +428,7 @@ bool DXCompilerImpl::ValidateAndSign(DxcCreateInstanceProc CreateInstance, IDxcL
+     CHECK_D3D_RESULT(CreateInstance(CLSID_DxcValidator, IID_PPV_ARGS(&pdxcValidator)), "Failed to create DXC Validator");
+ 
+     CComPtr<IDxcOperationResult> pdxcResult;
+-    CHECK_D3D_RESULT(pdxcValidator->Validate(compiled, DxcValidatorFlags_InPlaceEdit, &pdxcResult), "Failed to validate shader bytecode");
++    CHECK_D3D_RESULT(pdxcValidator->Validate(compiled.Get(), DxcValidatorFlags_InPlaceEdit, &pdxcResult), "Failed to validate shader bytecode");
+ 
+     HRESULT status = E_FAIL;
+     pdxcResult->GetStatus(&status);
+@@ -443,7 +446,7 @@ bool DXCompilerImpl::ValidateAndSign(DxcCreateInstanceProc CreateInstance, IDxcL
+         CComPtr<IDxcBlobEncoding> pdxcOutput;
+         CComPtr<IDxcBlobEncoding> pdxcOutputUtf8;
+         pdxcResult->GetErrorBuffer(&pdxcOutput);
+-        library->GetBlobAsUtf8(pdxcOutput, &pdxcOutputUtf8);
++        library->GetBlobAsUtf8(pdxcOutput.Get(), &pdxcOutputUtf8);
+ 
+         const SIZE_T ValidationMsgLen = pdxcOutputUtf8 ? pdxcOutputUtf8->GetBufferSize() : 0;
+         const char*  ValidationMsg    = ValidationMsgLen > 0 ? static_cast<const char*>(pdxcOutputUtf8->GetBufferPointer()) : "";
+@@ -840,7 +843,7 @@ void DXCompilerImpl::Compile(const ShaderCreateInfo& ShaderCI,
+     CA.ppCompilerOutput           = &pDxcLog;
+ 
+     bool result = Compile(CA);
+-    HandleHLSLCompilerResult(result, pDxcLog.p, Source, ShaderCI.Desc.Name, ppCompilerOutput);
++    HandleHLSLCompilerResult(result, pDxcLog.Get(), Source, ShaderCI.Desc.Name, ppCompilerOutput);
+ 
+     if (result && pDXIL && pDXIL->GetBufferSize() > 0)
+     {
+diff --git a/Graphics/ShaderTools/src/DXCompilerLibrary.cpp b/Graphics/ShaderTools/src/DXCompilerLibrary.cpp
+index 4fa3a21b8..60d7aa133 100644
+--- a/Graphics/ShaderTools/src/DXCompilerLibrary.cpp
++++ b/Graphics/ShaderTools/src/DXCompilerLibrary.cpp
+@@ -26,7 +26,10 @@
+ 
+ #if PLATFORM_WIN32 || PLATFORM_UNIVERSAL_WINDOWS
+ #    include "WinHPreface.h"
+-#    include <atlbase.h>
++#    include <wrl/client.h>
++#    ifndef CComPtr
++#        define CComPtr Microsoft::WRL::ComPtr
++#    endif
+ #    include "WinHPostface.h"
+ #endif
+ 
+@@ -107,7 +110,7 @@ float4 main() : SV_Target0
+             CComPtr<IDxcOperationResult> pdxcResult;
+ 
+             HRESULT hr = pdxcCompiler->Compile(
+-                pSourceBlob,
++                pSourceBlob.Get(),
+                 L"",
+                 L"main",
+                 Profile.c_str(),
+diff --git a/Platforms/Win32/src/Win32FileSystem.cpp b/Platforms/Win32/src/Win32FileSystem.cpp
+index 8d8093cf4..ee1d5b96c 100644
+--- a/Platforms/Win32/src/Win32FileSystem.cpp
++++ b/Platforms/Win32/src/Win32FileSystem.cpp
+@@ -75,7 +75,10 @@ std::string WindowsFileSystem::GetLocalAppDataDirectory(const char* AppName, boo
+ #include <shlobj.h>
+ 
+ #if !(defined(__MINGW64__) || defined(__MINGW32__))
+-#    include <atlbase.h>
++#    include <wrl/client.h>
++#    ifndef CComPtr
++#        define CComPtr Microsoft::WRL::ComPtr
++#    endif
+ #endif
+ 
+ namespace Diligent
+@@ -520,7 +523,7 @@ std::string WindowsFileSystem::OpenFolderDialog(const char* Title)
+ 
+     CComPtr<IFileOpenDialog> pDialog;
+     // Create the FileOpenDialog object.
+-    auto hr = CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_ALL, IID_IFileOpenDialog, reinterpret_cast<void**>(&pDialog));
++    auto hr = CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_ALL, IID_IFileOpenDialog, reinterpret_cast<void**>(pDialog.GetAddressOf()));
+     if (FAILED(hr))
+     {
+         UNEXPECTED("Failed to create File Open Dialog");

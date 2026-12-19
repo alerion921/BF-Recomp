@@ -70,6 +70,27 @@ int ClosestFrameRateIndex(double value) {
   return closest;
 }
 
+std::string ActiveRendererName() {
+  const auto* graphics = REX_GRAPHICS();
+  if (!graphics) return "Starting";
+  const std::string driver = graphics->GetDriverName();
+  if (driver == "native") return "NativeXRenderer (Vulkan)";
+  if (driver == "vulkan") return "ReXGlue (Vulkan)";
+  if (driver == "d3d12") return "ReXGlue (Direct3D 12)";
+  return driver;
+}
+
+int NativeAntialiasingIndex(const std::string& mode) {
+  static constexpr std::array<const char*, 13> kModes = {
+      "off", "smaa", "fxaa", "dlaa", "dlss_quality", "dlss_balanced",
+      "dlss_performance", "dlss_ultra_performance", "fsr_native",
+      "fsr_quality", "fsr_balanced", "fsr_performance", "fsr_ultra_performance"};
+  for (size_t i = 0; i < kModes.size(); ++i) {
+    if (mode == kModes[i]) return static_cast<int>(i);
+  }
+  return 0;
+}
+
 }  // namespace
 
 RuntimeSettingsDialog::RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online)
@@ -102,17 +123,36 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
       const char* stage = phase == 0 ? "Startup" : phase == 1 ? "Menu" : "Game";
       if (cap > 0) ImGui::Text("%s cap %.0f FPS", stage, cap);
       else ImGui::Text("%s uncapped", stage);
+      const bool native = gpu->GetDriverName() == "native";
+      ImGui::Text("Renderer  %s", ActiveRendererName().c_str());
       if (stats.fps > 1 && stats.frame_time_ms > 0) {
         ImGui::Text("Rendered FPS %.1f", stats.fps);
         const double output = rex::cvar::Query<double>("presented_fps");
         if (output > 0) ImGui::Text("Presented FPS %.1f", output);
         else ImGui::TextDisabled("Presented FPS --");
-        const char* upscalers[] = {"Off", "DLSS", "DLAA", "FSR 3", "FSR 3 Native AA"};
-        const char* generators[] = {"Off", "NVIDIA 2x", "FSR 3"};
-        const int up = std::clamp(rex::cvar::Query<int32_t>("active_upscaler"), 0, 4);
-        const int fg = std::clamp(rex::cvar::Query<int32_t>("active_generator"), 0, 2);
-        ImGui::Text("Upscaler  %s", upscalers[up]);
-        ImGui::Text("Frame gen  %s", generators[fg]);
+        if (native) {
+          const std::string aa = rex::cvar::Query<std::string>("native_x_renderer.antialiasing");
+          const char* upscaler = "Off";
+          if (aa == "smaa") upscaler = "SMAA";
+          else if (aa == "fxaa") upscaler = "FXAA";
+          else if (aa == "dlaa") upscaler = "DLAA";
+          else if (aa.rfind("dlss", 0) == 0) upscaler = "DLSS";
+          else if (aa == "fsr_native") upscaler = "FSR 3.1 Native AA";
+          else if (aa.rfind("fsr", 0) == 0) upscaler = "FSR 3.1";
+          ImGui::Text("Antialiasing  %s", upscaler);
+          const bool frame_generation = rex::cvar::Query<bool>("native_x_renderer.frame_generation");
+          ImGui::Text("Frame gen  %s", frame_generation ? "FSR 3.1 (NXR)" : "Off");
+          const std::string scaling = rex::cvar::Query<std::string>("native_x_renderer.scaling");
+          const char* scaling_label = scaling == "fsr" ? "FSR 1" : scaling == "nis" ? "NIS" : "Bilinear";
+          ImGui::Text("Scaling  %s", scaling_label);
+        } else {
+          const char* upscalers[] = {"Off", "DLSS", "DLAA", "FSR 3", "FSR 3 Native AA"};
+          const char* generators[] = {"Off", "NVIDIA 2x", "FSR 3"};
+          const int up = std::clamp(rex::cvar::Query<int32_t>("active_upscaler"), 0, 4);
+          const int fg = std::clamp(rex::cvar::Query<int32_t>("active_generator"), 0, 2);
+          ImGui::Text("Upscaler  %s", upscalers[up]);
+          ImGui::Text("Frame gen  %s", generators[fg]);
+        }
         ImGui::Text("%.2f ms", stats.frame_time_ms);
       } else {
         ImGui::TextUnformatted("Waiting for game frames");
@@ -266,6 +306,33 @@ void RuntimeSettingsView::SaveRestart(std::string_view name, std::string_view va
   }
 }
 
+void RuntimeSettingsView::SaveNativeRestart(std::string_view name,
+                                            std::string_view value) {
+  auto found = REX_SETTINGS().Find(name);
+  if (!found) {
+    status_ = "Unknown setting '" + std::string(name) + "'.";
+    return;
+  }
+  auto* setting = *found;
+  const std::string previous = setting->GetText();
+  auto result = setting->SetText(rex::SettingLayer::kRuntime, value);
+  if (!result) {
+    status_ = result.error().GetDescription();
+    return;
+  }
+  auto saved = REX_SETTINGS().Save(config_path_);
+  if (!saved) {
+    auto reverted = setting->SetText(rex::SettingLayer::kRuntime, previous);
+    status_ = saved.error().GetDescription();
+    if (!reverted) {
+      status_ += "; rollback failed: ";
+      status_ += reverted.error().GetDescription();
+    }
+    return;
+  }
+  status_ = "Saved. Restart BC2 to apply NativeXRenderer changes.";
+}
+
 #if BFBC2_HAS_REGPU
 void RuntimeSettingsView::ReGpuGraphics() {
   ImGui::TextColored(ImVec4(1, .72f, .24f, 1), "ReGPU  /  Direct3D 12");
@@ -363,6 +430,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
     return;
   }
 
+  ImGui::Text("Active renderer: %s", ActiveRendererName().c_str());
   ImGui::TextDisabled("Use BF Recomp Launcher for renderer and resolution changes.");
   ImGui::Separator();
 
@@ -424,10 +492,161 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
     }
 #endif
     if (embedded && ImGui::BeginTabItem("Graphics")) {
-      DrawBool("present_dither", "Output dithering");
-      DrawBool("present_letterbox", "Preserve aspect ratio");
       const auto* driver = REX_GRAPHICS();
+      if (driver && driver->GetDriverName() == "native") {
+        ImGui::TextUnformatted("NativeXRenderer (Vulkan)");
+        ImGui::TextDisabled("Most NativeXRenderer options take effect after restarting BC2.");
+        ImGui::Separator();
+
+        ImGui::TextUnformatted("Upscaling and antialiasing");
+        constexpr std::array<const char*, 13> kNativeAaModes = {
+            "off", "smaa", "fxaa", "dlaa", "dlss_quality", "dlss_balanced",
+            "dlss_performance", "dlss_ultra_performance", "fsr_native",
+            "fsr_quality", "fsr_balanced", "fsr_performance", "fsr_ultra_performance"};
+        const std::string aa = rex::cvar::Query<std::string>("native_x_renderer.antialiasing");
+        int aa_index = NativeAntialiasingIndex(aa);
+        if (ImGui::Combo("Antialiasing / upscaler", &aa_index,
+                         "Off\0SMAA\0FXAA\0DLAA\0DLSS Quality\0DLSS Balanced\0"
+                         "DLSS Performance\0DLSS Ultra Performance\0"
+                         "FSR 3.1 Native AA\0FSR 3.1 Quality\0FSR 3.1 Balanced\0"
+                         "FSR 3.1 Performance\0FSR 3.1 Ultra Performance\0")) {
+          SaveNativeRestart("native_x_renderer.antialiasing", kNativeAaModes[aa_index]);
+        }
+        if (aa.rfind("dlss", 0) == 0 || aa == "dlaa") {
+          constexpr std::array<const char*, 3> kDlssModels = {"", "transformer", "cnn"};
+          const std::string model = rex::cvar::Query<std::string>("native_x_renderer.dlss_model");
+          int model_index = model == "transformer" ? 1 : model == "cnn" ? 2 : 0;
+          if (ImGui::Combo("DLSS model", &model_index, "Default\0Transformer\0CNN\0"))
+            SaveNativeRestart("native_x_renderer.dlss_model", kDlssModels[model_index]);
+        }
+        bool frame_generation = rex::cvar::Query<bool>("native_x_renderer.frame_generation");
+        if (ImGui::Checkbox("Frame generation (FSR 3.1)", &frame_generation))
+          SaveNativeRestart("native_x_renderer.frame_generation", frame_generation ? "true" : "false");
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Needs DLSS or FSR 3.1 and the game running at half the display's refresh rate.");
+        }
+        constexpr std::array<const char*, 3> kNativeScalingModes = {"bilinear", "fsr", "nis"};
+        const std::string scaling = rex::cvar::Query<std::string>("native_x_renderer.scaling");
+        int scaling_index = scaling == "fsr" ? 1 : scaling == "nis" ? 2 : 0;
+        if (ImGui::Combo("Present scaling", &scaling_index,
+                         "Bilinear\0FSR 1\0NIS (NVIDIA Image Scaling)\0")) {
+          SaveNativeRestart("native_x_renderer.scaling", kNativeScalingModes[scaling_index]);
+        }
+        float sharpness = static_cast<float>(rex::cvar::Query<double>("native_x_renderer.sharpness"));
+        if (ImGui::SliderFloat("Sharpness (-1 = filter default)", &sharpness, -1.f, 1.f,
+                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.sharpness", std::to_string(sharpness));
+        }
+        float resolution_scale =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.resolution_scale"));
+        if (ImGui::SliderFloat("Render scale (0 = auto)", &resolution_scale, 0.f, 2.f,
+                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.resolution_scale", std::to_string(resolution_scale));
+        }
+        float scene_scale =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.scene_scale"));
+        if (ImGui::SliderFloat("3D scene scale (0 = full)", &scene_scale, 0.f, 1.f,
+                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.scene_scale", std::to_string(scene_scale));
+        }
+
+        ImGui::Separator();
+        ImGui::TextUnformatted("Ambient occlusion");
+        constexpr std::array<const char*, 5> kAoModes = {"off", "low", "medium", "high", "ultra"};
+        const std::string ao = rex::cvar::Query<std::string>("native_x_renderer.ao");
+        int ao_index = 0;
+        for (int i = 0; i < 5; ++i) {
+          if (ao == kAoModes[i]) ao_index = i;
+        }
+        if (ImGui::Combo("Ambient occlusion", &ao_index, "Off\0Low\0Medium\0High\0Ultra\0"))
+          SaveNativeRestart("native_x_renderer.ao", kAoModes[ao_index]);
+        if (ao_index > 0) {
+          float ao_radius =
+              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_radius"));
+          if (ImGui::SliderFloat("AO radius (world units)", &ao_radius, 0.f, 100.f,
+                                 "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
+            SaveNativeRestart("native_x_renderer.ao_radius", std::to_string(ao_radius));
+          }
+          float ao_strength =
+              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_strength"));
+          if (ImGui::SliderFloat("AO strength", &ao_strength, 0.f, 3.f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+            SaveNativeRestart("native_x_renderer.ao_strength", std::to_string(ao_strength));
+          }
+          float ao_bright =
+              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_bright"));
+          if (ImGui::SliderFloat("AO fade-out luminance", &ao_bright, 0.f, 1.f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+            SaveNativeRestart("native_x_renderer.ao_bright", std::to_string(ao_bright));
+          }
+          const std::string ao_resolution =
+              rex::cvar::Query<std::string>("native_x_renderer.ao_resolution");
+          int ao_res = ao_resolution == "half" ? 1 : 0;
+          if (ImGui::Combo("AO resolution", &ao_res, "Full\0Half\0"))
+            SaveNativeRestart("native_x_renderer.ao_resolution", ao_res == 1 ? "half" : "full");
+          int ao_denoise =
+              std::clamp(rex::cvar::Query<int32_t>("native_x_renderer.ao_denoise"), 0, 4);
+          if (ImGui::SliderInt("AO denoise passes", &ao_denoise, 0, 4, "%d"))
+            SaveNativeRestart("native_x_renderer.ao_denoise", std::to_string(ao_denoise));
+        }
+
+        ImGui::Separator();
+        ImGui::TextUnformatted("Textures and shadows");
+        float texture_lod =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.texture_lod_bias"));
+        if (ImGui::SliderFloat("Texture LOD bias", &texture_lod, -2.f, 1.f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.texture_lod_bias", std::to_string(texture_lod));
+        }
+        float upscaler_lod =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.upscaler_lod_bias"));
+        if (ImGui::SliderFloat("Upscaler LOD bias", &upscaler_lod, -2.f, 1.f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.upscaler_lod_bias", std::to_string(upscaler_lod));
+        }
+        float shadow_scale =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.shadow_scale"));
+        if (ImGui::SliderFloat("Shadow map scale (0 = render scale)", &shadow_scale, 0.f, 4.f,
+                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.shadow_scale", std::to_string(shadow_scale));
+        }
+
+        ImGui::Separator();
+        ImGui::TextUnformatted("Presentation (live)");
+        constexpr std::array<const char*, 4> kPresentModes = {"", "vsync", "mailbox", "immediate"};
+        const std::string present_mode =
+            rex::cvar::Query<std::string>("native_x_renderer.present_mode");
+        int present_index = 0;
+        for (int i = 1; i < 4; ++i) {
+          if (present_mode == kPresentModes[i]) present_index = i;
+        }
+        if (ImGui::Combo("Present mode", &present_index,
+                         "Default (mailbox, else immediate)\0V-Sync (FIFO)\0Mailbox\0Immediate (tearing)\0")) {
+          Apply("native_x_renderer.present_mode", kPresentModes[present_index]);
+        }
+        constexpr std::array<const char*, 3> kWindowModes = {"vsync", "mailbox", "immediate"};
+        const std::string window_mode =
+            rex::cvar::Query<std::string>("native_x_renderer.window_present_mode");
+        int window_index = window_mode == "mailbox" ? 1 : window_mode == "immediate" ? 2 : 0;
+        if (ImGui::Combo("Windowed V-Sync", &window_index,
+                         "V-Sync (FIFO)\0Mailbox\0Immediate (tearing)\0")) {
+          Apply("native_x_renderer.window_present_mode", kWindowModes[window_index]);
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Present mode in a window that does not cover its display, while V-Sync is selected.");
+        }
+        bool pipeline_storage = rex::cvar::Query<bool>("native_x_renderer.pipeline_storage");
+        if (ImGui::Checkbox("Keep shader and pipeline cache between runs", &pipeline_storage))
+          SaveNativeRestart("native_x_renderer.pipeline_storage", pipeline_storage ? "true" : "false");
+      } else {
+        DrawBool("present_dither", "Output dithering");
+        DrawBool("present_letterbox", "Preserve aspect ratio");
       if (driver && driver->GetDriverName() == "vulkan") {
+        int readback = rex::cvar::Query<std::string>("bfbc2_vk_readback") == "fast" ? 1 : 0;
+        if (ImGui::Combo("Resolve readback (next start)", &readback, "Full\0Fast\0"))
+          SaveRestart("bfbc2_vk_readback", readback ? "fast" : "full");
+        const auto currentReadback = rex::cvar::GetFlagByName("gpu.xenos.readback_resolve");
+        ImGui::TextDisabled("Active readback: %s. Full can reduce FPS.", currentReadback.c_str());
 #if BC2_VK_TEMPORAL
         ImGui::TextUnformatted("Vulkan upscaling (live)");
         constexpr const char* modes[] = {"off", "dlss", "dlaa", "fsr3", "fsr3_native"};
@@ -509,6 +728,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
 #else
         ImGui::TextDisabled("The NVIDIA SDK was unavailable at build time.");
 #endif
+      }
       }
       ImGui::EndTabItem();
     }

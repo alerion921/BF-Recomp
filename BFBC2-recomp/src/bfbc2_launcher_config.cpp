@@ -145,7 +145,6 @@ std::wstring BuildGameLaunchCommandLine(
       break;
   }
   command_line +=
-      L" --readback_resolve=fast"
       L" --log_file=bfbc2_recomp.log --log_flush_interval=1";
   if (options.force_windowed) {
     command_line += L" --no-fullscreen";
@@ -248,8 +247,8 @@ bool LoadLauncherSettings(const std::filesystem::path& config_path,
 bool ValidateLauncherSettings(const LauncherSettings& settings,
                               bool require_game_data, std::string& error) {
   error.clear();
-  constexpr std::array<std::string_view, 3> kBackends = {
-      "auto", "d3d12", "vulkan"};
+  constexpr std::array<std::string_view, 4> kBackends = {
+      "auto", "d3d12", "vulkan", "native"};
   constexpr std::array<std::string_view, 4> kResolutions = {
       "720p", "1080p", "1440p", "4k"};
   constexpr std::array<std::string_view, 3> kSwapPostEffects = {
@@ -335,6 +334,8 @@ bool SaveLauncherSettings(const std::filesystem::path& config_path,
 
   config.insert_or_assign("game_data_root", settings.game_data_root.string());
   config.insert_or_assign("gpu_backend", settings.gpu_backend);
+  config.insert_or_assign("native_x_renderer",
+                          settings.gpu_backend == "native");
   config.insert_or_assign("resolution", settings.resolution);
   config.insert_or_assign("resolution_scale", settings.resolution_scale);
   config.insert_or_assign("draw_resolution_scale_x",

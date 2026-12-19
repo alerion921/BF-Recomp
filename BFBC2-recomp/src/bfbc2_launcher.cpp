@@ -65,10 +65,11 @@ struct Choice {
   const char *value;
 };
 
-constexpr std::array<Choice, 3> kBackendChoices = {{
+constexpr std::array<Choice, 4> kBackendChoices = {{
     {L"Auto (prefer Direct3D 12)", "auto"},
     {L"Direct3D 12", "d3d12"},
     {L"Vulkan", "vulkan"},
+    {L"NativeXRenderer (Vulkan)", "native"},
 }};
 constexpr std::array<Choice, 4> kResolutionChoices = {{
     {L"1280 x 720", "720p"},

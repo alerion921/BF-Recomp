@@ -23,6 +23,7 @@ class RuntimeSettingsView {
   void ReloadKeybinds();
   void ReGpuGraphics();
   void SaveRestart(std::string_view name, std::string_view value);
+  void SaveNativeRestart(std::string_view name, std::string_view value);
   bool Apply(std::string_view name, std::string_view value);
   bool DrawBool(std::string_view name, const char* label,
                 const char* description = nullptr);

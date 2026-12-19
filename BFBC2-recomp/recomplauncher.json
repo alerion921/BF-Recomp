@@ -15,7 +15,6 @@
     "program": ["bfbc2_recomp.exe"],
     "args": [
       "--bfbc2.normal_frontend_settings=true",
-      "--gpu.xenos.readback_resolve=fast",
       "--app.user_root={data}",
       "--gpu.xenos.async_shader_compilation=false"
     ]
@@ -243,6 +242,107 @@
       "defaults": {"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}
     },
     {
+      "id": "native_x_renderer_antialiasing", "label": "Anti-aliasing / upscaler", "group": "Upscaling",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "NativeXRenderer. Read at startup. SMAA/FXAA run on the finished scene before the HUD, DLAA at render resolution, DLSS/FSR 3.1 modes render the 3D view lower and upscale it. Experimental.",
+      "choices": [
+        {"label":"Off", "set":{"native_x_renderer_antialiasing":"\"off\""}},
+        {"label":"SMAA", "set":{"native_x_renderer_antialiasing":"\"smaa\""}},
+        {"label":"FXAA", "set":{"native_x_renderer_antialiasing":"\"fxaa\""}},
+        {"label":"DLAA", "set":{"native_x_renderer_antialiasing":"\"dlaa\""}},
+        {"label":"DLSS Quality", "set":{"native_x_renderer_antialiasing":"\"dlss_quality\""}},
+        {"label":"DLSS Balanced", "set":{"native_x_renderer_antialiasing":"\"dlss_balanced\""}},
+        {"label":"DLSS Performance", "set":{"native_x_renderer_antialiasing":"\"dlss_performance\""}},
+        {"label":"DLSS Ultra Performance", "set":{"native_x_renderer_antialiasing":"\"dlss_ultra_performance\""}},
+        {"label":"FSR 3.1 Native AA", "set":{"native_x_renderer_antialiasing":"\"fsr_native\""}},
+        {"label":"FSR 3.1 Quality", "set":{"native_x_renderer_antialiasing":"\"fsr_quality\""}},
+        {"label":"FSR 3.1 Balanced", "set":{"native_x_renderer_antialiasing":"\"fsr_balanced\""}},
+        {"label":"FSR 3.1 Performance", "set":{"native_x_renderer_antialiasing":"\"fsr_performance\""}},
+        {"label":"FSR 3.1 Ultra Performance", "set":{"native_x_renderer_antialiasing":"\"fsr_ultra_performance\""}}
+      ],
+      "defaults": {"native_x_renderer_antialiasing":"\"smaa\""}
+    },
+    {
+      "id": "native_x_renderer_dlss_model", "label": "DLSS model", "group": "Upscaling",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "NVIDIA DLSS model hint (read at startup). Automatic uses NVIDIA's default for the mode. The NVIDIA App override wins.",
+      "choices": [
+        {"label":"Automatic", "set":{"native_x_renderer_dlss_model":"\"\""}},
+        {"label":"Transformer", "set":{"native_x_renderer_dlss_model":"\"transformer\""}},
+        {"label":"CNN", "set":{"native_x_renderer_dlss_model":"\"cnn\""}}
+      ],
+      "defaults": {"native_x_renderer_dlss_model":"\"\""}
+    },
+    {
+      "id": "native_x_renderer_frame_generation", "label": "Frame generation (FSR 3.1)", "group": "Upscaling",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "NativeXRenderer. Inserts an interpolated frame between the game's frames. Needs DLSS or FSR 3.1 upscaling and V-Sync off; best at half the display refresh rate.",
+      "choices": [
+        {"label":"Off", "set":{"native_x_renderer_frame_generation":"false"}},
+        {"label":"On", "set":{"native_x_renderer_frame_generation":"true"}}
+      ],
+      "defaults": {"native_x_renderer_frame_generation":"false"}
+    },
+    {
+      "id": "native_x_renderer_scaling", "label": "Scaling filter", "group": "Upscaling",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "How the image is scaled into the window when the internal resolution is lower. Read at startup.",
+      "choices": [
+        {"label":"Bilinear", "set":{"native_x_renderer_scaling":"\"bilinear\""}},
+        {"label":"FSR 1", "set":{"native_x_renderer_scaling":"\"fsr\""}},
+        {"label":"NVIDIA Image Scaling", "set":{"native_x_renderer_scaling":"\"nis\""}}
+      ],
+      "defaults": {"native_x_renderer_scaling":"\"bilinear\""}
+    },
+    {
+      "id": "native_x_renderer_sharpness", "label": "Sharpening", "group": "Upscaling",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Sharpening when presenting, 0 to 1. 0 none, negative uses the filter's default. Read at startup.",
+      "slider": {"key":"native_x_renderer_sharpness", "min":-1, "max":1, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_sharpness":"-1.0"}
+    },
+    {
+      "id": "native_x_renderer_resolution_scale", "label": "Render scale (NativeXRenderer)", "group": "Upscaling",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Host pixels per guest pixel, 0.25 to 1 (0 = automatic from the screen, at least 1). Below 1 draws the game's output-size targets smaller and scales them up. Read at startup.",
+      "slider": {"key":"native_x_renderer_resolution_scale", "min":0, "max":1, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_resolution_scale":"0.0"}
+    },
+    {
+      "id": "native_x_renderer_scene_scale", "label": "Scene scale", "group": "Upscaling",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Main 3D view resolution as a fraction of the render resolution, 0.125 to 1 (0 or 1 = render resolution). Drawn smaller and scaled up by Scaling filter; HUD stays sharp. Not with DLSS or FSR 3.1. Read at startup.",
+      "slider": {"key":"native_x_renderer_scene_scale", "min":0, "max":1, "step":0.025, "format":"%.3f"},
+      "defaults": {"native_x_renderer_scene_scale":"0.0"}
+    },
+    {
+      "id": "native_x_renderer_ao", "label": "Ambient occlusion", "group": "Graphics",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "NativeXRenderer's own ambient occlusion on the main 3D view (XeGTAO quality levels). Read at startup.",
+      "choices": [
+        {"label":"Off", "set":{"native_x_renderer_ao":"\"off\""}},
+        {"label":"Low", "set":{"native_x_renderer_ao":"\"low\""}},
+        {"label":"Medium", "set":{"native_x_renderer_ao":"\"medium\""}},
+        {"label":"High", "set":{"native_x_renderer_ao":"\"high\""}},
+        {"label":"Ultra", "set":{"native_x_renderer_ao":"\"ultra\""}}
+      ],
+      "defaults": {"native_x_renderer_ao":"\"off\""}
+    },
+    {
+      "id": "native_x_renderer_texture_lod_bias", "label": "Texture LOD bias", "group": "Graphics",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Main 3D view textures sharper (negative) or softer (positive) in mip levels. Read at startup.",
+      "slider": {"key":"native_x_renderer_texture_lod_bias", "min":-3, "max":1, "step":0.25, "format":"%.2f"},
+      "defaults": {"native_x_renderer_texture_lod_bias":"0.0"}
+    },
+    {
+      "id": "native_x_renderer_shadow_scale", "label": "Shadow map scale", "group": "Graphics",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Host pixels per guest pixel for shadow maps, 0 to 4 (0 = render scale). Read at startup.",
+      "slider": {"key":"native_x_renderer_shadow_scale", "min":0, "max":4, "step":0.5, "format":"%.2f"},
+      "defaults": {"native_x_renderer_shadow_scale":"0.0"}
+    },
+    {
       "id": "present_dither", "label": "Output dithering", "group": "Graphics",
       "help": "Adds fine noise to reduce banding in gradients.",
       "choices": [
@@ -297,13 +397,24 @@
     },
     {
       "id": "backend", "label": "Graphics API", "group": "Display",
-      "help": "Automatic selects Direct3D 12 on Windows. Restart the game to switch.",
+      "help": "Automatic selects Direct3D 12 on Windows. NativeXRenderer is the Vulkan renderer with upscaling, anti-aliasing and extra graphics options. Restart the game to switch.",
       "choices": [
-        { "label": "Automatic", "set": { "gpu_backend": "\"auto\"" } },
-        { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"" } },
-        { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"" } }
+        { "label": "Automatic", "set": { "gpu_backend": "\"auto\"", "native_x_renderer": "false" } },
+        { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"", "native_x_renderer": "false" } },
+        { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"", "native_x_renderer": "false" } },
+        { "label": "NativeXRenderer (Vulkan)", "set": { "gpu_backend": "\"native\"", "native_x_renderer": "true" } }
       ],
-      "defaults": { "gpu_backend": "\"d3d12\"" }
+      "defaults": { "gpu_backend": "\"d3d12\"", "native_x_renderer": "false" }
+    },
+    {
+      "id": "bfbc2_vk_readback", "label": "Vulkan resolve readback", "group": "Performance",
+      "when": {"gpu_backend":"\"vulkan\""},
+      "help": "Full waits for current GPU results before the game reads them. Try Fast for more FPS if colors and lighting look correct. Explicit gpu.xenos.readback_resolve overrides this default.",
+      "choices": [
+        {"label":"Full", "set":{"bfbc2_vk_readback":"\"full\""}},
+        {"label":"Fast", "set":{"bfbc2_vk_readback":"\"fast\""}}
+      ],
+      "defaults": {"bfbc2_vk_readback":"\"full\""}
     },
     {
       "id": "vk_workers", "label": "Vulkan cache loading workers", "group": "Performance",

@@ -1,0 +1,29 @@
+// NativeXRenderer - observer (internal). See observer.cpp.
+
+#pragma once
+
+#include <native_x_renderer/native_x_renderer.h>
+
+#include "gpu_hooks.h"
+
+
+namespace native_x_renderer {
+class StateTracker;
+struct TrackedCall;
+}  // namespace native_x_renderer
+
+namespace native_x_renderer::observer {
+
+// Reads the observer cvars and registers its key. Returns true if the observer is on: the hooks must
+// report the calls, and the state tracker must run. graphics: where the draw observer is registered
+// during a verification.
+bool Initialize(const Profile& profile, GpuHooks* graphics);
+
+// From the hook dispatch (native_x_renderer.cpp): an outermost device call finished, and the tracker holds the
+// state after it.
+void OnLeave(const TrackedCall& tracked, const StateTracker& tracker);
+// From the hook dispatch: a draw recorded into a command buffer on another thread wrote packets [begin, end).
+void OnRecorded(uint32_t begin, uint32_t end);
+void OnFrameEnd(uint32_t frame);
+
+}  // namespace native_x_renderer::observer

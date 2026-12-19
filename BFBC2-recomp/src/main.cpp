@@ -23,6 +23,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/path_settings.h>
+#include <rex/settings_registry.h>
 #include <rex/kernel/title_paths.h>
 #include <rex/filesystem/file_system.h>
 #include <rex/filesystem/mount.h>
@@ -36,6 +37,10 @@
 #include "bfbc2_package_manifest.h"
 #include "bfbc2_recomp_app.h"
 #include "bfbc2_regpu_settings.h"
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+#include <native_x_renderer/native_x_renderer.h>
+#include "native_x_renderer_bfbc2.h"
+#endif
 REXCVAR_DEFINE_STRING(campaign_level, "", "BFBC2/Debug",
                       "Start this single-player level instead of SP_01, e.g. SP_02 "
                       "(also selects the matching package overlay)");
@@ -64,6 +69,9 @@ REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 0.65, "BFBC2/Input", "Aim-down-sights
 REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "BFBC2/Input", "Invert mouse pitch");
 REXCVAR_DEFINE_BOOL(mnk_raw_aim, true, "BFBC2/Input", "Use raw infantry mouse aim");
 
+REXCVAR_DEFINE_BOOL(bfbc2_engine_d3d_path, true, "BFBC2/Graphics",
+                    "Make the engine set shaders and constants through the XDK Direct3D calls while "
+                    "NativeXRenderer is active");
 REXCVAR_DEFINE_INT32(bfbc2_dx_map_warmup, 384, "BFBC2/Graphics", "Maximum additional DX12 pipelines at startup")
     .range(0, 1024);
 REXCVAR_DEFINE_BOOL(bfbc2_dx_dlss, false, "BFBC2/Graphics", "DX12 NVIDIA DLSS Super Resolution")
@@ -78,6 +86,8 @@ REXCVAR_DEFINE_DOUBLE(bfbc2_dx_sharpness, 0.3, "BFBC2/Graphics", "DX12 DLSS shar
     .range(0.0, 1.0).lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(bfbc2_vk_upscaler, "off", "BFBC2/Graphics", "Vulkan temporal upscaler")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(bfbc2_vk_readback, "full", "BFBC2/Graphics", "ReXGlue Vulkan resolve readback")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(bfbc2_vk_quality, 1, "BFBC2/Graphics", "1 quality, 2 balanced, 3 performance")
     .range(1, 3).lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(bfbc2_vk_sharpness, 0.3, "BFBC2/Graphics", "Vulkan scene sharpening")
@@ -178,7 +188,7 @@ void AbortSignalHandler(int) {
   _exit(3);
 }
 
-int CrtReportHook(int type, char *message, int *) {
+[[maybe_unused]] int CrtReportHook(int type, char *message, int *) {
   if (type == _CRT_ASSERT || type == _CRT_ERROR) {
     WriteAbortReport(type == _CRT_ASSERT ? "CRT assert" : "CRT error", message);
   }
@@ -202,11 +212,39 @@ struct AbortDiagnostics {
 
 } // namespace
 
+rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+  if (native_x_renderer::ToolModeRequested()) {
+    auto& settings = REX_SETTINGS();
+    (void)settings.SetText(rex::SettingLayer::kLock, "gpu.driver", "null");
+    (void)settings.SetText(rex::SettingLayer::kLock, "ui.driver", "none");
+    (void)settings.SetText(rex::SettingLayer::kLock, "hid.drivers", "");
+    (void)settings.SetText(rex::SettingLayer::kLock, "apu.driver", "none");
+    return rex::AppSysRequirements{};
+  }
+  if (native_x_renderer::Requested()) {
+    (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "native");
+  }
+#endif
+  return rex::app::TitleApp::GetRequirements();
+}
+
+void Bfbc2RecompApp::OnRegisterModules(std::vector<rex::IModule*>& modules) {
+  rex::app::TitleApp::OnRegisterModules(modules);
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+  native_x_renderer::RegisterModules(modules);
+#endif
+}
+
 rex::Result<void> Bfbc2RecompApp::OnConfigure(rex::SettingsRegistry& settings) {
+  REX_TRY_VOID(rex::app::TitleApp::OnConfigure(settings));
   REX_TRY_VOID(settings.Register(timing_owner));
   // Migrate legacy launcher profiles before the SDK loads the TOML.
   settings.AddAlias("game_data_root", "title.game_root");
   settings.AddAlias("gpu_backend", "gpu.driver");
+  // The SDK 0.15 title memory cap (480 MiB) is below what Battlefield's single-player levels
+  // allocate while loading; unlimited matches the older runtime that ran them.
+  REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "runtime.title_memory_mb", "0"));
   settings.AddAlias("vsync", "gpu.vsync");
   settings.AddAlias("anisotropic_override", "gpu.anisotropic_override");
   settings.AddAlias("audio_mute", "apu.mute");
@@ -220,13 +258,42 @@ rex::Result<void> Bfbc2RecompApp::OnConfigure(rex::SettingsRegistry& settings) {
                           "readback_resolve", "async_shader_compilation", "native_2x_msaa",
                           "texture_cache_memory_limit_soft", "texture_cache_memory_limit_hard"})
     settings.AddAlias(key, std::string("gpu.xenos.") + key);
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+  REX_TRY_VOID(native_x_renderer::RegisterSettings(settings));
+  native_x_renderer::SetProfile(bfbc2::NativeXRendererProfile());
+#endif
   return rex::Ok();
 }
 
 rex::Result<void> Bfbc2RecompApp::OnInit() {
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+  if (native_x_renderer::ToolModeRequested()) {
+    const auto game_root = GetTitleRuntime().GetTitlePaths().game_root.Get();
+    const auto cache_root = REX_PATHS().cache_root.Get();
+    const int code = native_x_renderer::RunToolMode(bfbc2::NativeXRendererProfile(), game_root, cache_root);
+    rex::app::RequestShutdown(code);
+    return rex::Ok();
+  }
+  REXLOG_INFO("{}", native_x_renderer::Describe());
+#endif
 #ifdef _WIN32
   bfbc2::SetAbortReportDirectory(log_root.Get());
 #endif
+  // Title defaults sit below explicit TOML, environment and CLI values.
+  // NativeXRenderer owns its resolves and does not use the Xenos setting.
+  auto& registry = REX_SETTINGS();
+  const auto backend = registry.Find("gpu.driver");
+  if (backend) {
+    const auto api = (*backend)->GetText();
+    if (api == "vulkan" || api == "d3d12" || api == "any") {
+      const bool full = api == "vulkan" && REXCVAR_GET(bfbc2_vk_readback) != "fast";
+      REX_TRY_VOID(registry.SetText(rex::SettingLayer::kTitle, "gpu.xenos.readback_resolve",
+                                    full ? "full" : "fast"));
+      const auto active = registry.Find("gpu.xenos.readback_resolve");
+      REXLOG_INFO("BC2 {} resolve readback: {}", api,
+                  active ? (*active)->GetText() : (full ? "full (pending)" : "fast (pending)"));
+    }
+  }
   ApplyPcKeybindDefaults();
   if (REXCVAR_GET(bfbc2_gpu_system) == "regpu") {
     REXLOG_WARN("Legacy ReGPU selection ignored. Using ReXGlue.");

@@ -28,6 +28,9 @@ else()
 endif()
 
 rexglue_project(bfbc2_recomp OUTPUT_DIR generated/default)
+if(WIN32)
+    add_subdirectory(third_party/native_x_renderer)
+endif()
 if(TARGET bfbc2_recomp_GameDlc)
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_connect_name.cpp)
 endif()
@@ -91,6 +94,40 @@ endif()
 
 rexglue_setup_target(bfbc2_recomp)
 target_link_libraries(bfbc2_recomp PRIVATE bfbc2_formats)
+if(TARGET native_x_renderer)
+    target_sources(bfbc2_recomp PRIVATE src/native_x_renderer_bfbc2.cpp)
+    target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_HAS_NATIVE_X_RENDERER=1)
+    target_link_libraries(bfbc2_recomp PRIVATE native_x_renderer)
+    if(TARGET bfbc2_recomp_Game)
+        target_sources(bfbc2_recomp_Game PRIVATE
+            src/native_x_renderer_bfbc2_hooks.cpp
+            src/native_x_renderer_bfbc2_engine.cpp
+        )
+        target_include_directories(bfbc2_recomp_Game PRIVATE src)
+        target_compile_definitions(bfbc2_recomp_Game PRIVATE BFBC2_HAS_NATIVE_X_RENDERER=1)
+    endif()
+    foreach(_bc2_module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc bfbc2_recomp_Splash)
+        if(TARGET ${_bc2_module})
+            target_link_libraries(${_bc2_module} PRIVATE native_x_renderer)
+        endif()
+    endforeach()
+    if(TARGET bfbc2_recomp_GameDlc)
+        target_sources(bfbc2_recomp_GameDlc PRIVATE
+            src/native_x_renderer_bfbc2_dlc_hooks.cpp
+            src/native_x_renderer_bfbc2_dlc_engine.cpp
+        )
+    endif()
+    if(TARGET bfbc2_recomp_Splash)
+        target_sources(bfbc2_recomp_Splash PRIVATE src/native_x_renderer_bfbc2_splash_hooks.cpp)
+    endif()
+    native_x_renderer_copy_runtime(bfbc2_recomp)
+    add_custom_command(TARGET bfbc2_recomp POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:native_x_renderer>" "$<TARGET_FILE_DIR:bfbc2_recomp>"
+        COMMENT "Copying native_x_renderer.dll beside bfbc2_recomp"
+        VERBATIM
+    )
+endif()
 if(TARGET bfbc2_recomp_GameDlc)
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/module_registry.cpp"
          BC2_DLC_LINES REGEX "game[.]xex#[a-fA-F0-9]+")
