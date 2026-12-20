@@ -1,5 +1,5 @@
 diff --git a/include/rex/gpu/graphics_system.h b/include/rex/gpu/graphics_system.h
-index 47adebb..3466bef 100644
+index 47adebb0..3466bef1 100644
 --- a/include/rex/gpu/graphics_system.h
 +++ b/include/rex/gpu/graphics_system.h
 @@ -36,6 +36,10 @@ class REX_GPU_API GraphicsSettings final : public SettingOwner {
@@ -14,7 +14,6 @@ index 47adebb..3466bef 100644
    REX_SETTING(f64, frame_limit, 0.0, "Most presents per second, 0 for no limit",
                Range{0.0, 1000.0});
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index f37f346..be3e360 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
 @@ -15,6 +15,7 @@
@@ -25,7 +24,7 @@ index f37f346..be3e360 100644
  #include <cstring>
  #include <string_view>
  #include <utility>
-@@ -350,9 +351,11 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -350,9 +351,11 @@
  #ifdef REXGLUE_ENABLE_PERF_COUNTERS
        REX_PERF_ADD("cp_idle_us", HostMicrosecondsSince(idle_start));
  #endif
@@ -40,7 +39,7 @@ index f37f346..be3e360 100644
      }
      REX_ASSERT(read_ptr_index_ != write_ptr_index);
  
-@@ -363,7 +366,10 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -363,7 +366,10 @@
      }
      read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
  
@@ -52,7 +51,7 @@ index f37f346..be3e360 100644
    }
  
    RunPendingFns();
-@@ -377,7 +383,18 @@ bool CommandProcessor::SetupContext() {
+@@ -377,7 +383,18 @@
  void CommandProcessor::ShutdownContext() {}
  
  void CommandProcessor::InitializeRingBuffer(u32 ptr, u32 size_log2) {
@@ -71,7 +70,7 @@ index f37f346..be3e360 100644
      read_ptr_index_ = 0;
      read_ptr_published_ = 0;
      primary_buffer_ptr_ = ptr;
-@@ -403,11 +420,60 @@ void CommandProcessor::PublishReadPointer(u32 index) {
+@@ -403,9 +420,58 @@
    REX_PERF_INC("pm4_read_ptr_writebacks");
  }
  
@@ -95,8 +94,8 @@ index f37f346..be3e360 100644
 +  }
    write_ptr_index_ = value;
    write_ptr_index_event_->Set();
- }
- 
++}
++
 +void CommandProcessor::TrackSubmissions(u32 start, u32 end, u32 position) {
 +  // Positions as distances from the run's start along the ring: the run covers (start, end]; the
 +  // submissions it took are in order, each ending where the next begins.
@@ -127,12 +126,10 @@ index f37f346..be3e360 100644
 +      current_tag_ = pending_submissions_.front().tag;
 +    }
 +  }
-+}
-+
+ }
+ 
  u32 CommandProcessor::ReadRegisterValue(u32 index) const {
-   if (index < xenos::RegisterFile::kRegisterCount) {
-     return register_file_->values[index];
-@@ -438,6 +504,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+@@ -438,6 +504,7 @@
        index <= std::to_underlying(xenos::Register::SCRATCH_REG7)) {
      u32 scratch_reg = index - std::to_underlying(xenos::Register::SCRATCH_REG0);
      if ((1 << scratch_reg) & regs.values[std::to_underlying(xenos::Register::SCRATCH_UMSK)]) {
@@ -140,7 +137,7 @@ index f37f346..be3e360 100644
        u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
        u32 mem_addr = scratch_addr + (scratch_reg * 4);
        StoreReleaseHost(physical_memory_, mem_addr, value);
-@@ -694,12 +761,29 @@ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
+@@ -694,12 +761,29 @@
      return write_index;
    }
    memory::RingBuffer reader(primary_buffer, primary_buffer_size_);
@@ -170,7 +167,7 @@ index f37f346..be3e360 100644
      if (!ExecutePacket(&reader)) {
        REXGPU_ERROR("primary ring buffer failed to execute a packet");
        REX_ASSERT_ALWAYS();
-@@ -709,10 +793,24 @@ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
+@@ -709,10 +793,24 @@
      if (read_ptr_writeback_ptr_) {
        const auto index = static_cast<u32>(reader.GetReadOffset() / sizeof(u32));
        if (((index - read_ptr_published_) & ring_mask) >= read_ptr_update_freq_) {
@@ -195,7 +192,7 @@ index f37f346..be3e360 100644
    primary_reader_ = nullptr;
  
    OnPrimaryBufferEnd();
-@@ -730,6 +828,8 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+@@ -730,6 +828,8 @@
    }
    memory::RingBuffer reader(indirect_buffer, count * sizeof(u32));
    reader.SetWriteOffset(count * sizeof(u32));
@@ -204,7 +201,7 @@ index f37f346..be3e360 100644
    do {
      if (!ExecutePacket(&reader)) {
        REXGPU_ERROR("indirect buffer failed to execute a packet");
-@@ -737,6 +837,7 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+@@ -737,6 +837,7 @@
        break;
      }
    } while (reader.GetReadCount());
@@ -212,7 +209,7 @@ index f37f346..be3e360 100644
  }
  
  void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
-@@ -747,6 +848,8 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
+@@ -747,6 +848,8 @@
    }
    memory::RingBuffer reader(packet_buffer, count * sizeof(u32));
    reader.SetWriteOffset(count * sizeof(u32));
@@ -221,7 +218,7 @@ index f37f346..be3e360 100644
    do {
      if (!ExecutePacket(&reader)) {
        REXGPU_ERROR("ExecutePacket failed to execute a packet");
-@@ -754,6 +857,7 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
+@@ -754,6 +857,7 @@
        break;
      }
    } while (reader.GetReadCount());
@@ -229,7 +226,7 @@ index f37f346..be3e360 100644
  }
  
  bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
-@@ -823,6 +927,10 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
+@@ -823,6 +927,10 @@
    u32 opcode = (packet >> 8) & 0x7F;
    u32 count = ((packet >> 16) & 0x3FFF) + 1;
    auto data_start_offset = reader->GetReadOffset();
@@ -240,7 +237,7 @@ index f37f346..be3e360 100644
  
    if (reader->GetReadCount() < count * sizeof(u32)) {
      REXGPU_FAIL(false, "ExecutePacketType3 overflow (read count {:08X}, packet count {:08X})",
-@@ -846,9 +954,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
+@@ -846,9 +954,11 @@
        result = ExecutePacketType3_NOP(reader, packet, count);
        break;
      case PM4_INTERRUPT:
@@ -252,7 +249,7 @@ index f37f346..be3e360 100644
        result = ExecutePacketType3_XE_SWAP(reader, packet, count);
        break;
      case PM4_INDIRECT_BUFFER:
-@@ -862,24 +972,30 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
+@@ -862,24 +972,30 @@
        result = ExecutePacketType3_REG_RMW(reader, packet, count);
        break;
      case PM4_REG_TO_MEM:
@@ -283,7 +280,7 @@ index f37f346..be3e360 100644
        result = ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
        break;
      case PM4_DRAW_INDX:
-@@ -1127,6 +1243,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1127,6 +1243,7 @@
        // The guest may wait for ring space before it writes what this packet waits on. A wait in an
        // indirect buffer publishes only up to the primary packet that started the buffer.
        if (attempts == 0 && primary_reader_ != nullptr) {
@@ -291,7 +288,7 @@ index f37f346..be3e360 100644
          PublishReadPointer(reader == primary_reader_
                                 ? static_cast<u32>(reader->GetReadOffset() / sizeof(u32))
                                 : primary_packet_start_);
-@@ -1327,8 +1444,15 @@ void CommandProcessor::WriteSampleCounts(xenos::DepthSampleCounts& counts, u32 s
+@@ -1327,8 +1444,15 @@
    counts.StencilFail_B = 0;
    counts.ZFail_B.Store(0, std::memory_order_release);
    counts.ZFail_A.Store(0, std::memory_order_release);
@@ -310,7 +307,6 @@ index f37f346..be3e360 100644
  
  bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
 diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
-index a255c1e..891804e 100644
 --- a/src/gpu/xenos/command_processor.h
 +++ b/src/gpu/xenos/command_processor.h
 @@ -14,6 +14,7 @@
@@ -321,7 +317,7 @@ index a255c1e..891804e 100644
  #include <memory>
  #include <mutex>
  #include <queue>
-@@ -82,6 +83,17 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+@@ -82,6 +83,17 @@
      kFXAA,
      kFXAAExtreme,
    };
@@ -339,19 +335,21 @@ index a255c1e..891804e 100644
  
    CommandProcessor(XenosGraphicsDriverBase* graphics_system, const TitleInfo& info,
                     IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
-@@ -296,6 +308,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+@@ -296,6 +308,13 @@
     */
    virtual void ReturnFromWait(bool is_memory = false, u32 address = 0, u32 attempt = 0);
  
 +  virtual u64 TagSubmission() { return kSignalTagUnknown; }
 +  virtual void OnGuestSignal(GuestSignal /*kind*/, u64 /*tag*/) {}
-+  void PassSignal(GuestSignal kind) { OnGuestSignal(kind, current_tag_); }
++  void PassSignal(GuestSignal kind) {
++    OnGuestSignal(kind, kind == GuestSignal::kReadPointer ? passed_tag_ : current_tag_);
++  }
 +  void TrackSubmissions(u32 start, u32 end, u32 position);
 +
    u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
    virtual void OnPrimaryBufferEnd() {}
    void ExecuteIndirectBuffer(u32 ptr, u32 length);
-@@ -452,6 +469,20 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+@@ -452,6 +471,20 @@
    /** The primary ring dword index where the packet ExecutePrimaryBuffer is running starts. */
    u32 primary_packet_start_ = 0;
  
@@ -373,7 +371,7 @@ index a255c1e..891804e 100644
    xenos::reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
    u32 gamma_ramp_rw_component_ = 0;
 diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
-index 2db47db..32ea404 100644
+index 48e11078..32ea404c 100644
 --- a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
 +++ b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
 @@ -311,14 +311,28 @@ void SPIRVShaderTranslator::StartTranslation() {
@@ -409,29 +407,7 @@ index 2db47db..32ea404 100644
      const SystemConstant& system_constant = system_constants[i];
      builder_->addMemberName(type_system_constants, static_cast<int>(i), system_constant.name);
      builder_->addMemberDecoration(type_system_constants, static_cast<unsigned int>(i),
-@@ -481,6 +495,12 @@ void SPIRVShaderTranslator::StartTranslation() {
-     var_main_vfetch_address_ =
-         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_int,
-                                  "xe_var_vfetch_address", const_int_0_);
-+    var_main_vfetch_base_ =
-+        builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_int,
-+                                 "xe_var_vfetch_base", const_int_0_);
-+    var_main_vfetch_word_1_ =
-+        builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_uint,
-+                                 "xe_var_vfetch_word_1", const_uint_0_);
-     var_main_tfetch_lod_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction,
-                                                     type_float, "xe_var_tfetch_lod", const_float_0);
-     var_main_tfetch_gradients_h_ =
-@@ -729,6 +749,8 @@ std::vector<u8> SPIRVShaderTranslator::CompleteTranslation() {
-         builder_->createStore(const_int4_0_, var_main_loop_address_);
-         builder_->createStore(const_float_0, var_main_previous_scalar_);
-         builder_->createStore(const_int_0_, var_main_vfetch_address_);
-+        builder_->createStore(const_int_0_, var_main_vfetch_base_);
-+        builder_->createStore(const_uint_0_, var_main_vfetch_word_1_);
-         builder_->createStore(const_float_0, var_main_tfetch_lod_);
-         builder_->createStore(const_float3_0, var_main_tfetch_gradients_h_);
-         builder_->createStore(const_float3_0, var_main_tfetch_gradients_v_);
-@@ -2926,10 +2948,25 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
+@@ -2934,10 +2948,25 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
              builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                          id_vector_temp_),
              spv::NoPrecision));
@@ -459,7 +435,7 @@ index 2db47db..32ea404 100644
      }
      param_gen_x = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
                                                     GLSLstd450FAbs, param_gen_x);
-@@ -2960,10 +2997,13 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
+@@ -2968,10 +2997,13 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
              builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                          id_vector_temp_),
              spv::NoPrecision));
@@ -476,7 +452,7 @@ index 2db47db..32ea404 100644
      param_gen_y = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
                                                     GLSLstd450FAbs, param_gen_y);
 diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.h b/src/gpu/xenos/pipeline/shader/spirv_translator.h
-index 0c11efe..fd506d2 100644
+index 7084253c..fd506d24 100644
 --- a/src/gpu/xenos/pipeline/shader/spirv_translator.h
 +++ b/src/gpu/xenos/pipeline/shader/spirv_translator.h
 @@ -326,6 +326,15 @@ class SPIRVShaderTranslator : public ShaderTranslator {
@@ -550,109 +526,11 @@ index 0c11efe..fd506d2 100644
    };
    spv::Id uniform_system_constants_;
    spv::Id uniform_float_constants_;
-@@ -1301,6 +1342,8 @@ class SPIRVShaderTranslator : public ShaderTranslator {
-   spv::Id var_main_previous_scalar_;
-   /** int, `base + index * stride` in dwords from the last vfetch_full, needed by vfetch_mini. */
-   spv::Id var_main_vfetch_address_;
-+  spv::Id var_main_vfetch_base_;
-+  spv::Id var_main_vfetch_word_1_;
-   spv::Id var_main_tfetch_lod_;
-   spv::Id var_main_tfetch_gradients_h_;
-   spv::Id var_main_tfetch_gradients_v_;
 diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
-index d06b009..d397049 100644
+index 933e8860..d3970496 100644
 --- a/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
 +++ b/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
-@@ -19,6 +19,7 @@
- #include <format>
- 
- #include <rex/assert.h>
-+#include "gpu/xenos/physical_memory.h"
- #include "gpu/xenos/pipeline/shader/spirv_translator.h"
- #include <rex/bit.h>
- 
-@@ -37,31 +38,38 @@ void SPIRVShaderTranslator::ProcessVertexFetchInstruction(
-   }
- 
-   StartNewBlockIfTerminated();
--
--  u32 fetch_constant_word_0_index = instr.operands[1].storage_index << 1;
-+  // A mini fetch uses the last executed full descriptor. Its source GPR
-+  // may have been overwritten, or the full fetch may have been predicated.
-   spv::Id fetch_constant_words[2];
--  for (u32 i = 0; i < 2; ++i) {
--    u32 fetch_constant_word_index = fetch_constant_word_0_index + i;
--    id_vector_temp_.clear();
--    id_vector_temp_.push_back(const_int_0_);
--    id_vector_temp_.push_back(builder_->makeIntConstant(int(fetch_constant_word_index >> 2)));
--    id_vector_temp_.push_back(builder_->makeIntConstant(int(fetch_constant_word_index & 3)));
--    fetch_constant_words[i] =
--        builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
--                                                         uniform_fetch_constants_, id_vector_temp_),
--                             spv::NoPrecision);
--  }
--  // The buffer's base address in dwords is in bits 2:31 of word 0, its size in dwords in bits 2:25
--  // of word 1.
--  spv::Id buffer_base = builder_->createUnaryOp(
--      spv::OpBitcast, type_int,
--      builder_->createBinOp(spv::OpShiftRightLogical, type_uint, fetch_constant_words[0],
--                            builder_->makeUintConstant(2)));
--
--  spv::Id address;
-+  spv::Id buffer_base, address;
-   if (instr.is_mini_fetch) {
-     address = builder_->createLoad(var_main_vfetch_address_, spv::NoPrecision);
-+    buffer_base = builder_->createLoad(var_main_vfetch_base_, spv::NoPrecision);
-+    fetch_constant_words[1] = builder_->createLoad(var_main_vfetch_word_1_, spv::NoPrecision);
-   } else {
-+
-+    u32 fetch_constant_word_0_index = instr.operands[1].storage_index << 1;
-+    for (u32 i = 0; i < 2; ++i) {
-+      u32 fetch_constant_word_index = fetch_constant_word_0_index + i;
-+      id_vector_temp_.clear();
-+      id_vector_temp_.push_back(const_int_0_);
-+      id_vector_temp_.push_back(builder_->makeIntConstant(int(fetch_constant_word_index >> 2)));
-+      id_vector_temp_.push_back(builder_->makeIntConstant(int(fetch_constant_word_index & 3)));
-+      fetch_constant_words[i] =
-+          builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
-+                                                           uniform_fetch_constants_, id_vector_temp_),
-+                               spv::NoPrecision);
-+    }
-+    // The buffer's base address in dwords is in bits 2:31 of word 0, its size in dwords in bits 2:25
-+    // of word 1.
-+    buffer_base = builder_->createUnaryOp(
-+        spv::OpBitcast, type_int,
-+        builder_->createBinOp(spv::OpShiftRightLogical, type_uint, fetch_constant_words[0],
-+                              builder_->makeUintConstant(2)));
-+    buffer_base = builder_->createBinOp(spv::OpBitwiseAnd, type_int, buffer_base,
-+                                         builder_->makeIntConstant(kPhysicalAddressMask >> 2));
-+    builder_->createStore(buffer_base, var_main_vfetch_base_);
-+    builder_->createStore(fetch_constant_words[1], var_main_vfetch_word_1_);
-     address = buffer_base;
-     if (instr.attributes.stride) {
-       spv::Id index =
-@@ -107,15 +115,17 @@ void SPIRVShaderTranslator::ProcessVertexFetchInstruction(
-                                            builder_->makeIntConstant(int(word_offset)));
-     }
-     word_composite_indices[word_index] = word_count;
--    spv::Id word = LoadUint32FromSharedMemory(word_address);
-     spv::Id word_in_buffer = builder_->createBinOp(
-         spv::OpULessThan, type_bool,
-         builder_->createUnaryOp(
-             spv::OpBitcast, type_uint,
-             builder_->createBinOp(spv::OpISub, type_int, word_address, buffer_base)),
-         buffer_size);
--    word_composite_constituents[word_count++] =
--        builder_->createTriOp(spv::OpSelect, type_uint, word_in_buffer, word, const_uint_0_);
-+    // Guard the access itself, including the last word of packed vertices.
-+    SPIRVBuilder::IfBuilder valid(word_in_buffer, spv::SelectionControlMaskNone, *builder_);
-+    spv::Id word = LoadUint32FromSharedMemory(word_address);
-+    valid.MakeEndIf();
-+    word_composite_constituents[word_count++] = valid.CreateMergePhi(word, const_uint_0_);
-   }
-   spv::Id words;
-   if (word_count > 1) {
-@@ -809,8 +819,12 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+@@ -819,8 +819,12 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
        coordinates[coordinate_component_index] = coordinates_operand;
      }
      spv::Id texture_resolution_scaled = spv::NoResult;
@@ -667,7 +545,7 @@ index d06b009..d397049 100644
      spv::Id const_texture_resolution_scale[] = {spv::NoResult, spv::NoResult};
      spv::Id const_texture_resolution_scale_reciprocal[] = {spv::NoResult, spv::NoResult};
      if (revert_resolution_scale_axes) {
-@@ -825,17 +839,33 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+@@ -835,17 +839,33 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
            builder_->createBinOp(spv::OpBitwiseAnd, type_uint, textures_resolution_scaled,
                                  builder_->makeUintConstant(UINT32_C(1) << fetch_constant_index)),
            const_uint_0_);
@@ -713,46 +591,106 @@ index d06b009..d397049 100644
      }
  
 diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
-index 8f92148..0afb3d1 100644
 --- a/src/gpu/xenos/pipeline/texture/cache.cpp
 +++ b/src/gpu/xenos/pipeline/texture/cache.cpp
-@@ -248,14 +248,17 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+@@ -295,6 +295,13 @@
+     if (!PrepareTextureLoad(*texture, pending_texture_loads[pending_texture_load_count],
+                             pending_shared_memory_ranges + pending_shared_memory_range_count,
+                             pending_range_count)) {
++      return;
++    }
++    if (TryLoadTextureDataFromResolveCache(*texture,
++                                           pending_texture_loads[pending_texture_load_count].load_base,
++                                           pending_texture_loads[pending_texture_load_count].load_mips)) {
++      texture->UpdateAndWatch(GetSharedMemory().AcquireLock());
++      texture->LogAction("Loaded from a host resolve copy");
+       return;
+     }
+     ++pending_texture_load_count;
+@@ -747,6 +754,11 @@
+   if (!PrepareTextureLoad(texture, pending_load, pending_ranges, pending_range_count)) {
+     return true;
+   }
++  if (TryLoadTextureDataFromResolveCache(texture, pending_load.load_base, pending_load.load_mips)) {
++    texture.UpdateAndWatch(GetSharedMemory().AcquireLock());
++    texture.LogAction("Loaded from a host resolve copy");
++    return true;
++  }
+ 
+   std::pair<u32, u32> pending_range_pairs[2];
+   for (size_t i = 0; i < pending_range_count; ++i) {
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -439,6 +439,21 @@
+                                                      bool load_mips) = 0;
+ 
+   /**
++   * Loads the base level, the mips or both from a copy the host made of the guest's resolve into
++   * that memory, in place of the guest memory, for a renderer that keeps its resolves on the host
++   * (NativeXRenderer's resolved textures, its D70). Called before the shared memory is requested.
++   *
++   * @return True when loaded: the texture is then up to date and watched, its memory not read.
++   */
++  virtual bool TryLoadTextureDataFromResolveCache(Texture& texture, bool load_base,
++                                                  bool load_mips) {
++    static_cast<void>(texture);
++    static_cast<void>(load_base);
++    static_cast<void>(load_mips);
++    return false;
++  }
++
++  /**
+    * Converts a texture fetch constant to a texture key, normalizing and validating the values or
+    * producing an invalid key, and gets the signedness after the guest swizzle.
+    *
+diff --git a/src/gpu/xenos/primitive_processor.cpp b/src/gpu/xenos/primitive_processor.cpp
+--- a/src/gpu/xenos/primitive_processor.cpp
++++ b/src/gpu/xenos/primitive_processor.cpp
+@@ -157,6 +157,7 @@
+ 
+ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
+   REX_PROFILE_SCOPE("gpu");
++  const bool skip_index_request = std::exchange(skip_next_index_request_, false);
+ 
+   const xenos::RegisterFile& regs = register_file_;
+   auto vgt_draw_initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+@@ -757,8 +758,10 @@
      }
    }
  
--  if (!LoadHostTextureDataFromResidentMemory(texture, pending_load.load_base,
--                                             pending_load.load_mips)) {
--    return false;
-+  if (!TryLoadTextureDataFromResolveCache(texture, pending_load.load_base,
-+                                          pending_load.load_mips)) {
-+    if (!LoadHostTextureDataFromResidentMemory(texture, pending_load.load_base,
-+                                               pending_load.load_mips)) {
-+      return false;
-+    }
-+    REX_PERF_INC("textures_loaded");
-+    REX_PERF_ADD("texture_load_bytes",
-+                 i64{pending_load.load_base ? texture.GetGuestBaseSize() : 0u} +
-+                     i64{pending_load.load_mips ? texture.GetGuestMipsSize() : 0u});
-   }
--  REX_PERF_INC("textures_loaded");
--  REX_PERF_ADD("texture_load_bytes",
--               i64{pending_load.load_base ? texture.GetGuestBaseSize() : 0u} +
--                   i64{pending_load.load_mips ? texture.GetGuestMipsSize() : 0u});
- 
-   // Scaled resolves are watched too, to detect CPU reuse of the memory.
-   texture.UpdateAndWatch(GetSharedMemory().AcquireLock());
-diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
-index 0e68e2d..d4ed3ec 100644
---- a/src/gpu/xenos/pipeline/texture/cache.h
-+++ b/src/gpu/xenos/pipeline/texture/cache.h
-@@ -437,6 +437,10 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
-    */
-   virtual bool LoadHostTextureDataFromResidentMemory(Texture& texture, bool load_base,
-                                                      bool load_mips) = 0;
-+  virtual bool TryLoadTextureDataFromResolveCache(Texture& /*texture*/, bool /*load_base*/,
-+                                                  bool /*load_mips*/) {
-+    return false;
-+  }
+-  if (cacheable.index_buffer_type == ProcessedIndexBufferType::kGuestDMA ||
+-      cacheable.index_buffer_type == ProcessedIndexBufferType::kHostBuiltinForDMA) {
++  // Unless the caller requested the range already (SkipNextIndexRequest).
++  if (!skip_index_request &&
++      (cacheable.index_buffer_type == ProcessedIndexBufferType::kGuestDMA ||
++       cacheable.index_buffer_type == ProcessedIndexBufferType::kHostBuiltinForDMA)) {
+     if (!shared_memory_.RequestRange(guest_index_base, guest_index_buffer_needed_bytes)) {
+       REXGPU_FAIL(false,
+                   "PrimitiveProcessor: Failed to request index buffer 0x{:08X}, 0x{:X} "
+diff --git a/src/gpu/xenos/primitive_processor.h b/src/gpu/xenos/primitive_processor.h
+--- a/src/gpu/xenos/primitive_processor.h
++++ b/src/gpu/xenos/primitive_processor.h
+@@ -134,6 +134,13 @@
+   bool Process(ProcessingResult& result_out);
  
    /**
-    * Converts a texture fetch constant to a texture key, normalizing and validating the values or
++   * Makes the next Process skip the request of its guest index range from the shared memory, the
++   * caller having requested it already (NativeXRenderer's uploads ahead request the queued draws'
++   * vertex and index ranges at once). For that one call only: the flag is taken at Process's entry.
++   */
++  void SkipNextIndexRequest() { skip_next_index_request_ = true; }
++
++  /**
+    * Invalidates the cache within the range.
+    *
+    * @param exact_range True to invalidate only the range, false to invalidate whole buckets.
+@@ -235,6 +242,8 @@
+                                                                size_t& driver_handle_out) = 0;
+ 
+  private:
++  /** SkipNextIndexRequest: the next Process skips its index range request. */
++  bool skip_next_index_request_ = false;
+   struct PassthroughIndexTransform {
+     u16 operator()(u16 index) const { return index; }
+     u32 operator()(u32 index) const { return index; }

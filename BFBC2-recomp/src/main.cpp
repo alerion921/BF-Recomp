@@ -35,6 +35,8 @@
 #include "bfbc2_host_diagnostics.h"
 #endif
 #include "bfbc2_package_manifest.h"
+#include "bfbc2_pc_text.h"
+#include "bfbc2_pc_ui.h"
 #include "bfbc2_recomp_app.h"
 #include "bfbc2_regpu_settings.h"
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
@@ -295,6 +297,9 @@ rex::Result<void> Bfbc2RecompApp::OnInit() {
     }
   }
   ApplyPcKeybindDefaults();
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+  bfbc2::pc_ui::Install(REX_PATHS().cache_root.Get());
+#endif
   if (REXCVAR_GET(bfbc2_gpu_system) == "regpu") {
     REXLOG_WARN("Legacy ReGPU selection ignored. Using ReXGlue.");
     rex::cvar::SetFlagByName("bfbc2_gpu_system", "rexglue");
@@ -342,6 +347,8 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   if (!bfbc2::RegisterPackageManifestAliases(files, game_root, paths.user_root.Get(),
           paths.cache_root.Get(), has_module, &package_view_))
     return fail("Cannot register BFBC2 package-manifest aliases");
+  if (!bfbc2::pc_text::Install(files, game_root, error))
+    REXLOG_WARN("PC prompt text overlay unavailable: {}", error);
 
   if (REXCVAR_GET(skip_splash) && !package_view_.dlc_version) {
     auto& memory = title.GetGuestMemory();

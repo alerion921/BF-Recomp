@@ -211,7 +211,67 @@ main::-webkit-scrollbar-thumb, .console::-webkit-scrollbar-thumb, .sidebar::-web
 .slider output { min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
 input[type=text] { background: var(--bg2); border: 1px solid var(--line2); border-radius: 8px; padding: 8px 12px; color: var(--text); font: inherit; width: 240px; outline: none; }
 input[type=text]:focus { border-color: var(--accent); }
-.adv-toggle { margin-top: 6px; }
+/* Bad Company 2. Keep its sub-navigation separate from the game tabs. */
+.bc2-settings { container-type: inline-size; }
+.bc2-settings .alert { margin: 0 0 14px; }
+.bc2-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.bc2-heading strong { font-size: 16px; font-weight: 650; }
+.bc2-heading span { color: var(--muted); font-size: 12.5px; }
+.bc2-renderers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+.bc2-renderers button {
+  position: relative; text-align: left; padding: 11px 28px 11px 14px; font-weight: 600;
+  border: 1px solid var(--line2); border-radius: var(--radius); background: var(--panel);
+}
+.bc2-renderers button::after {
+  content: ''; position: absolute; top: 15px; right: 12px; width: 9px; height: 9px;
+  border: 1px solid var(--dim); border-radius: 50%;
+}
+.bc2-renderers small { display: block; font-size: 12px; font-weight: 450; margin-top: 3px; color: var(--muted); }
+.bc2-renderers button:hover:enabled { background: var(--panel2); }
+.bc2-renderers button.on, .bc2-renderers button.on:hover {
+  background: #281c14; color: var(--accent2); border-color: var(--accent);
+}
+.bc2-renderers button.on::after { background: var(--accent); border-color: var(--accent); box-shadow: inset 0 0 0 2px #281c14; }
+.bc2-renderers .on small { color: #d8b49a; }
+.bc2-renderers .custom-value { grid-column: 1 / -1; font-size: 13px; color: var(--accent2); }
+.bc2-sections {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; margin: 16px 0 14px;
+  border: 1px solid var(--line); background: var(--bg2); border-radius: var(--radius);
+}
+.bc2-sections button {
+  flex: 1; padding: 8px 10px; background: transparent; color: var(--muted); white-space: nowrap;
+  border: 0; border-radius: 6px; font-weight: 600; font-size: 13px;
+}
+.bc2-sections button:hover { color: var(--text); }
+.bc2-sections button[aria-pressed=true] { background: #282f3b; color: var(--text); box-shadow: inset 0 1px #333c4a; }
+.bc2-settings .set-group { margin-bottom: 14px; padding: 16px 18px 5px; }
+.bc2-settings .set-group + .set-group { margin-top: 0; }
+.bc2-settings .set-group h4 { color: var(--accent2); font-size: 11px; letter-spacing: .11em; margin-bottom: 3px; }
+.bc2-settings .setting { gap: 18px; min-height: 56px; }
+.bc2-settings .s-help { color: #a0aabc; max-width: 58ch; }
+.bc2-settings select {
+  color-scheme: dark; background: var(--bg2); color: var(--text); font: inherit; font-size: 13px;
+  border: 1px solid var(--line2); border-radius: 8px; padding: 8px 10px; width: 234px; flex: none; cursor: pointer;
+}
+.bc2-settings select:hover:enabled { border-color: var(--muted); }
+.bc2-settings :focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.bc2-settings :disabled { opacity: .55; cursor: default; }
+.bc2-settings .slider { width: 264px; }
+.bc2-settings .slider input { min-width: 0; flex: 1; }
+.bc2-settings .slider output { min-width: 52px; color: var(--text); font-size: 13px; }
+.bc2-forced { font-size: 13px; color: var(--accent2); white-space: nowrap; font-weight: 600; }
+@container (max-width: 740px) {
+  .bc2-renderers button { padding: 10px 8px; font-size: 13px; }
+  .bc2-renderers button::after { display: none; }
+  .bc2-settings .seg button { padding-inline: 8px; }
+  .bc2-settings .slider { width: 225px; }
+}
+@container (max-width: 580px) {
+  .bc2-renderers { grid-template-columns: 1fr 1fr; }
+  .bc2-settings .setting { flex-direction: column; gap: 9px; align-items: stretch; }
+  .bc2-settings .seg { max-width: 100%; align-self: flex-start; justify-content: flex-start; }
+  .bc2-settings select, .bc2-settings .slider { width: 100%; }
+}
 .empty { padding: 30px; text-align: center; color: var(--muted); }
 
 /* Toasts */

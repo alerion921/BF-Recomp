@@ -46,10 +46,6 @@ class Primitives final : public rex::gpu::PrimitiveProcessor {
   bool UploadConverted();
   // Between frames: forgets the frame's conversions.
   void EndFrame();
-  // D152: the SDK build this tree links does not include change 116, so Process still requests the
-  // index range (correct, just an extra range check per draw).
-  void SkipNextIndexRequest() {}
-
   // The index buffer and byte offset for a ProcessingResult's host_index_buffer_handle.
   Diligent::IBuffer* builtin_buffer() const { return builtin_; }
   static uint64_t BuiltinOffset(size_t handle) { return GetBuiltinIndexBufferOffsetBytes(handle); }

@@ -14,6 +14,8 @@
 #include <utility>
 
 #include "bfbc2_live_settings.h"
+#include "bfbc2_pc_text.h"
+#include "bfbc2_pc_ui.h"
 #if BFBC2_HAS_REGPU
 #include "bfbc2_regpu_menu.h"
 #endif
@@ -269,6 +271,10 @@ bool RuntimeSettingsView::Apply(std::string_view name,
     return false;
   }
   status_ = "Saved " + std::string(name) + ".";
+  if (name.starts_with("keybind_")) {
+    bfbc2::pc_ui::OnBindingsChanged();
+    bfbc2::pc_text::OnBindingsChanged();
+  }
 #if BFBC2_HAS_REGPU
   if (name == "vsync" || name == "show_fps_counter" || name == "anisotropic_override" ||
       name == "d3d12_present_frame_limiter" || name == "d3d12_present_frame_limiter_fps")

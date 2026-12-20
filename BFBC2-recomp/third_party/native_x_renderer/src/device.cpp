@@ -689,6 +689,19 @@ void Device::ApplyPresentMode() {
                                                       : mode == "mailbox"   ? "mailbox (MAILBOX, else FIFO)"
                                                       : mode == "immediate" ? "immediate (IMMEDIATE, else MAILBOX)"
                                                                             : "default (MAILBOX, else IMMEDIATE)");
+#ifdef _WIN32
+  // The display's own rate, to tell a slow display mode from a slow game.
+  MONITORINFOEXW monitor{};
+  monitor.cbSize = sizeof(monitor);
+  DEVMODEW display{};
+  display.dmSize = sizeof(display);
+  if (GetMonitorInfoW(MonitorFromWindow(static_cast<HWND>(window_), MONITOR_DEFAULTTONEAREST), &monitor) &&
+      EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &display)) {
+    REXLOG_INFO("[native_x_renderer] display: {}x{} at {} Hz, {}", uint32_t(display.dmPelsWidth),
+                uint32_t(display.dmPelsHeight), uint32_t(display.dmDisplayFrequency),
+                WindowCoversDisplay() ? "covered by the window" : "not covered by the window");
+  }
+#endif
 }
 
 double Device::Present(bool wait, bool show) {

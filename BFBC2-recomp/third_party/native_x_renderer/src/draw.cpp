@@ -1243,6 +1243,31 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
                   pipeline->textures[0].empty() ? 0 : (pipeline->textures[0][0] ? 1 : 0),
                   pipeline->samplers[0].empty() ? 0 : (pipeline->samplers[0][0] ? 1 : 0));
     }
+    if (pixel_shader) {
+      static uint64_t logged_ps[32];
+      static int logged_ps_n = 0;
+      bool seen_ps = false;
+      for (int k = 0; k < logged_ps_n; ++k) if (logged_ps[k] == pixel_shader->GetUcodeDataHash()) seen_ps = true;
+      if (!seen_ps && logged_ps_n < 32) {
+        logged_ps[logged_ps_n++] = pixel_shader->GetUcodeDataHash();
+        uint32_t mask = used_texture_mask;
+        uint32_t idx;
+        while (rex::bit_scan_forward(mask, &idx)) {
+          mask &= ~(1u << idx);
+          auto t = regs.GetTextureFetch(idx);
+          const ResolvedTexture* rt = textures_->Resolved(t);
+          REXLOG_INFO("[nxr-tfp] ps={:016x} tf{} fmt={} {}x{} dim={} tiled={} pitch={} base={:05x} addr={:05x} "
+                      "mip={}..{} swz={:03x} signs={}{}{}{} endian={} numfmt={} expadj={} filt={},{},{} resolved={}",
+                      pixel_shader->GetUcodeDataHash(), idx, unsigned(t.format), t.size_2d.width + 1,
+                      t.size_2d.height + 1, unsigned(t.dimension), unsigned(t.tiled), unsigned(t.pitch),
+                      unsigned(t.base_address), unsigned(t.mip_address), unsigned(t.mip_min_level),
+                      unsigned(t.mip_max_level), unsigned(t.swizzle), unsigned(t.sign_x), unsigned(t.sign_y),
+                      unsigned(t.sign_z), unsigned(t.sign_w), unsigned(t.endianness), unsigned(t.num_format),
+                      int(t.exp_adjust), unsigned(t.mag_filter), unsigned(t.min_filter), unsigned(t.mip_filter),
+                      rt ? 1 : 0);
+        }
+      }
+    }
   }
   if (pixel_shader && shaders_->specialize() && pipeline->signature && !pipeline->motion) {
     pso = ChoosePipeline(*pipeline, state, *pixel_shader, pixel_modification_value);
@@ -2047,6 +2072,8 @@ void DrawPath::FillSystemConstants(const DrawContext& draw) {
     uint32_t& swizzle_word = c.texture_swizzles[index >> 1];
     uint32_t swizzle_shift = 12 * (index & 1);
     swizzle_word = (swizzle_word & ~(0xFFFu << swizzle_shift)) | (swizzle << swizzle_shift);
+    // SDK 0.15: the scale of an integer num_format, which the shaders apply after the fetch (0: fractional).
+    c.texture_integer_scale_bits[index] = guest_textures_->GetActiveIntegerScaleBits(index);
   }
   // Resolve results are at the render scale: the shaders revert it in texel offsets and weights (D37). Not the
   // native ones, at scale 1 (D127).

@@ -368,8 +368,35 @@ const bfbc2 = (() => {
     } else if (await tryGit(job, root, ['apply', '--check', '--reverse', '--ignore-space-change', patch], repo)) {
       job.quiet(`Already applied: ${path.basename(patch)}`);
     } else {
-      throw new Error(`The SDK patch ${path.basename(patch)} does not apply. Delete ${sdk(root)} and try again.`);
+      throw new Error('Cannot apply ' + path.basename(patch) + '. Check the SDK revision and patch order in the build log.');
     }
+  }
+
+  // The stamp can outlive the patched SDK files after a manual checkout.
+  async function checkNativeSdk(job, root, spec) {
+    const name = 'rexglue-v015-native-x-renderer-sdk.patch';
+    if (!spec.patches.includes(name))
+      throw new Error('BC2 requires ' + name + ' in patches/rexglue-sdk.json.');
+    const patch = path.join(tree(root), 'patches', name);
+    const dir = sdk(root);
+    if (await tryGit(job, root, ['apply', '--check', '--reverse', '--ignore-space-change', patch], dir))
+      return;
+    // Repair a missing patch only when Git verifies every hunk.
+    await applyPatch(job, root, dir, patch);
+  }
+
+  // A concurrent CMake restat can fail when replacing an open .ninja_log on Windows.
+  async function waitForNinja(job, dir) {
+    const lock = path.join(dir, '.ninja_lock');
+    if (!exists(lock)) return;
+    job.log('Waiting for Ninja to release the BC2 build folder...');
+    for (let i = 0; i < 120 && exists(lock); ++i) {
+      job.check();
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    job.check();
+    if (exists(lock))
+      throw new Error('BC2 build folder still locked. Let the other build finish before retrying. Lock file ' + lock);
   }
 
   async function ensureSdk(job, root, jobs) {
@@ -377,7 +404,10 @@ const bfbc2 = (() => {
     const stampFile = path.join(D, '.bfr-sdk.json');
     const REX = sdkSpec(T);
     const want = patchesHash(T);
-    if (readJson(stampFile, {}).hash === want) return 'skip';
+    if (readJson(stampFile, {}).hash === want && exists(path.join(D, '.git'))) {
+      await checkNativeSdk(job, root, REX);
+      return 'skip';
+    }
     if (!exists(path.join(D, '.git'))) {
       rmrf(D);
       job.log(`Downloading the ReXGlue SDK (${REX.repo})…`);
@@ -396,6 +426,7 @@ const bfbc2 = (() => {
       job.check();
       await applyPatch(job, root, D, path.join(P, n));
     }
+    await checkNativeSdk(job, root, REX);
     job.log('Downloading the SDK\'s libraries (git submodules)…');
     job.progress(null, 'Downloading the SDK\'s libraries…');
     let list = '';
@@ -567,7 +598,10 @@ const bfbc2 = (() => {
     const jobs = toolchain.buildJobs(opts.jobs);
     await step('tools', () => toolchain.ensure(job, root, rec.tools));
     const data = await step('files', () => prepareFiles(job, root, rec, opts.source));
-    await step('sdk', () => ensureSdk(job, root, Math.min(jobs, 8)));
+    await step('sdk', async () => {
+      await waitForNinja(job, B);
+      return ensureSdk(job, root, Math.min(jobs, 8));
+    });
     await step('shaders', async () => {
       job.progress(null, 'Compiling BC2 Vulkan shaders…');
       await py(job, root, ['-I', path.join(root, 'bf1943-recomp', 'tools', 'build_xenia_shaders.py'),
@@ -579,10 +613,24 @@ const bfbc2 = (() => {
     const dlcSha = await step('dlc', () => prepareDlc(job, root));
 
     const tc = toolchain.cmakeToolArgs(root, { cl: false });
-    const configure = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
+    const configureOnce = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
       '-DBFBC2_ENABLE_REGPU=OFF', '-DBFBC2_GRAPHICS_PACK=OFF',
       `-DPython3_EXECUTABLE=${slash(toolchain.paths(root).python)}`,
       ...tc], { cwd: T }, label);
+    const configure = async (label) => {
+      for (let attempt = 0; ; ++attempt) {
+        await waitForNinja(job, B);
+        try {
+          return await configureOnce(label);
+        } catch (err) {
+          if (err.cancelled || attempt >= 2 ||
+              !/ninja: error: failed recompaction: Permission denied/i.test(err.output || '')) throw err;
+          job.log('Ninja could not replace its log. Retrying configuration after a short delay...');
+          await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+          job.check();
+        }
+      }
+    };
 
     await step('code', async () => {
       const stamp = path.join(T, 'generated', '.bfr-codegen.json');

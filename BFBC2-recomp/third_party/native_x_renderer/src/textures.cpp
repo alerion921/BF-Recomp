@@ -7,6 +7,8 @@
 #include "guest_textures.h"
 #include "targets.h"
 
+#include "GraphicsAccessories.hpp"
+
 #include <rex/xenos/texture.h>
 #include <rex/logging/log_category.h>
 
@@ -131,12 +133,13 @@ ITextureView* Textures::View(uint32_t fetch_constant, const xenos::TextureFetch&
       if (dbg_n < 8) {
         ++dbg_n;
         REXLOG_INFO("[nxr-vtfview] n={} signed={} dim={} fmt={} {}x{} tiled={} pitch={} base={:05x} swz={:03x} "
-                    "mip={}..{} addr={:05x} kind={} guest_read={} view={:x} active_swz={:03x} active_signs={:02x}",
+                    "mip={}..{} addr={:05x} kind={} guest_read={} view={:x} view_fmt={} active_swz={:03x} active_signs={:02x}",
                     dbg_n, int(is_signed), int(dimension), unsigned(fetch.format), fetch.size_2d.width + 1,
                     fetch.size_2d.height + 1, unsigned(fetch.tiled), unsigned(fetch.pitch), unsigned(fetch.base_address),
                     unsigned(fetch.swizzle), unsigned(fetch.mip_min_level), unsigned(fetch.mip_max_level),
                     unsigned(fetch.mip_address), int(found.kind), int(found.guest_read),
-                    uintptr_t(found.view), guest_->GetActiveTextureHostSwizzle(22),
+                    uintptr_t(found.view), GetTextureFormatAttribs(found.view->GetDesc().Format).Name,
+                    guest_->GetActiveTextureHostSwizzle(22),
                     guest_->GetActiveTextureSwizzledSigns(22));
       }
     }

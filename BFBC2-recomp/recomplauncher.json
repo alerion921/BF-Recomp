@@ -48,8 +48,7 @@
   "groups": [{ "id": "Advanced", "advanced": true }],
   "settings": [
     {
-      "id": "window", "label": "Window", "group": "Display",
-      "help": "Fullscreen fills your screen. Windowed opens the game in a window.",
+      "id": "window", "label": "Window mode", "group": "Display",
       "choices": [
         { "label": "Fullscreen", "set": { "fullscreen": "true" } },
         { "label": "Windowed", "set": { "fullscreen": "false" } }
@@ -58,7 +57,7 @@
     },
     {
       "id": "resolution", "label": "Output resolution", "group": "Display",
-      "help": "The game's video mode and the size of its window. 720p is the console's own.",
+      "help": "Sets the video mode and default window size. Render scale controls internal detail.",
       "choices": [
         { "label": "720p", "set": { "resolution": "\"720p\"" } },
         { "label": "1080p", "set": { "resolution": "\"1080p\"" } },
@@ -69,13 +68,13 @@
     },
     {
       "id": "render_scale", "label": "Render scale", "group": "Display",
-      "help": "Scales supported render targets. Some DX12 scenes still present at 720p. Select Direct3D 12 or Vulkan to see its upscaling options.",
+      "help": "Scales supported targets from 720p. Higher scales add detail and use more GPU memory.",
       "choices": [
-        { "label": "1x (console)", "set": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" } },
-        { "label": "2x", "set": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" } },
-        { "label": "3x", "set": { "resolution_scale": "3", "draw_resolution_scale_x": "3", "draw_resolution_scale_y": "3" } }
+        { "label": "1×", "set": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" } },
+        { "label": "2×", "set": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" } },
+        { "label": "3×", "set": { "resolution_scale": "3", "draw_resolution_scale_x": "3", "draw_resolution_scale_y": "3" } }
       ],
-      "defaults": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" }
+      "defaults": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" }
     },
     {
       "id": "vsync", "label": "V-Sync", "group": "Display",
@@ -84,11 +83,34 @@
         { "label": "Off", "set": { "vsync": "false" } },
         { "label": "On", "set": { "vsync": "true" } }
       ],
-      "defaults": { "vsync": "false" }
+      "defaults": { "vsync": "true" }
     },
     {
-      "id": "fps", "label": "Show FPS", "group": "Display",
-      "help": "F2 shows rendered and presented FPS, the active cap, upscaler and frame generation status.",
+      "id": "native_x_renderer_present_mode", "label": "Presentation mode", "group": "Display",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Auto prefers Mailbox and falls back to Immediate. V-Sync waits for refresh. Immediate can tear.",
+      "choices": [
+        {"label":"Auto", "set":{"native_x_renderer_present_mode":"\"\""}},
+        {"label":"V-Sync", "set":{"native_x_renderer_present_mode":"\"vsync\""}},
+        {"label":"Mailbox", "set":{"native_x_renderer_present_mode":"\"mailbox\""}},
+        {"label":"Immediate", "set":{"native_x_renderer_present_mode":"\"immediate\""}}
+      ],
+      "defaults": {"native_x_renderer_present_mode":"\"\""}
+    },
+    {
+      "id": "native_x_renderer_window_present_mode", "label": "Windowed override", "group": "Display",
+      "when": {"gpu_backend":"\"native\"", "native_x_renderer_present_mode":"\"vsync\"", "fullscreen":"false"},
+      "help": "Overrides V-Sync when the window covers only part of the display.",
+      "choices": [
+        {"label":"V-Sync", "set":{"native_x_renderer_window_present_mode":"\"vsync\""}},
+        {"label":"Mailbox", "set":{"native_x_renderer_window_present_mode":"\"mailbox\""}},
+        {"label":"Immediate", "set":{"native_x_renderer_window_present_mode":"\"immediate\""}}
+      ],
+      "defaults": {"native_x_renderer_window_present_mode":"\"vsync\""}
+    },
+    {
+      "id": "fps", "label": "Performance overlay", "group": "Display",
+      "help": "Press F2 in the game to toggle the FPS counter.",
       "choices": [
         { "label": "Off", "set": { "show_fps_counter": "false" } },
         { "label": "On", "set": { "show_fps_counter": "true" } }
@@ -96,36 +118,36 @@
       "defaults": { "show_fps_counter": "false" }
     },
     {
-      "id": "realtime_frames", "label": "Unlock gameplay FPS", "group": "Display",
-      "help": "Use elapsed time for client frames. Turn off to restore the original console timing.",
+      "id": "realtime_frames", "label": "Gameplay timing", "group": "Display",
+      "help": "Real time lets gameplay run above the original console frame rate.",
       "choices": [
-        { "label": "On", "set": { "bfbc2_realtime_frames": "true" } },
-        { "label": "Off", "set": { "bfbc2_realtime_frames": "false" } }
+        { "label": "Real time", "set": { "bfbc2_realtime_frames": "true" } },
+        { "label": "Console", "set": { "bfbc2_realtime_frames": "false" } }
       ],
       "defaults": { "bfbc2_realtime_frames": "true" }
     },
     {
-      "id": "frame_limit", "label": "Gameplay FPS limit", "group": "Display",
-      "help": "Limit gameplay FPS. Unlock gameplay FPS to go above console timing.",
+      "id": "frame_limit", "label": "Gameplay limit", "group": "Display",
+      "help": "Sets the maximum frame rate. Actual performance can be lower.",
       "choices": [
-        { "label": "Off", "set": { "d3d12_present_frame_limiter": "false" } },
-        { "label": "30", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "30.0" } },
-        { "label": "60", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "60.0" } },
-        { "label": "90", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "90.0" } },
-        { "label": "120", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "120.0" } },
-        { "label": "144", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "144.0" } },
-        { "label": "165", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "165.0" } },
-        { "label": "240", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "240.0" } },
-        { "label": "300", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "300.0" } }
+        { "label": "Unlimited", "set": { "d3d12_present_frame_limiter": "false" } },
+        { "label": "30 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "30.0" } },
+        { "label": "60 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "60.0" } },
+        { "label": "90 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "90.0" } },
+        { "label": "120 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "120.0" } },
+        { "label": "144 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "144.0" } },
+        { "label": "165 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "165.0" } },
+        { "label": "240 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "240.0" } },
+        { "label": "300 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "300.0" } }
       ],
       "defaults": { "d3d12_present_frame_limiter": "false", "d3d12_present_frame_limiter_fps": "120.0" }
     },
     {
-      "id": "menu_fps", "label": "Main menu FPS limit", "group": "Display",
-      "help": "Startup and the main menu use the lower of the menu and gameplay limits. Follow gameplay removes the extra cap.",
+      "id": "menu_fps", "label": "Menu limit", "group": "Display",
+      "help": "Startup and menus use the lower limit. Follow gameplay removes the separate menu cap.",
       "choices": [
-        { "label": "30", "set": { "bfbc2_menu_fps": "30" } },
-        { "label": "60", "set": { "bfbc2_menu_fps": "60" } },
+        { "label": "30 FPS", "set": { "bfbc2_menu_fps": "30" } },
+        { "label": "60 FPS", "set": { "bfbc2_menu_fps": "60" } },
         { "label": "Follow gameplay", "set": { "bfbc2_menu_fps": "0" } }
       ],
       "defaults": { "bfbc2_menu_fps": "30" }
@@ -141,8 +163,6 @@
     },
     {
       "id": "monitor", "label": "Monitor", "group": "Display",
-      "help": "The screen the game opens on.",
-      "advanced": true,
       "choices": [
         { "label": "Automatic", "set": { "monitor": "0" } },
         { "label": "Monitor 1", "set": { "monitor": "1" } },
@@ -155,7 +175,7 @@
     {
       "id": "bfbc2_dx_dlss", "label": "NVIDIA DLSS Super Resolution", "group": "Upscaling",
       "when": {"gpu_backend":"\"d3d12\""},
-      "help": "Experimental DX12 upscaling during gameplay. Uses the complete image including weapons and HUD. Motion is estimated from the camera. F2 shows actual status.",
+      "help": "Experimental. Upscales the full frame, including the HUD. Enable for NVIDIA frame generation.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_dx_dlss":"false"}},
         {"label":"On", "set":{"bfbc2_dx_dlss":"true"}}
@@ -165,7 +185,7 @@
     {
       "id": "bfbc2_dx_quality", "label": "DLSS quality", "group": "Upscaling",
       "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "help": "At 1440p, 1x render scale provides 720p input. Higher quality modes need a higher render scale to receive more pixels.",
+      "help": "Quality favors detail. Performance uses fewer input pixels. Render scale limits the available detail.",
       "choices": [
         {"label":"Quality", "set":{"bfbc2_dx_quality":"1"}},
         {"label":"Balanced", "set":{"bfbc2_dx_quality":"2"}},
@@ -180,19 +200,19 @@
       "defaults": {"bfbc2_dx_sharpness":"0.3"}
     },
     {
-      "id": "bfbc2_dx_dlssg", "label": "NVIDIA DLSS Frame Generation", "group": "Upscaling",
+      "id": "bfbc2_dx_dlssg", "label": "Frame generation", "group": "Upscaling",
       "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "help": "Requires active DX12 DLSS. A 165 FPS cap with 2x generation targets 82.5 rendered FPS. Turn this and the gameplay limit off to measure uncapped rendering.",
+      "help": "Inserts one generated frame per rendered frame. Check F2 in game to confirm activation.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_dx_dlssg":"false"}},
-        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_dx_dlssg":"true"}}
+        {"label":"DLSS 2×", "set":{"bfbc2_dx_dlssg":"true"}}
       ],
       "defaults": {"bfbc2_dx_dlssg":"false"}
     },
     {
-      "id": "bfbc2_dx_adaptive_fg", "label": "Adaptive frame generation", "group": "Upscaling",
+      "id": "bfbc2_dx_adaptive_fg", "label": "Adaptive generation", "group": "Upscaling",
       "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true", "bfbc2_dx_dlssg":"true"},
-      "help": "Prefer real frames when performance is high. Enable 2x for sustained drops below half your FPS cap. Uncapped gameplay keeps fixed 2x.",
+      "help": "Uses generation during sustained drops below half the gameplay limit.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_dx_adaptive_fg":"false"}},
         {"label":"On", "set":{"bfbc2_dx_adaptive_fg":"true"}}
@@ -200,9 +220,9 @@
       "defaults": {"bfbc2_dx_adaptive_fg":"false"}
     },
     {
-      "id": "bfbc2_vk_upscaler", "label": "Upscaling", "group": "Upscaling",
+      "id": "bfbc2_vk_upscaler", "label": "Upscaling & anti-aliasing", "group": "Upscaling",
       "when": {"gpu_backend":"\"vulkan\""},
-      "help": "ReXGlue Vulkan. Change live with F1. Native AA needs 2x render scale at 1440p or 3x at 4K. DLSS and DLAA require NVIDIA RTX. Missing scene inputs use the original frame.",
+      "help": "Choose a method to enable frame generation. DLAA and FSR 3 Native AA keep the input at full resolution.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_vk_upscaler":"\"off\""}},
         {"label":"DLSS", "set":{"bfbc2_vk_upscaler":"\"dlss\""}},
@@ -213,9 +233,9 @@
       "defaults": {"bfbc2_vk_upscaler":"\"off\""}
     },
     {
-      "id": "bfbc2_vk_quality", "label": "Upscale quality", "group": "Upscaling",
+      "id": "bfbc2_vk_quality", "label": "Upscaling quality", "group": "Upscaling",
       "when": {"gpu_backend":"\"vulkan\""},
-      "help": "DLSS and FSR 3 input size is limited by Render scale. Quality requests 67%, Balanced 59% and Performance 50% of output dimensions. Native AA ignores this preset.",
+      "help": "Quality renders at 67% per axis, Balanced at 59% and Performance at 50%, subject to render scale.",
       "choices": [
         {"label":"Quality", "set":{"bfbc2_vk_quality":"1"}},
         {"label":"Balanced", "set":{"bfbc2_vk_quality":"2"}},
@@ -233,18 +253,18 @@
     {
       "id": "bfbc2_vk_dlssg", "label": "Frame generation", "group": "Upscaling",
       "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Experimental 2x interpolation requires active temporal upscaling or native AA. FSR 3 also works on supported NVIDIA GPUs. Press F2 for actual status. Motion and HUD artifacts are possible.",
+      "help": "FSR 3 also works on supported NVIDIA cards. Check F2 in game to confirm activation.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}},
-        {"label":"NVIDIA DLSS 2x", "set":{"bfbc2_vk_dlssg":"true","bfbc2_vk_fsr3fg":"false"}},
-        {"label":"Frame generation (FSR 3)", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"true"}}
+        {"label":"DLSS 2×", "set":{"bfbc2_vk_dlssg":"true","bfbc2_vk_fsr3fg":"false"}},
+        {"label":"FSR 3 (2×)", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"true"}}
       ],
       "defaults": {"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}
     },
     {
-      "id": "native_x_renderer_antialiasing", "label": "Anti-aliasing / upscaler", "group": "Upscaling",
+      "id": "native_x_renderer_antialiasing", "label": "Upscaling & anti-aliasing", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "NativeXRenderer. Read at startup. SMAA/FXAA run on the finished scene before the HUD, DLAA at render resolution, DLSS/FSR 3.1 modes render the 3D view lower and upscale it. Experimental.",
+      "help": "DLSS, DLAA and FSR 3.1 support frame generation. SMAA and FXAA smooth edges without upscaling.",
       "choices": [
         {"label":"Off", "set":{"native_x_renderer_antialiasing":"\"off\""}},
         {"label":"SMAA", "set":{"native_x_renderer_antialiasing":"\"smaa\""}},
@@ -263,9 +283,9 @@
       "defaults": {"native_x_renderer_antialiasing":"\"smaa\""}
     },
     {
-      "id": "native_x_renderer_dlss_model", "label": "DLSS model", "group": "Upscaling",
+      "id": "native_x_renderer_dlss_model", "label": "NVIDIA model", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "NVIDIA DLSS model hint (read at startup). Automatic uses NVIDIA's default for the mode. The NVIDIA App override wins.",
+      "help": "Automatic uses the model chosen by NVIDIA. NVIDIA App overrides take priority.",
       "choices": [
         {"label":"Automatic", "set":{"native_x_renderer_dlss_model":"\"\""}},
         {"label":"Transformer", "set":{"native_x_renderer_dlss_model":"\"transformer\""}},
@@ -274,9 +294,9 @@
       "defaults": {"native_x_renderer_dlss_model":"\"\""}
     },
     {
-      "id": "native_x_renderer_frame_generation", "label": "Frame generation (FSR 3.1)", "group": "Upscaling",
+      "id": "native_x_renderer_frame_generation", "label": "FSR 3.1 frame generation", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "NativeXRenderer. Inserts an interpolated frame between the game's frames. Needs DLSS or FSR 3.1 upscaling and V-Sync off; best at half the display refresh rate.",
+      "help": "Inserts one frame between rendered frames. Forces V-Sync when active, including on NVIDIA cards.",
       "choices": [
         {"label":"Off", "set":{"native_x_renderer_frame_generation":"false"}},
         {"label":"On", "set":{"native_x_renderer_frame_generation":"true"}}
@@ -286,7 +306,7 @@
     {
       "id": "native_x_renderer_scaling", "label": "Scaling filter", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "How the image is scaled into the window when the internal resolution is lower. Read at startup.",
+      "help": "Enlarges a reduced scene or fits the final image to the window.",
       "choices": [
         {"label":"Bilinear", "set":{"native_x_renderer_scaling":"\"bilinear\""}},
         {"label":"FSR 1", "set":{"native_x_renderer_scaling":"\"fsr\""}},
@@ -295,30 +315,30 @@
       "defaults": {"native_x_renderer_scaling":"\"bilinear\""}
     },
     {
-      "id": "native_x_renderer_sharpness", "label": "Sharpening", "group": "Upscaling",
+      "id": "native_x_renderer_sharpness", "label": "Output sharpening", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Sharpening when presenting, 0 to 1. 0 none, negative uses the filter's default. Read at startup.",
+      "help": "Auto uses the filter default. Zero disables sharpening.",
       "slider": {"key":"native_x_renderer_sharpness", "min":-1, "max":1, "step":0.05, "format":"%.2f"},
       "defaults": {"native_x_renderer_sharpness":"-1.0"}
     },
     {
-      "id": "native_x_renderer_resolution_scale", "label": "Render scale (NativeXRenderer)", "group": "Upscaling",
+      "id": "native_x_renderer_resolution_scale", "label": "Render scale", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Host pixels per guest pixel, 0.25 to 1 (0 = automatic from the screen, at least 1). Below 1 draws the game's output-size targets smaller and scales them up. Read at startup.",
-      "slider": {"key":"native_x_renderer_resolution_scale", "min":0, "max":1, "step":0.05, "format":"%.2f"},
+      "help": "Auto fits the screen or window. Below 1× also reduces HUD resolution.",
+      "slider": {"key":"native_x_renderer_resolution_scale", "min":0, "max":2, "step":0.05, "format":"%.2f"},
       "defaults": {"native_x_renderer_resolution_scale":"0.0"}
     },
     {
-      "id": "native_x_renderer_scene_scale", "label": "Scene scale", "group": "Upscaling",
+      "id": "native_x_renderer_scene_scale", "label": "3D scene scale", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Main 3D view resolution as a fraction of the render resolution, 0.125 to 1 (0 or 1 = render resolution). Drawn smaller and scaled up by Scaling filter; HUD stays sharp. Not with DLSS or FSR 3.1. Read at startup.",
+      "help": "Lower the scene resolution while keeping the HUD sharp. The scaling filter restores the image size.",
       "slider": {"key":"native_x_renderer_scene_scale", "min":0, "max":1, "step":0.025, "format":"%.3f"},
       "defaults": {"native_x_renderer_scene_scale":"0.0"}
     },
     {
       "id": "native_x_renderer_ao", "label": "Ambient occlusion", "group": "Graphics",
       "when": {"gpu_backend":"\"native\""},
-      "help": "NativeXRenderer's own ambient occlusion on the main 3D view (XeGTAO quality levels). Read at startup.",
+      "help": "Adds contact shadows where surfaces meet. Higher levels cost more GPU time.",
       "choices": [
         {"label":"Off", "set":{"native_x_renderer_ao":"\"off\""}},
         {"label":"Low", "set":{"native_x_renderer_ao":"\"low\""}},
@@ -329,16 +349,16 @@
       "defaults": {"native_x_renderer_ao":"\"off\""}
     },
     {
-      "id": "native_x_renderer_texture_lod_bias", "label": "Texture LOD bias", "group": "Graphics",
+      "id": "native_x_renderer_texture_lod_bias", "label": "Texture detail bias", "group": "Graphics",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Main 3D view textures sharper (negative) or softer (positive) in mip levels. Read at startup.",
+      "help": "Negative values sharpen textures but can increase shimmer. Positive values soften them.",
       "slider": {"key":"native_x_renderer_texture_lod_bias", "min":-3, "max":1, "step":0.25, "format":"%.2f"},
       "defaults": {"native_x_renderer_texture_lod_bias":"0.0"}
     },
     {
-      "id": "native_x_renderer_shadow_scale", "label": "Shadow map scale", "group": "Graphics",
+      "id": "native_x_renderer_shadow_scale", "label": "Shadow resolution", "group": "Graphics",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Host pixels per guest pixel for shadow maps, 0 to 4 (0 = render scale). Read at startup.",
+      "help": "Auto follows render scale. A higher multiplier increases shadow detail and memory use.",
       "slider": {"key":"native_x_renderer_shadow_scale", "min":0, "max":4, "step":0.5, "format":"%.2f"},
       "defaults": {"native_x_renderer_shadow_scale":"0.0"}
     },
@@ -352,9 +372,9 @@
       "defaults": {"present_dither":"false"}
     },
     {
-      "id": "bfbc2_dx_map_warmup", "label": "DX12 map pipeline warmup", "group": "Performance",
+      "id": "bfbc2_dx_map_warmup", "label": "Map pipeline warmup", "group": "Performance",
       "when": {"gpu_backend":"\"d3d12\""},
-      "help": "Use installed map shader pairs and previously recorded draw states to prepare likely pipelines at startup. Extended can increase startup time and memory. Recorded pipelines are loaded even when Off.",
+      "help": "Prepares extra pipelines at startup to reduce hitches. Extended uses more time and memory. Off still loads recorded pipelines.",
       "choices": [
         {"label":"Off", "set":{"bfbc2_dx_map_warmup":"0"}},
         {"label":"Standard", "set":{"bfbc2_dx_map_warmup":"384"}},
@@ -364,7 +384,8 @@
     },
     {
       "id": "d3d12_submit_on_primary_buffer_end", "label": "GPU submissions", "group": "Performance",
-      "help": "Direct3D 12 only. Batching reduces submission overhead but may delay GPU work.",
+      "when": {"gpu_backend":"\"d3d12\""},
+      "help": "Batching reduces CPU overhead but can delay GPU work.",
       "choices": [
         { "label": "Per buffer", "set": {"d3d12_submit_on_primary_buffer_end":"true"} },
         { "label": "Batched", "set": {"d3d12_submit_on_primary_buffer_end":"false"} }
@@ -372,8 +393,8 @@
       "defaults": {"d3d12_submit_on_primary_buffer_end":"true"}
     },
     {
-      "id": "filtering", "label": "Texture filtering", "group": "Graphics",
-      "help": "Keeps ground and walls sharp at shallow angles. Costs very little.",
+      "id": "filtering", "label": "Anisotropic filtering", "group": "Graphics",
+      "help": "Keeps textures sharp when viewed at an angle.",
       "choices": [
         { "label": "Game's own", "set": { "anisotropic_override": "-1" } },
         { "label": "Off", "set": { "anisotropic_override": "0" } },
@@ -383,11 +404,11 @@
         { "label": "8x", "set": { "anisotropic_override": "4" } },
         { "label": "16x", "set": { "anisotropic_override": "5" } }
       ],
-      "defaults": { "anisotropic_override": "-1" }
+      "defaults": { "anisotropic_override": "3" }
     },
     {
-      "id": "aa", "label": "Anti-aliasing", "group": "Graphics",
-      "help": "Smooths jagged edges on the finished picture.",
+      "id": "aa", "label": "Post-process AA", "group": "Graphics",
+      "help": "FXAA smooths the final image, including the HUD. It can soften text.",
       "choices": [
         { "label": "Off", "set": { "swap_post_effect": "\"none\"" } },
         { "label": "FXAA", "set": { "swap_post_effect": "\"fxaa\"" } },
@@ -396,20 +417,20 @@
       "defaults": { "swap_post_effect": "\"none\"" }
     },
     {
-      "id": "backend", "label": "Graphics API", "group": "Display",
-      "help": "Automatic selects Direct3D 12 on Windows. NativeXRenderer is the Vulkan renderer with upscaling, anti-aliasing and extra graphics options. Restart the game to switch.",
+      "id": "backend", "label": "Renderer", "group": "Display",
+      "help": "Automatic prefers Direct3D 12 on Windows. Renderer changes take effect at the next launch.",
       "choices": [
         { "label": "Automatic", "set": { "gpu_backend": "\"auto\"", "native_x_renderer": "false" } },
         { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"", "native_x_renderer": "false" } },
         { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"", "native_x_renderer": "false" } },
-        { "label": "NativeXRenderer (Vulkan)", "set": { "gpu_backend": "\"native\"", "native_x_renderer": "true" } }
+        { "label": "NativeXRenderer", "set": { "gpu_backend": "\"native\"", "native_x_renderer": "true" } }
       ],
-      "defaults": { "gpu_backend": "\"d3d12\"", "native_x_renderer": "false" }
+      "defaults": { "gpu_backend": "\"auto\"", "native_x_renderer": "false" }
     },
     {
-      "id": "bfbc2_vk_readback", "label": "Vulkan resolve readback", "group": "Performance",
+      "id": "bfbc2_vk_readback", "label": "Resolve readback", "group": "Performance",
       "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Full waits for current GPU results before the game reads them. Try Fast for more FPS if colors and lighting look correct. Explicit gpu.xenos.readback_resolve overrides this default.",
+      "help": "Full waits for accurate results. Fast can cause lighting errors. A manual readback_resolve setting takes priority.",
       "choices": [
         {"label":"Full", "set":{"bfbc2_vk_readback":"\"full\""}},
         {"label":"Fast", "set":{"bfbc2_vk_readback":"\"fast\""}}
@@ -417,8 +438,8 @@
       "defaults": {"bfbc2_vk_readback":"\"full\""}
     },
     {
-      "id": "vk_workers", "label": "Vulkan cache loading workers", "group": "Performance",
-      "help": "Sets how many workers rebuild saved pipelines during startup. Gameplay waits for new shaders. Restart to apply.",
+      "id": "vk_workers", "label": "Pipeline workers", "group": "Performance",
+      "help": "Controls how many threads reload the Vulkan pipeline cache at startup.",
       "when": {"gpu_backend":"\"vulkan\""},
       "choices": [
         { "label": "Auto", "set": {"vulkan_pipeline_creation_threads":"-1"} },
@@ -429,18 +450,19 @@
       "defaults": {"vulkan_pipeline_creation_threads":"-1"}
     },
     {
-      "id": "texture_budget", "label": "Texture cache", "group": "Performance",
-      "help": "Soft and hard eviction limits in GiB. Higher limits can reduce repeated texture uploads if you have enough spare video memory.",
+      "id": "texture_budget", "label": "Texture cache limits", "group": "Performance",
+      "help": "Soft and hard limits for cached textures. Larger caches can reduce uploads but use more video memory.",
       "choices": [
+        { "label": "Default (384 / 768 MiB)", "set": {"texture_cache_memory_limit_soft":"384","texture_cache_memory_limit_hard":"768"} },
         { "label": "1 / 2 GiB", "set": {"texture_cache_memory_limit_soft":"1024","texture_cache_memory_limit_hard":"2048"} },
         { "label": "2 / 4 GiB", "set": {"texture_cache_memory_limit_soft":"2048","texture_cache_memory_limit_hard":"4096"} },
         { "label": "4 / 8 GiB", "set": {"texture_cache_memory_limit_soft":"4096","texture_cache_memory_limit_hard":"8192"} }
       ],
-      "defaults": {"texture_cache_memory_limit_soft":"2048","texture_cache_memory_limit_hard":"4096"}
+      "defaults": {"texture_cache_memory_limit_soft":"384","texture_cache_memory_limit_hard":"768"}
     },
     {
-      "id": "msaa", "label": "Native 2x MSAA", "group": "Advanced",
-      "help": "Uses your graphics card for the console's 2x MSAA. Turn off only to look into MSAA rendering problems.",
+      "id": "msaa", "label": "Hardware 2× MSAA", "group": "Advanced",
+      "help": "Uses hardware multisampling when the game requests it. Disable to troubleshoot rendering issues.",
       "choices": [
         { "label": "On", "set": { "native_2x_msaa": "true" } },
         { "label": "Off", "set": { "native_2x_msaa": "false" } }

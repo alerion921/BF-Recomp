@@ -6,7 +6,6 @@
     "rexglue-v015-bc2-local-profile.patch",
     "rexglue-v015-bc2-menu-timing.patch",
     "rexglue-v015-bc2-package-links.patch",
-    "rexglue-v015-bc2-ring-handoff.patch",
     "rexglue-v015-bc2-prompt-width.patch",
     "rexglue-v015-bc2-dx12-temporal.patch",
     "rexglue-v015-bc2-vulkan-temporal.patch",

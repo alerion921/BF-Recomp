@@ -321,9 +321,24 @@ const GuestTextures::HostFormat& GuestTextures::GetHostFormat(TextureKey key) co
 class GuestTextures::HostTexture final : public rg::TextureCache::Texture {
  public:
   HostTexture(GuestTextures& cache, const TextureKey& key, RefCntAutoPtr<ITexture> texture, uint64_t size,
-              TEXTURE_FORMAT signed_format)
+              TEXTURE_FORMAT unsigned_format, TEXTURE_FORMAT signed_format)
       : Texture(cache, key), texture_(std::move(texture)) {
     view_ = texture_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
+    // DiligentCore's default view of a 16-bit typeless format is FLOAT, not UNORM (only the 8-bit ones are UNORM):
+    // k_16, k_16_16 and k_16_16_16_16 were read as half floats. BFBC2's terrain takes its height from a k_16 map in
+    // the vertex shader, so the ground was drawn almost flat near height 0, under the world. The format is asked for.
+    if (view_ && view_->GetDesc().Format != unsigned_format) {
+      TextureViewDesc desc;
+      desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+      desc.Format = unsigned_format;
+      texture_->CreateView(desc, &unsigned_view_);
+      if (unsigned_view_) {
+        view_ = unsigned_view_;
+      } else {
+        REXLOG_ERROR("[native_x_renderer] no view of format {} for a guest texture of format {}: wrong values",
+                     uint32_t(unsigned_format), uint32_t(key.format));
+      }
+    }
     if (signed_format != TEX_FORMAT_UNKNOWN) {
       TextureViewDesc desc;
       desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
@@ -354,7 +369,8 @@ class GuestTextures::HostTexture final : public rg::TextureCache::Texture {
 
  private:
   RefCntAutoPtr<ITexture> texture_;
-  ITextureView* view_ = nullptr;
+  ITextureView* view_ = nullptr;  // the default view, or unsigned_view_
+  RefCntAutoPtr<ITextureView> unsigned_view_;  // when the default view has another format
   RefCntAutoPtr<ITextureView> signed_view_;
   uint64_t host_size_ = 0;  // what SetHostMemoryUsage was told, for the stats
 };
@@ -557,8 +573,8 @@ std::unique_ptr<rg::TextureCache::Texture> GuestTextures::CreateTexture(TextureK
   desc.Height = key.GetHeight();
   desc.MipLevels = key.mip_max_level + 1;
   desc.Format = host_format.format;
-  // With a signed reading, the typeless format: DiligentCore creates the image with a mutable format, its default
-  // view of the unsigned format, and allows a view of the signed one (D85).
+  // With a signed reading, the typeless format: DiligentCore creates the image with a mutable format, which allows
+  // views of the unsigned and the signed format (D85). HostTexture makes them: the default view is not always unsigned.
   if (host_format.signed_format != TEX_FORMAT_UNKNOWN) {
     switch (host_format.format) {
       case TEX_FORMAT_R8_UNORM:
@@ -596,7 +612,7 @@ std::unique_ptr<rg::TextureCache::Texture> GuestTextures::CreateTexture(TextureK
   uint64_t size = 0;
   for (uint32_t level = 0; level < desc.MipLevels; ++level) size += GetMipLevelProperties(desc, level).MipSize;
   size *= desc.GetArraySize();
-  return std::make_unique<HostTexture>(*this, key, std::move(texture), size,
+  return std::make_unique<HostTexture>(*this, key, std::move(texture), size, host_format.format,
                                        desc.Format != host_format.format ? host_format.signed_format
                                                                          : TEX_FORMAT_UNKNOWN);
 }
