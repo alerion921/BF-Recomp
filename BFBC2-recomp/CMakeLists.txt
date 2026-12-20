@@ -41,6 +41,9 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
         target_sources(${module} PRIVATE
             src/bfbc2_frame_timing.cpp
             src/bfbc2_mouse_look.cpp
+            src/bfbc2_smooth_view.cpp
+            src/bfbc2_ui_clock.cpp
+            src/bfbc2_effect_frames.cpp
         )
     endif()
 endforeach()

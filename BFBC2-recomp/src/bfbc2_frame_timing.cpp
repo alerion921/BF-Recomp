@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <thread>
 
+#include "bfbc2_aim_motion.h"
 #include "bfbc2_settings_access.h"
 #include <rex/gpu/graphics_system.h>
 #include <rex/hid/input_system.h>
@@ -25,8 +26,7 @@
 #include <windows.h>
 #endif
 
-// bfbc2_mouse_look.cpp, same module.
-extern std::atomic<uint32_t> g_bfbc2_aim_updates;
+std::atomic<uint32_t> bfbc2::g_client_game{0};
 
 namespace {
 
@@ -96,7 +96,7 @@ void ReportGameplayVblank(bool gameplay) {
 void ReportRates(uint32_t game, bool frontend) {
   using Clock = std::chrono::steady_clock;
   static thread_local Clock::time_point start{};
-  static thread_local uint32_t frames = 0, first_tick = 0;
+  static thread_local uint32_t frames = 0, first_tick = 0, first_aim = 0;
   auto* memory = REX_GUEST_MEMORY();
   if (frontend || !game || !memory) {
     start = {};
@@ -108,18 +108,19 @@ void ReportRates(uint32_t game, bool frontend) {
   const auto tick = memory->Load<rex::be_u32>(static_cast<uint32_t>(*timer) + 0x30);
   if (!tick) return;
   const auto now = Clock::now();
+  const uint32_t aim = bfbc2::g_aim_motion.updates.load(std::memory_order_relaxed);
   if (start != Clock::time_point{}) {
     ++frames;
     const double seconds = std::chrono::duration<double>(now - start).count();
     if (seconds < 10.0) return;
     REXLOG_INFO("[FrameTiming] per second: {:.1f} client frames, {:.1f} simulation ticks, {:.1f} aim updates",
                 frames / seconds, int32_t(static_cast<uint32_t>(*tick) - first_tick) / seconds,
-                g_bfbc2_aim_updates.load(std::memory_order_relaxed) / seconds);
+                int32_t(aim - first_aim) / seconds);
   }
   start = now;
   frames = 0;
   first_tick = *tick;
-  g_bfbc2_aim_updates.store(0, std::memory_order_relaxed);
+  first_aim = aim;
 }
 
 }  // namespace
@@ -136,6 +137,7 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   }
   const bool frontend = InFrontend(game.u32);
   ReportGameplayVblank(realtime && !frontend);
+  bfbc2::g_client_game.store(game.u32, std::memory_order_relaxed);
   ReportRates(game.u32, frontend);
   static auto* phase = []() -> rex::Setting<int32_t>* {
     auto found = REX_SETTINGS().Find("bfbc2.client_phase");

@@ -15,6 +15,37 @@ registers = ["r4", "r28"]
 # r4 must be changed before the call consumes the timing mode.
 after_instruction = false
 
+# The world camera on its way to the renderer, once per frame. The hook may
+# replace r4 (the transform) with one it wrote below r3.
+[[midasm_hook]]
+address = 0x82E3E3C8
+name = "Bfbc2SmoothView"
+registers = ["r3", "r4", "r29"]
+after_instruction = false
+
+# The first-person weapon is drawn through a copy of the world view, at r3,
+# with a field of view of its own.
+[[midasm_hook]]
+address = 0x82CA2C74
+name = "Bfbc2WeaponView"
+registers = ["r3"]
+after_instruction = false
+
+# Milliseconds (r4) by which an interface update advances the Flash movies.
+[[midasm_hook]]
+address = 0x8333B1E0
+name = "Bfbc2MovieTime"
+registers = ["r4"]
+after_instruction = false
+
+# Emitters that end after a number of updates: the count (r11), its limit (r10)
+# and the emitter's age (f13), just before they are compared.
+[[midasm_hook]]
+address = 0x83314218
+name = "Bfbc2EmitterFrames"
+registers = ["r11", "r10", "f13"]
+after_instruction = false
+
 [functions]
 0x82B83998 = {}
 0x82BA7B68 = {}

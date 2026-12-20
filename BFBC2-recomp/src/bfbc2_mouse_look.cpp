@@ -4,25 +4,30 @@
 // the game's own wrap, stance constraints and weapon limits.
 #include "bfbc2_recomp_init.h"
 
-#include <atomic>
 #include <cmath>
-#include <cstdint>
 #include <numbers>
 
+#include "bfbc2_aim_motion.h"
 #include "bfbc2_settings_access.h"
 #include "graphics/bc2_video.h"
 #include <rex/hid/input_system.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/guest_memory.h>
 
-// Aim updates since the last report (bfbc2_frame_timing.cpp, same module).
-std::atomic<uint32_t> g_bfbc2_aim_updates{0};
+bfbc2::AimMotion bfbc2::g_aim_motion;
 
 void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
                     PPCRegister& input) {
   auto* memory = REX_GUEST_MEMORY();
   if (!memory || !input.u32) return;
-  g_bfbc2_aim_updates.fetch_add(1, std::memory_order_relaxed);
+  auto& aim = bfbc2::g_aim_motion;
+  // Counted when this update is done, whichever way it returns.
+  struct Count {
+    bfbc2::AimMotion& aim;
+    ~Count() { aim.updates.fetch_add(1, std::memory_order_release); }
+  } count{aim};
+  aim.yaw_scale.store(0, std::memory_order_relaxed);
+  aim.pitch_scale.store(0, std::memory_order_relaxed);
   const auto zoom_value = memory->Load<rex::be_u32>(input.u32 + 0xb0);
   if (!zoom_value) return;
   const uint32_t zoom = *zoom_value;
@@ -31,22 +36,27 @@ void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
   if (!controls || !controls->GetSettings().mnk_mode.Get() ||
       !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true)) return;
   const auto motion = controls->TakeMotion();
-  double dx = motion.dx, dy = motion.dy;
-  if (dx == 0.0 && dy == 0.0) return;
 
   constexpr double kRadiansPerCount = 0.07 * std::numbers::pi / 180.0;
   double scale = kRadiansPerCount * bfbc2::ReadSetting<double>("hid.mnk_sensitivity", 1.0);
   if (zoom != 0) {
     scale *= bfbc2::ReadSetting<double>("bfbc2.mnk_ads_sensitivity", 1.0);
   }
-  if (!bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false)) dy = -dy;
+  const double pitch_scale = bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false) ? scale : -scale;
+  // For the view between ticks (bfbc2_smooth_view.cpp).
+  aim.yaw_scale.store(scale, std::memory_order_relaxed);
+  aim.pitch_scale.store(pitch_scale, std::memory_order_relaxed);
+  if (motion.dx == 0.0 && motion.dy == 0.0) return;
 
   // Mouse counts are distances, independent of frame duration. Preserve
   // controller input and reduce even a multi-turn flick to one revolution.
-  const double yaw = yaw_step.f64 + dx * scale;
-  const double pitch = pitch_step.f64 + dy * scale;
+  const double yaw = yaw_step.f64 + motion.dx * scale;
+  const double pitch = pitch_step.f64 + motion.dy * pitch_scale;
   if (std::isfinite(yaw) && std::isfinite(pitch)) {
     yaw_step.f64 = std::fmod(yaw, 2.0 * std::numbers::pi);
     pitch_step.f64 = pitch;
+    aim.yaw_total.store(aim.yaw_total.load(std::memory_order_relaxed) + motion.dx * scale, std::memory_order_relaxed);
+    aim.pitch_total.store(aim.pitch_total.load(std::memory_order_relaxed) + motion.dy * pitch_scale,
+                          std::memory_order_relaxed);
   }
 }

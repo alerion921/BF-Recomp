@@ -29,6 +29,44 @@ name = "Bfbc2ConnectProfile"
 registers = ["r3", "ctx"]
 after_instruction = false
 
+# The world camera on its way to the renderer, once per frame. The hook may
+# replace r4 (the transform) with one it wrote below r3.
+[[midasm_hook]]
+address = 0x82DE4C88
+name = "Bfbc2SmoothView"
+registers = ["r3", "r4", "r29"]
+after_instruction = false
+
+# The first-person weapon is drawn through a copy of the world view, at r3,
+# with a field of view of its own.
+[[midasm_hook]]
+address = 0x82C400AC
+name = "Bfbc2WeaponView"
+registers = ["r3"]
+after_instruction = false
+
+# Milliseconds (r4) by which an interface update advances the Flash movies.
+[[midasm_hook]]
+address = 0x8310DCB0
+name = "Bfbc2MovieTime"
+registers = ["r4"]
+after_instruction = false
+
+# Emitters that end after a number of updates: the count (r11), its limit (r10)
+# and the emitter's age (f13), just before they are compared.
+[[midasm_hook]]
+address = 0x82F6FE68
+name = "Bfbc2EmitterFrames"
+registers = ["r11", "r10", "f13"]
+after_instruction = false
+
+# Interface updates (r11) since the Onslaught clock was last sent to the HUD.
+[[midasm_hook]]
+address = 0x82D9CC70
+name = "Bfbc2LevelTimerSync"
+registers = ["r11"]
+after_instruction = false
+
 [functions]
 0x82B80088 = {}
 0x82B83978 = {}

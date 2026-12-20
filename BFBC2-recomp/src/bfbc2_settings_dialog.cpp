@@ -460,6 +460,8 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
 
       DrawBool("bfbc2_realtime_frames", "Unlock gameplay FPS",
                "Use elapsed time for client frames. Turn off to restore console timing.");
+      DrawBool("bfbc2_smooth_match_camera", "Smooth camera in matches",
+               "Multiplayer and Onslaught simulate 30 times a second. Moves the view on every frame between.");
       if (IsLiveSetting("gpu.frame_limit")) {
         const double limit = rex::cvar::Query<double>("gpu.frame_limit");
         bool enabled = limit > 0.0;
