@@ -13,6 +13,7 @@
 #include <rex/gpu/graphics_system.h>
 #include <utility>
 
+#include "bfbc2_keybinds.h"
 #include "bfbc2_live_settings.h"
 #include "bfbc2_pc_text.h"
 #include "bfbc2_pc_ui.h"
@@ -20,37 +21,18 @@
 #include "bfbc2_regpu_menu.h"
 #endif
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace bfbc2 {
 namespace {
-
-struct KeybindSpec {
-  const char* cvar;
-  const char* label;
-};
-
-constexpr std::array<KeybindSpec, RuntimeSettingsView::kKeybindCount>
-    kKeybinds = {{
-        {"keybind_lstick_up", "Move forward"},
-        {"keybind_lstick_down", "Move backward"},
-        {"keybind_lstick_left", "Move left"},
-        {"keybind_lstick_right", "Move right"},
-        {"keybind_lstick_press", "Sprint (LS click)"},
-        {"keybind_right_trigger", "Fire (RT)"},
-        {"keybind_left_trigger", "Zoom / aim (LT)"},
-        {"keybind_a", "Jump / menu confirm (A)"},
-        {"keybind_b", "Use / enter vehicle / back (B)"},
-        {"keybind_x", "Reload (X)"},
-        {"keybind_y", "Switch weapon (Y)"},
-        {"keybind_left_shoulder", "Grenade (LB)"},
-        {"keybind_right_shoulder", "Melee (RB)"},
-        {"keybind_rstick_press", "Crouch (RS click)"},
-        {"keybind_dpad_up", "Camera / D-pad up"},
-        {"keybind_dpad_down", "Gadget 2 / D-pad down"},
-        {"keybind_dpad_left", "Grenade launcher / D-pad left"},
-        {"keybind_dpad_right", "Gadget 1 / D-pad right"},
-        {"keybind_back", "Scoreboard / spot (Back)"},
-        {"keybind_start", "Pause menu (Start)"},
-    }};
 
 constexpr std::array<const char*, 7> kAnisotropyLabels = {
     "Game default", "Off", "1x", "2x", "4x", "8x", "16x"};
@@ -93,6 +75,64 @@ int NativeAntialiasingIndex(const std::string& mode) {
   return 0;
 }
 
+// Mouse buttons that the menu toolkit does not hear of. The input system does not
+// either while this menu is open.
+const char* ExtraMouseButtonDown() {
+#ifdef _WIN32
+  DWORD process = 0;
+  GetWindowThreadProcessId(GetForegroundWindow(), &process);
+  if (process != GetCurrentProcessId()) return nullptr;
+  constexpr std::pair<int, const char*> kButtons[] = {
+      {VK_MBUTTON, "MMB"}, {VK_XBUTTON1, "Mouse4"}, {VK_XBUTTON2, "Mouse5"}};
+  for (const auto& [code, name] : kButtons) {
+    if (GetAsyncKeyState(code) & 0x8000) return name;
+  }
+#endif
+  return nullptr;
+}
+
+// The key for which the test holds, by the input system's name.
+template <typename Test>
+std::string FindKey(Test&& test) {
+  for (int i = 0; i < 26; ++i) {
+    if (test(static_cast<ImGuiKey>(ImGuiKey_A + i))) return std::string(1, char('A' + i));
+  }
+  for (int i = 0; i < 10; ++i) {
+    if (test(static_cast<ImGuiKey>(ImGuiKey_0 + i))) return std::string(1, char('0' + i));
+    if (test(static_cast<ImGuiKey>(ImGuiKey_Keypad0 + i))) return "Numpad" + std::to_string(i);
+  }
+  for (int i = 0; i < 12; ++i) {
+    if (test(static_cast<ImGuiKey>(ImGuiKey_F1 + i))) return "F" + std::to_string(i + 1);
+  }
+  constexpr std::pair<ImGuiKey, const char*> kKeys[] = {
+      {ImGuiKey_Space, "Space"},          {ImGuiKey_Enter, "Return"},
+      {ImGuiKey_KeypadEnter, "Return"},   {ImGuiKey_Escape, "Escape"},
+      {ImGuiKey_Tab, "Tab"},              {ImGuiKey_Backspace, "Backspace"},
+      {ImGuiKey_LeftShift, "Shift"},      {ImGuiKey_RightShift, "Shift"},
+      {ImGuiKey_LeftCtrl, "Control"},     {ImGuiKey_RightCtrl, "Control"},
+      {ImGuiKey_LeftAlt, "Alt"},          {ImGuiKey_RightAlt, "Alt"},
+      {ImGuiKey_UpArrow, "Up"},           {ImGuiKey_DownArrow, "Down"},
+      {ImGuiKey_LeftArrow, "Left"},       {ImGuiKey_RightArrow, "Right"},
+      {ImGuiKey_Insert, "Insert"},        {ImGuiKey_Delete, "Delete"},
+      {ImGuiKey_Home, "Home"},            {ImGuiKey_End, "End"},
+      {ImGuiKey_PageUp, "PageUp"},        {ImGuiKey_PageDown, "PageDown"},
+      {ImGuiKey_CapsLock, "CapsLock"},    {ImGuiKey_NumLock, "NumLock"},
+      {ImGuiKey_ScrollLock, "ScrollLock"}, {ImGuiKey_Pause, "Pause"},
+      {ImGuiKey_GraveAccent, "Backtick"}, {ImGuiKey_Minus, "Minus"},
+      {ImGuiKey_Equal, "Plus"},           {ImGuiKey_LeftBracket, "LBracket"},
+      {ImGuiKey_RightBracket, "RBracket"}, {ImGuiKey_Backslash, "Backslash"},
+      {ImGuiKey_Semicolon, "Semicolon"},  {ImGuiKey_Apostrophe, "Quote"},
+      {ImGuiKey_Comma, "Comma"},          {ImGuiKey_Period, "Period"},
+      {ImGuiKey_Slash, "Slash"},          {ImGuiKey_KeypadAdd, "NumpadPlus"},
+      {ImGuiKey_KeypadSubtract, "NumpadMinus"}, {ImGuiKey_KeypadMultiply, "NumpadStar"},
+      {ImGuiKey_KeypadDivide, "NumpadSlash"},
+  };
+  for (const auto& [key, name] : kKeys) {
+    if (test(key)) return name;
+  }
+  return {};
+}
+
 }  // namespace
 
 RuntimeSettingsDialog::RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online)
@@ -105,9 +145,10 @@ void RuntimeSettingsDialog::Hide() {
 }
 void RuntimeSettingsDialog::Toggle() { visible() ? Hide() : Show(); }
 bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
-  if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) Toggle();
-  if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) online_.Trigger();
-  if (ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
+  const bool keys_free = !view_.capturing();
+  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F1, false)) Toggle();
+  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F9, false)) online_.Trigger();
+  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
     rex::cvar::SetFlagByName("show_fps_counter",
         rex::cvar::Query<bool>("show_fps_counter") ? "false" : "true");
   }
@@ -247,20 +288,159 @@ void RuntimeSettingsView::Show() {
   visible_ = true;
   just_shown_ = true;
   status_.clear();
-  ReloadKeybinds();
+  capture_action_ = -1;
 }
 
 void RuntimeSettingsView::Hide() {
   visible_ = false;
+  capture_action_ = -1;
 }
 
-void RuntimeSettingsView::ReloadKeybinds() {
-  for (size_t i = 0; i < kKeybinds.size(); ++i) {
-    const std::string value =
-        rex::cvar::GetFlagByName(kKeybinds[i].cvar);
-    std::snprintf(keybind_values_[i].data(), keybind_values_[i].size(), "%s",
-                  value.c_str());
+// Gives an action its keys. A key does one thing, so other actions lose it.
+void RuntimeSettingsView::SetKeys(size_t action, const std::vector<std::string>& keys) {
+  const auto& target = keybinds::kActions[action];
+  if (!Apply(target.cvar, keybinds::JoinKeys(keys))) return;
+  std::string shown;
+  for (const std::string& key : keys) {
+    if (!shown.empty()) shown += ", ";
+    shown += keybinds::DisplayName(key);
   }
+  std::string message = std::string(target.label) + ": " + (shown.empty() ? "no key" : shown) + ".";
+  for (size_t i = 0; i < keybinds::kActions.size(); ++i) {
+    if (i == action) continue;
+    const auto& other = keybinds::kActions[i];
+    auto rest = keybinds::BoundKeys(other.cvar);
+    const size_t before = rest.size();
+    std::erase_if(rest, [&keys](const std::string& key) {
+      return std::find(keys.begin(), keys.end(), key) != keys.end();
+    });
+    if (rest.size() == before) continue;
+    if (!Apply(other.cvar, keybinds::JoinKeys(rest))) return;
+    message += std::string(" Taken from \"") + other.label + "\"" + (rest.empty() ? ", which has no key now." : ".");
+  }
+  status_ = message;
+}
+
+void RuntimeSettingsView::DrawKeybinds() {
+  ImGui::TextDisabled("Click a key and press the new one. Right-click removes it, + adds another. "
+                      "The first key is shown in the game.");
+  // Changes wait until the table is drawn.
+  int change = -1;
+  std::vector<std::string> new_keys;
+  if (ImGui::BeginTable("##keybind-table", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                                                  ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+    ImGui::TableSetupColumn("Keys", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+    ImGui::TableSetupColumn("##default", ImGuiTableColumnFlags_WidthStretch, 0.12f);
+    for (size_t i = 0; i < keybinds::kActions.size(); ++i) {
+      const auto& action = keybinds::kActions[i];
+      if (!IsLiveSetting(action.cvar)) continue;
+      const auto keys = keybinds::BoundKeys(action.cvar);
+      ImGui::PushID(static_cast<int>(i));
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(action.label);
+      ImGui::TableSetColumnIndex(1);
+      for (size_t k = 0; k <= keys.size() && k < 4; ++k) {
+        if (k) ImGui::SameLine();
+        ImGui::PushID(static_cast<int>(k));
+        const bool one_more = k == keys.size();
+        if (ImGui::Button(one_more ? "+" : keybinds::DisplayName(keys[k]).c_str())) {
+          capture_action_ = static_cast<int>(i);
+          capture_slot_ = k;
+          capture_ready_ = capture_done_ = false;
+        }
+        if (!one_more && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+          change = static_cast<int>(i);
+          new_keys = keys;
+          new_keys.erase(new_keys.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("%s", one_more ? "Add a key" : "Click to change, right-click to remove");
+        }
+        ImGui::PopID();
+      }
+      ImGui::TableSetColumnIndex(2);
+      const auto standard = keybinds::ParseKeys(action.keys);
+      if (keys != standard && ImGui::Button("Default")) {
+        change = static_cast<int>(i);
+        new_keys = standard;
+      }
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  if (ImGui::Button("Reset all keys")) {
+    for (const auto& action : keybinds::kActions) {
+      if (!Apply(action.cvar, action.keys)) return;
+    }
+    status_ = "All keys are back to the PC layout.";
+  }
+  if (change >= 0) SetKeys(static_cast<size_t>(change), new_keys);
+  DrawCapture(ImGui::GetIO());
+}
+
+void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
+  if (!capturing()) return;
+  constexpr const char* kTitle = "Press a key##bfbc2-capture";
+  if (!ImGui::IsPopupOpen(kTitle)) ImGui::OpenPopup(kTitle);
+  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
+                          ImVec2(0.5f, 0.5f));
+  if (!ImGui::BeginPopupModal(kTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+    return;
+  }
+  const size_t index = static_cast<size_t>(capture_action_);
+  const auto& action = keybinds::kActions[index];
+  // Escape is a sensible key for these two. For the others it means no change.
+  const std::string_view cvar = action.cvar;
+  const bool takes_escape = cvar == "keybind_start" || cvar == "keybind_b";
+  ImGui::TextUnformatted(action.label);
+  ImGui::Spacing();
+  ImGui::TextUnformatted("Press a key, a mouse button or turn the wheel.");
+  ImGui::TextDisabled(takes_escape ? "F1 cancels." : "Escape cancels.");
+
+  auto down = [](ImGuiKey key) { return ImGui::IsKeyDown(key); };
+  const char* extra = ExtraMouseButtonDown();
+  const bool held = !FindKey(down).empty() || io.MouseDown[0] || io.MouseDown[1] || extra;
+  if (!capture_ready_ || capture_done_) {
+    // The click that opened this has to end first. And the new key has to be let
+    // go, so that it does not also press something in the menu.
+    if (!held) {
+      if (capture_done_) {
+        capture_action_ = -1;
+        ImGui::CloseCurrentPopup();
+      }
+      capture_ready_ = true;
+    }
+    ImGui::EndPopup();
+    return;
+  }
+
+  std::string key = FindKey([](ImGuiKey k) { return ImGui::IsKeyPressed(k, false); });
+  if (key.empty() && io.MouseClicked[0]) key = "LMB";
+  if (key.empty() && io.MouseClicked[1]) key = "RMB";
+  if (key.empty() && extra) key = extra;
+  if (key.empty() && io.MouseWheel != 0.0f) key = io.MouseWheel > 0.0f ? "WheelUp" : "WheelDown";
+  if (key == "F1" || (key == "Escape" && !takes_escape)) {
+    capture_done_ = true;
+  } else if (key == "F2" || key == "F4" || key == "F9") {
+    status_ = key + " already belongs to the recomp. Choose another key.";
+    capture_done_ = true;
+  } else if (!key.empty()) {
+    auto keys = keybinds::BoundKeys(action.cvar);
+    const size_t slot = std::min(capture_slot_, keys.size());
+    if (slot < keys.size()) keys[slot] = key;
+    else keys.push_back(key);
+    // The same key twice: keep the place that was just chosen.
+    for (size_t i = keys.size(); i-- > 0;) {
+      if (i != slot && keys[i] == key) keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    SetKeys(index, keys);
+    capture_done_ = true;
+  }
+  ImGui::EndPopup();
 }
 
 bool RuntimeSettingsView::Apply(std::string_view name,
@@ -407,7 +587,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
 
   if (just_shown_) {
     just_shown_ = false;
-  } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+  } else if (!capturing() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     Hide();
     return;
   }
@@ -462,6 +642,12 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
                "Use elapsed time for client frames. Turn off to restore console timing.");
       DrawBool("bfbc2_smooth_match_camera", "Smooth camera in matches",
                "Multiplayer and Onslaught simulate 30 times a second. Moves the view on every frame between.");
+      // Moving objects in front of a camera that jumps would look worse.
+      ImGui::BeginDisabled(!rex::cvar::Query<bool>("bfbc2_smooth_match_camera"));
+      DrawBool("bfbc2_smooth_match_objects", "Smooth players, bots and vehicles in matches",
+               "Shows soldiers, vehicles, weapons and their effects between the 30 steps too. "
+               "Needs the smooth camera. Game speed, bots and hits stay the same.");
+      ImGui::EndDisabled();
       if (IsLiveSetting("gpu.frame_limit")) {
         const double limit = rex::cvar::Query<double>("gpu.frame_limit");
         bool enabled = limit > 0.0;
@@ -808,45 +994,8 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
 
       DrawBool("hid_rumble_enabled", "Controller vibration");
 
-      if (ImGui::CollapsingHeader("Mouse and keyboard bindings")) {
-        ImGui::TextDisabled(
-            "Use names such as W, Space, Control, LMB, Mouse4, WheelUp, "
-            "WheelDown, or comma-separated alternatives.");
-        if (ImGui::BeginTable(
-                "##keybind-table", 2,
-                ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
-                    ImGuiTableFlags_SizingStretchProp)) {
-          ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch,
-                                  0.58f);
-          ImGui::TableSetupColumn("Binding",
-                                  ImGuiTableColumnFlags_WidthStretch, 0.42f);
-          for (size_t i = 0; i < kKeybinds.size(); ++i) {
-            if (!IsLiveSetting(kKeybinds[i].cvar)) {
-              continue;
-            }
-            ImGui::PushID(static_cast<int>(i));
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(kKeybinds[i].label);
-            ImGui::TableSetColumnIndex(1);
-            ImGui::SetNextItemWidth(-1.0f);
-            const bool submitted = ImGui::InputText(
-                "##binding", keybind_values_[i].data(),
-                keybind_values_[i].size(),
-                ImGuiInputTextFlags_EnterReturnsTrue);
-            if (submitted || ImGui::IsItemDeactivatedAfterEdit()) {
-              if (!Apply(kKeybinds[i].cvar, keybind_values_[i].data())) {
-                const std::string current =
-                    rex::cvar::GetFlagByName(kKeybinds[i].cvar);
-                std::snprintf(keybind_values_[i].data(),
-                              keybind_values_[i].size(), "%s",
-                              current.c_str());
-              }
-            }
-            ImGui::PopID();
-          }
-          ImGui::EndTable();
-        }
+      if (ImGui::CollapsingHeader("Mouse and keyboard bindings", ImGuiTreeNodeFlags_DefaultOpen)) {
+        DrawKeybinds();
       }
       ImGui::EndTabItem();
     }

@@ -30,6 +30,7 @@
 
 #include "generated/default/bfbc2_recomp_init.h"
 
+#include "bfbc2_keybinds.h"
 #include "bfbc2_frontend_settings.h"
 #ifdef _WIN32
 #include "bfbc2_host_diagnostics.h"
@@ -56,6 +57,8 @@ REXCVAR_DEFINE_BOOL(bfbc2_realtime_frames, true, "BFBC2",
                     "Use elapsed time for client frames while keeping the original simulation rate");
 REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_camera, true, "BFBC2",
                     "Move the view between the 30 simulation ticks a second of multiplayer and Onslaught");
+REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_objects, true, "BFBC2",
+                    "Move soldiers, bots, vehicles, weapons and effects between those ticks as well");
 REXCVAR_DEFINE_INT32(bfbc2_menu_fps, 30, "BFBC2",
                      "Additional main menu frame limit (0 follows gameplay)").range(0, 240);
 REXCVAR_DEFINE_STRING(
@@ -122,41 +125,6 @@ constexpr char kTestSettingsPath[] =
     "\\Device\\Bfbc2GameplayTestSettings\\XenonGameSettings.cfg";
 
 static_assert(sizeof(kGameModulePath) <= sizeof(kSplashModulePath));
-
-// Bad Company 2's PC layout over the SDK's generic keyboard pad. A bind the
-// player has changed keeps their value. The game's controller actions:
-// A jump, B use/enter, X reload, Y switch weapon, LB grenade, RB melee,
-// right-stick click crouch, Back scoreboard/spot, d-pad gadgets.
-struct PcKeybind {
-  const char* cvar;
-  const char* keys;
-};
-constexpr PcKeybind kPcKeybinds[] = {
-    {"keybind_left_trigger", "RMB"},
-    {"keybind_right_trigger", "LMB"},
-    {"keybind_lstick_press", "Shift"},
-    {"keybind_a", "Space, Return"},
-    {"keybind_b", "E, Backspace"},
-    {"keybind_x", "R"},
-    {"keybind_y", "1, 2, WheelUp, WheelDown"},
-    {"keybind_left_shoulder", "G"},
-    {"keybind_right_shoulder", "F, V"},
-    {"keybind_rstick_press", "C, Control"},
-    {"keybind_dpad_up", "Up, T"},
-    {"keybind_dpad_left", "Left, 3"},
-    {"keybind_dpad_right", "Right, 4"},
-    {"keybind_dpad_down", "Down, 5"},
-    {"keybind_back", "Tab, Q"},
-    {"keybind_start", "Escape"},
-};
-
-void ApplyPcKeybindDefaults() {
-  for (const PcKeybind& bind : kPcKeybinds) {
-    if (!rex::cvar::HasNonDefaultValue(bind.cvar)) {
-      rex::cvar::SetFlagByName(bind.cvar, bind.keys);
-    }
-  }
-}
 
 bool RegisterGameplayTestSettings(rex::filesystem::IFileSystem& files) {
   const std::string settings_root = REXCVAR_GET(gameplay_test_settings_root);
@@ -298,7 +266,7 @@ rex::Result<void> Bfbc2RecompApp::OnInit() {
                   active ? (*active)->GetText() : (full ? "full (pending)" : "fast (pending)"));
     }
   }
-  ApplyPcKeybindDefaults();
+  bfbc2::keybinds::ApplyDefaults();
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
   bfbc2::pc_ui::Install(REX_PATHS().cache_root.Get());
 #endif

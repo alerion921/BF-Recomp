@@ -3,6 +3,8 @@
 // as key caps showing the current PC bindings; no game assets are shipped.
 #include "bfbc2_pc_ui.h"
 
+#include "bfbc2_keybinds.h"
+
 #if defined(_WIN32) && defined(BFBC2_HAS_NATIVE_X_RENDERER)
 
 #include <algorithm>
@@ -78,19 +80,6 @@ std::string_view Trim(std::string_view s) {
   return s;
 }
 
-std::string FirstKeyName(const char* cvar) {
-  const std::string raw = rex::cvar::GetFlagByName(cvar);
-  std::string_view rest(raw);
-  while (!rest.empty()) {
-    const size_t comma = rest.find(',');
-    const std::string_view token = Trim(comma == std::string_view::npos ? rest : rest.substr(0, comma));
-    if (!token.empty()) return std::string(token);
-    if (comma == std::string_view::npos) break;
-    rest.remove_prefix(comma + 1);
-  }
-  return {};
-}
-
 // A key as an icon label: a short name, or a mouse picture ("@L", "@R", "@W").
 std::wstring KeyLabel(int vk) {
   switch (vk) {
@@ -106,7 +95,7 @@ std::wstring KeyLabel(int vk) {
     case VK_SPACE: return L"SPACE";
     case VK_TAB: return L"TAB";
     case VK_ESCAPE: return L"ESC";
-    case VK_RETURN: return L"\u21B5";
+    case VK_RETURN: return L"ENTER";
     case VK_BACK: return L"\u232B";
     case VK_UP: return L"\u2191";
     case VK_DOWN: return L"\u2193";
@@ -172,7 +161,7 @@ std::wstring LabelForKeyName(std::string_view name) {
 }
 
 std::wstring BoundLabel(const char* cvar) {
-  const std::string token = FirstKeyName(cvar);
+  const std::string token = bfbc2::keybinds::FirstKey(cvar);
   return token.empty() ? L"-" : LabelForKeyName(token);
 }
 
@@ -224,41 +213,64 @@ uint64_t Signature() {
   return hash;
 }
 
-// Text coverage (0..255) for a w*h box, largest bold font that fits.
+// Text coverage (0..255) for a w*h box: the largest bold font whose letters fit,
+// placed by what is drawn. Line heights differ between fonts, and centering by
+// them cut the lower part off single letters.
 std::vector<uint8_t> RenderLabel(const wchar_t* text, int w, int h) {
   std::vector<uint8_t> cover(size_t(w) * h, 0);
+  const int canvas_w = w * 4, canvas_h = h * 4;
   HDC dc = CreateCompatibleDC(nullptr);
   BITMAPINFO bi{};
-  bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+  bi.bmiHeader = {sizeof(BITMAPINFOHEADER), canvas_w, -canvas_h, 1, 32, BI_RGB};
   void* bits = nullptr;
   HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!bmp || !bits) {
+    DeleteDC(dc);
+    return cover;
+  }
   HGDIOBJ old_bmp = SelectObject(dc, bmp);
   const int len = int(wcslen(text));
-  const int max_w = w - 4;
-  for (int size = int(h * (len > 1 ? 0.62 : 1.05)); size >= 6; --size) {
+  const int room_w = std::max(4, w - std::max(4, w / 5));
+  const int room_h = std::max(4, int(h * (len > 1 ? 0.5 : 0.62)));
+  for (int size = int(h * 1.1); size >= 6; --size) {
     HFONT font = CreateFontW(-size, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
                              len > 1 ? L"Bahnschrift SemiBold Condensed" : L"Segoe UI Symbol");
     HGDIOBJ old_font = SelectObject(dc, font);
-    SIZE ext{};
-    GetTextExtentPoint32W(dc, text, len, &ext);
-    if (ext.cx <= max_w || size == 6) {
-      memset(bits, 0, size_t(w) * h * 4);
-      SetBkMode(dc, TRANSPARENT);
-      SetTextColor(dc, RGB(255, 255, 255));
-      RECT r{0, 0, w, h};
-      DrawTextW(dc, text, len, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-      GdiFlush();
-      auto* px = static_cast<const uint8_t*>(bits);
-      for (size_t i = 0; i < cover.size(); ++i) {
-        cover[i] = std::max({px[i * 4], px[i * 4 + 1], px[i * 4 + 2]});
-      }
-      SelectObject(dc, old_font);
-      DeleteObject(font);
-      break;
-    }
+    memset(bits, 0, size_t(canvas_w) * canvas_h * 4);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT r{0, 0, canvas_w, canvas_h};
+    DrawTextW(dc, text, len, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    GdiFlush();
     SelectObject(dc, old_font);
     DeleteObject(font);
+    const auto* px = static_cast<const uint8_t*>(bits);
+    auto ink = [px, canvas_w](int x, int y) {
+      const uint8_t* p = px + (size_t(y) * canvas_w + x) * 4;
+      return std::max({p[0], p[1], p[2]});
+    };
+    int x0 = canvas_w, y0 = canvas_h, x1 = -1, y1 = -1;
+    for (int y = 0; y < canvas_h; ++y) {
+      for (int x = 0; x < canvas_w; ++x) {
+        if (ink(x, y) < 48) continue;
+        x0 = std::min(x0, x);
+        x1 = std::max(x1, x);
+        y0 = std::min(y0, y);
+        y1 = std::max(y1, y);
+      }
+    }
+    if (x1 < 0) break;
+    const int ink_w = x1 - x0 + 1, ink_h = y1 - y0 + 1;
+    if ((ink_w > room_w || ink_h > room_h) && size > 6) continue;
+    const int from_x = x0 - (w - ink_w) / 2, from_y = y0 - (h - ink_h) / 2;
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const int sx = from_x + x, sy = from_y + y;
+        if (sx >= 0 && sx < canvas_w && sy >= 0 && sy < canvas_h) cover[size_t(y) * w + x] = ink(sx, sy);
+      }
+    }
+    break;
   }
   SelectObject(dc, old_bmp);
   DeleteObject(bmp);

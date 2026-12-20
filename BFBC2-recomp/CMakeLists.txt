@@ -42,11 +42,19 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
             src/bfbc2_frame_timing.cpp
             src/bfbc2_mouse_look.cpp
             src/bfbc2_smooth_view.cpp
+            src/bfbc2_smooth_objects.cpp
             src/bfbc2_ui_clock.cpp
             src/bfbc2_effect_frames.cpp
         )
     endif()
 endforeach()
+# The function that places an effect (bfbc2_smooth_objects.cpp), in each module.
+if(TARGET bfbc2_recomp_Game)
+    target_compile_definitions(bfbc2_recomp_Game PRIVATE BFBC2_SET_EFFECT_TRANSFORM=82CCF4F0)
+endif()
+if(TARGET bfbc2_recomp_GameDlc)
+    target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_SET_EFFECT_TRANSFORM=82C71B28)
+endif()
 
 # Older launcher builds and their CMake caches explicitly select ReGPU.
 # Keep its sources available, but exclude it from BC2's ReXGlue build.
@@ -78,6 +86,7 @@ set_source_files_properties(src/bfbc2_gzip.cpp PROPERTIES INCLUDE_DIRECTORIES "$
 # separate port. None are used by the normal guest renderer.
 set(BFBC2_RECOMP_SOURCES
     src/bfbc2_frontend_settings.cpp
+    src/bfbc2_keybinds.cpp
     src/bfbc2_live_settings.cpp
     src/bfbc2_online.cpp
     src/bfbc2_package_manifest.cpp

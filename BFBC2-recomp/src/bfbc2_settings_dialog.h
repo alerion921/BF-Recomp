@@ -1,8 +1,8 @@
 #pragma once
 
-#include <array>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include <rex/ui/ui_system.h>
 #include <string_view>
@@ -12,15 +12,18 @@ namespace bfbc2 {
 
 class RuntimeSettingsView {
  public:
-  static constexpr size_t kKeybindCount = 20;
   explicit RuntimeSettingsView(std::filesystem::path config_path);
   void Show();
   void Hide();
   bool visible() const { return visible_; }
+  // Waiting for a key to bind. Every key belongs to that then.
+  bool capturing() const { return capture_action_ >= 0; }
   void Draw(ImGuiIO& io, bool embedded);
 
  private:
-  void ReloadKeybinds();
+  void DrawKeybinds();
+  void DrawCapture(ImGuiIO& io);
+  void SetKeys(size_t action, const std::vector<std::string>& keys);
   void ReGpuGraphics();
   void SaveRestart(std::string_view name, std::string_view value);
   void SaveNativeRestart(std::string_view name, std::string_view value);
@@ -32,7 +35,9 @@ class RuntimeSettingsView {
   bool visible_ = false;
   bool just_shown_ = false;
   std::string status_;
-  std::array<std::array<char, 64>, kKeybindCount> keybind_values_{};
+  int capture_action_ = -1;  // into keybinds::kActions
+  size_t capture_slot_ = 0;  // which of its keys, or one more
+  bool capture_ready_ = false, capture_done_ = false;
 };
 
 class RuntimeSettingsDialog final : public rex::ui::DialogBase {

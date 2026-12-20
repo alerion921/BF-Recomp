@@ -67,6 +67,242 @@ name = "Bfbc2LevelTimerSync"
 registers = ["r11"]
 after_instruction = false
 
+# Smooth matches: see src/bfbc2_smooth_view.cpp and src/bfbc2_smooth_objects.cpp.
+# Right after the simulation of a frame. r26: one step per frame (campaign),
+# r27: the ticks of a match.
+[[midasm_hook]]
+address = 0x82C09B78
+name = "Bfbc2ClientStep"
+registers = ["r26", "r27"]
+after_instruction = false
+
+# Draw data that has just been given an object's place in the world: r3 the
+# object, r4 the draw data + 64.
+[[midasm_hook]]
+address = 0x82C3D710
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C494BC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C495B4
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C49740
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C49940
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F0F8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F3C4
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F5C8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F7F0
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F9CC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C52D14
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C56458
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C58468
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C5865C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C587C8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D33624
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D37270
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D373BC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C0DC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C2C8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B38F8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B3C5C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B4188
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+# The one that is given its place after that call: r30 the object, r31 the data.
+[[midasm_hook]]
+address = 0x82D3C414
+name = "Bfbc2SmoothItem"
+registers = ["r30", "r31"]
+after_instruction = false
+
+# Draw data (r31) of an animated model (r28): soldiers and weapons.
+[[midasm_hook]]
+address = 0x82C55DBC
+name = "Bfbc2SmoothSkinned"
+registers = ["r31", "r28"]
+after_instruction = false
+
+# The bones of an assembled object's parts: r29, r30 of them, r28 the object.
+[[midasm_hook]]
+address = 0x82C3D168
+name = "Bfbc2SmoothParts"
+registers = ["r29", "r30", "r28", "r5", "r7"]
+after_instruction = false
+
+# A tank's track: r30 the draw data, r31 the track.
+[[midasm_hook]]
+address = 0x82C4F24C
+name = "Bfbc2SmoothTracks"
+registers = ["r30", "r31"]
+after_instruction = false
+
+# Bending parts: draw data and r21, the entry of the part.
+[[midasm_hook]]
+address = 0x82C4F440
+name = "Bfbc2SmoothPartBones"
+registers = ["r30", "r21"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F660
+name = "Bfbc2SmoothPartBones"
+registers = ["r31", "r21"]
+after_instruction = false
+
+# Other animated objects: draw data, then the object or its entry.
+[[midasm_hook]]
+address = 0x82C4969C
+name = "Bfbc2SmoothBones160"
+registers = ["r31", "r19"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C5871C
+name = "Bfbc2SmoothBones208"
+registers = ["r31", "r30"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C33C
+name = "Bfbc2SmoothBones208"
+registers = ["r31", "r30"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B396C
+name = "Bfbc2SmoothBones152"
+registers = ["r31", "r30"]
+after_instruction = false
+
+# Each frame, an effect that follows an object: r5 its transform, r30 what holds it.
+[[midasm_hook]]
+address = 0x82CDA700
+name = "Bfbc2AttachedEffect"
+registers = ["r5", "r30"]
+after_instruction = false
+
+# An effect is placed: r30 the effects, r4 its number, r5 its transform.
+[[midasm_hook]]
+address = 0x82C71B44
+name = "Bfbc2PlaceEffect"
+registers = ["r30", "r4", "r5"]
+after_instruction = false
+
+# Once a frame, before the effects move on. r31: the world.
+[[midasm_hook]]
+address = 0x82CE8C78
+name = "Bfbc2MoveEffects"
+registers = ["r31", "ctx"]
+after_instruction = false
+
 [functions]
 0x82B80088 = {}
 0x82B83978 = {}

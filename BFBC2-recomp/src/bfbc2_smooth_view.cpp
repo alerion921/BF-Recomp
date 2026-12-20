@@ -1,16 +1,16 @@
-// Compiled into Game and GameDlc. The hook runs once per rendered frame, where
-// the game hands the world camera to its renderer.
+// Compiled into Game and GameDlc. Two hooks run once per client frame: after the
+// simulation, and where the game hands the world camera to its renderer.
 //
 // The campaign simulates once per frame, but a match (multiplayer, Onslaught)
 // simulates 30 ticks a second and leaves the camera where the last tick put it.
 // Between ticks this moves the rendered view only: from the previous tick's
-// place to the last one's, and turned by the mouse counts that the next tick
-// will add to the aim. The game's own camera, aim and network state stay as
-// they are.
+// place to the last one's. On foot it also turns by the mouse counts that the
+// next tick will add to the aim. The game's own camera, aim and network state
+// stay as they are. bfbc2_smooth_objects.cpp does the same for what is seen.
 //
 // The last tick also placed the first-person weapon in the world, in front of
 // the camera it had then. Seen from the moved view it would jump back with every
-// tick, so a second hook draws it through the view that it was placed for.
+// tick, so another hook draws it through the view that it was placed for.
 #include "bfbc2_recomp_init.h"
 
 #include <algorithm>
@@ -24,6 +24,7 @@
 
 #include "bfbc2_aim_motion.h"
 #include "bfbc2_settings_access.h"
+#include "bfbc2_tick_frame.h"
 #include <rex/hid/input_system.h>
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
@@ -36,7 +37,7 @@ using Clock = std::chrono::steady_clock;
 
 // Rows of the guest's camera transform: right, up, backward, position.
 using GuestMatrix = std::array<rex::be_f32, 16>;
-using Matrix = std::array<float, 16>;
+using bfbc2::Matrix;
 
 constexpr double kTicksPerSecond = 30.0;
 
@@ -45,7 +46,6 @@ struct Axis {
   // +1 or -1 by the game's conventions when the camera follows the aim.
   double fed_moved = 0, fed_fed = 0;
   int samples = 0;
-  double residual = 0;  // the last tick's turn that did not come from the mouse
 
   void Learn(double moved, double fed) {
     if (std::abs(fed) < 0.001) return;
@@ -64,13 +64,13 @@ struct Axis {
 
 struct State {
   bool valid = false;
-  uint32_t camera = 0, updates = 0;
-  Matrix raw{};
+  uint32_t camera = 0, updates = 0, tick = 0;
+  // The last tick's camera, and where the way to it starts.
+  Matrix last{}, start{};
   Axis yaw, pitch;
   double yaw_total = 0, pitch_total = 0;
-  std::array<double, 3> moved{};
-  bool ticked = false, per_frame = false;
-  Clock::time_point last_tick{};
+  std::array<float, 3> moved{};
+  Clock::time_point last_aim{};
 };
 
 double Yaw(const Matrix& m) { return std::atan2(m[8], m[10]); }
@@ -136,14 +136,80 @@ bool SameTransform(const Matrix& a, const Matrix& b) {
   return true;
 }
 
+// The last frames. Render jobs read them on other threads.
+std::array<bfbc2::TickFrame, 8> g_frames;
+std::atomic<uint32_t> g_frame{0};
+std::array<bfbc2::CameraFrame, 8> g_cameras;
+std::atomic<uint32_t> g_camera{0};
+
+void Publish(const bfbc2::CameraFrame& camera) {
+  const uint32_t next = g_camera.load(std::memory_order_relaxed) + 1;
+  g_cameras[next % g_cameras.size()] = camera;
+  g_camera.store(next, std::memory_order_release);
+}
+
 }  // namespace
+
+bfbc2::TickFrame bfbc2::CurrentTickFrame() {
+  return g_frames[g_frame.load(std::memory_order_acquire) % g_frames.size()];
+}
+
+bool bfbc2::LatestCamera(const TickFrame& frame, CameraFrame& camera) {
+  const uint32_t index = g_camera.load(std::memory_order_acquire);
+  if (!index) return false;
+  camera = g_cameras[index % g_cameras.size()];
+  return frame.frame - camera.frame <= 2;
+}
+
+// Once per client frame, after the simulation and before anything is drawn.
+// r26: 1 when the game simulates one step per frame, which is the campaign.
+// r27: the ticks that a match has just simulated.
+void Bfbc2ClientStep(PPCRegister& single_step, PPCRegister& ticks) {
+  static double ticks_per_frame = 1;
+  static bool filling = false;
+  const uint32_t index = g_frame.load(std::memory_order_relaxed);
+  bfbc2::TickFrame f = g_frames[index % g_frames.size()];
+  const bool was_active = f.active;
+  const bool match = !single_step.u32;
+  const bool ticked = ticks.u32 != 0;
+
+  ++f.frame;
+  ticks_per_frame += 0.05 * ((ticked || !match ? 1.0 : 0.0) - ticks_per_frame);
+  // Nothing to fill in with a tick in every frame, or almost.
+  filling = match && ticks_per_frame < (filling ? 0.93 : 0.85);
+  auto* memory = REX_GUEST_MEMORY();
+  f.active = filling && memory && bfbc2::ReadSetting<bool>("bfbc2.bfbc2_smooth_match_camera", true);
+  f.objects = f.active && bfbc2::ReadSetting<bool>("bfbc2.bfbc2_smooth_match_objects", true);
+  if (ticked || !match) ++f.tick;
+  // What was remembered before a pause is too old.
+  if (f.active && !was_active) f.tick += 2;
+  f.alpha = f.active ? float(TickFraction(*memory)) : 1.0f;
+  g_frames[(index + 1) % g_frames.size()] = f;
+  g_frame.store(index + 1, std::memory_order_release);
+
+  static Clock::time_point start{};
+  static uint32_t first = 0;
+  const auto now = Clock::now();
+  if (!f.active) {
+    start = {};
+  } else if (start == Clock::time_point{}) {
+    start = now;
+    first = f.frame;
+    REXLOG_INFO("[SmoothView] filling in the frames between ticks, objects {}", f.objects ? "too" : "not");
+  } else if (const double seconds = std::chrono::duration<double>(now - start).count(); seconds >= 10.0) {
+    bfbc2::ReportObjects(seconds, f.frame - first);
+    start = now;
+    first = f.frame;
+  }
+}
 
 // r3: the renderer's view being filled, at sp+160. r4: the camera transform it
 // is about to be given. r29: the active camera.
 void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& camera) {
   static State s;
   auto* memory = REX_GUEST_MEMORY();
-  if (!memory || !bfbc2::ReadSetting<bool>("bfbc2.bfbc2_smooth_match_camera", true)) {
+  const bfbc2::TickFrame f = bfbc2::CurrentTickFrame();
+  if (!memory || !f.active) {
     s.valid = false;
     return;
   }
@@ -163,44 +229,53 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
     s.valid = true;
     s.camera = camera.u32;
     s.updates = updates;
-    s.raw = raw;
+    s.tick = f.tick;
+    s.last = s.start = raw;
     s.yaw_total = aim.yaw_total.load(std::memory_order_relaxed);
     s.pitch_total = aim.pitch_total.load(std::memory_order_relaxed);
-    s.yaw.residual = s.pitch.residual = 0;
     s.moved = {};
-    s.ticked = false;
-    s.last_tick = {};
+    s.last_aim = {};
+    Publish({f.frame, f.tick, false, raw, raw});
     return;
   }
 
-  const bool tick = updates != s.updates;
-  if (tick) {
-    // A tick in every frame (the campaign, or a low frame rate): nothing to fill in.
-    s.per_frame = s.ticked;
+  // The soldier's aim moves with the ticks on foot only. In a vehicle, at a
+  // mounted weapon or dead there is none, and the camera is all there is.
+  if (updates != s.updates) {
+    s.updates = updates;
+    s.last_aim = now;
+  }
+  const bool on_foot = s.last_aim != Clock::time_point{} && now - s.last_aim < std::chrono::milliseconds(100);
+
+  if (f.tick != s.tick) {
+    s.tick = f.tick;
     const double yaw_total = aim.yaw_total.load(std::memory_order_relaxed);
     const double pitch_total = aim.pitch_total.load(std::memory_order_relaxed);
     const double fed_yaw = yaw_total - s.yaw_total, fed_pitch = pitch_total - s.pitch_total;
-    const double yaw = Wrap(Yaw(raw) - Yaw(s.raw)), pitch = Pitch(raw) - Pitch(s.raw);
-    double distance = 0;
-    for (size_t i = 0; i < 3; ++i) {
-      s.moved[i] = double(raw[12 + i]) - double(s.raw[12 + i]);
-      distance += s.moved[i] * s.moved[i];
-    }
-    // A cut or a respawn is shown at once.
-    if (s.per_frame || distance > 9.0 || std::abs(yaw) > 1.5 || std::abs(pitch) > 1.5) {
-      s.moved = {};
-      s.yaw.residual = s.pitch.residual = 0;
-    } else {
-      s.yaw.Learn(yaw, fed_yaw);
-      s.pitch.Learn(pitch, fed_pitch);
-      // The mouse's part was already shown before the tick.
-      s.yaw.residual = yaw - s.yaw.Sign() * fed_yaw;
-      s.pitch.residual = pitch - s.pitch.Sign() * fed_pitch;
-    }
-    s.updates = updates;
     s.yaw_total = yaw_total;
     s.pitch_total = pitch_total;
-    s.last_tick = now;
+
+    std::array<float, 3> moved;
+    for (size_t i = 0; i < 3; ++i) moved[i] = raw[12 + i] - s.last[12 + i];
+    const float distance = bfbc2::Length3(moved[0], moved[1], moved[2]);
+    const float change = bfbc2::Length3(moved[0] - s.moved[0], moved[1] - s.moved[1], moved[2] - s.moved[2]);
+    s.moved = moved;
+    double trace = 0;
+    for (size_t i = 0; i < 12; ++i) {
+      if ((i & 3) != 3) trace += double(raw[i]) * double(s.last[i]);
+    }
+    // A cut or a respawn is shown at once. A jet moves as far in a tick, but it
+    // did so in the tick before as well. 1.07 is a turn of 1.5 radians.
+    const bool cut = (distance > 3.0f && change > 3.0f) || trace < 1.07;
+    s.start = cut ? raw : s.last;
+    if (!cut) {
+      s.yaw.Learn(Wrap(Yaw(raw) - Yaw(s.last)), fed_yaw);
+      s.pitch.Learn(Pitch(raw) - Pitch(s.last), fed_pitch);
+      // The mouse's part was already shown before the tick.
+      TurnPitch(s.start, s.pitch.Sign() * fed_pitch);
+      TurnYaw(s.start, s.yaw.Sign() * fed_yaw);
+    }
+    s.last = raw;
 
     static int logged = 0;
     static double logged_yaw = 0;
@@ -210,31 +285,34 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
       REXLOG_INFO("[SmoothView] the camera {} the mouse between ticks (yaw {:+.0f}, pitch {:+.0f})",
                   logged_yaw != 0 ? "follows" : "does not follow", logged_yaw, s.pitch.Sign());
     }
+    static bool logged_vehicle = false;
+    if (!logged_vehicle && !on_foot && !cut && distance > 0.05f) {
+      logged_vehicle = true;
+      REXLOG_INFO("[SmoothView] smoothing a camera that is not the soldier's own");
+    }
   }
-  s.raw = raw;
-  s.ticked = tick;
 
-  // Only while the player aims a soldier: no update means a vehicle, a menu or a death view.
-  if (s.per_frame || now - s.last_tick > std::chrono::milliseconds(100)) return;
+  Matrix shown;
+  for (size_t i = 0; i < shown.size(); ++i) shown[i] = s.start[i] + (s.last[i] - s.start[i]) * f.alpha;
+  bfbc2::Orthonormalize(shown);
 
-  const double remaining = 1.0 - TickFraction(*memory);
-  double yaw = -s.yaw.residual * remaining, pitch = -s.pitch.residual * remaining;
-  if (auto* input = REX_INPUT()) {
+  auto* input = REX_INPUT();
+  if (on_foot && input) {
     const auto motion = input->PeekMotion();
-    yaw += s.yaw.Sign() * std::clamp(motion.dx * aim.yaw_scale.load(std::memory_order_relaxed), -1.0, 1.0);
-    pitch += s.pitch.Sign() * std::clamp(motion.dy * aim.pitch_scale.load(std::memory_order_relaxed), -1.0, 1.0);
+    const double yaw = s.yaw.Sign() *
+        std::clamp(motion.dx * aim.yaw_scale.load(std::memory_order_relaxed), -1.0, 1.0);
+    double pitch = s.pitch.Sign() *
+        std::clamp(motion.dy * aim.pitch_scale.load(std::memory_order_relaxed), -1.0, 1.0);
+    // Not over the top.
+    const double current = Pitch(shown);
+    constexpr double kSteepest = 1.5;
+    if (std::abs(current) < kSteepest) pitch = std::clamp(current + pitch, -kSteepest, kSteepest) - current;
+    else pitch = 0;
+    if (std::isfinite(yaw) && std::isfinite(pitch)) {
+      TurnPitch(shown, pitch);
+      TurnYaw(shown, yaw);
+    }
   }
-  if (!std::isfinite(yaw) || !std::isfinite(pitch)) return;
-  // Not over the top.
-  const double current = Pitch(raw);
-  constexpr double kSteepest = 1.5;
-  if (std::abs(current) < kSteepest) pitch = std::clamp(current + pitch, -kSteepest, kSteepest) - current;
-  else pitch = 0;
-
-  Matrix shown = raw;
-  TurnPitch(shown, pitch);
-  TurnYaw(shown, yaw);
-  for (size_t i = 0; i < 3; ++i) shown[12 + i] = float(raw[12 + i] - s.moved[i] * remaining);
 
   // sp+96 to sp+159 is free in this branch of the function: only its other
   // branch, without a camera, builds an argument there.
@@ -243,6 +321,7 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
   for (size_t i = 0; i < out.size(); ++i) out[i] = shown[i];
   if (!memory->Store(scratch, out)) return;
   transform.u64 = scratch;
+  Publish({f.frame, f.tick, on_foot, raw, shown});
 
   std::lock_guard lock(g_moved_mutex);
   g_moved[g_moved_next % g_moved.size()] = {shown, raw};

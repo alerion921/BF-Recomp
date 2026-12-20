@@ -1,0 +1,402 @@
+// Compiled into Game and GameDlc. A match simulates 30 ticks a second, so
+// soldiers, bots, vehicles, the first-person weapon and the effects on them stay
+// put for several frames and then jump. These hooks sit where the renderer has
+// just copied an object's place or bones into what it will draw, and replace the
+// copy with the place between the last two ticks. Nothing is written back: the
+// simulation, the network, hits and the bots see what they always saw.
+//
+// bfbc2_smooth_view.cpp does the same for the camera, with the same fraction, so
+// a vehicle and the camera inside it move together.
+#include "bfbc2_recomp_init.h"
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "bfbc2_tick_frame.h"
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
+#include <rex/types.h>
+
+// The game's function that gives an effect its place: effects, number, transform.
+// CMakeLists.txt names it, because the two modules have it at different addresses.
+#define BFBC2_JOIN2(a, b) a##b
+#define BFBC2_JOIN(a, b) BFBC2_JOIN2(a, b)
+#define BFBC2_SET_EFFECT BFBC2_JOIN(sub_, BFBC2_SET_EFFECT_TRANSFORM)
+
+namespace {
+
+using bfbc2::BlendStore;
+using bfbc2::Matrix;
+using Layout = bfbc2::BlendStore::Layout;
+
+BlendStore g_objects, g_effects;
+std::atomic<uint32_t> g_weapons{0}, g_effects_moved{0}, g_unreachable{0};
+
+// What a remembered place belongs to.
+enum Kind : uint64_t {
+  kObject = 1, kSkin, kSecondSkin, kWeapon, kSecondWeapon, kParts, kTracks, kBones,
+  kAttachedEffect, kEffect,
+};
+// Passes may draw one object at several levels of detail, each with a number of
+// bones of its own.
+uint64_t Key(Kind kind, uint32_t owner, uint32_t count) {
+  return uint64_t(owner) | uint64_t(kind) << 32 | uint64_t(count & 0xffff) << 40;
+}
+
+// The game's numbers, in place. Draw data lies in ordinary title memory.
+std::byte* Writable(uint32_t address, uint32_t size) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !address || (address & 3)) return nullptr;
+  auto span = memory->GetWritableSpan(address, size);
+  if (!span) {
+    ++g_unreachable;
+    return nullptr;
+  }
+  return span->data();
+}
+
+uint32_t Word(uint32_t address) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory) return 0;
+  const auto value = memory->Load<rex::be_u32>(address);
+  return value ? static_cast<uint32_t>(*value) : 0;
+}
+
+void Read(const std::byte* from, std::span<float> to) {
+  for (size_t i = 0; i < to.size(); ++i) {
+    uint32_t bits;
+    std::memcpy(&bits, from + i * 4, 4);
+    to[i] = std::bit_cast<float>(__builtin_bswap32(bits));
+  }
+}
+
+void Write(std::byte* to, std::span<const float> from) {
+  for (size_t i = 0; i < from.size(); ++i) {
+    const uint32_t bits = __builtin_bswap32(std::bit_cast<uint32_t>(from[i]));
+    std::memcpy(to + i * 4, &bits, 4);
+  }
+}
+
+constexpr uint32_t kMostBones = 1024;
+
+std::vector<float>& Scratch(size_t size) {
+  static thread_local std::vector<float> values;
+  values.resize(size);
+  return values;
+}
+
+void BlendTransform(uint32_t owner, uint32_t address) {
+  const auto f = bfbc2::CurrentTickFrame();
+  if (!f.objects || !owner) return;
+  auto* data = Writable(address, 64);
+  if (!data) return;
+  Matrix values;
+  Read(data, values);
+  if (g_objects.Blend(Key(kObject, owner, 0), f, values, Layout::kTransforms)) Write(data, values);
+}
+
+// Bones as the shaders take them: three rows of four, in the world.
+void BlendBones(Kind kind, uint32_t owner, uint32_t address, uint32_t count, Layout layout) {
+  const auto f = bfbc2::CurrentTickFrame();
+  if (!f.objects || !owner || !count || count > kMostBones) return;
+  auto* data = Writable(address, count * 48);
+  if (!data) return;
+  auto& values = Scratch(size_t(count) * 12);
+  Read(data, values);
+  if (g_objects.Blend(Key(kind, owner, count), f, values, layout)) Write(data, values);
+}
+
+// The first-person weapon and arms hang on the camera. Their own motion (sway,
+// recoil, reloading) is what is left when the camera's is taken away.
+void BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, const bfbc2::CameraFrame& camera,
+                 bool own_view) {
+  const auto f = bfbc2::CurrentTickFrame();
+  if (!count || count > kMostBones) return;
+  auto* data = Writable(address, count * 48);
+  if (!data) return;
+  auto& values = Scratch(size_t(count) * 12);
+  Read(data, values);
+  // Bones that the game hides are nothing, and have to stay that.
+  auto hidden = [&values](size_t bone) {
+    for (size_t i = 0; i < 12; ++i) {
+      if (values[bone * 12 + i] != 0.0f) return false;
+    }
+    return true;
+  };
+  for (size_t bone = 0; bone < count; ++bone) {
+    if (!hidden(bone)) bfbc2::BoneToView(camera.raw, &values[bone * 12]);
+  }
+  const bool blended = g_objects.Blend(Key(kind, owner, count), f, values, Layout::kSkin);
+  // With a field of view of its own it is drawn through the game's camera
+  // (Bfbc2WeaponView), otherwise through the one that is shown.
+  if (!blended && own_view) return;
+  const Matrix& target = own_view ? camera.raw : camera.shown;
+  for (size_t bone = 0; bone < count; ++bone) {
+    if (!hidden(bone)) bfbc2::BoneFromView(target, &values[bone * 12]);
+  }
+  Write(data, values);
+  if (blended) ++g_weapons;
+}
+
+// ---- Effects ----
+
+// An effect that the simulation placed, such as a muzzle flash or a vehicle's
+// dust. The game does not move it again before the next tick.
+struct PlacedEffect {
+  uint32_t effects = 0, tick = 0;
+  Matrix raw{};
+};
+// An effect close to the player's camera, which may be on the weapon.
+struct NearEffect {
+  Matrix in_view{};
+  std::array<float, 3> world{}, camera{};
+  uint32_t tick = 0;
+  bool on_weapon = true;
+};
+
+// Effects are placed and updated on the client thread. The lock is for safety.
+std::mutex g_placed_mutex;
+std::unordered_map<uint32_t, PlacedEffect> g_placed;
+std::unordered_map<uint64_t, NearEffect> g_near;
+thread_local bool t_own_call = false;
+
+std::array<float, 3> PlaceOf(const Matrix& m) { return {m[12], m[13], m[14]}; }
+float Distance(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+  return bfbc2::Length3(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+// On foot, what hangs on the weapon has to turn with the shown view as well.
+bool BlendNear(uint64_t key, const bfbc2::TickFrame& f, Matrix& m) {
+  bfbc2::CameraFrame camera;
+  if (!bfbc2::LatestCamera(f, camera) || !camera.on_foot) return false;
+  constexpr float kReach = 1.5f;
+  if (!(Distance(PlaceOf(m), PlaceOf(camera.raw)) < kReach)) return false;
+  auto [entry, added] = g_near.try_emplace(key);
+  NearEffect& e = entry->second;
+  // This frame's camera comes after the effects. In the first frame of a tick
+  // the effect has moved already and the known camera has not.
+  if (camera.tick == f.tick) {
+    const Matrix in_view = bfbc2::ToView(camera.raw, m);
+    if (e.tick != camera.tick) {
+      if (!added) {
+        const float camera_moved = Distance(PlaceOf(camera.raw), e.camera);
+        const float world = Distance(PlaceOf(m), e.world);
+        const float view = Distance(PlaceOf(in_view), PlaceOf(e.in_view));
+        if (world > 0.005f) e.on_weapon = view < 0.5f * world;
+        else if (camera_moved > 0.02f || view > 0.02f) e.on_weapon = false;
+      }
+      e.world = PlaceOf(m);
+      e.camera = PlaceOf(camera.raw);
+      e.tick = camera.tick;
+    }
+    e.in_view = in_view;
+  } else if (added) {
+    e.in_view = bfbc2::ToView(camera.raw, m);
+    e.world = PlaceOf(m);
+    e.camera = PlaceOf(camera.raw);
+    e.tick = camera.tick;
+  }
+  if (!e.on_weapon) return false;
+  m = bfbc2::FromView(camera.shown, e.in_view);
+  return true;
+}
+
+bool BlendEffect(uint64_t key, const bfbc2::TickFrame& f, Matrix& m) {
+  Matrix world = m;
+  const bool blended = g_effects.Blend(key, f, world, Layout::kTransforms);
+  if (BlendNear(key, f, m)) return true;
+  if (blended) m = world;
+  return blended;
+}
+
+}  // namespace
+
+void bfbc2::ReportObjects(double seconds, uint32_t frames) {
+  if (!frames) return;
+  auto per_frame = [frames](std::atomic<uint32_t>& count) { return double(count.exchange(0)) / frames; };
+  const double blended = per_frame(g_objects.blended), smooth = per_frame(g_objects.already_smooth),
+               alone = per_frame(g_objects.left_alone), weapons = per_frame(g_weapons),
+               effects = per_frame(g_effects_moved);
+  g_effects.blended = g_effects.already_smooth = g_effects.left_alone = 0;
+  REXLOG_INFO("[SmoothObjects] {:.0f} s, per frame: {:.1f} moved between ticks ({:.1f} of the weapon), "
+              "{:.1f} already smooth, {:.1f} left alone, {:.1f} effects, {} unreachable",
+              seconds, blended, weapons, smooth, alone, effects, g_unreachable.exchange(0));
+}
+
+// r3: the object. r4: 64 past the world transform in its draw data.
+void Bfbc2SmoothObject(PPCRegister& object, PPCRegister& after_transform) {
+  BlendTransform(object.u32, after_transform.u32 - 64);
+}
+
+// The same, with the draw data itself.
+void Bfbc2SmoothItem(PPCRegister& object, PPCRegister& item) { BlendTransform(object.u32, item.u32); }
+
+// r31: draw data of a soldier, a weapon or another animated model. r28: the object.
+// Layout (sub_82CB43A0): +128 and +132 the same bones twice, for different
+// passes, +136 their number, +176 a second skin, +180 and +184 its bones and
+// their number, +196 field of view or -1, +204 first person.
+void Bfbc2SmoothSkinned(PPCRegister& item, PPCRegister& object) {
+  const auto f = bfbc2::CurrentTickFrame();
+  if (!f.objects || !object.u32) return;
+  auto* data = Writable(item.u32, 208);
+  if (!data) return;
+  auto word = [data](size_t offset) {
+    uint32_t bits;
+    std::memcpy(&bits, data + offset, 4);
+    return __builtin_bswap32(bits);
+  };
+  const uint32_t bones = word(128), copy = word(132), count = word(136);
+  const uint32_t second = word(176) ? word(180) : 0, second_count = second ? word(184) : 0;
+  bfbc2::CameraFrame camera;
+  if (static_cast<uint8_t>(data[204])) {
+    if (!bfbc2::LatestCamera(f, camera) || camera.frame != f.frame) return;
+    const bool own_view = std::bit_cast<float>(word(196)) != -1.0f;
+    BlendWeapon(kWeapon, object.u32, bones, count, camera, own_view);
+    BlendWeapon(kSecondWeapon, object.u32, second, second_count, camera, own_view);
+  } else {
+    BlendBones(kSkin, object.u32, bones, count, Layout::kSkin);
+    BlendBones(kSecondSkin, object.u32, second, second_count, Layout::kSkin);
+  }
+  if (copy && copy != bones && count && count <= kMostBones) {
+    auto* from = Writable(bones, count * 48);
+    auto* to = Writable(copy, count * 48);
+    if (from && to) std::memcpy(to, from, size_t(count) * 48);
+  }
+}
+
+// The parts of a vehicle or another assembled object. r29: their bones, r30:
+// how many, r28: the object. Objects without parts of their own also come by
+// here. Then r5 and r7 do not hold the steps that the loop before this uses.
+void Bfbc2SmoothParts(PPCRegister& bones, PPCRegister& count, PPCRegister& object, PPCRegister& r5,
+                      PPCRegister& r7) {
+  if (r5.u32 != 48 || r7.u32 != 32) return;
+  BlendBones(kParts, object.u32, bones.u32, count.u32 & 0xff, Layout::kParts);
+}
+
+// r30: draw data of a tank's track, +208 its links, +212 how many. r31: the track.
+void Bfbc2SmoothTracks(PPCRegister& item, PPCRegister& object) {
+  if (!bfbc2::CurrentTickFrame().objects) return;
+  BlendBones(kTracks, object.u32, Word(item.u32 + 208), Word(item.u32 + 212), Layout::kParts);
+}
+
+// Draw data of a vehicle's bending part, +192 its bones, +196 how many. r21:
+// the entry that points at the part.
+void Bfbc2SmoothPartBones(PPCRegister& item, PPCRegister& entry) {
+  if (!bfbc2::CurrentTickFrame().objects) return;
+  BlendBones(kBones, Word(entry.u32), Word(item.u32 + 192), Word(item.u32 + 196), Layout::kSkin);
+}
+
+// Draw data of other animated objects, by where they keep their bones.
+void Bfbc2SmoothBones160(PPCRegister& item, PPCRegister& entry) {
+  if (!bfbc2::CurrentTickFrame().objects) return;
+  BlendBones(kBones, Word(entry.u32), Word(item.u32 + 160), Word(item.u32 + 164), Layout::kSkin);
+}
+void Bfbc2SmoothBones208(PPCRegister& item, PPCRegister& object) {
+  if (!bfbc2::CurrentTickFrame().objects) return;
+  BlendBones(kBones, object.u32, Word(item.u32 + 208), Word(item.u32 + 212), Layout::kSkin);
+}
+void Bfbc2SmoothBones152(PPCRegister& item, PPCRegister& object) {
+  if (!bfbc2::CurrentTickFrame().objects) return;
+  BlendBones(kBones, object.u32, Word(item.u32 + 152), Word(item.u32 + 156), Layout::kSkin);
+}
+
+// Every frame, for each effect that is attached to an object. r5: the place it
+// is about to be given, a copy. r30: the attachment.
+void Bfbc2AttachedEffect(PPCRegister& transform, PPCRegister& attachment) {
+  t_own_call = true;  // for the call that follows
+  const auto f = bfbc2::CurrentTickFrame();
+  if (!f.objects) return;
+  auto* data = Writable(transform.u32, 64);
+  if (!data) return;
+  Matrix m;
+  Read(data, m);
+  if (!BlendEffect(Key(kAttachedEffect, attachment.u32, 0), f, m)) return;
+  Write(data, m);
+  ++g_effects_moved;
+}
+
+// An effect is given its place. r30: the effects, r4: its number, r5: the transform.
+void Bfbc2PlaceEffect(PPCRegister& effects, PPCRegister& number, PPCRegister& transform) {
+  if (t_own_call) {
+    t_own_call = false;
+    return;
+  }
+  const auto f = bfbc2::CurrentTickFrame();
+  if (!f.objects || !number.u32) return;
+  auto* data = Writable(transform.u32, 64);
+  if (!data) return;
+  std::lock_guard lock(g_placed_mutex);
+  PlacedEffect& e = g_placed[number.u32];
+  e.effects = effects.u32;
+  Read(data, e.raw);
+  // The simulation runs before its frame is counted.
+  e.tick = f.tick + 1;
+}
+
+// Once per frame, before the effects move on. r31: the world. Gives the effects
+// that the last tick placed their place between the ticks.
+void Bfbc2MoveEffects(PPCRegister& world, PPCContext& ctx) {
+  const auto f = bfbc2::CurrentTickFrame();
+  std::lock_guard lock(g_placed_mutex);
+  if (!f.objects) {
+    g_placed.clear();
+    g_near.clear();
+    return;
+  }
+  static uint32_t swept = 0;
+  if (f.tick != swept) {
+    swept = f.tick;
+    std::erase_if(g_near, [&f](const auto& entry) { return f.tick - entry.second.tick > 4; });
+  }
+  if (g_placed.empty()) return;
+
+  // Recompiled code takes the host address of guest address 0.
+  auto* top = Writable(ctx.r1.u32 & ~3u, 4);
+  if (!top) return;
+  uint8_t* const base = reinterpret_cast<uint8_t*>(top) - (ctx.r1.u32 & ~3u);
+  const uint32_t effects = Word(Word(world.u32 + 88) + 64);
+
+  // Below the caller's frame: a frame with the transform in its middle.
+  const uint32_t stack = (ctx.r1.u32 - 1024) & ~15u;
+  const uint32_t place = stack + 512;
+  for (auto entry = g_placed.begin(); entry != g_placed.end();) {
+    const uint32_t number = entry->first;
+    const PlacedEffect& e = entry->second;
+    // Placed by this tick, or by the one before and not again.
+    const int32_t age = int32_t(f.tick - e.tick);
+    if (e.effects != effects || age > 1 || age < -1) {
+      entry = g_placed.erase(entry);
+      continue;
+    }
+    Matrix m = e.raw;
+    const bool moved = age <= 0 && BlendEffect(Key(kEffect, number, 0), f, m);
+    if (moved || age == 1) {
+      auto* data = Writable(stack, 1024);
+      if (!data) return;
+      const uint32_t back = __builtin_bswap32(ctx.r1.u32);
+      std::memcpy(data, &back, 4);
+      Write(data + 512, m);
+      PPCContext call = ctx;
+      call.r1.u64 = stack;
+      call.r3.u64 = effects;
+      call.r4.u64 = number;
+      call.r5.u64 = place;
+      call.lr = 0;
+      t_own_call = true;
+      BFBC2_SET_EFFECT(call, base);
+      t_own_call = false;
+      if (moved) ++g_effects_moved;
+    }
+    if (age == 1) entry = g_placed.erase(entry);
+    else ++entry;
+  }
+}

@@ -1,5 +1,7 @@
 #include "bfbc2_pc_text.h"
 
+#include "bfbc2_keybinds.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -47,24 +49,6 @@ std::string UpperAscii(std::string_view text) {
   return out;
 }
 
-std::string FirstKeyToken(const char* cvar) {
-  const std::string raw = rex::cvar::GetFlagByName(cvar);
-  std::string_view rest(raw);
-  while (!rest.empty()) {
-    const size_t comma = rest.find(',');
-    const std::string_view part = comma == std::string_view::npos ? rest : rest.substr(0, comma);
-    std::string token = Trim(part);
-    if (!token.empty()) {
-      return token;
-    }
-    if (comma == std::string_view::npos) {
-      break;
-    }
-    rest.remove_prefix(comma + 1);
-  }
-  return {};
-}
-
 std::string KeyNameText(std::string_view token) {
   const std::string key = UpperAscii(Trim(token));
   if (key.empty()) return {};
@@ -109,7 +93,7 @@ std::string KeyLabelText(std::string token) {
 }
 
 std::string BoundKeyText(const char* cvar, const char* fallback) {
-  const std::string token = FirstKeyToken(cvar);
+  const std::string token = bfbc2::keybinds::FirstKey(cvar);
   if (token.empty() || token == "-") return fallback;
   std::string label = KeyLabelText(token);
   return label.empty() ? std::string(fallback) : label;
