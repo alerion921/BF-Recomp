@@ -189,8 +189,14 @@ class BlendStore {
       ++already_smooth;
       return false;
     }
-    if (Far(Place(values.data(), layout), Place(current, layout))) return false;
-    if (std::memcmp(previous, current, bytes) == 0 && std::memcmp(current, values.data(), bytes) == 0) return false;
+    if (Far(Place(values.data(), layout), Place(current, layout))) {
+      ++jumped;
+      return false;
+    }
+    if (std::memcmp(previous, current, bytes) == 0 && std::memcmp(current, values.data(), bytes) == 0) {
+      ++unchanged;
+      return false;
+    }
 
     const size_t stride = layout == Layout::kTransforms ? 16 : 12;
     for (size_t at = 0; at + stride <= n; at += stride) {
@@ -201,7 +207,7 @@ class BlendStore {
   }
 
   // Since they were last read, for the log.
-  std::atomic<uint32_t> blended{0}, already_smooth{0}, left_alone{0};
+  std::atomic<uint32_t> blended{0}, already_smooth{0}, left_alone{0}, jumped{0}, unchanged{0};
 
  private:
   struct Track {
