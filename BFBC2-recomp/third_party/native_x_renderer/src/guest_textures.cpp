@@ -633,6 +633,17 @@ bool GuestTextures::TryLoadTextureDataFromResolveCache(Texture& texture, bool lo
                    (uint64_t(key.GetWidth()) << 8) | uint64_t(key.GetHeight() >> 4) ^ uint64_t(key.dimension);
     std::lock_guard lock(log_mutex);
     if (logged.size() < 400 && logged.insert(sig).second) {
+      uint32_t gmin = 255, gmax = 0, gnz = 0;
+      if (key.base_page == 0x0e989) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(internal::PhysicalPointer(key.base_page << 12));
+        const uint32_t n = std::min(key.GetWidth() * key.GetHeight(), 1024u * 1024u);
+        for (uint32_t i = 0; i < n; ++i) {
+          gmin = std::min<uint32_t>(gmin, p[i]);
+          gmax = std::max<uint32_t>(gmax, p[i]);
+          gnz += p[i] != 0;
+        }
+        REXLOG_INFO("[nxr-hook] guest 0xe989000 bytes={} min={} max={} nz={}", n, gmin, gmax, gnz);
+      }
       REXLOG_INFO("[nxr-hook] skip fmt={} {}x{}x{} dim={} base={:#x} -> guest_fmt={} {}x{}x{} cube={} vol={} "
                   "shadow={} native={} reduced={} addr={:#x}",
                   uint32_t(key.format), key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),

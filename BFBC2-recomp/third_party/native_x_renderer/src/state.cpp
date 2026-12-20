@@ -67,12 +67,6 @@ const uint8_t* PacketData(const uint8_t* base, uint32_t address) {
   return GuestPointer(base, address);
 }
 
-uint32_t PacketData32(const uint8_t* base, uint32_t address) {
-  uint32_t value;
-  std::memcpy(&value, PacketData(base, address), sizeof(value));
-  return std::byteswap(value);
-}
-
 uint32_t ConstantBase(uint32_t type) {
   switch (type) {
     case 0: return kFloatConstants;
@@ -101,20 +95,28 @@ void ScanDraw(const uint8_t* base, uint32_t opcode, uint32_t p, uint32_t count, 
   ++out.draws;
 }
 
-// A draw's flush writes its dirty float constant groups and the bool and loop constants as packets; the tracker
-// takes those from the shadow instead (Apply). With `skip_constants` (a draw's scan) they are left out: in GRAW about
-// 165 of a draw's 200 register writes, mostly the bone matrices (D72).
+// Bool/loop constants still come from the device shadow on a draw. BC2 also emits inline
+// float literals (including type-0 packets) that have no matching dirty shadow group.
 bool SkippedConstants(bool skip_constants, uint32_t reg, uint32_t count) {
-  return skip_constants && ((reg >= kFloatConstants && reg + count <= kFloatConstants + kFloatDwords) ||
-                            (reg >= kBoolLoopConstants && reg + count <= kBoolLoopConstants + kBoolLoopDwords));
+  return skip_constants && reg >= kBoolLoopConstants && reg + count <= kBoolLoopConstants + kBoolLoopDwords;
 }
 
 struct Collect {
   PacketScan& out;
-  void Write(uint32_t reg, uint32_t value) { out.writes.emplace_back(reg, value); }
+  void Write(uint32_t reg, uint32_t value) {
+    if (reg >= kFloatConstants && reg < kFloatConstants + kFloatDwords) {
+      uint32_t raw = std::byteswap(value);
+      Block(reg, &raw, 1);
+    } else {
+      out.writes.emplace_back(reg, value);
+    }
+  }
   void Block(uint32_t reg, const uint32_t* source, uint32_t count) {
-    out.writes.reserve(out.writes.size() + count);
-    for (uint32_t i = 0; i < count; ++i) out.writes.emplace_back(reg + i, std::byteswap(source[i]));
+    if (!count) return;
+    // A segment can be reused before Gather. Snapshot the block now, without expanding
+    // a matrix upload into individual register/value pairs.
+    out.float_uploads.push_back({reg, uint32_t(out.float_data.size()), count});
+    out.float_data.insert(out.float_data.end(), source, source + count);
   }
 };
 
@@ -205,7 +207,19 @@ void ScanPackets(const uint8_t* base, uint32_t begin, uint32_t end, PacketScan& 
               uint32_t ot = Load32(base, p + 4);
               uint32_t size = Load32(base, p + 8) & 0xFFF;
               uint32_t reg = ConstantBase((ot >> 16) & 0xFF) + (ot & 0x7FF);
-              for (uint32_t i = 0; i < size; ++i) out.loads.emplace_back(reg + i, PacketData32(base, address + 4 * i));
+              out.loaded_dwords += size;
+              // Use the same sink as SET_CONSTANT. Deferring loads until after all the inline
+              // writes reversed their priority when the two updated the same register.
+              if (reg >= kFloatConstants && reg + size <= kFloatConstants + kFloatDwords &&
+                  size && !(address & 3) && (address & 0x1FFFFFFFu) <= 0x20000000u - 4 * size) {
+                sink.Block(reg, reinterpret_cast<const uint32_t*>(PacketData(base, address)), size);
+              } else {
+                for (uint32_t i = 0; i < size; ++i) {
+                  uint32_t value;
+                  std::memcpy(&value, PacketData(base, address + 4 * i), sizeof(value));
+                  sink.Write(reg + i, std::byteswap(value));
+                }
+              }
               break;
             }
             case 0x27:    // IM_LOAD
@@ -292,7 +306,9 @@ bool DeviceLayoutComplete(const DeviceLayout& d, const char* feature) {
 void PacketScan::Clear() {
   writes.clear();
   predicated_writes.clear();
-  loads.clear();
+  float_uploads.clear();
+  float_data.clear();
+  loaded_dwords = 0;
   shader_loads.clear();
   shader_ucode.clear();
   indirect_ranges.clear();
@@ -776,18 +792,27 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
   }
 
   if (draw) {
-    // The flush uploads the dirty float constant groups (4 vec4 each) from the shadow, before the program
-    // flush loads the literals. Group g is bit 63 - g; consecutive groups go together.
-    auto send_groups = [&](uint64_t dirty, uint32_t first_register, uint32_t offset) {
-      for (uint64_t groups = BitReverse(dirty); groups;) {
+    // Fall back to the shadow only for dirty groups not fully supplied by a packet. A full
+    // matrix upload should not be compared and recorded twice. Each group spans 16 dwords.
+    uint64_t vs = BitReverse(p.vs_dirty), ps = BitReverse(p.ps_dirty);
+    for (const auto& upload : scan_.float_uploads) {
+      if (!(vs | ps)) break;
+      const uint32_t start = upload.reg - kFloatConstants;
+      const uint32_t first = (start + 15) / 16, end = (start + upload.count) / 16;
+      if (first >= end) continue;
+      if (first < 64) vs &= ~((UINT64_MAX << first) & (UINT64_MAX >> (64 - std::min(end, 64u))));
+      if (end > 64) ps &= ~((UINT64_MAX << (std::max(first, 64u) - 64)) & (UINT64_MAX >> (128 - end)));
+    }
+    auto send_groups = [&](uint64_t groups, uint32_t first_register, uint32_t offset) {
+      while (groups) {
         uint32_t g = uint32_t(std::countr_zero(groups));
         uint32_t n = uint32_t(std::countr_one(groups >> g));
         Send(first_register + 16 * g, device + offset + 64 * g, 16 * n);
         groups = n + g >= 64 ? 0 : groups & (~uint64_t(0) << (g + n));
       }
     };
-    send_groups(p.vs_dirty, kFloatConstants, d.vs_float_constants);
-    send_groups(p.ps_dirty, kFloatConstants + kPixelConstantsDword, d.ps_float_constants);
+    send_groups(vs, kFloatConstants, d.vs_float_constants);
+    send_groups(ps, kFloatConstants + kPixelConstantsDword, d.ps_float_constants);
     // A fetch slot flushed from the shadow loses what packets wrote there before.
     for (uint32_t slots = DirtySlots(p.fetch_dirty, d.fetch_dirty_slot0_bit); slots; slots &= slots - 1) {
       uint32_t slot = uint32_t(std::countr_zero(slots));
@@ -800,10 +825,7 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
     // A draw's render state is the shadow's, sent below over whatever its packets wrote (D139: those writes were
     // compared and recorded first, for nothing).
     if (draw && ((in_shadow_run_[reg >> 6] >> (reg & 63)) & 1)) continue;
-    if (reg >= kFloatConstants && reg < kFloatConstants + kFloatDwords) {
-      // A draw's float constant writes are its flush, taken from the shadow above (and left out of its scan).
-      if (!draw) SendValue(reg, value);
-    } else if (reg >= kFetchConstants && reg < kFetchConstants + kFetchDwords) {
+    if (reg >= kFetchConstants && reg < kFetchConstants + kFetchDwords) {
       uint32_t dw = reg - kFetchConstants;
       if (!draw || value != shadow(d.fetch_constants + 4 * dw)) {
         fetch_override_[dw] = value;
@@ -818,8 +840,8 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
       SendValue(reg, value);
     }
   }
-  for (const auto& [reg, value] : scan_.loads) {
-    if (reg < rex::xenos::RegisterFile::kRegisterCount) SendValue(reg, value);
+  for (const auto& upload : scan_.float_uploads) {
+    Send(upload.reg, reinterpret_cast<const uint8_t*>(scan_.float_data.data() + upload.offset), upload.count);
   }
   for (const auto& load : scan_.shader_loads) {
     if (load.type >= 2) continue;

@@ -233,13 +233,36 @@ void bfbc2::ReportObjects(double seconds, uint32_t frames) {
                alone = per_frame(g_objects.left_alone), weapons = per_frame(g_weapons),
                effects = per_frame(g_effects_moved);
   const double jumped = per_frame(g_objects.jumped), unchanged = per_frame(g_objects.unchanged);
+  const double e_blended = per_frame(g_effects.blended), e_smooth = per_frame(g_effects.already_smooth),
+               e_alone = per_frame(g_effects.left_alone), e_jumped = per_frame(g_effects.jumped),
+               e_unchanged = per_frame(g_effects.unchanged);
   g_objects.blended = g_objects.already_smooth = g_objects.left_alone = g_objects.jumped =
       g_objects.unchanged = 0;
   g_effects.blended = g_effects.already_smooth = g_effects.left_alone = 0;
   g_effects.jumped = g_effects.unchanged = 0;
+  const double w_restart = per_frame(g_objects.weapon_outcomes[0]);
+  const double w_shared = per_frame(g_objects.weapon_outcomes[1]);
+  const double w_live = per_frame(g_objects.weapon_outcomes[2]);
+  const double w_far = per_frame(g_objects.weapon_outcomes[3]);
+  const double w_unchanged = per_frame(g_objects.weapon_outcomes[4]);
+  const double w_blended = per_frame(g_objects.weapon_outcomes[5]);
+  const double w_frame_changed = per_frame(g_objects.weapon_frames_changed);
+  const double w_ticks = per_frame(g_objects.weapon_ticks);
+  const double w_ticks_changed = per_frame(g_objects.weapon_ticks_changed);
+  const double w_walked = per_frame(g_objects.weapon_walked);
+  const double w_inside = per_frame(g_objects.weapon_inside);
+  const double w_live_on = per_frame(g_objects.weapon_live_on);
   REXLOG_INFO("[SmoothObjects] {:.0f} s, per frame: {:.1f} moved between ticks ({:.1f} of the weapon), "
               "{:.1f} already smooth, {:.1f} left alone, {:.1f} jumped, {:.1f} unchanged, {:.1f} effects, {} unreachable",
               seconds, blended, weapons, smooth, alone, jumped, unchanged, effects, g_unreachable.exchange(0));
+  REXLOG_INFO("[SmoothObjects] weapon outcomes per frame: restart {:.1f}, shared {:.1f}, live {:.1f}, far {:.1f}, "
+              "unchanged {:.1f}, blended {:.1f}; ticks {:.1f} (changed {:.1f}, walked {:.1f}, inside {:.1f}, "
+              "live_on {:.1f}), frames_changed {:.1f}",
+              w_restart, w_shared, w_live, w_far, w_unchanged, w_blended, w_ticks, w_ticks_changed, w_walked,
+              w_inside, w_live_on, w_frame_changed);
+  REXLOG_INFO("[SmoothObjects] effect outcomes per frame: blended {:.1f}, already smooth {:.1f}, left alone {:.1f}, "
+              "jumped {:.1f}, unchanged {:.1f}",
+              e_blended, e_smooth, e_alone, e_jumped, e_unchanged);
   REXLOG_INFO("[SmoothObjects] calls per frame: fp={} (no cam {}, owned view {}, blended {}; delta -2:{} -1:{} 0:{} +1:{} +2:{} other:{}), "
               "place={} attached={} (moved {}), move={} (iter {}, other container {}, age1 {}, old {}, replayed {})",
               per_frame(g_fp_calls), per_frame(g_fp_no_cam), per_frame(g_fp_own_view), per_frame(g_fp_blended),

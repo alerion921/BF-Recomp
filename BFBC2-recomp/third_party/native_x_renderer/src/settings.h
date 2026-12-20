@@ -26,6 +26,11 @@ class Settings final : public rex::SettingOwner {
               "launcher offers the Xenos path",
               ::rex::kInitOnly);
 
+  // gamma.cpp
+  REX_SETTING(f64, shadow_lift, 1.0,
+              "BC2 display shadow brightness (live). 0 uses the console gamma table unchanged, "
+              "1 compensates for its dark shadows, 2 gives the strongest lift.");
+
   // device.cpp
   REX_SETTING(std::string, present_mode, "",
               "How frames reach the screen (D106, D107): empty = MAILBOX (no tearing, no wait for the "
@@ -471,6 +476,7 @@ inline constexpr struct {
     {"native_x_renderer_precise_gate", "native_x_renderer.precise_gate"},
     {"native_x_renderer_present_with_swaps", "native_x_renderer.present_with_swaps"},
     {"native_x_renderer_scaling", "native_x_renderer.scaling"},
+    {"native_x_renderer_shadow_lift", "native_x_renderer.shadow_lift"},
     {"native_x_renderer_sharpness", "native_x_renderer.sharpness"},
     {"native_x_renderer_resolution_scale", "native_x_renderer.resolution_scale"},
     {"native_x_renderer_scene_scale", "native_x_renderer.scene_scale"},

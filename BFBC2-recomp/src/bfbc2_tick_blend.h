@@ -139,6 +139,7 @@ class BlendStore {
       t.inside_frames = 0;
       t.live = t.was_live = t.shared = false;
       t.known = true;
+      Note(key, 0);
       return false;
     };
     // New, or not drawn for a whole tick.
@@ -153,11 +154,19 @@ class BlendStore {
       const auto old_place = Place(last, layout), new_place = Place(values.data(), layout);
       const float walked =
           Length3(new_place[0] - old_place[0], new_place[1] - old_place[1], new_place[2] - old_place[2]);
+      const bool weapon = IsWeaponKey(key);
       if (t.tick == f.tick) {
+        if (weapon && !same) weapon_frames_changed.fetch_add(1, std::memory_order_relaxed);
         t.inside += step;
         t.inside_place += walked;
         ++t.inside_frames;
       } else {
+        if (weapon) {
+          weapon_ticks.fetch_add(1, std::memory_order_relaxed);
+          if (!same) weapon_ticks_changed.fetch_add(1, std::memory_order_relaxed);
+          if (walked > 0.004f) weapon_walked.fetch_add(1, std::memory_order_relaxed);
+          if (t.inside > 1.0e-6f) weapon_inside.fetch_add(1, std::memory_order_relaxed);
+        }
         // What moves in the frames between ticks as well is smooth already.
         // A soldier whose limbs move in every frame but who walks in ticks is not:
         // where it stands decides as long as it goes anywhere.
@@ -165,8 +174,10 @@ class BlendStore {
         const float inside = t.inside / frames, inside_place = t.inside_place / frames;
         const bool live = walked > 0.004f ? walked < 2.5f * inside_place
                                           : inside > 1.0e-6f && step < 3.0f * inside;
+        const bool was_live_now = t.live;
         if (live == t.was_live) t.live = live;
         t.was_live = live;
+        if (weapon && !was_live_now && t.live) weapon_live_on.fetch_add(1, std::memory_order_relaxed);
         t.inside = t.inside_place = 0;
         t.inside_frames = 0;
         std::memcpy(previous, current, bytes);
@@ -183,18 +194,22 @@ class BlendStore {
     }
     if (t.shared) {
       ++left_alone;
+      Note(key, 1);
       return false;
     }
     if (t.live) {
       ++already_smooth;
+      Note(key, 2);
       return false;
     }
     if (Far(Place(values.data(), layout), Place(current, layout))) {
       ++jumped;
+      Note(key, 3);
       return false;
     }
     if (std::memcmp(previous, current, bytes) == 0 && std::memcmp(current, values.data(), bytes) == 0) {
       ++unchanged;
+      Note(key, 4);
       return false;
     }
 
@@ -203,11 +218,15 @@ class BlendStore {
       BlendOne(previous + at, current + at, values.data() + at, f.alpha, layout, t.moved);
     }
     ++blended;
+    Note(key, 5);
     return true;
   }
 
   // Since they were last read, for the log.
   std::atomic<uint32_t> blended{0}, already_smooth{0}, left_alone{0}, jumped{0}, unchanged{0};
+  std::atomic<uint32_t> weapon_outcomes[6]{};
+  std::atomic<uint32_t> weapon_frames_changed{0}, weapon_ticks{0}, weapon_ticks_changed{0},
+      weapon_walked{0}, weapon_inside{0}, weapon_live_on{0};
 
  private:
   struct Track {
@@ -232,6 +251,14 @@ class BlendStore {
   };
 
   static constexpr float kJump = 3.0f;  // meters in one tick
+
+  static bool IsWeaponKey(uint64_t key) {
+    const uint32_t kind = uint32_t(key >> 32) & 0xffu;
+    return kind == 4 || kind == 5;
+  }
+  void Note(uint64_t key, int outcome) {
+    if (IsWeaponKey(key)) weapon_outcomes[outcome].fetch_add(1, std::memory_order_relaxed);
+  }
 
   static bool Far(const std::array<float, 3>& a, const std::array<float, 3>& b) {
     return !(Length3(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= kJump);

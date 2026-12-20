@@ -139,6 +139,7 @@ bool SameTransform(const Matrix& a, const Matrix& b) {
 // The last frames. Render jobs read them on other threads.
 std::array<bfbc2::TickFrame, 8> g_frames;
 std::atomic<uint32_t> g_frame{0};
+std::atomic<uint32_t> g_raw_same_tick{0}, g_raw_changed_same_tick{0}, g_raw_changed_new_tick{0};
 std::array<bfbc2::CameraFrame, 8> g_cameras;
 std::atomic<uint32_t> g_camera{0};
 
@@ -247,6 +248,18 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
   }
   const bool on_foot = s.last_aim != Clock::time_point{} && now - s.last_aim < std::chrono::milliseconds(100);
 
+  if (f.tick == s.tick) {
+    if (SameTransform(raw, s.last)) g_raw_same_tick.fetch_add(1, std::memory_order_relaxed);
+    else g_raw_changed_same_tick.fetch_add(1, std::memory_order_relaxed);
+  } else if (!SameTransform(raw, s.last)) {
+    g_raw_changed_new_tick.fetch_add(1, std::memory_order_relaxed);
+  }
+  static uint32_t raw_logged = 0;
+  if (++raw_logged % 2000 == 0) {
+    REXLOG_INFO("[SmoothView] raw per 2000 frames: same within tick {}, changed within tick {}, changed at tick {}",
+                g_raw_same_tick.exchange(0), g_raw_changed_same_tick.exchange(0),
+                g_raw_changed_new_tick.exchange(0));
+  }
   if (f.tick != s.tick) {
     s.tick = f.tick;
     const double yaw_total = aim.yaw_total.load(std::memory_order_relaxed);

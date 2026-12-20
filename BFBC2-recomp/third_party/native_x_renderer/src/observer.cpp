@@ -584,7 +584,7 @@ void OnLeave(const TrackedCall& tracked, const StateTracker& tracker) {
       g_indirect_ranges.push_back(range);
     }
   }
-  g_literal_loads += tracked.scan->loads.size() / 4;
+  g_literal_loads += tracked.scan->loaded_dwords / 4;
   g_ranges.push_back({tracked.begin, tracked.end, tracked.call});
   AddToWindow(tracked.begin, tracked.end);
   if (tracked.draw) {

@@ -48,6 +48,15 @@
   "groups": [{ "id": "Advanced", "advanced": true }],
   "settings": [
     {
+      "id": "skip_splash", "label": "Skip intro", "group": "Advanced",
+      "help": "Go straight to the main menu on the next launch. Installed DLC still loads. If the game cannot select its DLC, the normal intro plays.",
+      "choices": [
+        { "label": "Off", "set": { "skip_splash": "false" } },
+        { "label": "On", "set": { "skip_splash": "true" } }
+      ],
+      "defaults": { "skip_splash": "false" }
+    },
+    {
       "id": "window", "label": "Window mode", "group": "Display",
       "choices": [
         { "label": "Fullscreen", "set": { "fullscreen": "true" } },
@@ -313,6 +322,13 @@
         {"label":"NVIDIA Image Scaling", "set":{"native_x_renderer_scaling":"\"nis\""}}
       ],
       "defaults": {"native_x_renderer_scaling":"\"bilinear\""}
+    },
+    {
+      "id": "native_x_renderer_shadow_lift", "label": "Shadow brightness", "group": "Graphics",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Lifts dark tones in the game and HUD. 0 uses the original curve, 1 compensates for dark shadows. Adjust live in F1 under Graphics.",
+      "slider": {"key":"native_x_renderer_shadow_lift", "min":0, "max":2, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_shadow_lift":"1.0"}
     },
     {
       "id": "native_x_renderer_sharpness", "label": "Output sharpening", "group": "Upscaling",

@@ -1117,7 +1117,7 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   if (GetSettings().dump_resolves.Get()) {
     uint64_t fr = device_->frames_presented();
     uint32_t bucket = uint32_t(fr / 450);
-    if (bucket == 19 || bucket == 21) {
+    if (bucket == 8 || bucket == 19 || bucket == 21) {
       struct DbgDrawKey {
         uint64_t ps, vs;
         uint32_t flags, rt0, used;
@@ -1218,6 +1218,28 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   IPipelineState* pso = pipeline->pso;
   if (vertex_shader && vertex_shader->GetUcodeDataHash() == 0xA3DE0120414D58A8ULL) {
     uint32_t dbg_bucket = uint32_t(device_->frames_presented() / 450);
+    static int gameplay_terrain_logs = 0;
+    if (dbg_bucket == 8 && gameplay_terrain_logs < 8) {
+      ++gameplay_terrain_logs;
+      auto pc = [&](uint32_t slot, uint32_t lane) {
+        return std::bit_cast<float>(uint32_t(regs[rg::XE_GPU_REG_SHADER_CONSTANT_256_X + 4 * slot + lane]));
+      };
+      auto ci = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::kRTRegisterIndices[0]);
+      REXLOG_INFO("[nxr-terrain2] f={} b={} vs={:016x} ps={:016x} used={:08x} rt0fmt={} rt0base={} c0={} c1=({},{},{},{}) "
+                  "c2=({},{},{},{}) c3=({},{},{},{}) c4=({},{},{},{}) c5=({},{},{},{}) c6=({},{},{},{}) "
+                  "c7=({},{},{},{}) c9=({},{},{},{}) c10=({},{},{},{}) c11=({},{},{},{}) c12=({},{},{},{}) "
+                  "c246=({},{},{},{}) c247=({},{},{},{}) c249=({},{},{},{}) c250=({},{},{},{}) c251=({},{},{},{})",
+                  device_->frames_presented(), dbg_bucket, vertex_shader->GetUcodeDataHash(),
+                  pixel_shader ? pixel_shader->GetUcodeDataHash() : 0ULL, used_texture_mask,
+                  unsigned(ci.color_format), unsigned(ci.color_base), pc(0, 0), pc(1, 0), pc(1, 1), pc(1, 2),
+                  pc(1, 3), pc(2, 0), pc(2, 1), pc(2, 2), pc(2, 3), pc(3, 0), pc(3, 1), pc(3, 2), pc(3, 3), pc(4, 0),
+                  pc(4, 1), pc(4, 2), pc(4, 3), pc(5, 0), pc(5, 1), pc(5, 2), pc(5, 3), pc(6, 0), pc(6, 1), pc(6, 2),
+                  pc(6, 3), pc(7, 0), pc(7, 1), pc(7, 2), pc(7, 3), pc(9, 0), pc(9, 1), pc(9, 2), pc(9, 3), pc(10, 0),
+                  pc(10, 1), pc(10, 2), pc(10, 3), pc(11, 0), pc(11, 1), pc(11, 2), pc(11, 3), pc(12, 0), pc(12, 1),
+                  pc(12, 2), pc(12, 3), pc(246, 0), pc(246, 1), pc(246, 2), pc(246, 3), pc(247, 0), pc(247, 1),
+                  pc(247, 2), pc(247, 3), pc(249, 0), pc(249, 1), pc(249, 2), pc(249, 3), pc(250, 0), pc(250, 1),
+                  pc(250, 2), pc(250, 3), pc(251, 0), pc(251, 1), pc(251, 2), pc(251, 3));
+    }
     static int dbg_n = 0;
     if (dbg_bucket == 19 && dbg_n < 6) {
       ++dbg_n;
@@ -1250,6 +1272,22 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
       for (int k = 0; k < logged_ps_n; ++k) if (logged_ps[k] == pixel_shader->GetUcodeDataHash()) seen_ps = true;
       if (!seen_ps && logged_ps_n < 32) {
         logged_ps[logged_ps_n++] = pixel_shader->GetUcodeDataHash();
+        // One sample per terrain variant, using the same registers as the constant upload below.
+        const auto& used = pixel_shader->GetConstantRegisterMap().float_bitmap;
+        auto pc = [&](uint32_t slot, uint32_t lane) {
+          return std::bit_cast<float>(uint32_t(regs[rg::XE_GPU_REG_SHADER_CONSTANT_256_X + 4 * slot + lane]));
+        };
+        REXLOG_INFO("[nxr-terrain] ps={:016x} labels={} rgba={:x} depth={}/{}/{} textures={}/{} "
+                    "used0={:016x} used3={:016x} c0.x={} c8=({},{},{},{}) "
+                    "c242.z={} c245.x={} c248=({},{},{},{}) c250.w={}",
+                    pixel_shader->GetUcodeDataHash(), pixel_shader->GetLabelAddresses().size(),
+                    color_mask & 15, unsigned(state.depth_enable), unsigned(state.depth_write),
+                    unsigned(state.depth_func),
+                    std::count_if(pipeline->textures[1].begin(), pipeline->textures[1].end(),
+                                  [](auto* binding) { return binding != nullptr; }),
+                    pixel_shader->GetTextureBindingsAfterTranslation().size(), used[0], used[3], pc(0, 0), pc(8, 0), pc(8, 1),
+                    pc(8, 2), pc(8, 3), pc(242, 2), pc(245, 0), pc(248, 0), pc(248, 1), pc(248, 2),
+                    pc(248, 3), pc(250, 3));
         uint32_t mask = used_texture_mask;
         uint32_t idx;
         while (rex::bit_scan_forward(mask, &idx)) {

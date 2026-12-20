@@ -10,9 +10,12 @@
 #include "storage.h"
 
 #include <rex/logging/log_category.h>
+#include <rex/xenos/ucode.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cstring>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -29,20 +32,89 @@ using namespace Diligent;
 
 namespace {
 
+// BC2 terrain uses repeated "if !p0 jump past layer" blocks. Every operation in the
+// layer already tests p0. Keeping both tests sends adjacent pixels through different
+// iterations of the SPIR-V program-counter loop for implicit-LOD texture samples.
+// Remove only redundant forward skips, preserving all ALU and fetch predicates.
+// This works on a private host-endian copy. The stored guest program stays intact.
+bool FoldLayerJumps(const std::vector<uint32_t>& code, std::vector<uint32_t>& folded) {
+  using namespace rex::xenos::ucode;
+  using Op = ControlFlowOpcode;
+  if (code.size() < 3 || code.size() % 3) return false;
+  auto at = [&](uint32_t index) {
+    ControlFlowInstruction pair[2];
+    UnpackControlFlowInstructions(code.data() + (index / 2) * 3, pair);
+    return pair[index & 1];
+  };
+  const auto first = at(0);
+  if (first.GetOpcode() != Op::kExec) return false;
+  const uint32_t pairs = first.exec.GetAddress();
+  if (!pairs || pairs >= code.size() / 3) return false;
+  uint32_t jumps = 0;
+  for (uint32_t i = 0; i < 2 * pairs; ++i) {
+    const auto cf = at(i);
+    const auto op = cf.GetOpcode();
+    if (IsControlFlowOpcodeExec(op) && cf.exec.GetAddress() < pairs) return false;
+    if (op == Op::kExec || op == Op::kExecEnd || op == Op::kCondExecPred ||
+        op == Op::kAlloc || op == Op::kNop) continue;
+    if (op != Op::kCondJmp || cf.cond_jmp.IsUnconditional() ||
+        !cf.cond_jmp.IsPredicated() || cf.cond_jmp.GetCondition()) return false;
+    const uint32_t target = cf.cond_jmp.GetAddress();
+    if (target <= i + 1 || target >= 2 * pairs) return false;
+    bool samples = false;
+    for (uint32_t j = i + 1; j < target; ++j) {
+      const auto block = at(j);
+      if (block.GetOpcode() != Op::kExec && block.GetOpcode() != Op::kCondExecPred) return false;
+      const uint32_t address = block.exec.GetAddress(), count = block.exec.GetCount();
+      if (address < pairs || count > 6 || address + count > code.size() / 3) return false;
+      for (uint32_t k = 0; k < count; ++k) {
+        const auto* words = code.data() + 3 * (address + k);
+        if ((block.exec.GetSequence() >> (2 * k)) & 1) {
+          FetchInstruction fetch;
+          std::memcpy(&fetch, words, sizeof(fetch));
+          if (!fetch.IsPredicated() || !fetch.GetPredicateCondition()) return false;
+          samples |= fetch.GetOpcode() == FetchOpcode::kTextureFetch;
+        } else {
+          AluInstruction alu;
+          std::memcpy(&alu, words, sizeof(alu));
+          if (!alu.IsPredicated() || !alu.GetPredicateCondition()) return false;
+        }
+      }
+    }
+    if (!samples) return false;
+    ++jumps;
+  }
+  if (jumps < 2) return false;
+  folded = code;
+  // Two 48-bit CF instructions share three words. NOP is all zeros.
+  for (uint32_t i = 0; i < pairs; ++i) {
+    auto* words = folded.data() + 3 * i;
+    if (at(2 * i).GetOpcode() == Op::kCondJmp) {
+      words[0] = 0;
+      words[1] &= 0xFFFF0000u;
+    }
+    if (at(2 * i + 1).GetOpcode() == Op::kCondJmp) {
+      words[1] &= 0x0000FFFFu;
+      words[2] = 0;
+    }
+  }
+  return true;
+}
+
 // The SDK's analysis throws on some invalid microcode and dereferences null on other (a texture fetch
 // whose filter has no name): the access violation becomes a failure here, like the exceptions (which
 // the filter lets through to the caller's catch).
-bool AnalyzeProtected(rg::Shader& shader, rex::string::StringBuffer& disassembly) {
+bool AnalyzeProtected(rg::Shader& shader, rex::string::StringBuffer& disassembly, bool dump = true) {
 #ifdef _WIN32
   __try {
-    shader.AnalyzeUcode(disassembly, std::string("C:/Users/krist/Desktop/BF-Recomp/BFBC2-recomp/out/ucode_dump"));
+    shader.AnalyzeUcode(disassembly, dump ? "C:/Users/krist/Desktop/BF-Recomp/BFBC2-recomp/out/ucode_dump" : "");
     return true;
   } __except (_exception_code() == 0xC0000005u ? 1 /* EXCEPTION_EXECUTE_HANDLER */
                                                 : 0 /* EXCEPTION_CONTINUE_SEARCH */) {
     return false;
   }
 #else
-  shader.AnalyzeUcode(disassembly);
+  shader.AnalyzeUcode(disassembly, "");
   return true;
 #endif
 }
@@ -140,6 +212,28 @@ rg::SPIRVShader* ShaderCache::Get(rg::xenos::ShaderType type, const uint32_t* uc
     disassembly_buffer_.Reset();
     shader.reset();
     if (new_failure) *new_failure = true;
+  }
+  // Keep the original analysis and dump as the fallback. The terrain family samples the
+  // shadow, material and height slots 0..4 and has multiple independently guarded layers.
+  if (shader && type == rg::xenos::ShaderType::kPixel && shader->GetLabelAddresses().size() >= 2) {
+    uint32_t slots = 0;
+    for (const auto& binding : shader->GetTextureBindings()) slots |= 1u << binding.fetch_constant;
+    std::vector<uint32_t> folded;
+    if ((slots & 31u) == 31u && FoldLayerJumps(shader->GetUcodeData(), folded)) {
+      auto candidate = std::make_unique<rg::SPIRVShader>(type, hash, folded.data(), folded.size(), std::endian::native);
+      try {
+        if (AnalyzeProtected(*candidate, disassembly_buffer_, false) && candidate->GetLabelAddresses().empty() &&
+            candidate->GetTextureBindings().size() == shader->GetTextureBindings().size() &&
+            !std::memcmp(candidate->GetConstantRegisterMap().float_bitmap,
+                         shader->GetConstantRegisterMap().float_bitmap,
+                         sizeof(shader->GetConstantRegisterMap().float_bitmap))) {
+          shader = std::move(candidate);
+        }
+      } catch (const std::exception& e) {
+        REXLOG_WARN("[nxr-terrain] retaining original ps={:016x}: {}", hash, e.what());
+      }
+      disassembly_buffer_.Reset();
+    }
   }
   {
     std::lock_guard<std::mutex> lock(times_mutex_);

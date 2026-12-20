@@ -7,8 +7,8 @@
 //     last value written there;
 //   - fetch constants: the shadow, except dwords packets wrote outside the flush (inline draws, the
 //     library's own clears and resolves), until the slot is flushed from the shadow again;
-//   - float constants: dirty groups take the shadow's values at a draw; LOAD_ALU_CONSTANT (shader
-//     literals) and the library's own draws overwrite them, and that persists;
+//   - float constants: dirty groups fall back to the device shadow. Inline constants and memory
+//     loads take precedence in command order, including literals in recorded buffers.
 //   - bool and loop constants: the shadow;
 //   - the other registers (the resolve's copy registers, window offsets...): their last value written
 //     in the command buffer by a hooked call;
@@ -97,8 +97,13 @@ struct PacketScan {
   // Register writes in bin-predicated packets (per tile: window offsets, the occlusion query's sample
   // count address), in order. Not applied to the register file.
   std::vector<std::pair<uint32_t, uint32_t>> predicated_writes;
-  // LOAD_ALU_CONSTANT and friends: (register, value) read from memory when the packet was read.
-  std::vector<std::pair<uint32_t, uint32_t>> loads;
+  // Float uploads in packet order. Keep the raw big-endian dwords together for RegisterRecord::Shadow.
+  struct FloatUpload {
+    uint32_t reg, offset, count;
+  };
+  std::vector<FloatUpload> float_uploads;
+  std::vector<uint32_t> float_data;
+  uint32_t loaded_dwords = 0;  // LOAD_ALU_CONSTANT diagnostics
   struct ShaderLoad {
     uint32_t type;     // 0 vertex, 1 pixel
     uint32_t address;  // CPU address of the microcode (in the command buffer for IM_LOAD_IMMEDIATE)

@@ -1150,6 +1150,30 @@ void ExecuteDraw(const Command& c) {
     if (targets[i]) targets[i]->written = ++g_target_writes;
     if (targets[i] && !first_target) first_target = targets[i];
   }
+  if (GetSettings().dump_resolves.Get() && g_device->frames_presented() < 4700) {
+    bool watch = false;
+    for (uint32_t i = 0; i < 5; ++i) {
+      const HostTarget* t = targets[i];
+      if (t && ((t->guest_width == 1024 && t->guest_height == 1024) ||
+                (t->guest_width == 256 && t->guest_height == 32))) watch = true;
+    }
+    if (watch) {
+      static uint32_t logged = 0;
+      if (logged < 200) {
+        ++logged;
+        const HostTarget* t0 = targets[0];
+        const HostTarget* td = targets[4];
+        REXLOG_INFO("[nxr-mask] draw f={} surfaces={:08x},{:08x},{:08x},{:08x},{:08x} t0={}x{} d{} fmt={} written={} df={} td={}x{} d{} fmt={} written={} df={} vs={:016x} ps={:016x}",
+                    g_device->frames_presented(), c.surfaces[0].object, c.surfaces[1].object, c.surfaces[2].object,
+                    c.surfaces[3].object, c.surfaces[4].object, t0 ? t0->guest_width : 0, t0 ? t0->guest_height : 0,
+                    t0 && t0->depth ? 1 : 0, t0 ? int(t0->format) : 0, t0 ? (unsigned long long)t0->written : 0ULL,
+                    t0 ? t0->drawn_frames : 0, td ? td->guest_width : 0, td ? td->guest_height : 0,
+                    td && td->depth ? 1 : 0, td ? int(td->format) : 0, td ? (unsigned long long)td->written : 0ULL,
+                    td ? td->drawn_frames : 0, c.programs[0] ? c.programs[0]->hash : 0ULL,
+                    c.programs[1] ? c.programs[1]->hash : 0ULL);
+      }
+    }
+  }
   if (g_passes.enabled()) {
     uint32_t primitive = g_registers->values[rg::XE_GPU_REG_VGT_DRAW_INITIATOR] & 0x3F;
     uint32_t where = (primitive == 8 ? PassTimer::kRectangles : 0) | (g_scene_view ? PassTimer::kInView : 0) |
@@ -1444,6 +1468,14 @@ void ExecuteClear(const Command& c) {
     if (!(flags & (1u << i))) continue;
     HostTarget* target = TargetFor(Tiled(c.surfaces[i]));
     if (!target || !c.has_color) continue;
+    if (GetSettings().dump_resolves.Get() && g_device->frames_presented() < 4700 &&
+        ((target->guest_width == 1024 && target->guest_height == 1024) ||
+         (target->guest_width == 256 && target->guest_height == 32))) {
+      REXLOG_INFO("[nxr-mask] clear f={} rt{} surface={:08x} {}x{} fmt={} written={} flags={:08x} rect={} color=({:.3f},{:.3f},{:.3f},{:.3f})",
+                  g_device->frames_presented(), i, c.surfaces[i].object, target->guest_width, target->guest_height,
+                  int(target->format), (unsigned long long)target->written, flags, c.has_rect ? 1 : 0, c.color[0],
+                  c.color[1], c.color[2], c.color[3]);
+    }
     ClearColorRect(target, rect(target), c.color.data());
   }
   if (flags & 0x30) {
@@ -1556,7 +1588,7 @@ float DebugHalfToFloat(uint16_t h) {
   else v = std::ldexp(float(man + 1024), int(exp) - 25);
   return sign ? -v : v;
 }
-void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false) {
+void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false, uint32_t slice = 0) {
   if (!texture) return;
   const TextureDesc& d = texture->GetDesc();
   TextureDesc desc;
@@ -1585,6 +1617,7 @@ void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false)
     context->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
     CopyTextureAttribs copy{texture, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, staging,
                             RESOURCE_STATE_TRANSITION_MODE_TRANSITION};
+    copy.SrcSlice = slice;
     context->CopyTexture(copy);
     context->WaitForIdle();
     MappedTextureSubresource mapped{};
@@ -1601,6 +1634,44 @@ void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false)
         } else if (d.Format == TEX_FORMAT_BGRA8_UNORM) {
           const uint8_t* p = row + 4 * size_t(x);
           rgb[0] = p[2] / 255.0f, rgb[1] = p[1] / 255.0f, rgb[2] = p[0] / 255.0f;
+        } else if (d.Format == TEX_FORMAT_BC1_UNORM) {
+          const uint8_t* blk = static_cast<const uint8_t*>(mapped.pData) + size_t(y / 4) * size_t(mapped.Stride) +
+                               size_t(x / 4) * 8;
+          uint16_t c0 = uint16_t(blk[0] | (blk[1] << 8)), c1 = uint16_t(blk[2] | (blk[3] << 8));
+          uint32_t idxbits = uint32_t(blk[4]) | (uint32_t(blk[5]) << 8) | (uint32_t(blk[6]) << 16) |
+                             (uint32_t(blk[7]) << 24);
+          float pal[4][3];
+          auto rgb565 = [](uint16_t c, float* out) {
+            out[0] = ((c >> 11) & 31) / 31.0f, out[1] = ((c >> 5) & 63) / 63.0f, out[2] = (c & 31) / 31.0f;
+          };
+          rgb565(c0, pal[0]);
+          rgb565(c1, pal[1]);
+          if (c0 > c1) {
+            for (int i = 0; i < 3; ++i) {
+              pal[2][i] = (2 * pal[0][i] + pal[1][i]) / 3.0f;
+              pal[3][i] = (pal[0][i] + 2 * pal[1][i]) / 3.0f;
+            }
+          } else {
+            for (int i = 0; i < 3; ++i) pal[2][i] = (pal[0][i] + pal[1][i]) / 2.0f;
+            pal[3][0] = pal[3][1] = pal[3][2] = 0.0f;
+          }
+          uint32_t sel = (idxbits >> (2 * (((y & 3) * 4) + (x & 3)))) & 3;
+          rgb[0] = pal[sel][0], rgb[1] = pal[sel][1], rgb[2] = pal[sel][2];
+        } else if (d.Format == TEX_FORMAT_BC4_UNORM) {
+          const uint8_t* blk = static_cast<const uint8_t*>(mapped.pData) + size_t(y / 4) * size_t(mapped.Stride) +
+                               size_t(x / 4) * 8;
+          uint32_t r0 = blk[0], r1 = blk[1];
+          uint64_t bits = 0;
+          for (int i = 0; i < 6; ++i) bits |= uint64_t(blk[2 + i]) << (8 * i);
+          uint64_t sel = (bits >> (3 * (((y & 3) * 4) + (x & 3)))) & 7;
+          float val;
+          if (sel == 0) val = r0;
+          else if (sel == 1) val = r1;
+          else if (r0 > r1) val = ((8 - int(sel)) * int(r0) + (int(sel) - 1) * int(r1)) / 7.0f;
+          else if (sel == 6) val = 0.0f;
+          else if (sel == 7) val = 255.0f;
+          else val = ((6 - int(sel)) * int(r0) + (int(sel) - 1) * int(r1)) / 5.0f;
+          rgb[0] = rgb[1] = rgb[2] = val / 255.0f;
         } else if (d.Format == TEX_FORMAT_RGBA16_FLOAT) {
           uint16_t u[4];
           std::memcpy(u, row + 8 * size_t(x), 8);
@@ -1619,6 +1690,17 @@ void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false)
           rgb[0] = std::max(0.0f, float(sv[0]) / 32767.0f);
           rgb[1] = std::max(0.0f, float(sv[1]) / 32767.0f);
           rgb[2] = std::max(0.0f, float(sv[2]) / 32767.0f);
+        } else if (d.Format == TEX_FORMAT_R32_FLOAT) {
+          float f;
+          std::memcpy(&f, row + 4 * size_t(x), 4);
+          rgb[0] = rgb[1] = rgb[2] = f;
+        } else if (d.Format == TEX_FORMAT_R8_UNORM) {
+          const uint8_t v = row[x];
+          rgb[0] = rgb[1] = rgb[2] = v / 255.0f;
+        } else if (d.Format == TEX_FORMAT_R32_UINT || d.Format == TEX_FORMAT_R32_SINT) {
+          uint32_t v;
+          std::memcpy(&v, row + 4 * size_t(x), 4);
+          rgb[0] = rgb[1] = rgb[2] = float(v);
         }
         if (rgb[0] > 0.0f || rgb[1] > 0.0f || rgb[2] > 0.0f) ++nz;
         for (int i = 0; i < 3; ++i) {
@@ -1805,6 +1887,19 @@ void ExecuteResolve(const Command& c) {
     antialiased_before = std::exchange(g_scene_aa_before_upscale, false);
   }
   HostTarget* source = TargetFor(surface);
+  if (GetSettings().dump_resolves.Get() && source && !surface.depth &&
+      ((source->guest_width == 1024 && source->guest_height == 1024) ||
+       (source->guest_width == 256 && source->guest_height == 32))) {
+    static uint32_t logged = 0;
+    if (logged < 100) {
+      ++logged;
+      REXLOG_INFO("[nxr-mask] resolve f={} surface={:08x} {}x{} pitch={} fmt={} msaa={} edram={} src={}x{} d{} fmt={} written={} drawn_frames={} caller={:08x} outer={:08x} level={} slice={} flags={:08x}",
+                  g_device->frames_presented(), surface.object, surface.width, surface.height, surface.pitch(),
+                  surface.format(), surface.msaa(), surface.edram_base(), source->guest_width, source->guest_height,
+                  source->depth ? 1 : 0, int(source->format), (unsigned long long)source->written,
+                  source->drawn_frames, c.caller, c.outer_caller, level, slice, flags);
+    }
+  }
   if (g_passes.enabled()) {
     g_passes.Mark(g_device->context(), source ? g_passes.Key(PassTimer::kResolve, source->width, source->height)
                                               : g_passes.Key(PassTimer::kResolve));
@@ -2050,12 +2145,42 @@ void ExecuteResolve(const Command& c) {
         char tag[96];
         std::snprintf(tag, sizeof(tag), "%08x_o%08x_f%llu_b%u_%ux%u_g%d_h%d", key.caller, key.outer,
                       (unsigned long long)fr, bucket, key.gw, key.gh, key.gfmt, key.hfmt);
-        const bool keep = (bucket == 19 || bucket == 21) &&
-                          (key.outer == 0x832bcdec || key.outer == 0x832bc5b8 || key.outer == 0x833d4604 ||
-                           key.caller == 0x833ae9b0 || key.outer == 0x833c38c0 || key.outer == 0x833c95a8 ||
-                           key.outer == 0x833d3e20 || key.outer == 0x833d3e90 || key.outer == 0x82f7f1bc);
+        const bool keep = ((bucket == 8 && key.gw == 1280 && key.gh == 720 &&
+                            (key.gfmt == 29 || key.gfmt == 6)) ||
+                           (bucket == 19 || bucket == 21)) &&
+                          (bucket == 8 || key.outer == 0x832bcdec || key.outer == 0x832bc5b8 ||
+                           key.outer == 0x833d4604 || key.caller == 0x833ae9b0 ||
+                           key.outer == 0x833c38c0 || key.outer == 0x833c95a8 ||
+                           key.outer == 0x833d3e20 || key.outer == 0x833d3e90 ||
+                           key.outer == 0x82f7f1bc);
         DebugDumpTarget(tag, target->texture, keep);
       }
+    }
+  }
+  if (dump_resolves && target->texture && source->depth &&
+      (target->guest_format == 22 || target->guest_format == 2)) {
+    uint64_t fr = g_device->frames_presented();
+    uint32_t bucket = uint32_t(fr / 450);
+    struct DepthDbgKey {
+      uint32_t addr;
+      uint16_t fmt, slice;
+    };
+    static DepthDbgKey keys[32] = {};
+    static uint32_t last_bucket[32] = {};
+    static int key_count = 0;
+    DepthDbgKey key{address, uint16_t(target->guest_format), uint16_t(slice)};
+    int slot = -1;
+    for (int i = 0; i < key_count; ++i) {
+      if (std::memcmp(&keys[i], &key, sizeof(key)) == 0) { slot = i; break; }
+    }
+    if (slot < 0 && key_count < 32) { slot = key_count++; keys[slot] = key; }
+    if (slot >= 0 && bucket >= 6 && bucket <= 30 && last_bucket[slot] != bucket) {
+      last_bucket[slot] = bucket;
+      char tag[96];
+      std::snprintf(tag, sizeof(tag), "depth_%08x_g%d_s%u_f%llu_b%u_%ux%ux%u",
+                    address, target->guest_format, slice, (unsigned long long)fr, bucket,
+                    target->guest_width, target->guest_height, target->slices);
+      DebugDumpTarget(tag, target->texture, false, slice);
     }
   }
   // A depth resolve that a fetch reads as k_8_8_8_8 (for the stencil): the words too (D64). Into a reduced variant
@@ -3382,7 +3507,7 @@ bool Initialize(const Profile& profile, GpuHooks* graphics, void* native_window,
     REXLOG_WARN("[native_x_renderer] occlusion queries not measured (no device support)");
   }
   // The guest's display gamma ramp (D36); without it the front buffer is presented as it is.
-  g_gamma.Initialize(device->device(), graphics);
+  g_gamma.Initialize(device->device(), graphics, profile.title_id == 0x454108A8);
   // The SDK's dialogs (D75): without them a game that asks for text (GRAW's new game) waits on a black screen.
   if (!g_overlay.Initialize(device->device(), device->swap_chain()->GetDesc().ColorBufferFormat)) {
     REXLOG_WARN("[native_x_renderer] the SDK's dialogs cannot be drawn (no overlay pipeline)");

@@ -2,6 +2,7 @@
 
 #include "gamma.h"
 #include "sdk.h"
+#include "settings.h"
 
 #include "blit.h"
 
@@ -12,6 +13,7 @@
 #include <rex/logging/log_category.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -19,7 +21,10 @@ namespace native_x_renderer {
 
 using namespace Diligent;
 
-bool DisplayGamma::Initialize(IRenderDevice* device, GpuHooks* graphics) {
+bool DisplayGamma::Initialize(IRenderDevice* device, GpuHooks* graphics, bool bc2) {
+  bc2_ = bc2;
+  uploaded_version_.reset();
+  logged_format_.reset();
   device_ = device;
   graphics_ = graphics;
   if (!graphics_ || !graphics_->GetGammaRamp(ramp_)) {
@@ -42,18 +47,38 @@ bool DisplayGamma::Initialize(IRenderDevice* device, GpuHooks* graphics) {
 }
 
 void DisplayGamma::Update(IDeviceContext* context) {
-  // A copy each frame (3 KB); the texture only when the guest wrote the ramp, and its content differs.
+  // Upload only on a new ramp or a live change to the BC2 display correction.
   GammaRamp ramp;
   if (!graphics_->GetGammaRamp(ramp)) return;
-  if (uploaded_version_ && *uploaded_version_ == ramp.version) return;
-  bool changed = !uploaded_version_ || std::memcmp(ramp.table, ramp_.table, sizeof(ramp.table)) != 0 ||
+  const double setting = bc2_ && ramp.version ? GetSettings().shadow_lift.Get() : 0.0;
+  const double lift = std::isfinite(setting) ? std::clamp(setting, 0.0, 2.0) : 0.0;
+  if (uploaded_version_ && *uploaded_version_ == ramp.version && uploaded_lift_ == lift) return;
+  bool changed = !uploaded_version_ || uploaded_lift_ != lift || std::memcmp(ramp.table, ramp_.table, sizeof(ramp.table)) != 0 ||
                  std::memcmp(ramp.pwl, ramp_.pwl, sizeof(ramp.pwl)) != 0;
   ramp_ = ramp;
   uploaded_version_ = ramp.version;
+  uploaded_lift_ = lift;
   if (!changed) return;
 
   uint32_t texels[4][256] = {};
   std::memcpy(texels[0], ramp_.table, sizeof(ramp_.table));
+  // BC2 maps 8-bit levels 32, 64, 128 to 66, 193, 462 out of 1023 (neutral
+  // would be 128, 257, 514). Compensate in the existing display LUT, after
+  // exposure and before output scaling. Taper to zero at both black and white.
+  // Keep the game's per-channel adjustments and the separate 10-bit PWL path.
+  if (lift > 0.0) {
+    for (uint32_t i = 1; i < 255; ++i) {
+      const double x = i / 255.0;
+      const uint32_t delta = uint32_t(std::lround(1023.0 * lift * std::min(0.5 * x, 0.09 * (1.0 - x))));
+      const uint32_t entry = ramp_.table[i];
+      uint32_t result = entry & 0xC0000000u;
+      for (uint32_t shift : {0u, 10u, 20u}) {
+        const uint32_t channel = (entry >> shift) & 1023u;
+        result |= std::min(1023u, channel + delta) << shift;
+      }
+      texels[0][i] = result;
+    }
+  }
   for (uint32_t i = 0; i < 128; ++i) {
     for (uint32_t channel = 0; channel < 3; ++channel) texels[1 + channel][i] = ramp_.pwl[i][channel];
   }
@@ -70,15 +95,15 @@ void DisplayGamma::Update(IDeviceContext* context) {
   // 257, 514, 770, 1023).
   std::string table, pwl;
   for (uint32_t level : {0u, 32u, 64u, 128u, 192u, 255u}) {
-    table += " " + std::to_string((ramp_.table[level] >> 20) & 0x3FF);
+    table += " " + std::to_string((texels[0][level] >> 20) & 0x3FF);
     uint32_t v = (level * 1023 + 127) / 255;
     uint32_t entry = ramp_.pwl[v >> 3][0];
     double value = (double(entry & 0xFFFF) + double((v & 7) * (entry >> 16)) / 8.0) / 65472.0;
     pwl += " " + std::to_string(uint32_t(std::min(value, 1.0) * 1023.0 + 0.5));
   }
-  REXLOG_INFO("[native_x_renderer] display gamma ramp {} (version {}); red at 0, 32, 64, 128, 192, 255 of 255, out of "
+  REXLOG_INFO("[native_x_renderer] display gamma ramp {} (version {}, shadow lift {:.2f}); red at 0, 32, 64, 128, 192, 255 of 255, out of "
               "1023: table{}, piecewise linear{}",
-              ramp_.version ? "written by the guest" : "at its default", ramp_.version, table, pwl);
+              ramp_.version ? "written by the guest" : "at its default", ramp_.version, lift, table, pwl);
 }
 
 ITextureView* DisplayGamma::Apply(IDeviceContext* context, Blitter& blit, ITextureView* front, uint32_t width,

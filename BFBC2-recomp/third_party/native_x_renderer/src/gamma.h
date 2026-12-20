@@ -28,7 +28,7 @@ class DisplayGamma {
  public:
   // False if the graphics system cannot report the ramp (SDK patch 0004 missing): Present then shows the
   // front buffer as it is.
-  bool Initialize(Diligent::IRenderDevice* device, GpuHooks* graphics);
+  bool Initialize(Diligent::IRenderDevice* device, GpuHooks* graphics, bool bc2);
 
   // The front buffer (`width` × `height`, read through the guest texture `swizzle`, of the guest texture
   // format `guest_format`) through the current ramp, as a texture of the same size. nullptr if off.
@@ -46,6 +46,8 @@ class DisplayGamma {
 
   Diligent::IRenderDevice* device_ = nullptr;
   GpuHooks* graphics_ = nullptr;
+  bool bc2_ = false;
+  double uploaded_lift_ = 0.0;
   GammaRamp ramp_{};
   std::optional<uint64_t> uploaded_version_;
   std::optional<uint32_t> logged_format_;

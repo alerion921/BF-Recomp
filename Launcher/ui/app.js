@@ -483,7 +483,7 @@ const BC2_SECTIONS = {
       'native_x_renderer_antialiasing', 'native_x_renderer_dlss_model', 'native_x_renderer_scene_scale',
       'bfbc2_dx_dlssg', 'bfbc2_dx_adaptive_fg', 'bfbc2_vk_dlssg', 'native_x_renderer_frame_generation',
     ],
-    'Image quality': ['native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa',
+    'Image quality': ['native_x_renderer_shadow_lift', 'native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa',
       'filtering', 'native_x_renderer_ao', 'present_dither'],
   },
   Display: {
@@ -495,6 +495,7 @@ const BC2_SECTIONS = {
     Monitoring: ['fps'],
   },
   Advanced: {
+    Startup: ['skip_splash'],
     'Pipeline cache & scheduling': ['bfbc2_dx_map_warmup', 'd3d12_submit_on_primary_buffer_end', 'vk_workers'],
     'Memory & compatibility': ['texture_budget', 'bfbc2_vk_readback', 'msaa'],
     'Textures & shadows': ['native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale'],

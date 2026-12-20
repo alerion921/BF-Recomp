@@ -1,5 +1,6 @@
 // bfbc2_recomp - ReXGlue Recompiled Project
 
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -47,8 +48,8 @@
 REXCVAR_DEFINE_STRING(campaign_level, "", "BFBC2/Debug",
                       "Start this single-player level instead of SP_01, e.g. SP_02 "
                       "(also selects the matching package overlay)");
-REXCVAR_DEFINE_BOOL(skip_splash, false, "BFBC2/Debug",
-                    "Skip Splash.xex and load Game.xex directly");
+REXCVAR_DEFINE_BOOL(skip_splash, false, "BFBC2",
+                    "Skip the intro and open the menu with the installed content");
 REXCVAR_DEFINE_STRING(gameplay_test_settings_root, "", "BFBC2/Debug",
                       "Directory containing the isolated gameplay-test XenonGameSettings.cfg");
 REXCVAR_DEFINE_BOOL(normal_frontend_settings, false, "BFBC2",
@@ -118,13 +119,12 @@ rex::Setting<int32_t> client_phase(&timing_owner, "client_phase", 0,
 
 constexpr uint32_t kLauncherModulePathAddress = 0x82000670;
 constexpr char kSplashModulePath[] = "GAME:\\splash";
-constexpr char kGameModulePath[] = "GAME:\\game";
+enum class IntroSkip { kOff, kDisc, kDlc };
+std::atomic<IntroSkip> pending_intro_skip{IntroSkip::kOff};
 constexpr char kGameplayTestSettingsDevice[] = "\\Device\\Bfbc2GameplayTestSettings";
 constexpr char kGameSettingsPath[] = "\\Device\\Harddisk0\\Partition1\\XenonGameSettings.cfg";
 constexpr char kTestSettingsPath[] =
     "\\Device\\Bfbc2GameplayTestSettings\\XenonGameSettings.cfg";
-
-static_assert(sizeof(kGameModulePath) <= sizeof(kSplashModulePath));
 
 bool RegisterGameplayTestSettings(rex::filesystem::IFileSystem& files) {
   const std::string settings_root = REXCVAR_GET(gameplay_test_settings_root);
@@ -183,6 +183,53 @@ struct AbortDiagnostics {
 #endif
 
 } // namespace
+
+// Default.xex constructs its launcher once, then resolves the next module
+// in sub_82010428. Select the game stage only on that first construction.
+// Keep Default's own path formatter, XexLoadImage and export dispatch intact.
+REX_HOOK_RAW(sub_82010940) {
+  __imp__sub_82010940(ctx, base);
+  if (ctx.lr != 0x82010174) return;
+  const auto skip = pending_intro_skip.exchange(IntroSkip::kOff);
+  if (skip == IntroSkip::kOff) return;
+
+  const uint32_t launcher = ctx.r3.u32;
+  constexpr uint32_t kLauncherVtable = 0x82000608;
+  constexpr uint32_t kStage = 28;
+  constexpr uint32_t kPackageExecutable = 556;
+  if (launcher != ctx.r1.u32 + 336 || REX_LOAD_U32(launcher) != kLauncherVtable ||
+      REX_LOAD_U32(launcher + kStage) != 0) {
+    REXLOG_WARN("[SkipIntro] Unexpected launcher state, using normal startup");
+    return;
+  }
+
+  // Preserve the constructor's return registers. Splash normally chooses
+  // the local user and asks Default to enumerate and mount XContent.
+  PPCContext call = ctx;
+  if (skip == IntroSkip::kDlc) {
+    call.r4.u64 = 0;  // Local controller slot, independent of the selected save XUID.
+    sub_820103A8(call, base);
+    call.r3.u64 = launcher;
+    sub_820115C0(call, base);  // Run the package worker synchronously before resolving the path.
+    if (!REX_LOAD_U8(launcher + kPackageExecutable)) {
+      // Never pair the disc executable with a DLC package view. Release
+      // partial manifest state and let Splash retry the regular selection.
+      call.r3.u64 = launcher;
+      call.r4.u64 = 0;
+      sub_82010E68(call, base);
+      call.r3.u64 = launcher;
+      call.r4.s64 = -1;
+      sub_820103A8(call, base);
+      REXLOG_WARN("[SkipIntro] No DLC executable resolved, falling back to Splash.xex");
+      return;
+    }
+  }
+  call.r3.u64 = launcher;
+  call.r4.u64 = 1;
+  sub_820103B0(call, base);
+  REXLOG_INFO("[SkipIntro] Default.xex selected the {} game path without Splash.xex",
+              skip == IntroSkip::kDlc ? "DLC" : "disc");
+}
 
 rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
@@ -320,15 +367,15 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   if (!bfbc2::pc_text::Install(files, game_root, error))
     REXLOG_WARN("PC prompt text overlay unavailable: {}", error);
 
-  if (REXCVAR_GET(skip_splash) && !package_view_.dlc_version) {
-    auto& memory = title.GetGuestMemory();
-    auto path = memory.GetWritableSpan(kLauncherModulePathAddress, sizeof(kSplashModulePath));
-    if (!path || std::memcmp(path->data(), kSplashModulePath, path->size()))
-      return fail("Unexpected Default.xex splash path");
-    std::memset(path->data(), 0, path->size());
-    std::memcpy(path->data(), kGameModulePath, sizeof(kGameModulePath));
-  } else if (REXCVAR_GET(skip_splash)) {
-    REXLOG_WARN("Keeping the splash path so Default.xex can select the DLC executable");
+  pending_intro_skip = IntroSkip::kOff;
+  if (REXCVAR_GET(skip_splash)) {
+    const auto path = title.GetGuestMemory().GetReadOnlySpan(kLauncherModulePathAddress,
+                                                              sizeof(kSplashModulePath));
+    if (path && !std::memcmp(path->data(), kSplashModulePath, path->size())) {
+      pending_intro_skip = package_view_.dlc_version ? IntroSkip::kDlc : IntroSkip::kDisc;
+    } else {
+      REXLOG_WARN("[SkipIntro] Unrecognized Default.xex, using normal startup");
+    }
   }
 
   std::function<void(bfbc2::PrivatePage)> show_private;
@@ -346,6 +393,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
 }
 
 void Bfbc2RecompApp::OnTitleUnload(rex::kernel::TitleRuntime&) {
+  pending_intro_skip = IntroSkip::kOff;
   online_.Shutdown();
   dialog_guard_ = {};
   dialog_.reset();

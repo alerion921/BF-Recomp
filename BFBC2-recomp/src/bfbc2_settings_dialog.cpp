@@ -692,6 +692,13 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         ImGui::TextDisabled("Most NativeXRenderer options take effect after restarting BC2.");
         ImGui::Separator();
 
+        constexpr auto kShadowLift = "native_x_renderer.shadow_lift";
+        float lift = static_cast<float>(rex::cvar::Query<double>(kShadowLift));
+        if (ImGui::SliderFloat("Shadow brightness", &lift, 0.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          Apply(kShadowLift, std::to_string(lift));
+        }
+        ImGui::TextDisabled("Live. 0 = original, 1 = corrected. Also affects the in-game HUD.");
+        ImGui::Separator();
         ImGui::TextUnformatted("Upscaling and antialiasing");
         constexpr std::array<const char*, 13> kNativeAaModes = {
             "off", "smaa", "fxaa", "dlaa", "dlss_quality", "dlss_balanced",
