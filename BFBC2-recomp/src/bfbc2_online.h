@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <thread>
@@ -13,6 +14,9 @@
 
 namespace rex::kernel {
 class TitleRuntime;
+}
+namespace rex::filesystem {
+class IFileSystem;
 }
 
 namespace bfbc2 {
@@ -25,6 +29,13 @@ struct PrivateLevel {
 };
 
 enum class PrivatePage { kPicker, kCoop, kTeam, kOnlineChoice, kError };
+
+// PS Restored's plugin for online play on their servers, when the launcher's DLC support step
+// translated it (game\plugins\PsRestored.xex). As in Xenia, \Device\Plugins is a folder of the
+// user data, <user data>\plugins\454108A8, where the plugin keeps console.key and plugin.log.
+// OnlineMode loads the translated copy once Title Update 6's multiplayer program runs.
+bool RegisterPsRestored(rex::filesystem::IFileSystem& file_system, const std::filesystem::path& game_root,
+                        const std::filesystem::path& user_root, const EffectivePackageView& packages);
 
 // Frontend multiplayer loading deadlines and any launcher host/join settings.
 std::vector<std::string> OnlineSettingsDirectives();

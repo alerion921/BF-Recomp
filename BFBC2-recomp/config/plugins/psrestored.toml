@@ -1,0 +1,32 @@
+# PS Restored's plugin for Bad Company 2 (psrestored-bfbc2.xex 3.0, loaded at 0x93000000), which the
+# launcher's DLC support step adds as game/plugins/PsRestored.xex when it is installed. Not part of
+# the repository: it is PS Restored's, downloaded by the user.
+
+# The code it jumps to from the places it patches in game_03.xex, or puts in the game's vtables
+# (src/bfbc2_psrestored_hooks.cpp). Only data refers to them, so analysis alone would miss them.
+[functions]
+0x93012354 = {}
+0x93012404 = {}
+0x930124B4 = {}
+0x93012564 = {}
+0x93012614 = {}
+0x930126C4 = {}
+0x93012774 = {}
+0x93012824 = {}
+0x930128D4 = {}
+0x93012984 = {}
+0x93012A34 = {}
+0x93012AE4 = {}
+0x93012B94 = {}
+0x93012C44 = {}
+0x93012CF4 = {}
+0x93012DA4 = {}
+0x93012E54 = {}
+0x93012F04 = {}
+0x93012FB4 = {}
+0x93013064 = {}
+0x93013114 = {}
+0x930131C4 = {}
+0x93013274 = {}
+0x93013324 = {}
+0x930133D4 = {}

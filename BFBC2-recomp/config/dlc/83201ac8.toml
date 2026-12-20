@@ -1,0 +1,835 @@
+# Title Update 6 (game_03.xex, version 0.0.6.7, entry point 0x83201AC8): the multiplayer
+# program that replaces Multiplayer Update 3's game.xex. Every address of 83200e28.toml moved
+# here by matching the surrounding instructions (relocated call offsets and address halves
+# aside, each hook instruction is identical). Keep both files in step when adding hooks.
+
+longjmp_address = 0x83208A30
+setjmp_address = 0x83208760
+
+# Soldier aim after the stick curve, before the game's yaw wrap and pitch limits.
+[[midasm_hook]]
+address = 0x82C70F08
+name = "Bfbc2MouseLook"
+registers = ["f12", "f31", "r30"]
+
+# Main client clock only, immediately before the game's timer mode setter.
+[[midasm_hook]]
+address = 0x82C0A064
+name = "Bfbc2FrameTiming"
+registers = ["r4", "r28"]
+# r4 must be changed before the call consumes the timing mode.
+after_instruction = false
+
+# Client connection request. Both strings are serialized before the
+# temporary at sp+80 becomes live. The receiving server may prefer either.
+[[midasm_hook]]
+address = 0x82BF3A5C
+name = "Bfbc2ConnectName"
+registers = ["r4", "ctx"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82BF3A68
+name = "Bfbc2ConnectProfile"
+registers = ["r3", "ctx"]
+after_instruction = false
+
+# The world camera on its way to the renderer, once per frame. The hook may
+# replace r4 (the transform) with one it wrote below r3.
+[[midasm_hook]]
+address = 0x82DE5C00
+name = "Bfbc2SmoothView"
+registers = ["r3", "r4", "r29"]
+after_instruction = false
+
+# The first-person weapon is drawn through a copy of the world view, at r3,
+# with a field of view of its own.
+[[midasm_hook]]
+address = 0x82C409EC
+name = "Bfbc2WeaponView"
+registers = ["r3"]
+after_instruction = false
+
+# Milliseconds (r4) by which an interface update advances the Flash movies.
+[[midasm_hook]]
+address = 0x8310E0C8
+name = "Bfbc2MovieTime"
+registers = ["r4"]
+after_instruction = false
+
+# Emitters that end after a number of updates: the count (r11), its limit (r10)
+# and the emitter's age (f13), just before they are compared.
+[[midasm_hook]]
+address = 0x82F705B8
+name = "Bfbc2EmitterFrames"
+registers = ["r11", "r10", "f13"]
+after_instruction = false
+
+# Interface updates (r11) since the Onslaught clock was last sent to the HUD.
+[[midasm_hook]]
+address = 0x82D9C938
+name = "Bfbc2LevelTimerSync"
+registers = ["r11"]
+after_instruction = false
+
+# Smooth matches: see src/bfbc2_smooth_view.cpp and src/bfbc2_smooth_objects.cpp.
+# Right after the simulation of a frame. r26: one step per frame (campaign),
+# r27: the ticks of a match.
+[[midasm_hook]]
+address = 0x82C098B8
+name = "Bfbc2ClientStep"
+registers = ["r26", "r27"]
+after_instruction = false
+
+# Draw data that has just been given an object's place in the world: r3 the
+# object, r4 the draw data + 64.
+[[midasm_hook]]
+address = 0x82C3DFE8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C49D6C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C49E64
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C49FF0
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4A1F0
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F770
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4FA3C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4FC40
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4FE68
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C50044
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C530D4
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C56818
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C58998
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C58B8C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C58CF8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D336FC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D37010
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3715C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3BF14
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C100
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B42D8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B463C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B4B68
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+# The one that is given its place after that call: r30 the object, r31 the data.
+[[midasm_hook]]
+address = 0x82D3C24C
+name = "Bfbc2SmoothItem"
+registers = ["r30", "r31"]
+after_instruction = false
+
+# Draw data (r31) of an animated model (r28): soldiers and weapons.
+[[midasm_hook]]
+address = 0x82C5617C
+name = "Bfbc2SmoothSkinned"
+registers = ["r31", "r28"]
+after_instruction = false
+
+# The bones of an assembled object's parts: r29, r30 of them, r28 the object.
+[[midasm_hook]]
+address = 0x82C3DA40
+name = "Bfbc2SmoothParts"
+registers = ["r29", "r30", "r28", "r5", "r7"]
+after_instruction = false
+
+# A tank's track: r30 the draw data, r31 the track.
+[[midasm_hook]]
+address = 0x82C4F8C4
+name = "Bfbc2SmoothTracks"
+registers = ["r30", "r31"]
+after_instruction = false
+
+# Bending parts: draw data and r21, the entry of the part.
+[[midasm_hook]]
+address = 0x82C4FAB8
+name = "Bfbc2SmoothPartBones"
+registers = ["r30", "r21"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4FCD8
+name = "Bfbc2SmoothPartBones"
+registers = ["r31", "r21"]
+after_instruction = false
+
+# Other animated objects: draw data, then the object or its entry.
+[[midasm_hook]]
+address = 0x82C49F4C
+name = "Bfbc2SmoothBones160"
+registers = ["r31", "r19"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C58C4C
+name = "Bfbc2SmoothBones208"
+registers = ["r31", "r30"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C174
+name = "Bfbc2SmoothBones208"
+registers = ["r31", "r30"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B434C
+name = "Bfbc2SmoothBones152"
+registers = ["r31", "r30"]
+after_instruction = false
+
+# Each frame, an effect that follows an object: r5 its transform, r30 what holds it.
+[[midasm_hook]]
+address = 0x82CDAD20
+name = "Bfbc2AttachedEffect"
+registers = ["r5", "r30"]
+after_instruction = false
+
+# An effect is placed: r30 the effects, r4 its number, r5 its transform.
+[[midasm_hook]]
+address = 0x82C720BC
+name = "Bfbc2PlaceEffect"
+registers = ["r30", "r4", "r5"]
+after_instruction = false
+
+# Once a frame, before the effects move on. r31: the world.
+[[midasm_hook]]
+address = 0x82CE93A0
+name = "Bfbc2MoveEffects"
+registers = ["r31", "ctx"]
+after_instruction = false
+
+[functions]
+# Compiler stubs (this-adjust and vtable-call thunks) that the update moved or folded: all of
+# their starts in game_03.xex, matched by content, in place of one-to-one guesses.
+0x83230C88 = {}
+0x83230CA0 = {}
+0x83230CA8 = {}
+0x83235570 = {}
+0x83235578 = {}
+0x83235580 = {}
+0x8330A858 = {}
+0x830C46F0 = {}
+0x83235320 = {}
+0x83235328 = {}
+0x83235330 = {}
+0x83235338 = {}
+0x83235340 = {}
+0x83235588 = {}
+0x83235590 = {}
+0x83235598 = {}
+0x832355A0 = {}
+0x832355B0 = {}
+0x832355B8 = {}
+0x832355C8 = {}
+0x832355D0 = {}
+0x832355D8 = {}
+0x832355E0 = {}
+0x833454F8 = {}
+0x83345518 = {}
+0x83345548 = {}
+0x82B80180 = {}
+# not in Title Update 6 (the function changed): 0x82B83978 = {}
+0x82B8E048 = {}
+0x82B8E058 = {}
+0x82B8E060 = {}
+0x82B8E068 = {}
+0x82B8E070 = {}
+0x82B8E078 = {}
+0x82B8E088 = {}
+0x82B8E090 = {}
+0x82B8E0A0 = {}
+0x82B8E0A8 = {}
+0x82B8E0B0 = {}
+0x82B8E0B8 = {}
+0x82B8E0C0 = {}
+0x82B8E0D8 = {}
+0x82BA84F0 = {}
+0x82BA85C8 = {}
+# not in Title Update 6 (the function changed): 0x82BAA960 = {}
+0x82BAAF50 = {}
+0x82BAB030 = {}
+0x82BAB0F8 = {}
+# not in Title Update 6 (the function changed): 0x82BAABA0 = {}
+0x82BAB190 = {}
+0x82BAB258 = {}
+0x82BAB320 = {}
+0x82BAB380 = {}
+0x82BAB430 = {}
+0x82BAB558 = {}
+0x82BC84E8 = {}
+0x82BDD040 = {}
+0x82BDD128 = {}
+0x82BDD648 = {}
+0x82BDDFF0 = {}
+0x82BDFAB8 = {}
+0x82BE27F8 = {}
+0x82C0C678 = {}
+0x82C17778 = {}
+0x82C38ED8 = {}
+0x82C79430 = {}
+0x82C9A738 = {}
+0x82C9BEB8 = {}
+0x82C9BED0 = {}
+0x82C9C060 = {}
+0x82C9C620 = {}
+0x82C9DA50 = {}
+0x82C9DD08 = {}
+0x82CA26B0 = {}
+0x82CA27B0 = {}
+# not in Title Update 6 (the function changed): 0x82CB23A0 = {}
+0x82D01250 = {}
+# New Campaign difficulty selection calls this accessor indirectly (LR 0x82D7C83C).
+# The existing entry at 0x82D5BCCC covers only the return-zero tail.
+0x82D5BC90 = {}
+0x82DA3870 = {}
+0x82DAD6F0 = {}
+0x82DCDD20 = {}
+0x82DCFF70 = {}
+0x82DF50E8 = {}
+0x82E24248 = {}
+0x82E242D0 = {}
+0x82E57400 = {}
+0x82E57AF8 = {}
+0x82E58178 = {}
+0x82E58408 = {}
+0x82E58990 = {}
+0x82E594A0 = {}
+0x82E59528 = {}
+0x82E595B0 = {}
+0x82E5A838 = {}
+0x82E5A850 = {}
+0x82E5A8B0 = {}
+0x82E5A8C8 = {}
+# not in Title Update 6 (the function changed): 0x82E59378 = {}
+0x82ECBE68 = {}
+0x82F87318 = {}
+0x82F8D530 = {}
+0x82FAE418 = {}
+0x82FD1068 = {}
+0x82FD22E8 = {}
+0x8305BAB8 = {}
+0x8305BDA0 = {}
+0x8305BDC0 = {}
+0x8305BFC8 = {}
+0x830A0400 = {}
+0x830A30B0 = {}
+0x830A8380 = {}
+0x830A8440 = {}
+0x830C6CE8 = {}
+0x830F04B8 = {}
+0x8318AE70 = {}
+# not in Title Update 6 (the function changed): 0x831B06F0 = {}
+0x831BF128 = {}
+0x831BF3C8 = {}
+0x82BA8680 = {}
+0x831BF860 = {}
+0x831BFD78 = {}
+# not in Title Update 6 (the function changed): 0x831C1190 = {}
+0x8322B420 = {}
+0x8322D5C8 = {}
+0x83230C70 = {}
+0x83230C78 = {}
+0x83230C80 = {}
+0x83230C90 = {}
+0x83230C98 = {}
+0x832355A8 = {}
+0x832355C0 = {}
+0x83235C20 = {}
+0x83236878 = {}
+0x83237660 = {}
+0x83237668 = {}
+0x8323A688 = {}
+0x83246A08 = {}
+0x832494B8 = {}
+# not in Title Update 6 (the function changed): 0x83248878 = {}
+0x832C3EB0 = {}
+0x832F1570 = {}
+0x832F1588 = {}
+0x832F2928 = {}
+0x832F2938 = {}
+0x832F2978 = {}
+0x832F2988 = {}
+0x832F2998 = {}
+0x832F29A8 = {}
+0x832F55C0 = {}
+0x83309D68 = {}
+0x83309D80 = {}
+0x8330A7F0 = {}
+0x8330A808 = {}
+0x8330A810 = {}
+0x8330A818 = {}
+0x8330A820 = {}
+0x8330A860 = {}
+0x8330B0E4 = {}
+0x8332DEA0 = {}
+# not in Title Update 6 (the function changed): 0x8333DD48 = {}
+# not in Title Update 6 (the function changed): 0x8333DD58 = {}
+0x83356658 = {}
+0x8335D4A8 = {}
+0x83345558 = {}
+0x83345568 = {}
+0x83345578 = {}
+0x83358D80 = {}
+0x83358D98 = {}
+0x83358DC0 = {}
+0x83358DE0 = {}
+0x83358DF8 = {}
+0x83358E10 = {}
+0x83358E28 = {}
+0x8335B4B8 = {}
+0x8335B4D0 = {}
+0x8335D4B8 = {}
+0x8335D4C8 = {}
+0x83360570 = {}
+0x83409270 = {}
+0x83476378 = {}
+0x834763A0 = {}
+0x834763D8 = {}
+0x83479F48 = {}
+0x83479F58 = {}
+0x83479F70 = {}
+0x8349EA78 = {}
+0x83519050 = {}
+
+# ---- PS Restored's plugin (src/bfbc2_psrestored_hooks.cpp) ----
+# The plugin patches game_03.xex at run time. Recompiled code never runs guest memory, so each
+# place it patches has a hook that does what the patched code does once the plugin has written
+# its patch there, and nothing before or without it. Generated with the C++ handlers; keep both.
+
+# ip: the plugin replaces this function.
+[[midasm_hook]]
+address = 0x8326F6E8
+name = "Bfbc2PsrTakeover_8326F6E8"
+registers = ["ctx"]
+return_on_true = true
+
+# cres: the plugin replaces this function.
+[[midasm_hook]]
+address = 0x830F1928
+name = "Bfbc2PsrTakeover_830F1928"
+registers = ["ctx"]
+return_on_true = true
+
+# lsio: the plugin replaces this function.
+[[midasm_hook]]
+address = 0x82D79F90
+name = "Bfbc2PsrTakeover_82D79F90"
+registers = ["ctx"]
+return_on_true = true
+
+# mres: the plugin replaces this function.
+[[midasm_hook]]
+address = 0x8322A9D8
+name = "Bfbc2PsrTakeover_8322A9D8"
+registers = ["ctx"]
+return_on_true = true
+
+# mreb: the plugin replaces this function.
+[[midasm_hook]]
+address = 0x8322A958
+name = "Bfbc2PsrTakeover_8322A958"
+registers = ["ctx"]
+return_on_true = true
+
+# svc: the plugin replaces this call with li r3,N.
+[[midasm_hook]]
+address = 0x832E756C
+name = "Bfbc2PsrSwap_832E756C"
+registers = ["ctx"]
+jump_address_on_true = 0x832E7570
+
+# svst: the plugin replaces this call with li r3,N.
+[[midasm_hook]]
+address = 0x832E74B4
+name = "Bfbc2PsrSwap_832E74B4"
+registers = ["ctx"]
+jump_address_on_true = 0x832E74B8
+
+# cip: the plugin gives the connect call its own address in r4.
+[[midasm_hook]]
+address = 0x83109D88
+name = "Bfbc2PsrConnectAddress"
+registers = ["ctx"]
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x8321D578
+name = "Bfbc2PsrCall_8321D578"
+registers = ["ctx"]
+jump_address_on_true = 0x8321D57C
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x8321D600
+name = "Bfbc2PsrCall_8321D600"
+registers = ["ctx"]
+jump_address_on_true = 0x8321D604
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x8326FFD8
+name = "Bfbc2PsrCall_8326FFD8"
+registers = ["ctx"]
+jump_address_on_true = 0x8326FFDC
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x832703EC
+name = "Bfbc2PsrCall_832703EC"
+registers = ["ctx"]
+jump_address_on_true = 0x832703F0
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x8327062C
+name = "Bfbc2PsrCall_8327062C"
+registers = ["ctx"]
+jump_address_on_true = 0x83270630
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83270854
+name = "Bfbc2PsrCall_83270854"
+registers = ["ctx"]
+jump_address_on_true = 0x83270858
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422AE0
+name = "Bfbc2PsrCall_83422AE0"
+registers = ["ctx"]
+jump_address_on_true = 0x83422AE4
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422BB8
+name = "Bfbc2PsrCall_83422BB8"
+registers = ["ctx"]
+jump_address_on_true = 0x83422BBC
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422C5C
+name = "Bfbc2PsrCall_83422C5C"
+registers = ["ctx"]
+jump_address_on_true = 0x83422C60
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422D18
+name = "Bfbc2PsrCall_83422D18"
+registers = ["ctx"]
+jump_address_on_true = 0x83422D1C
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422DC8
+name = "Bfbc2PsrCall_83422DC8"
+registers = ["ctx"]
+jump_address_on_true = 0x83422DCC
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422E74
+name = "Bfbc2PsrCall_83422E74"
+registers = ["ctx"]
+jump_address_on_true = 0x83422E78
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422F40
+name = "Bfbc2PsrCall_83422F40"
+registers = ["ctx"]
+jump_address_on_true = 0x83422F44
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83422FF0
+name = "Bfbc2PsrCall_83422FF0"
+registers = ["ctx"]
+jump_address_on_true = 0x83422FF4
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83423094
+name = "Bfbc2PsrCall_83423094"
+registers = ["ctx"]
+jump_address_on_true = 0x83423098
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x8342315C
+name = "Bfbc2PsrCall_8342315C"
+registers = ["ctx"]
+jump_address_on_true = 0x83423160
+
+# sotp: call of the import the plugin takes over at 0x83554BEC.
+[[midasm_hook]]
+address = 0x83423244
+name = "Bfbc2PsrCall_83423244"
+registers = ["ctx"]
+jump_address_on_true = 0x83423248
+
+# inf: call of the import the plugin takes over at 0x83554C1C.
+[[midasm_hook]]
+address = 0x8321D50C
+name = "Bfbc2PsrCall_8321D50C"
+registers = ["ctx"]
+jump_address_on_true = 0x8321D510
+
+# sgn: tail call of the import the plugin takes over at 0x83554C3C.
+[[midasm_hook]]
+address = 0x8321D660
+name = "Bfbc2PsrCall_8321D660"
+registers = ["ctx"]
+return_on_true = true
+
+# sgn: call of the import the plugin takes over at 0x83554C3C.
+[[midasm_hook]]
+address = 0x8321D6A4
+name = "Bfbc2PsrCall_8321D6A4"
+registers = ["ctx"]
+jump_address_on_true = 0x8321D6A8
+
+# sgn: call of the import the plugin takes over at 0x83554C3C.
+[[midasm_hook]]
+address = 0x8321D6D4
+name = "Bfbc2PsrCall_8321D6D4"
+registers = ["ctx"]
+jump_address_on_true = 0x8321D6D8
+
+# sgn: call of the import the plugin takes over at 0x83554C3C.
+[[midasm_hook]]
+address = 0x8336B38C
+name = "Bfbc2PsrCall_8336B38C"
+registers = ["ctx"]
+jump_address_on_true = 0x8336B390
+
+# prv: call of the import the plugin takes over at 0x83554C5C.
+[[midasm_hook]]
+address = 0x8321D6EC
+name = "Bfbc2PsrCall_8321D6EC"
+registers = ["ctx"]
+jump_address_on_true = 0x8321D6F0
+
+# prv: call of the import the plugin takes over at 0x83554C5C.
+[[midasm_hook]]
+address = 0x8336B604
+name = "Bfbc2PsrCall_8336B604"
+registers = ["ctx"]
+jump_address_on_true = 0x8336B608
+
+# prv: call of the import the plugin takes over at 0x83554C5C.
+[[midasm_hook]]
+address = 0x8336B628
+name = "Bfbc2PsrCall_8336B628"
+registers = ["ctx"]
+jump_address_on_true = 0x8336B62C
+
+# sopt: call of the import the plugin takes over at 0x83554C9C.
+[[midasm_hook]]
+address = 0x8321D7AC
+name = "Bfbc2PsrCall_8321D7AC"
+registers = ["ctx"]
+jump_address_on_true = 0x8321D7B0
+
+# sopt: call of the import the plugin takes over at 0x83554C9C.
+[[midasm_hook]]
+address = 0x83270730
+name = "Bfbc2PsrCall_83270730"
+registers = ["ctx"]
+jump_address_on_true = 0x83270734
+
+# sopt: call of the import the plugin takes over at 0x83554C9C.
+[[midasm_hook]]
+address = 0x83270AC8
+name = "Bfbc2PsrCall_83270AC8"
+registers = ["ctx"]
+jump_address_on_true = 0x83270ACC
+
+# xnfl: tail call of the import the plugin takes over at 0x8355550C.
+[[midasm_hook]]
+address = 0x8322A630
+name = "Bfbc2PsrCall_8322A630"
+registers = ["ctx"]
+return_on_true = true
+
+# dns: tail call of the import the plugin takes over at 0x8355552C.
+[[midasm_hook]]
+address = 0x8322A658
+name = "Bfbc2PsrCall_8322A658"
+registers = ["ctx"]
+return_on_true = true
+
+# drel: tail call of the import the plugin takes over at 0x8355553C.
+[[midasm_hook]]
+address = 0x8322A668
+name = "Bfbc2PsrCall_8322A668"
+registers = ["ctx"]
+return_on_true = true
+
+# eth: tail call of the import the plugin takes over at 0x8355554C.
+[[midasm_hook]]
+address = 0x8322A680
+name = "Bfbc2PsrCall_8322A680"
+registers = ["ctx"]
+return_on_true = true
+
+# s2i: tail call of the import the plugin takes over at 0x8355555C.
+[[midasm_hook]]
+address = 0x8322A690
+name = "Bfbc2PsrCall_8322A690"
+registers = ["ctx"]
+return_on_true = true
+
+# infr: tail call of the import the plugin takes over at 0x835555AC.
+[[midasm_hook]]
+address = 0x8322A748
+name = "Bfbc2PsrCall_8322A748"
+registers = ["ctx"]
+return_on_true = true
+
+# xna: tail call of the import the plugin takes over at 0x835555BC.
+[[midasm_hook]]
+address = 0x8322A754
+name = "Bfbc2PsrCall_8322A754"
+registers = ["ctx"]
+return_on_true = true
+
+# xcon: tail call of the import the plugin takes over at 0x835555EC.
+[[midasm_hook]]
+address = 0x8322A830
+name = "Bfbc2PsrCall_8322A830"
+registers = ["ctx"]
+return_on_true = true
+
+# xcst: tail call of the import the plugin takes over at 0x8355567C.
+[[midasm_hook]]
+address = 0x8322A908
+name = "Bfbc2PsrCall_8322A908"
+registers = ["ctx"]
+return_on_true = true
+
+# sock: tail call of the import the plugin takes over at 0x8355570C.
+[[midasm_hook]]
+address = 0x8322AA44
+name = "Bfbc2PsrCall_8322AA44"
+registers = ["ctx"]
+return_on_true = true
+
+# cnct: call of the import the plugin takes over at 0x835557DC.
+[[midasm_hook]]
+address = 0x83270740
+name = "Bfbc2PsrCall_83270740"
+registers = ["ctx"]
+jump_address_on_true = 0x83270744

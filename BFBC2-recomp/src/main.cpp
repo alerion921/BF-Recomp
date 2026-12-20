@@ -36,6 +36,7 @@
 #ifdef _WIN32
 #include "bfbc2_host_diagnostics.h"
 #endif
+#include "bfbc2_online.h"
 #include "bfbc2_package_manifest.h"
 #include "bfbc2_pc_text.h"
 #include "bfbc2_pc_ui.h"
@@ -364,6 +365,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   if (!bfbc2::RegisterPackageManifestAliases(files, game_root, paths.user_root.Get(),
           paths.cache_root.Get(), has_module, &package_view_))
     return fail("Cannot register BFBC2 package-manifest aliases");
+  bfbc2::RegisterPsRestored(files, game_root, paths.user_root.Get(), package_view_);
   if (!bfbc2::pc_text::Install(files, game_root, error))
     REXLOG_WARN("PC prompt text overlay unavailable: {}", error);
 

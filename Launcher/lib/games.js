@@ -330,7 +330,7 @@ const bfbc2 = (() => {
     source: { label: 'Disc image', help: 'Your Battlefield: Bad Company 2 disc image (.iso): USA/Korea or Europe (Limited Edition), or default.xex in an unpacked folder.',
       filters: [{ name: 'Disc image or default.xex', extensions: ['iso', 'xex'] }, { name: 'All files', extensions: ['*'] }] },
     steps: [
-      ['tools', 'Build tools'], ['files', 'Game files'], ['sdk', 'ReXGlue SDK'], ['shaders', 'GPU shaders'],
+      ['tools', 'Build tools'], ['files', 'Game files'], ['sdk', 'ReXGlue SDK'],
       ['dlc', 'DLC support'], ['code', 'Generate game code'],
       ['build', 'Build the game'], ['install', 'Install'],
     ],
@@ -514,7 +514,7 @@ const bfbc2 = (() => {
     const h = crypto.createHash('sha256');
     h.update(patchesHash(T));
     const files = [path.join(T, 'bfbc2_recomp_manifest.toml')];
-    for (const d of ['config', path.join('config', 'dlc')]) {
+    for (const d of ['config', path.join('config', 'dlc'), path.join('config', 'plugins')]) {
       try { for (const f of fs.readdirSync(path.join(T, d)).sort()) files.push(path.join(T, d, f)); } catch { /* */ }
     }
     for (const f of files) { try { h.update(fs.readFileSync(f)); } catch { /* */ } }
@@ -524,6 +524,8 @@ const bfbc2 = (() => {
     }
     const dx = dlc.xexSha(path.join(T, DLC_XEX));
     if (dx) h.update(`dlc:${dx}`);
+    const px = dlc.xexSha(path.join(T, PLUGIN_XEX));
+    if (px) h.update(`plugin:${px}`);
     return h.digest('hex').slice(0, 16);
   }
 
@@ -535,6 +537,47 @@ const bfbc2 = (() => {
   const DLC_XEX = path.join('game', 'recomp-dlc', 'GameDlc.xex');
   const DLC_BEGIN = '# BEGIN launcher DLC module';
   const DLC_END = '# END launcher DLC module';
+  // PS Restored's plugin, translated with Title Update 6's program (game_03.xex, entry 83201AC8),
+  // which it patches. The game loads this copy, so the code always fits the file.
+  const PLUGIN_XEX = path.join('game', 'plugins', 'PsRestored.xex');
+  const PLUGIN_BEGIN = '# BEGIN launcher PS Restored module';
+  const PLUGIN_END = '# END launcher PS Restored module';
+  const PLUGIN_ENTRY = 0x83201AC8;
+
+  function setPluginModule(root, on) {
+    const T = tree(root);
+    const mf = path.join(T, 'bfbc2_recomp_manifest.toml');
+    let text = fs.readFileSync(mf, 'utf8').replace(/\r\n/g, '\n');
+    const a = text.indexOf(PLUGIN_BEGIN), z = text.indexOf(PLUGIN_END);
+    if (a >= 0 && z > a) text = text.slice(0, a).replace(/\n+$/, '\n') + text.slice(z + PLUGIN_END.length).replace(/^\n+/, '');
+    text = text.replace(/\n+$/, '\n');
+    if (on) {
+      text += `\n${PLUGIN_BEGIN} (written by BF Recomp Launcher's DLC support step)\n[[modules]]\n`
+        + `guest_path = "game:/plugins/psrestored-bfbc2.xex"\nfile_path = "${PLUGIN_XEX.replace(/\\/g, '/')}"\n`
+        + `out_directory_path = "generated/psrestored"\nincludes = [\n    "config/plugins/psrestored.toml",\n]\n${PLUGIN_END}\n`;
+    }
+    fs.writeFileSync(mf, text);
+  }
+
+  // Adds the installed plugin to the build when the build runs Title Update 6's program.
+  function preparePlugin(job, root, entry) {
+    const T = tree(root);
+    const src = dlc.pluginXex(root, id);
+    if (!src || entry !== PLUGIN_ENTRY) {
+      if (src) job.log('PS Restored\'s plugin is installed, but it needs Title Update 6 with Multiplayer Update 3; building without it.');
+      setPluginModule(root, false);
+      rmrf(path.join(T, PLUGIN_XEX));
+      rmrf(path.join(T, 'generated', 'psrestored'));
+      return;
+    }
+    const dest = path.join(T, PLUGIN_XEX);
+    if (dlc.xexSha(dest) !== dlc.xexSha(src)) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(src, dest);
+    }
+    setPluginModule(root, true);
+    job.log('Adding PS Restored\'s plugin to the build.');
+  }
 
   function xexEntry(file) {
     const b = fs.readFileSync(file);
@@ -573,6 +616,7 @@ const bfbc2 = (() => {
       setDlcModule(root, null);
       rmrf(path.join(T, DLC_XEX));
       rmrf(path.join(T, 'generated', 'gamedlc'));
+      preparePlugin(job, root, null);
       return null;
     };
     if (!n) return off('No downloadable content with its own program is installed; building the disc game only.');
@@ -588,7 +632,8 @@ const bfbc2 = (() => {
       fs.copyFileSync(n.xex, dest);
     }
     setDlcModule(root, entry);
-    job.log(`Adding ${n.pack.name} (update ${n.pack.update}, game.xex#${e}) to the build.`);
+    job.log(`Adding ${n.pack.name}${n.titleUpdate ? ' with Title Update 6' : ''} (update ${n.pack.update}, game.xex#${e}) to the build.`);
+    preparePlugin(job, root, entry);
     return sha;
   }
 
@@ -602,13 +647,8 @@ const bfbc2 = (() => {
       await waitForNinja(job, B);
       return ensureSdk(job, root, Math.min(jobs, 8));
     });
-    await step('shaders', async () => {
-      job.progress(null, 'Compiling BC2 Vulkan shaders…');
-      await py(job, root, ['-I', path.join(root, 'bf1943-recomp', 'tools', 'build_xenia_shaders.py'),
-        path.join(T, 'src', 'graphics', 'vulkan', 'shaders'), path.join(B, 'bc2_vk_shaders')],
-        {}, (line) => job.log(line));
-      return null;
-    });
+    // The SDK Vulkan renderer's BC2 shaders are compiled by CMake when it needs them
+    // (cmake/bc2_graphics.cmake); NativeXRenderer does not use them.
     linkGame(root, data);
     const dlcSha = await step('dlc', () => prepareDlc(job, root));
 

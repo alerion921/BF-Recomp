@@ -321,8 +321,12 @@ async function installDlc(id, sources) {
   const j = jobFor(`dlc:${id}`);
   j.steps = {}; j.sub = {}; j.progress = null; j.detail = ''; j.log = []; j.result = null;
   if (await tryDo(() => window.bfr.dlcInstall(id, sources))) {
-    S.busy = `dlc:${id}`;
-    toast(`Looking for downloadable content in ${sources.length === 1 ? sources[0].split(/[\\/]/).pop() : `${sources.length} items`}…`);
+    // A small install (one file, such as PS Restored's plugin) can finish before this call returns:
+    // then its result is here already and the launcher is no longer busy with it.
+    if (!j.result) {
+      S.busy = `dlc:${id}`;
+      toast(`Looking for downloadable content in ${sources.length === 1 ? sources[0].split(/[\\/]/).pop() : `${sources.length} items`}…`);
+    }
     render();
   }
 }

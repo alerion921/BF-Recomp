@@ -29,6 +29,8 @@ struct EffectivePackageView {
   std::vector<EffectivePackageSource> sources;
   // Manifest version of the active downloadable content package; 0 for the disc.
   uint32_t dlc_version = 0;
+  // Title Update 6's game_03.xex runs in place of the package's game.xex.
+  bool title_update = false;
 
   const EffectivePackageSource *Find(std::string_view logical_path) const;
 };

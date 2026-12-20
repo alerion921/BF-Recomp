@@ -31,8 +31,32 @@ rexglue_project(bfbc2_recomp OUTPUT_DIR generated/default)
 if(WIN32)
     add_subdirectory(third_party/native_x_renderer)
 endif()
+# Which multiplayer program the launcher's DLC support step translated (game.xex#<entry point>):
+# Multiplayer Update 3's game.xex (83200e28) or Title Update 6's game_03.xex (83201ac8).
+set(BC2_DLC_ENTRY "")
+if(TARGET bfbc2_recomp_GameDlc)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/module_registry.cpp"
+         BC2_DLC_LINES REGEX "game[.]xex#[a-fA-F0-9]+")
+    string(REGEX MATCH "game[.]xex#[a-fA-F0-9]+" BC2_DLC_VARIANT "${BC2_DLC_LINES}")
+    string(REPLACE "game.xex#" "" BC2_DLC_ENTRY "${BC2_DLC_VARIANT}")
+    string(TOLOWER "${BC2_DLC_ENTRY}" BC2_DLC_ENTRY)
+endif()
+# The DLC program's functions that the C++ names, per program.
+if(BC2_DLC_ENTRY STREQUAL "83201ac8")
+    set(BC2_DLC_SET_EFFECT_TRANSFORM 82C720A0)
+    set(BC2_DLC_DRAW_SUBMIT 82F125C8)
+else()
+    set(BC2_DLC_SET_EFFECT_TRANSFORM 82C71B28)
+    set(BC2_DLC_DRAW_SUBMIT 82F118B8)
+endif()
+
 if(TARGET bfbc2_recomp_GameDlc)
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_connect_name.cpp)
+endif()
+# PS Restored's plugin: its patches of Title Update 6's game_03.xex (config/dlc/83201ac8.toml), and
+# the plugin itself when the launcher's DLC support step added it (game/plugins/PsRestored.xex).
+if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_psrestored_hooks.cpp)
 endif()
 
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
@@ -53,7 +77,7 @@ if(TARGET bfbc2_recomp_Game)
     target_compile_definitions(bfbc2_recomp_Game PRIVATE BFBC2_SET_EFFECT_TRANSFORM=82CCF4F0)
 endif()
 if(TARGET bfbc2_recomp_GameDlc)
-    target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_SET_EFFECT_TRANSFORM=82C71B28)
+    target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_SET_EFFECT_TRANSFORM=${BC2_DLC_SET_EFFECT_TRANSFORM})
 endif()
 
 # Older launcher builds and their CMake caches explicitly select ReGPU.
@@ -130,6 +154,7 @@ if(TARGET native_x_renderer)
             src/native_x_renderer_bfbc2_dlc_hooks.cpp
             src/native_x_renderer_bfbc2_dlc_engine.cpp
         )
+        target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_DLC_DRAW_SUBMIT=${BC2_DLC_DRAW_SUBMIT})
     endif()
     if(TARGET bfbc2_recomp_Splash)
         target_sources(bfbc2_recomp_Splash PRIVATE src/native_x_renderer_bfbc2_splash_hooks.cpp)
@@ -143,11 +168,11 @@ if(TARGET native_x_renderer)
     )
 endif()
 if(TARGET bfbc2_recomp_GameDlc)
-    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/module_registry.cpp"
-         BC2_DLC_LINES REGEX "game[.]xex#[a-fA-F0-9]+")
-    string(REGEX MATCH "game[.]xex#[a-fA-F0-9]+" BC2_DLC_VARIANT "${BC2_DLC_LINES}")
-    string(REPLACE "game.xex#" "" BC2_DLC_ENTRY "${BC2_DLC_VARIANT}")
     target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_DLC_ENTRY="${BC2_DLC_ENTRY}")
+endif()
+# The main program loads PS Restored's plugin only when this build translated it.
+if(TARGET bfbc2_recomp_PsRestored)
+    target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_HAS_PSRESTORED=1)
 endif()
 
 # The launcher links "game" to the selected disc and keeps extracted DLC

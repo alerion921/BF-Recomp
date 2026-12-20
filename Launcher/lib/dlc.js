@@ -7,6 +7,12 @@
 //   userdata\0000000000000000\<title>\00000002\<package name>\          (the files)
 //   userdata\0000000000000000\<title>\Headers\00000002\<package name>.header
 // Switching it off removes the link and the header; the files stay unpacked.
+//
+// Title Update 6 is unpacked into Games\<id>\title-update\<package name>\ and linked as
+//   userdata\0000000000000000\<title>\000B0000\<package name>\
+// where the game looks for it. It brings game_03.xex, a newer program that runs in place of
+// Multiplayer Update 3's game.xex (PS Restored's servers need it), so with it installed,
+// "Build DLC support" translates that program for the pack.
 
 const fs = require('fs');
 const path = require('path');
@@ -14,6 +20,16 @@ const { run, rmrf, readJson, writeJson } = require('./util');
 const toolchain = require('./toolchain');
 
 const CONTENT_TYPE = 2; // marketplace content
+const UPDATE_TYPE = 0x000B0000; // title update
+// Title Update 6's multiplayer program: game_03.xex, entry point 0x83201AC8. It replaces the
+// game.xex of the pack whose package.mft says Version 3 (Multiplayer Update 3).
+const UPDATE_PROGRAM = { bfbc2: { file: 'game_03.xex', entry: 0x83201AC8, replaces: 3 } };
+const UPDATE_PREFIX = 'tu:';
+// PS Restored's plugin for online play on their servers (their download, not ours). It lives where
+// Xenia keeps plugins, userdata\plugins\454108A8, beside the console.key and plugin.log it writes;
+// switched off it is renamed .off. "Build DLC support" translates it with Title Update 6's program.
+const PLUGIN = { bfbc2: { file: 'psrestored-bfbc2.xex', folder: ['plugins', '454108A8'], marker: 'PS Restored plugin bfbc2' } };
+const PLUGIN_ID = 'psr:plugin';
 const HDD_DEVICE = 1;
 const TITLES = { bfbc2: 0x454108A8 };
 
@@ -28,7 +44,33 @@ function dirs(root, id) {
     store: path.join(game, 'dlc'),
     content: path.join(common, hex8(CONTENT_TYPE)),
     headers: path.join(common, 'Headers', hex8(CONTENT_TYPE)),
+    updateStore: path.join(game, 'title-update'),
+    updates: path.join(common, hex8(UPDATE_TYPE)),
   };
+}
+
+// PS Restored's plugin file in the user data, switched on or off.
+function pluginPaths(root, id) {
+  const u = PLUGIN[id];
+  if (!u) return null;
+  const dir = path.join(root, 'Games', id, 'userdata', ...u.folder);
+  return { dir, on: path.join(dir, u.file), off: path.join(dir, `${u.file}.off`) };
+}
+// The switched-on plugin, or null.
+function pluginXex(root, id) {
+  const p = pluginPaths(root, id);
+  return p && fs.existsSync(p.on) ? p.on : null;
+}
+// Whether a file is PS Restored's plugin for this game.
+function isPlugin(id, file) {
+  const u = PLUGIN[id];
+  if (!u) return false;
+  try {
+    const st = fs.statSync(file);
+    if (st.size > 4 * 1024 * 1024) return false;
+    const b = fs.readFileSync(file);
+    return b.toString('latin1', 0, 4) === 'XEX2' && b.includes(Buffer.from(u.marker, 'latin1'));
+  } catch { return false; }
 }
 
 // Reads an STFS package header: null when the file is not one.
@@ -67,7 +109,7 @@ const KINDS = { 0x00000001: 'a saved game', 0x00010000: 'a profile', 0x00020000:
 // Why a package can't be installed for this game, or null when it can.
 function rejectReason(id, p) {
   if (p.title !== TITLES[id]) return `a package for another game (title ID ${hex8(p.title)})`;
-  if (p.contentType === 0x000B0000) return 'a title update. Title updates patch the game\'s program, so they have to be built into the game itself; the port builds from the disc\'s program and doesn\'t take title updates yet';
+  if (p.contentType === UPDATE_TYPE) return UPDATE_PROGRAM[id] ? null : 'a title update, which this game doesn\'t take';
   if (p.contentType !== CONTENT_TYPE) return KINDS[p.contentType] ? `${KINDS[p.contentType]}, not downloadable content` : `not downloadable content (type ${hex8(p.contentType)})`;
   return null;
 }
@@ -280,10 +322,53 @@ function xexSha(file) {
 }
 const packXex = (root, id, pkg) => path.join(dirs(root, id).store, pkg, 'game.xex');
 
+// The entry point in an XEX2 file's headers, or null.
+function xexEntry(file) {
+  try {
+    const b = Buffer.alloc(0x400);
+    const fd = fs.openSync(file, 'r');
+    try { fs.readSync(fd, b, 0, b.length, 0); } finally { fs.closeSync(fd); }
+    if (b.toString('latin1', 0, 4) !== 'XEX2') return null;
+    const n = b.readUInt32BE(0x14);
+    for (let i = 0; i < n && 0x20 + i * 8 <= b.length; i++) {
+      if (b.readUInt32BE(0x18 + i * 8) === 0x00010100) return b.readUInt32BE(0x1C + i * 8);
+    }
+  } catch { /* not readable */ }
+  return null;
+}
+
+// The installed title updates (unpacked, in Games\<id>\title-update), with whether each is linked in.
+function updates(root, id) {
+  const D = dirs(root, id);
+  let names = [];
+  try { names = fs.readdirSync(D.updateStore, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name); } catch { /* none */ }
+  const u = UPDATE_PROGRAM[id];
+  return names.map((pkg) => {
+    const info = readJson(path.join(D.updateStore, `${pkg}.json`), {});
+    const program = u ? path.join(D.updateStore, pkg, u.file) : null;
+    return { id: pkg, name: info.name || pkg, size: info.size ?? null, installed: info.installed || null,
+      enabled: exists(path.join(D.updates, pkg)), program: program && xexEntry(program) === u.entry ? program : null };
+  });
+}
+// The switched-on title update's program, or null.
+function updateXex(root, id) {
+  const on = updates(root, id).find((t) => t.enabled && t.program);
+  return on ? on.program : null;
+}
+// The program the game runs with this pack the newest one switched on: Title Update 6's when it
+// replaces the pack's own.
+function programFor(root, id, pack) {
+  const u = UPDATE_PROGRAM[id];
+  const t = u && pack.update === u.replaces ? updateXex(root, id) : null;
+  return t || packXex(root, id, pack.id);
+}
+
 // The newest installed pack with its own game.xex: what "Build DLC support" translates.
 function newestXex(root, id) {
   const best = list(root, id).filter((p) => p.update != null && fs.existsSync(packXex(root, id, p.id))).pop();
-  return best ? { pack: best, xex: packXex(root, id, best.id) } : null;
+  if (!best) return null;
+  const xex = programFor(root, id, best);
+  return { pack: best, xex, titleUpdate: xex !== packXex(root, id, best.id) };
 }
 
 // Default.xex runs the game.xex of the newest switched-on pack, so that program must be
@@ -292,7 +377,7 @@ const builtSha = (root, id) => readJson(path.join(root, 'Games', id, 'state.json
 function runs(root, id, packs) {
   const top = packs.filter((p) => p.enabled && p.update != null).pop();
   if (!top) return { ok: true, pack: null };
-  const ok = !!builtSha(root, id) && xexSha(packXex(root, id, top.id)) === builtSha(root, id);
+  const ok = !!builtSha(root, id) && xexSha(programFor(root, id, top)) === builtSha(root, id);
   return { ok, pack: top };
 }
 const notBuilt = (p) => `With ${p.name} on, the game runs the program that comes with it (update ${p.update}), and this build doesn't include it. `
@@ -303,13 +388,13 @@ function support(root, id) {
   const packs = list(root, id);
   const n = newestXex(root, id);
   const sha = builtSha(root, id);
-  const built = sha ? packs.find((p) => p.update != null && xexSha(packXex(root, id, p.id)) === sha) : null;
+  const built = sha ? packs.find((p) => p.update != null && xexSha(programFor(root, id, p)) === sha) : null;
   const after = (p) => (p.enabled || p.update == null ? { ok: true }
     : runs(root, id, packs.map((q) => (q.id === p.id ? { ...q, enabled: true } : q))));
   return {
     built: built ? built.id : null,
     needsBuild: !!n && (!built || built.id !== n.pack.id),
-    newest: n ? n.pack.name : null,
+    newest: n ? `${n.pack.name}${n.titleUpdate ? ' with Title Update 6' : ''}` : null,
     packs: packs.map((p) => { const r = after(p); return { ...p, canEnable: r.ok, why: r.ok ? '' : notBuilt(r.pack) }; }),
   };
 }
@@ -414,7 +499,34 @@ function disableUnrunnable(root, id) {
   }
 }
 
+// Links a title update in (the only one: an earlier one goes off) or out.
+function setUpdate(root, id, pkg, on) {
+  const D = dirs(root, id);
+  const unlink = (name) => {
+    const link = path.join(D.updates, name);
+    if (exists(link)) { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link); else rmrf(link); }
+  };
+  if (!on) { unlink(pkg); disableUnrunnable(root, id); return; }
+  const store = path.join(D.updateStore, pkg);
+  if (!fs.existsSync(store)) throw new Error('That title update is not installed.');
+  for (const t of updates(root, id)) if (t.id !== pkg) unlink(t.id);
+  fs.mkdirSync(D.updates, { recursive: true });
+  unlink(pkg);
+  fs.symlinkSync(store, path.join(D.updates, pkg), 'junction');
+  // The pack it replaces the program of may need a new build now.
+  disableUnrunnable(root, id);
+}
+
+function setPlugin(root, id, on) {
+  const p = pluginPaths(root, id);
+  if (!p) throw new Error('This game has no PS Restored plugin.');
+  const [from, to] = on ? [p.off, p.on] : [p.on, p.off];
+  if (fs.existsSync(from)) { rmrf(to); fs.renameSync(from, to); }
+}
+
 function setEnabled(root, id, pkg, on) {
+  if (pkg === PLUGIN_ID) { setPlugin(root, id, on); return list(root, id); }
+  if (pkg && pkg.startsWith(UPDATE_PREFIX)) { setUpdate(root, id, pkg.slice(UPDATE_PREFIX.length), on); return list(root, id); }
   if (on) { enable(root, id, pkg); return list(root, id); }
   disable(root, id, pkg);
   disableUnrunnable(root, id);
@@ -439,6 +551,20 @@ function enableBuilt(root, id) {
 
 function remove(root, id, pkg) {
   const D = dirs(root, id);
+  if (pkg === PLUGIN_ID) {
+    // Only the program: console.key is the plugin's identity on PS Restored and stays.
+    const p = pluginPaths(root, id);
+    if (p) { rmrf(p.on); rmrf(p.off); }
+    return list(root, id);
+  }
+  if (pkg && pkg.startsWith(UPDATE_PREFIX)) {
+    const name = pkg.slice(UPDATE_PREFIX.length);
+    if (!name) throw new Error('No title update given.');
+    setUpdate(root, id, name, false);
+    rmrf(path.join(D.updateStore, name));
+    rmrf(path.join(D.updateStore, `${name}.json`));
+    return list(root, id);
+  }
   disable(root, id, pkg);
   rmrf(path.join(D.store, pkg));
   rmrf(path.join(D.store, `${pkg}.json`));
@@ -481,7 +607,32 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
   const inTmp = (f) => path.resolve(f).toLowerCase().startsWith(path.resolve(tmp).toLowerCase() + path.sep);
   let n = 0;
 
+  const unpackUpdate = async (file, p) => {
+    const pkg = path.basename(file);
+    const label = p.name || pkg;
+    const u = UPDATE_PROGRAM[id];
+    job.log(`Unpacking ${label} (${pkg})`);
+    fs.mkdirSync(D.updateStore, { recursive: true });
+    setUpdate(root, id, pkg, false);
+    const dest = path.join(D.updateStore, pkg);
+    rmrf(dest);
+    rmrf(path.join(D.updateStore, `${pkg}.json`));
+    await run(job, py, ['-I', tool, file, dest], { env: toolchain.buildEnv(root) }, (line) => job.quiet(line));
+    if (xexEntry(path.join(dest, u.file)) !== u.entry) {
+      rmrf(dest);
+      res.skipped.push(`${pkg}: ${label} is not Title Update 6 (it has no ${u.file} with entry point ${hex8(u.entry)})`);
+      return;
+    }
+    writeJson(path.join(D.updateStore, `${pkg}.json`), { name: 'Title Update 6', package: label, source: file,
+      packageVersion: p.version, size: dirSize(dest), installed: new Date().toISOString() });
+    setUpdate(root, id, pkg, true);
+    job.log(`Installed Title Update 6 (${label}). Build DLC support to use its multiplayer program.`);
+    res.done.push(pkg);
+    if (inTmp(file)) rmrf(file);
+  };
+
   const unpackPackage = async (file, p) => {
+    if (p.contentType === UPDATE_TYPE) return unpackUpdate(file, p);
     const pkg = path.basename(file);
     const label = p.name || pkg;
     job.log(`Unpacking ${label} (${pkg})`);
@@ -551,6 +702,15 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
       for (const e of entries) if (e.isDirectory() || e.isFile()) await visit(path.join(src, e.name), nest, depth + 1);
       return;
     }
+    if (/\.xex$/i.test(src) && isPlugin(id, src)) {
+      const p = pluginPaths(root, id);
+      fs.mkdirSync(p.dir, { recursive: true });
+      rmrf(p.off);
+      fs.copyFileSync(src, p.on);
+      job.log('Installed PS Restored\'s plugin. Build DLC support to add it to the game (it needs Title Update 6).');
+      res.done.push('psrestored');
+      return;
+    }
     const p = readPackage(src);
     if (p) {
       const why = rejectReason(id, p);
@@ -585,7 +745,19 @@ function overview(root, id) {
   const s = support(root, id);
   let opener = null;
   try { opener = archiver().kind === '7z' ? '7-Zip' : 'Windows tar'; } catch { /* none */ }
-  return { packs: s.packs, built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };
+  const tus = updates(root, id).map((t) => ({
+    id: `${UPDATE_PREFIX}${t.id}`, name: t.name, package: t.id, update: null, size: t.size, installed: t.installed,
+    enabled: t.enabled, canEnable: true, why: '', maps: [],
+    about: t.program ? 'Newer multiplayer program (game_03.xex) for Multiplayer Update 3, needed for PS Restored\'s servers.' : 'Not Title Update 6.',
+  }));
+  const pp = pluginPaths(root, id);
+  const plugin = pp && (fs.existsSync(pp.on) || fs.existsSync(pp.off)) ? [{
+    id: PLUGIN_ID, name: 'PS Restored plugin', package: PLUGIN[id].file, update: null, size: null, installed: null,
+    enabled: fs.existsSync(pp.on), canEnable: true, why: '', maps: [],
+    about: 'Online play on PS Restored\'s servers. Needs Title Update 6 and Multiplayer Update 3, then Build DLC support. '
+      + 'Its console.key (in userdata\\plugins\\454108A8) is your identity there: keep it safe and never share it.',
+  }] : [];
+  return { packs: [...s.packs, ...tus, ...plugin], built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };
 }
 
-module.exports = { TITLES, list, overview, install, setEnabled, enableBuilt, checkPlayable, syncLicenses, remove, findPackages, readPackage, headerBytes, newestXex, xexSha };
+module.exports = { TITLES, list, overview, install, setEnabled, enableBuilt, checkPlayable, syncLicenses, remove, findPackages, readPackage, headerBytes, newestXex, xexSha, updates, pluginXex };

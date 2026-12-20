@@ -44,10 +44,13 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/title_paths.h>
 #include <rex/kernel/guest_memory.h>
+#include <rex/kernel/heap.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/module.h>
 #include <rex/kernel/object/object_table.h>
 #include <rex/kernel/object/module_object.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/mount.h>
 
 #include "generated/default/bfbc2_recomp_init.h"
 
@@ -76,6 +79,9 @@ REXCVAR_DEFINE_INT32(online_auto_delay_ms, 4000, "BFBC2/Online",
 REXCVAR_DEFINE_BOOL(online_force_listen, true, "BFBC2/Online",
                     "Make the hosted server listen on every network interface, not only "
                     "this PC");
+REXCVAR_DEFINE_BOOL(psrestored, true, "BFBC2/Online",
+                    "Load PS Restored's plugin (online play on their servers) when the launcher "
+                    "installed it and Title Update 6 is in use");
 REXCVAR_DEFINE_INT32(online_beacon_port, 19432, "BFBC2/Online",
                      "UDP port answering the launcher's and master server's server queries")
     .range(1, 65535);
@@ -87,40 +93,48 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Game.xex (downloadable content) addresses.
-constexpr uint32_t kMenuVtable = 0x82A14FD4;         // constructor at 82D85E4C
-constexpr uint32_t kMenuHandler = 0x82D91048;        // (this, char* action, char* arg)
-constexpr uint32_t kMenuHandlerVtableSlot = 0x82A14FFC;
-constexpr uint32_t kHostActionName = 0x82A26F20;     // "hostMultiplayerLocal"
-constexpr uint32_t kFrontendPump = 0x82ECD068;       // once a frontend frame
-constexpr uint32_t kServerCreate = 0x82D8B708;       // (this, 39, 16, params)
-constexpr uint32_t kClientListener = 0x82C09600;     // (client, category, type, msg)
-constexpr uint32_t kSocketOpen = 0x82BA6CC0;         // (socket, address, arg): UDP/VDP bind
-constexpr uint32_t kSocketOpenVtableSlot = 0x82A03600;
-constexpr uint32_t kSocketDestroy = 0x82BAFE08;      // (socket, flags): closes, frees
-constexpr uint32_t kSocketSend = 0x82BA6910;         // (socket, buffer, length)
-constexpr uint32_t kSocketReceive = 0x82BAB828;      // (socket, buffer, length, length*)
+// The multiplayer program's addresses: Multiplayer Update 3's game.xex (game.xex#83200e28), or
+// Title Update 6's game_03.xex (game.xex#83201ac8, moved by matching the code around each) when
+// the build translated that one (BFBC2_DLC_ENTRY, from the launcher's DLC support step).
+#ifdef BFBC2_DLC_ENTRY
+constexpr std::string_view kDlcEntry = BFBC2_DLC_ENTRY;
+#else
+constexpr std::string_view kDlcEntry = "";
+#endif
+constexpr bool kTitleUpdate6 = kDlcEntry == "83201ac8" || kDlcEntry == "83201AC8";
+constexpr uint32_t kMenuVtable = kTitleUpdate6 ? 0x82A15058 : 0x82A14FD4;         // constructor at 82D85E4C
+constexpr uint32_t kMenuHandler = kTitleUpdate6 ? 0x82D90D10 : 0x82D91048;        // (this, char* action, char* arg)
+constexpr uint32_t kMenuHandlerVtableSlot = kTitleUpdate6 ? 0x82A15080 : 0x82A14FFC;
+constexpr uint32_t kHostActionName = kTitleUpdate6 ? 0x82A26F50 : 0x82A26F20;     // "hostMultiplayerLocal"
+constexpr uint32_t kFrontendPump = kTitleUpdate6 ? 0x82ECDC40 : 0x82ECD068;       // once a frontend frame
+constexpr uint32_t kServerCreate = kTitleUpdate6 ? 0x82D8B3D0 : 0x82D8B708;       // (this, 39, 16, params)
+constexpr uint32_t kClientListener = kTitleUpdate6 ? 0x82C09340 : 0x82C09600;     // (client, category, type, msg)
+constexpr uint32_t kSocketOpen = kTitleUpdate6 ? 0x82BA7220 : 0x82BA6CC0;         // (socket, address, arg): UDP/VDP bind
+constexpr uint32_t kSocketOpenVtableSlot = kTitleUpdate6 ? 0x82A03640 : 0x82A03600;
+constexpr uint32_t kSocketDestroy = kTitleUpdate6 ? 0x82BB03A0 : 0x82BAFE08;      // (socket, flags): closes, frees
+constexpr uint32_t kSocketSend = kTitleUpdate6 ? 0x82BA6E70 : 0x82BA6910;         // (socket, buffer, length)
+constexpr uint32_t kSocketReceive = kTitleUpdate6 ? 0x82BABDE0 : 0x82BAB828;      // (socket, buffer, length, length*)
 constexpr uint32_t kLoopback = 0x7F000001;           // 127.0.0.1
-constexpr uint32_t kLoadingManager = 0x8379C4A8;
-constexpr uint32_t kOnStartLoading = 0x82A1460C;     // "onStartLoading"
-constexpr uint32_t kNotify = 0x82EA44E0;             // (manager, char* event)
-constexpr uint32_t kAllocate = 0x82B7D7D0;           // (size) -> memory
-constexpr uint32_t kConstructMessage = 0x82BEAE48;   // (memory) -> message
-constexpr uint32_t kAssignString = 0x82B70C98;       // (string*, begin, end)
-constexpr uint32_t kClientInstance = 0x82CED470;     // () -> client network
+constexpr uint32_t kLoadingManager = kTitleUpdate6 ? 0x837AC4A8 : 0x8379C4A8;
+constexpr uint32_t kOnStartLoading = kTitleUpdate6 ? 0x82A1467C : 0x82A1460C;     // "onStartLoading"
+constexpr uint32_t kNotify = kTitleUpdate6 ? 0x82EA5290 : 0x82EA44E0;             // (manager, char* event)
+constexpr uint32_t kAllocate = kTitleUpdate6 ? 0x82B7D8A0 : 0x82B7D7D0;           // (size) -> memory
+constexpr uint32_t kConstructMessage = kTitleUpdate6 ? 0x82BEABB0 : 0x82BEAE48;   // (memory) -> message
+constexpr uint32_t kAssignString = kTitleUpdate6 ? 0x82B70C98 : 0x82B70C98;       // (string*, begin, end)
+constexpr uint32_t kClientInstance = kTitleUpdate6 ? 0x82CED8F0 : 0x82CED470;     // () -> client network
 constexpr uint32_t kConnectSecondaryMessage = 40;
 constexpr uint32_t kMessageSize = 144;
 constexpr std::string_view kHostActionText = "hostMultiplayerLocal";
 
 // Game.xex#83200e28. Same typed settings lookup used at 82C41D74 and
 // 82E20BD4. Resolve on the frontend thread, never from ImGui.
-constexpr uint32_t kSettings = 0x83662F5C;
-constexpr uint32_t kFindSetting = 0x82BAFB98;
-constexpr uint32_t kOnslaughtName = 0x82A09C70;
-constexpr uint32_t kPlayersName = 0x82A1CEF8;
-constexpr uint32_t kServerPortName = 0x82A06E60;
-constexpr uint32_t kBoolType = 0x83D03614;
-constexpr uint32_t kIntType = 0x83D03664;
+constexpr uint32_t kSettings = kTitleUpdate6 ? 0x83672F5C : 0x83662F5C;
+constexpr uint32_t kFindSetting = kTitleUpdate6 ? 0x82BB0130 : 0x82BAFB98;
+constexpr uint32_t kOnslaughtName = kTitleUpdate6 ? 0x82A09D68 : 0x82A09C70;
+constexpr uint32_t kPlayersName = kTitleUpdate6 ? 0x82A1CFD0 : 0x82A1CEF8;
+constexpr uint32_t kServerPortName = kTitleUpdate6 ? 0x82A06F40 : 0x82A06E60;
+constexpr uint32_t kBoolType = kTitleUpdate6 ? 0x83D13614 : 0x83D03614;
+constexpr uint32_t kIntType = kTitleUpdate6 ? 0x83D13664 : 0x83D03664;
 
 struct Hook {
   uint32_t address;
@@ -174,6 +188,10 @@ struct State {
   std::atomic<int64_t> menu_seen_ms{0};
   std::atomic<int64_t> first_pump_ms{0};
   std::atomic<OnlineMode*> owner{nullptr};
+  // PS Restored's plugin: to be loaded on the first frontend frame of Title Update 6's program.
+  rex::kernel::TitleRuntime* runtime = nullptr;
+  std::atomic<bool> psrestored_wanted{false};
+  std::atomic<bool> psrestored_tried{false};
 } g;
 
 int64_t NowMs() {
@@ -230,7 +248,10 @@ uint32_t GuestString(std::string_view text) {
 
 // Keep the module pinned while accessing its dispatcher.
 auto PinGameModule(rex::kernel::TitleRuntime& runtime) {
-  auto handle = runtime.GetModuleRegistry().FindUserModule("Game.xex");
+  // Title Update 6's program is loaded from game_03.xex (the pack's game.xex leads there) and
+  // names itself game_03, so it is found by that name.
+  auto handle = runtime.GetModuleRegistry().FindUserModule(kTitleUpdate6 ? "game_03.xex" : "Game.xex");
+  if (!handle) handle = runtime.GetModuleRegistry().FindUserModule("Game.xex");
   return handle ? runtime.GetObjectTable().Get<rex::kernel::ModuleObject>(*handle)
                 : rex::kernel::Pinned<rex::kernel::ModuleObject>{};
 }
@@ -432,6 +453,9 @@ bool PrivateMenu(PPCContext& ctx, uint8_t* base, OnlineMode& owner,
     g.private_request = PrivateRequest{};
   }
   if (!owner.PrivateReady()) return false;
+  // With PS Restored's plugin the game's own online menus lead to their servers (Quick Match,
+  // Server Browser): leave them to the game. F9 still opens the local menu.
+  if (g.psrestored_wanted.load()) return false;
   if (action == "onEnterPage" && (arg == "coop-create" || arg == "mp-teammatch")) {
     owner.ShowPrivate(arg == "coop-create" ? PrivatePage::kCoop : PrivatePage::kTeam);
     return false;  // Keep the page transition and Back handling intact.
@@ -474,10 +498,95 @@ void MenuHandlerHook(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+// ---- PS Restored's plugin ----
+
+[[maybe_unused]] constexpr std::string_view kPsRestoredFolder = "plugins/454108A8";      // in the user data
+[[maybe_unused]] constexpr std::string_view kPsRestoredBuilt = "plugins/PsRestored.xex";  // in the game folder
+[[maybe_unused]] constexpr std::string_view kPluginDevice = "\\Device\\Plugins";
+// The name it has in the manifest; it leads to the translated copy, so the code always fits.
+constexpr std::string_view kPluginGuestPath = "game:\\plugins\\psrestored-bfbc2.xex";
+[[maybe_unused]] constexpr std::string_view kPluginBuiltGuestPath = "game:\\plugins\\PsRestored.xex";
+// The import stubs in game_03.xex that the plugin takes over (bfbc2_psrestored_hooks.cpp). Before it
+// patches one it checks that the stub is what Xenia writes there. The SDK leaves the import record
+// in place, and recompiled code never runs the stub, so the same words go there before it loads.
+constexpr std::array<uint32_t, 16> kPsRestoredImportStubs = {
+    0x83554C3C, 0x83554C5C, 0x83554C1C, 0x835555AC, 0x835555BC, 0x8355550C, 0x8355554C, 0x8355555C,
+    0x8355552C, 0x8355553C, 0x835555EC, 0x8355567C, 0x8355570C, 0x83554BEC, 0x83554C9C, 0x835557DC};
+constexpr std::array<uint32_t, 4> kXeniaImportStub = {0x44000042, 0x4E800020, 0x60000000, 0x60000000};
+
+// Every site in the plugin's patch table (Title Update 6), with the words it reads or writes there.
+// The game image is mapped read-only and the SDK's MmSetAddressProtect leaves the image alone, so
+// the plugin could not write its patches; these pages are opened for writing before it loads.
+// Nothing runs from the image (the code is recompiled), so only the plugin's writes change.
+constexpr std::array<std::pair<uint32_t, uint32_t>, 39> kPsRestoredSites = {{
+    {0x8326F708, 1}, {0x832E6E48, 1}, {0x832E7568, 1}, {0x82AC726C, 3}, {0x83341C7C, 4},
+    {0x8326F6E8, 4}, {0x832E756C, 1}, {0x832E74B4, 1}, {0x83554C3C, 4}, {0x83554C5C, 4},
+    {0x83554C1C, 4}, {0x835555AC, 4}, {0x835555BC, 4}, {0x8355550C, 4}, {0x8355554C, 4},
+    {0x8355555C, 4}, {0x8355552C, 4}, {0x8355553C, 4}, {0x835555EC, 4}, {0x8355567C, 4},
+    {0x8355570C, 4}, {0x83554BEC, 4}, {0x83554C9C, 4}, {0x835557DC, 4}, {0x83109D88, 4},
+    {0x83109D98, 1}, {0x830F1928, 4}, {0x830F0440, 1}, {0x82AC8058, 1}, {0x82AC806C, 1},
+    {0x833369E0, 4}, {0x82A0A970, 2}, {0x82A0AF38, 2}, {0x82DE5C74, 4}, {0x82C50028, 4},
+    {0x82D79F90, 4}, {0x82A15394, 1}, {0x8322A9D8, 4}, {0x8322A958, 4}}};
+
+bool OpenPsRestoredSites() {
+  auto module = PinGameModule(*g.runtime);
+  auto* dispatcher = module && module->processor_module
+      ? module->processor_module->GetFunctionDispatcher() : nullptr;
+  auto* space = dispatcher ? dispatcher->GetAddressSpace() : nullptr;
+  if (!space) {
+    REXLOG_ERROR("[PS Restored] cannot reach the game's memory to open the patch sites");
+    return false;
+  }
+  int opened = 0;
+  for (const auto& [address, words] : kPsRestoredSites) {
+    auto* heap = space->LookupHeap(address);
+    uint32_t protect = 0;
+    if (!heap || !heap->QueryProtect(address, &protect)) {
+      REXLOG_ERROR("[PS Restored] the patch site {:08X} is not mapped", address);
+      return false;
+    }
+    if (protect & rex::kernel::kMemoryProtectWrite) continue;
+    if (!heap->Protect(address, words * 4, protect | rex::kernel::kMemoryProtectWrite)) {
+      REXLOG_ERROR("[PS Restored] cannot open the patch site {:08X} for writing", address);
+      return false;
+    }
+    ++opened;
+  }
+  REXLOG_INFO("[PS Restored] opened {} pages of the game for the plugin's patches", opened);
+  return true;
+}
+
+void LoadPsRestored() {
+  if (!g.psrestored_wanted.load() || g.psrestored_tried.exchange(true) || !g.runtime) return;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !OpenPsRestoredSites()) return;
+  for (uint32_t stub : kPsRestoredImportStubs) {
+    auto span = memory->GetWritableSpan(stub, 16);
+    if (!span) {
+      REXLOG_ERROR("[PS Restored] cannot prepare the import stub at {:08X}; not loading the plugin", stub);
+      return;
+    }
+    for (size_t i = 0; i < kXeniaImportStub.size(); ++i) {
+      const uint32_t word = kXeniaImportStub[i];
+      const uint8_t bytes[4] = {uint8_t(word >> 24), uint8_t(word >> 16), uint8_t(word >> 8), uint8_t(word)};
+      std::memcpy(span->data() + i * 4, bytes, 4);
+    }
+  }
+  auto handle = g.runtime->GetModuleRegistry().LoadUserModule(kPluginGuestPath, true);
+  if (!handle) {
+    REXLOG_ERROR("[PS Restored] cannot load the plugin '{}': {}", kPluginGuestPath,
+                 handle.error().GetDescription());
+    Announce("PS Restored: the plugin could not be loaded; see the log");
+    return;
+  }
+  REXLOG_INFO("[PS Restored] plugin loaded; it reports to plugins\\454108A8\\plugin.log");
+}
+
 void FrontendPumpHook(PPCContext& ctx, uint8_t* base) {
   if (PPCFunc* original = g_pump.original.load()) {
     original(ctx, base);
   }
+  LoadPsRestored();
   // The guest can already be pumping menu events while ReGPU compiles.
   // Keep F9 queued and start the automatic delay after preparation.
   if (g.graphics_pending.load()) return;
@@ -806,6 +915,63 @@ std::vector<std::string> OnlineSettingsDirectives() {
   return out;
 }
 
+namespace {
+std::filesystem::path g_psrestored_folder;
+
+// Installed, built in, switched on, and its program running.
+bool PsRestoredWanted(const EffectivePackageView& packages) {
+#ifdef BFBC2_HAS_PSRESTORED
+  return REXCVAR_GET(psrestored) && packages.title_update && !g_psrestored_folder.empty();
+#else
+  (void)packages;
+  return false;
+#endif
+}
+}  // namespace
+
+bool RegisterPsRestored(rex::filesystem::IFileSystem& file_system, const std::filesystem::path& game_root,
+                        const std::filesystem::path& user_root, const EffectivePackageView& packages) {
+  g_psrestored_folder.clear();
+  std::error_code error;
+#ifndef BFBC2_HAS_PSRESTORED
+  (void)file_system;
+  (void)game_root;
+  (void)user_root;
+  (void)packages;
+  return false;
+#else
+  if (!std::filesystem::exists(game_root / kPsRestoredBuilt, error)) {
+    REXLOG_WARN("[PS Restored] the plugin's translated copy '{}' is missing", (game_root / kPsRestoredBuilt).string());
+    return false;
+  }
+  if (!REXCVAR_GET(psrestored)) {
+    REXLOG_INFO("[PS Restored] the plugin is switched off (psrestored = false)");
+    return false;
+  }
+  if (!packages.title_update) {
+    REXLOG_WARN("[PS Restored] the plugin needs Title Update 6 and Multiplayer Update 3 switched on");
+    return false;
+  }
+  const std::filesystem::path folder = user_root / kPsRestoredFolder;
+  std::filesystem::create_directories(folder, error);
+  rex::filesystem::MountEntry entry;
+  entry.path = kPluginDevice;
+  entry.source = folder;
+  entry.type = rex::filesystem::ProviderType::kHostDirectory;
+  if (auto result = file_system.Mount(entry); !result) {
+    REXLOG_ERROR("[PS Restored] cannot use '{}': {}", folder.string(), result.error().GetDescription());
+    return false;
+  }
+  if (auto result = file_system.Link(kPluginGuestPath, kPluginBuiltGuestPath); !result) {
+    REXLOG_ERROR("[PS Restored] cannot link {}: {}", kPluginGuestPath, result.error().GetDescription());
+    return false;
+  }
+  g_psrestored_folder = folder;
+  REXLOG_INFO("[PS Restored] plugin folder (console.key, plugin.log) '{}'", folder.string());
+  return true;
+#endif
+}
+
 void OnlineMode::Start(rex::kernel::TitleRuntime* runtime, const EffectivePackageView& packages,
                        std::function<void(PrivatePage)> show_private) {
   g.trace = REXCVAR_GET(online_trace);
@@ -820,6 +986,9 @@ void OnlineMode::Start(rex::kernel::TitleRuntime* runtime, const EffectivePackag
                  REXCVAR_GET(online_join));
   }
   g.mode = !g.map.empty() ? Mode::kHost : !g.address.empty() ? Mode::kJoin : Mode::kNone;
+  g.runtime = runtime;
+  g.psrestored_tried = false;
+  g.psrestored_wanted = PsRestoredWanted(packages);
   if (packages.dlc_version == 0) {
     if (g.mode == Mode::kNone && !g.trace) return;
     REXLOG_WARN("[Online] online play needs the downloadable content's Game.xex; it is not "
@@ -833,7 +1002,7 @@ void OnlineMode::Start(rex::kernel::TitleRuntime* runtime, const EffectivePackag
     levels_ = InstalledLevels(*runtime, packages);
     if (!levels_.empty()) show_private_ = std::move(show_private);
   }
-  if (g.mode == Mode::kNone && !show_private_ && !g.trace) return;
+  if (g.mode == Mode::kNone && !show_private_ && !g.trace && !g.psrestored_wanted) return;
   REXLOG_INFO("[Online] {} (port {})",
               g.mode == Mode::kHost   ? "hosting " + g.map
               : g.mode == Mode::kJoin ? "joining " + g.address

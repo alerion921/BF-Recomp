@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -48,6 +49,14 @@ constexpr size_t kMaximumMetadataSize = 64 * 1024 * 1024;
 constexpr std::string_view kPackageCacheDirectory = "bfbc2_package_overlays_v1";
 constexpr std::string_view kPackageCacheDevice = "\\Device\\Bfbc2PackageCache";
 constexpr std::string_view kDlcDevice = "\\Device\\Bfbc2Dlc";
+// Title Update 6, where Xenia and the launcher keep title updates (content type 000B0000).
+constexpr std::string_view kTitleUpdateContentPath = "0000000000000000/454108A8/000B0000";
+constexpr std::string_view kTitleUpdateDevice = "\\Device\\Bfbc2TitleUpdate";
+// Its multiplayer program: version 0.0.6.7, entry point 0x83201AC8. The updated Default.xex runs
+// it in place of Multiplayer Update 3's game.xex, and PS Restored's plugin is made for it.
+constexpr std::string_view kTitleUpdateProgram = "game_03.xex";
+constexpr uint32_t kTitleUpdateEntryPoint = 0x83201AC8;
+constexpr uint32_t kTitleUpdateDlcVersion = 3;
 // Marketplace content: <user_data_root>/<xuid>/<title id>/<content type>/<package>/.
 constexpr std::string_view kDlcContentPath = "0000000000000000/454108A8/00000002";
 
@@ -920,6 +929,38 @@ bool ReadDlcManifestVersion(const std::filesystem::path& manifest_path, uint32_t
   return executable && version != 0;
 }
 
+// The entry point in an XEX2 file's headers, 0 for none.
+uint32_t ReadXexEntryPoint(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  unsigned char header[0x400] = {};
+  if (!input.read(reinterpret_cast<char*>(header), sizeof(header))) return 0;
+  auto word = [&header](size_t at) {
+    return uint32_t(header[at]) << 24 | uint32_t(header[at + 1]) << 16 | uint32_t(header[at + 2]) << 8 |
+           header[at + 3];
+  };
+  if (std::memcmp(header, "XEX2", 4) != 0) return 0;
+  const uint32_t count = word(0x14);
+  for (uint32_t i = 0; i < count && 0x18 + i * 8 + 8 <= sizeof(header); ++i) {
+    if (word(0x18 + i * 8) == 0x00010100) return word(0x18 + i * 8 + 4);
+  }
+  return 0;
+}
+
+// The folder of an installed Title Update 6 that holds its multiplayer program.
+bool FindTitleUpdateProgram(const std::filesystem::path& user_data_root, std::filesystem::path& folder) {
+  std::error_code filesystem_error;
+  std::filesystem::directory_iterator entries(user_data_root / kTitleUpdateContentPath, filesystem_error);
+  if (filesystem_error) return false;
+  for (const auto& entry : entries) {
+    if (!entry.is_directory(filesystem_error)) continue;
+    if (ReadXexEntryPoint(entry.path() / kTitleUpdateProgram) == kTitleUpdateEntryPoint) {
+      folder = entry.path();
+      return true;
+    }
+  }
+  return false;
+}
+
 // Default.xex mounts every installed package and runs the executable of the one whose manifest has
 // the highest version; that manifest then describes all game data.
 bool FindNewestDlcPackage(const std::filesystem::path& user_data_root,
@@ -967,6 +1008,8 @@ bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
   std::filesystem::path manifest_path = roots.game_data_root / "package.mft";
   bool dlc = false;
   uint32_t dlc_version = 0;
+  bool title_update = false;
+  std::filesystem::path title_update_root;
   // Default.xex runs the executable of any installed package, so its data must be used too.
   if (FindNewestDlcPackage(user_root, roots.dlc_root, dlc_version)) {
     dlc = true;
@@ -981,6 +1024,20 @@ bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
     }
     char variant[32];
     std::snprintf(variant, sizeof(variant), "game.xex#%08x", known->entry_point);
+    // With Title Update 6 the game runs its program instead, if this build translated it.
+    if (dlc_version == kTitleUpdateDlcVersion &&
+        FindTitleUpdateProgram(user_root, title_update_root)) {
+      char updated[32];
+      std::snprintf(updated, sizeof(updated), "game.xex#%08x", kTitleUpdateEntryPoint);
+      if (has_module && has_module(updated)) {
+        std::memcpy(variant, updated, sizeof(variant));
+        title_update = true;
+      } else {
+        REXLOG_WARN("Title Update 6 is installed at '{}', but this build translated Multiplayer Update "
+                    "3's own game.xex: running that one. Build DLC support again to use the update.",
+                    title_update_root.string());
+      }
+    }
     if (!has_module || !has_module(variant)) {
       REXLOG_ERROR(
           "Downloadable content package version {} at '{}' runs its own game.xex, but this "
@@ -1024,6 +1081,23 @@ bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
   };
   if (overlay_count != 0 && !mount_host(kPackageCacheDevice, cache_directory)) return false;
   if (dlc && !mount_host(kDlcDevice, roots.dlc_root)) return false;
+  if (title_update) {
+    if (!mount_host(kTitleUpdateDevice, title_update_root)) return false;
+    // Default.xex loads the package's program from its content drive, DLC%08X:. Links win over the
+    // drive, longest first, so only that one file comes from the update.
+    const std::string program = std::string(kTitleUpdateDevice) + "\\" + std::string(kTitleUpdateProgram);
+    for (uint32_t drive = 0; drive < 16; ++drive) {
+      char link[32];
+      std::snprintf(link, sizeof(link), "DLC%08X:\\game.xex", drive);
+      auto result = file_system.Link(link, program);
+      if (!result) {
+        REXLOG_ERROR("Cannot send '{}' to Title Update 6: {}", link, result.error().GetDescription());
+        return false;
+      }
+    }
+    REXLOG_INFO("Title Update 6: the multiplayer program is '{}' (game_03.xex, version 0.0.6.7)",
+                (title_update_root / kTitleUpdateProgram).string());
+  }
   for (const PackageAlias& alias : aliases) {
     auto result = file_system.Link(alias.source, alias.target);
     if (!result) {
@@ -1048,6 +1122,7 @@ bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
     effective_view->revision = effective_revision;
     effective_view->sources = std::move(effective_sources);
     effective_view->dlc_version = dlc_version;
+    effective_view->title_update = title_update;
   }
 
   REXLOG_INFO(
