@@ -104,6 +104,44 @@ inline void Orthonormalize(Matrix& m) {
   for (size_t i = 0; i < 3; ++i) m[4 + i] = sign * up[i];
 }
 
+// Where a bone (three rows of four, in the world) lies in a camera's view.
+inline std::array<float, 3> ViewPlace(const Matrix& camera, const float* bone) {
+  std::array<float, 3> out;
+  for (size_t axis = 0; axis < 3; ++axis) {
+    float sum = 0;
+    for (size_t k = 0; k < 3; ++k) sum += camera[axis * 4 + k] * (bone[k * 4 + 3] - camera[12 + k]);
+    out[axis] = sum;
+  }
+  return out;
+}
+
+// Which of a few cameras something hangs on: the one in whose view it keeps
+// the stillest from frame to frame while the cameras move. Slow to change its
+// mind, and only when the cameras move enough to tell them apart.
+class CameraPicker {
+ public:
+  static constexpr size_t kCandidates = 5;
+  // How far the thing moved in each candidate's view since the frame before,
+  // in meters; not a number where that is not known.
+  size_t Update(const std::array<float, kCandidates>& moved) {
+    for (size_t k = 0; k < kCandidates; ++k) {
+      if (std::isfinite(moved[k])) score_[k] = 0.97f * score_[k] + moved[k];
+    }
+    size_t best = chosen_;
+    for (size_t k = 0; k < kCandidates; ++k) {
+      if (score_[k] < score_[best]) best = k;
+    }
+    if (best != chosen_ && score_[chosen_] > 0.01f && score_[best] < 0.5f * score_[chosen_]) chosen_ = best;
+    return chosen_;
+  }
+  size_t chosen() const { return chosen_; }
+  float score(size_t k) const { return score_[k]; }
+
+ private:
+  std::array<float, kCandidates> score_{};
+  size_t chosen_ = 0;
+};
+
 // Remembers where the ticks put things, and gives the place between the last two.
 class BlendStore {
  public:
@@ -114,7 +152,9 @@ class BlendStore {
 
   // Takes the values of this frame and replaces them with the ones to show.
   // False when they are to be shown as they are.
-  bool Blend(uint64_t key, const TickFrame& f, std::span<float> values, Layout layout) {
+  // With always, what also changes between ticks is not taken to be smooth
+  // already: it is shown as the last two ticks had it, like the rest.
+  bool Blend(uint64_t key, const TickFrame& f, std::span<float> values, Layout layout, bool always = false) {
     const size_t n = values.size();
     if (!n) return false;
     Shard& shard = shards_[(key ^ (key >> 7) ^ (key >> 13) ^ (key >> 32)) % shards_.size()];
@@ -197,7 +237,7 @@ class BlendStore {
       Note(key, 1);
       return false;
     }
-    if (t.live) {
+    if (t.live && !always) {
       ++already_smooth;
       Note(key, 2);
       return false;

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -122,14 +123,41 @@ void BlendBones(Kind kind, uint32_t owner, uint32_t address, uint32_t count, Lay
 
 // The first-person weapon and arms hang on the camera. Their own motion (sway,
 // recoil, reloading) is what is left when the camera's is taken away.
-bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, const bfbc2::CameraFrame& camera,
-                 bool own_view) {
+//
+// Which camera, though: the game turns its own camera between ticks while the
+// mouse moves, and places the weapon in front of the camera of this frame, of
+// the frame before or of the tick, depending on where in the frame it reads it.
+// Taken off the wrong one, the weapon swims with every turn and snaps back with
+// every tick. The right one is the one in whose view the weapon keeps the
+// stillest; the picker finds it while the camera moves, once for all weapons.
+constexpr size_t kWeaponCameras = bfbc2::CameraPicker::kCandidates;
+constexpr const char* kWeaponCameraNames[kWeaponCameras] = {
+    "the game's camera of this frame", "the game's camera of the frame before", "the game's camera at the tick",
+    "the shown view of this frame", "the shown view of the frame before"};
+
+struct WeaponTrack {
+  uint32_t frame = 0;
+  std::array<std::vector<float>, kWeaponCameras> places;  // bone places in each view, last frame
+  std::vector<float> written;                             // what was written in that frame
+};
+std::mutex g_weapon_mutex;
+std::unordered_map<uint64_t, WeaponTrack> g_weapon_tracks;
+bfbc2::CameraPicker g_weapon_picker;
+std::array<std::atomic<uint32_t>, kWeaponCameras> g_weapon_camera{};
+
+// The weapon is drawn through the shown view (Bfbc2WeaponView), in the place
+// between the last two ticks that it had in front of its own camera. Its own
+// motion is taken from the ticks even where it also changes between them: a
+// part of it (the sway when turning) changes with the ticks only.
+bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, const bfbc2::CameraFrame& now,
+                 const bfbc2::CameraFrame& before) {
   const auto f = bfbc2::CurrentTickFrame();
   if (!count || count > kMostBones) return false;
   auto* data = Writable(address, count * 48);
   if (!data) return false;
   auto& values = Scratch(size_t(count) * 12);
   Read(data, values);
+  const size_t bytes = values.size() * sizeof(float);
   // Bones that the game hides are nothing, and have to stay that.
   auto hidden = [&values](size_t bone) {
     for (size_t i = 0; i < 12; ++i) {
@@ -137,18 +165,72 @@ bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, co
     }
     return true;
   };
-  for (size_t bone = 0; bone < count; ++bone) {
-    if (!hidden(bone)) bfbc2::BoneToView(camera.raw, &values[bone * 12]);
+
+  const uint64_t key = Key(kind, owner, count);
+  std::lock_guard lock(g_weapon_mutex);
+  if (g_weapon_tracks.size() > 32) {
+    std::erase_if(g_weapon_tracks, [&f](const auto& entry) { return f.frame - entry.second.frame > 600; });
   }
-  const bool blended = g_objects.Blend(Key(kind, owner, count), f, values, Layout::kSkin);
-  // With a field of view of its own it is drawn through the game's camera
-  // (Bfbc2WeaponView), otherwise through the one that is shown.
-  if (!blended && own_view) return false;
-  const Matrix& target = own_view ? camera.raw : camera.shown;
+  WeaponTrack& w = g_weapon_tracks[key];
+  // The same bones drawn again in this frame, and placed already.
+  if (w.frame == f.frame && w.written.size() == values.size() &&
+      std::memcmp(w.written.data(), values.data(), bytes) == 0) {
+    return false;
+  }
+  const std::array<const Matrix*, kWeaponCameras> cameras = {&now.raw, &before.raw, &now.tick_raw, &now.shown,
+                                                             &before.shown};
+  if (w.frame != f.frame) {
+    const bool next = w.frame + 1 == f.frame;
+    std::array<float, kWeaponCameras> moved;
+    moved.fill(std::numeric_limits<float>::quiet_NaN());
+    for (size_t k = 0; k < kWeaponCameras; ++k) {
+      std::vector<float> places(size_t(count) * 3, std::numeric_limits<float>::quiet_NaN());
+      for (size_t bone = 0; bone < count; ++bone) {
+        if (hidden(bone)) continue;
+        const auto p = bfbc2::ViewPlace(*cameras[k], &values[bone * 12]);
+        std::copy(p.begin(), p.end(), places.begin() + bone * 3);
+      }
+      std::vector<float>& last = w.places[k];
+      if (next && last.size() == places.size()) {
+        float sum = 0;
+        size_t n = 0;
+        for (size_t bone = 0; bone < count; ++bone) {
+          const float* a = &last[bone * 3];
+          const float* b = &places[bone * 3];
+          if (std::isnan(a[0]) || std::isnan(b[0])) continue;
+          sum += bfbc2::Length3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+          ++n;
+        }
+        if (n) moved[k] = sum / float(n);
+      }
+      last.swap(places);
+    }
+    // Once per frame for all weapons: the first one of the frame decides.
+    static uint32_t picked = 0;
+    if (next && picked != f.frame) {
+      picked = f.frame;
+      const size_t was = g_weapon_picker.chosen();
+      const size_t chosen = g_weapon_picker.Update(moved);
+      if (chosen != was) {
+        REXLOG_INFO("[SmoothObjects] the first-person weapon hangs on {} (scores {:.3f} {:.3f} {:.3f} {:.3f} {:.3f})",
+                    kWeaponCameraNames[chosen], g_weapon_picker.score(0), g_weapon_picker.score(1),
+                    g_weapon_picker.score(2), g_weapon_picker.score(3), g_weapon_picker.score(4));
+      }
+    }
+    w.frame = f.frame;
+  }
+
+  const size_t chosen = g_weapon_picker.chosen();
+  ++g_weapon_camera[chosen];
   for (size_t bone = 0; bone < count; ++bone) {
-    if (!hidden(bone)) bfbc2::BoneFromView(target, &values[bone * 12]);
+    if (!hidden(bone)) bfbc2::BoneToView(*cameras[chosen], &values[bone * 12]);
+  }
+  const bool blended = g_objects.Blend(key, f, values, Layout::kSkin, /*always=*/true);
+  for (size_t bone = 0; bone < count; ++bone) {
+    if (!hidden(bone)) bfbc2::BoneFromView(now.shown, &values[bone * 12]);
   }
   Write(data, values);
+  w.written.assign(values.begin(), values.end());
   if (blended) ++g_weapons;
   return blended;
 }
@@ -184,6 +266,14 @@ float Distance(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 bool BlendNear(uint64_t key, const bfbc2::TickFrame& f, Matrix& m) {
   bfbc2::CameraFrame camera;
   if (!bfbc2::LatestCamera(f, camera) || !camera.on_foot) return false;
+  // The camera that the weapon hangs on (BlendWeapon).
+  {
+    const bfbc2::CameraFrame before = bfbc2::PreviousCamera(camera);
+    const std::array<const Matrix*, kWeaponCameras> cameras = {&camera.raw, &before.raw, &camera.tick_raw,
+                                                               &camera.shown, &before.shown};
+    std::lock_guard lock(g_weapon_mutex);
+    camera.raw = *cameras[g_weapon_picker.chosen()];
+  }
   constexpr float kReach = 1.5f;
   if (!(Distance(PlaceOf(m), PlaceOf(camera.raw)) < kReach)) return false;
   auto [entry, added] = g_near.try_emplace(key);
@@ -260,6 +350,10 @@ void bfbc2::ReportObjects(double seconds, uint32_t frames) {
               "live_on {:.1f}), frames_changed {:.1f}",
               w_restart, w_shared, w_live, w_far, w_unchanged, w_blended, w_ticks, w_ticks_changed, w_walked,
               w_inside, w_live_on, w_frame_changed);
+  REXLOG_INFO("[SmoothObjects] weapon placed per frame off the game's camera now / before / at tick, "
+              "the shown view now / before: {:.2f} / {:.2f} / {:.2f} / {:.2f} / {:.2f}",
+              per_frame(g_weapon_camera[0]), per_frame(g_weapon_camera[1]), per_frame(g_weapon_camera[2]),
+              per_frame(g_weapon_camera[3]), per_frame(g_weapon_camera[4]));
   REXLOG_INFO("[SmoothObjects] effect outcomes per frame: blended {:.1f}, already smooth {:.1f}, left alone {:.1f}, "
               "jumped {:.1f}, unchanged {:.1f}",
               e_blended, e_smooth, e_alone, e_jumped, e_unchanged);
@@ -307,10 +401,10 @@ void Bfbc2SmoothSkinned(PPCRegister& item, PPCRegister& object) {
     const int32_t delta = int32_t(f.frame - camera.frame);
     ++g_fp_delta[delta >= -2 && delta <= 2 ? delta + 2 : 5];
     if (camera.frame != f.frame) return;
-    const bool own_view = std::bit_cast<float>(word(196)) != -1.0f;
-    if (own_view) ++g_fp_own_view;
-    if (BlendWeapon(kWeapon, object.u32, bones, count, camera, own_view)) ++g_fp_blended;
-    if (BlendWeapon(kSecondWeapon, object.u32, second, second_count, camera, own_view)) ++g_fp_blended;
+    if (std::bit_cast<float>(word(196)) != -1.0f) ++g_fp_own_view;
+    const bfbc2::CameraFrame before = bfbc2::PreviousCamera(camera);
+    if (BlendWeapon(kWeapon, object.u32, bones, count, camera, before)) ++g_fp_blended;
+    if (BlendWeapon(kSecondWeapon, object.u32, second, second_count, camera, before)) ++g_fp_blended;
   } else {
     BlendBones(kSkin, object.u32, bones, count, Layout::kSkin);
     BlendBones(kSecondSkin, object.u32, second, second_count, Layout::kSkin);

@@ -162,6 +162,13 @@ bool bfbc2::LatestCamera(const TickFrame& frame, CameraFrame& camera) {
   return frame.frame - camera.frame <= 2;
 }
 
+bfbc2::CameraFrame bfbc2::PreviousCamera(const CameraFrame& camera) {
+  for (const CameraFrame& before : g_cameras) {
+    if (before.frame + 1 == camera.frame) return before;
+  }
+  return camera;
+}
+
 // Once per client frame, after the simulation and before anything is drawn.
 // r26: 1 when the game simulates one step per frame, which is the campaign.
 // r27: the ticks that a match has just simulated.
@@ -236,7 +243,7 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
     s.pitch_total = aim.pitch_total.load(std::memory_order_relaxed);
     s.moved = {};
     s.last_aim = {};
-    Publish({f.frame, f.tick, false, raw, raw});
+    Publish({f.frame, f.tick, false, raw, raw, raw});
     return;
   }
 
@@ -334,7 +341,7 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
   for (size_t i = 0; i < out.size(); ++i) out[i] = shown[i];
   if (!memory->Store(scratch, out)) return;
   transform.u64 = scratch;
-  Publish({f.frame, f.tick, on_foot, raw, shown});
+  Publish({f.frame, f.tick, on_foot, raw, shown, s.last});
 
   std::lock_guard lock(g_moved_mutex);
   g_moved[g_moved_next % g_moved.size()] = {shown, raw};
@@ -345,32 +352,46 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
 // with. The game changes its field of view next and then recalculates it.
 // Layout (sub_833ABEB0, sub_833AE578, sub_833B1E80): +0 what to recalculate,
 // +80 camera transform, +544 world to view.
+//
+// With the objects smoothed, the weapon's bones are placed for the shown view
+// (bfbc2_smooth_objects.cpp), so it is drawn through that one, whichever of the
+// two the game copied. Without, they are where the game put them, in front of
+// its own camera, and it is drawn through that.
 void Bfbc2WeaponView(PPCRegister& view) {
   auto* memory = REX_GUEST_MEMORY();
   if (!memory) return;
   const auto guest = memory->Load<GuestMatrix>(view.u32 + 80);
   const auto flags = memory->Load<rex::be_u32>(view.u32);
   if (!guest || !flags) return;
-  Matrix current, raw;
+  Matrix current, target;
   for (size_t i = 0; i < current.size(); ++i) current[i] = (*guest)[i];
+  const bool to_shown = bfbc2::CurrentTickFrame().objects;
   {
     std::lock_guard lock(g_moved_mutex);
     const size_t count = std::min(g_moved_next, g_moved.size());
-    size_t i = 1;
-    while (i <= count && !SameTransform(g_moved[(g_moved_next - i) % g_moved.size()].shown, current)) ++i;
-    if (i > count) return;  // a view that was not moved
-    raw = g_moved[(g_moved_next - i) % g_moved.size()].raw;
+    bool found = false;
+    for (size_t i = 1; i <= count && !found; ++i) {
+      const MovedView& entry = g_moved[(g_moved_next - i) % g_moved.size()];
+      const Matrix& want = to_shown ? entry.shown : entry.raw;
+      const Matrix& have = to_shown ? entry.raw : entry.shown;
+      if (SameTransform(want, current)) return;  // drawn through the right one already
+      if (SameTransform(have, current)) {
+        target = want;
+        found = true;
+      }
+    }
+    if (!found) return;  // a view that is neither
   }
 
   // The game recalculates only what depends on the field of view, so the world
   // to view matrix has to be right already.
   GuestMatrix transform, world_to_view;
-  for (size_t i = 0; i < raw.size(); ++i) transform[i] = raw[i];
+  for (size_t i = 0; i < target.size(); ++i) transform[i] = target[i];
   for (size_t axis = 0; axis < 3; ++axis) {
     double offset = 0;
     for (size_t i = 0; i < 3; ++i) {
-      world_to_view[i * 4 + axis] = raw[axis * 4 + i];
-      offset -= double(raw[12 + i]) * double(raw[axis * 4 + i]);
+      world_to_view[i * 4 + axis] = target[axis * 4 + i];
+      offset -= double(target[12 + i]) * double(target[axis * 4 + i]);
     }
     world_to_view[12 + axis] = float(offset);
     world_to_view[axis * 4 + 3] = 0.0f;
@@ -382,6 +403,9 @@ void Bfbc2WeaponView(PPCRegister& view) {
     return;
   }
 
-  static std::atomic<bool> logged{false};
-  if (!logged.exchange(true)) REXLOG_INFO("[SmoothView] the first-person weapon keeps its place in the moved view");
+  static std::atomic<int> logged{-1};
+  if (logged.exchange(to_shown) != int(to_shown)) {
+    REXLOG_INFO("[SmoothView] the first-person weapon is drawn through {}",
+                to_shown ? "the shown view, as its bones are" : "the game's view, where it was placed");
+  }
 }
