@@ -139,6 +139,7 @@ bool GuestMemory::Initialize() {
   copy_committed_.assign(kBufferSize / kCopyCommitSize, false);
   copy_valid_.assign(kBufferSize >> GetPageSizeLog2(), false);
   resolve_marked_.assign(kBufferSize >> GetPageSizeLog2(), 0);
+  if (internal::Guest().title_id == 0x454108A8) geometry_checked_.resize(resolve_marked_.size());
   compare_unwatched_ = copy_ && GetSettings().compare_unwatched.Get();
   int32_t threads = GetSettings().memory_check_threads.Get();
   if (threads < 0) threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 4 - 1, 0, 3);
@@ -463,6 +464,45 @@ void GuestMemory::SyncResolveMarkedRange(uint32_t start, uint32_t length) {
   for (const auto& [first, count] : runs) {
     Upload(first, count);
   }
+}
+
+// BC2 reuses physical allocations across levels. A host resolve sets a valid bit without
+// copying any bytes, so RequestRanges alone is insufficient for geometry, just as for
+// texture loads. Also check watched geometry against the mirror's existing page hashes
+// (Reborn's CheckMirror), staggered across frames. Never inspect unreferenced pages.
+void GuestMemory::CheckGeometryRange(uint32_t start, uint32_t length) {
+  if (geometry_checked_.empty() || !length || start >= kBufferSize || length > kBufferSize - start) return;
+  const uint32_t shift = GetPageSizeLog2(), bytes = 1u << shift;
+  const uint32_t last = (start + length - 1) >> shift;
+  uint32_t run_first = 0, run_count = 0;
+  auto flush = [&] {
+    if (!run_count) return;
+    if (geometry_reports_ < 12) {
+      ++geometry_reports_;
+      REXLOG_INFO("[nxr-geometry] refreshing {} mirror pages at {:#x}, frame {}, resolve={}",
+                  run_count, run_first << shift, frame_, resolve_marked_[run_first] != 0);
+    }
+    Upload(run_first, run_count);
+    run_count = 0;
+  };
+  for (uint32_t page = start >> shift; page <= last; ++page) {
+    const bool resolve = resolve_marked_[page] != 0;
+    const uint32_t now = frame_ + 1;
+    const uint32_t previous = geometry_checked_[page];
+    if (!resolve && previous && ((now + page) >> 7) == ((previous + page) >> 7)) continue;
+    geometry_checked_[page] = now;
+    if (!resolve && (!page_hashes_[page] || page_writes_[page].watching == Watching::kUnwatched)) continue;
+    const uint32_t address = page << shift;
+    {
+      const auto lock = AcquireLock();
+      if (!IsRangeValid(lock, address, bytes)) continue;
+      if (!resolve && XXH3_64bits(internal::PhysicalPointer(address), bytes) == page_hashes_[page]) continue;
+    }
+    if (run_count && page != run_first + run_count) flush();
+    if (!run_count) run_first = page;
+    ++run_count;
+  }
+  flush();
 }
 
 void GuestMemory::UploadRange(uint32_t start, uint32_t length) {

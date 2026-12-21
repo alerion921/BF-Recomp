@@ -235,6 +235,13 @@ bool BuildNormalFrontendSettings(std::string_view source,
 bool BuildDirectCampaignSettings(std::string_view source,
                                  std::string_view campaign_level,
                                  std::string& settings, std::string& error) {
+  return BuildDirectCampaignSettings(source, campaign_level, {}, settings, error);
+}
+
+bool BuildDirectCampaignSettings(std::string_view source,
+                                 std::string_view campaign_level,
+                                 const std::vector<std::string>& extra,
+                                 std::string& settings, std::string& error) {
   if (!IsDirectCampaignLevel(campaign_level)) {
     error = "Direct campaign level must be SP_01, SP_02, SP_03, or SP_04";
     return false;
@@ -243,8 +250,15 @@ bool BuildDirectCampaignSettings(std::string_view source,
       "Client.Level Levels/" + std::string(campaign_level);
   const std::string server_level =
       "Server.Level Levels/" + std::string(campaign_level);
-  const std::array<std::string_view, 3> directives = {
+  std::vector<std::string_view> directives = {
       "Client.LoadMenu false", client_level, server_level};
+  for (const std::string& line : extra) {
+    if (line.find_first_of("\r\n") != std::string::npos) {
+      error = "A settings line contains a line break";
+      return false;
+    }
+    directives.push_back(line);
+  }
   return BuildSettingsOverlay(source, directives, settings, error);
 }
 
@@ -272,11 +286,19 @@ bool MountDirectCampaignSettings(
     rex::filesystem::IFileSystem& file_system,
     const std::filesystem::path& game_data_root,
     std::string_view campaign_level, std::string& error) {
+  return MountDirectCampaignSettings(file_system, game_data_root, campaign_level, {}, error);
+}
+
+bool MountDirectCampaignSettings(
+    rex::filesystem::IFileSystem& file_system,
+    const std::filesystem::path& game_data_root,
+    std::string_view campaign_level, const std::vector<std::string>& extra,
+    std::string& error) {
   error.clear();
   std::string source;
   std::string settings;
   if (!ReadSourceSettings(game_data_root, source, error) ||
-      !BuildDirectCampaignSettings(source, campaign_level, settings, error)) {
+      !BuildDirectCampaignSettings(source, campaign_level, extra, settings, error)) {
     return false;
   }
   return MountSettingsOverlay(file_system, std::move(settings), error);

@@ -11,7 +11,7 @@
 // Title Update 6 is unpacked into Games\<id>\title-update\<package name>\ and linked as
 //   userdata\0000000000000000\<title>\000B0000\<package name>\
 // where the game looks for it. It brings game_03.xex, a newer program that runs in place of
-// Multiplayer Update 3's game.xex (PS Restored's servers need it), so with it installed,
+// Update 3's game.xex (PS Restored's servers need it), so with it installed,
 // "Build DLC support" translates that program for the pack.
 
 const fs = require('fs');
@@ -22,7 +22,7 @@ const toolchain = require('./toolchain');
 const CONTENT_TYPE = 2; // marketplace content
 const UPDATE_TYPE = 0x000B0000; // title update
 // Title Update 6's multiplayer program: game_03.xex, entry point 0x83201AC8. It replaces the
-// game.xex of the pack whose package.mft says Version 3 (Multiplayer Update 3).
+// game.xex of the pack whose package.mft says Version 3 (Update 3).
 const UPDATE_PROGRAM = { bfbc2: { file: 'game_03.xex', entry: 0x83201AC8, replaces: 3 } };
 const UPDATE_PREFIX = 'tu:';
 // PS Restored's plugin for online play on their servers (their download, not ours). It lives where
@@ -282,17 +282,19 @@ function describe(dir) {
   if (!nam.length && !bc1.length && !sp.length && !ons.length && !launch.length) return null;
   const extra = [...bc1, ...sp];
   if (nam.length) {
-    return { name: bc1.length ? 'Vietnam & Bad Company 1 Maps' : 'Vietnam',
-      about: `Battlefield: Bad Company 2 Vietnam's ${nam.length} maps${extra.length ? `, plus ${extra.join(', ')}` : ''}`
-        + `${ons.length ? ', Onslaught' : ''} and the earlier packs' modes.`,
+    return { name: 'Vietnam & VIP Maps',
+      about: `Adds the five Vietnam expansion maps (${nam.join(', ')}) and four more maps (${extra.join(', ')}). Includes Updates 1 and 2.`,
       maps: [...nam, ...extra] };
   }
-  if (bc1.length) return { name: 'Bad Company 1 Maps', about: `${extra.join(', ')}.`, maps: extra };
+  if (bc1.length) return { name: 'Bad Company 1 Maps', about: `Adds ${extra.join(' and ')}.`, maps: extra };
   if (ons.length) {
-    return { name: 'Onslaught', about: `The co-op Onslaught mode on ${ons.join(', ')}, and the earlier pack's modes.`,
+    const names = ons.length > 1 ? `${ons.slice(0, -1).join(', ')} and ${ons[ons.length - 1]}` : ons[0];
+    return { name: 'Onslaught',
+      about: `Adds the four-player co-op Onslaught mode on ${names}. Includes Update 1.`,
       maps: ons.map((m) => `${m} (Onslaught)`) };
   }
-  return { name: 'Extra Map Modes', about: 'More game modes for the launch maps.', maps: launch };
+  return { name: 'Extra Map Modes',
+    about: 'Adds Squad Rush, Squad Deathmatch and extra Conquest and Rush layouts for the 10 launch maps.', maps: launch };
 }
 
 // The unpacked packages, oldest update first.
@@ -304,8 +306,11 @@ function list(root, id) {
   return names.map((pkg) => {
     const info = readJson(path.join(D.store, `${pkg}.json`), {});
     const d = info.update != null ? describe(path.join(D.store, pkg)) : null;
+    const vip = !d && /^vip\b/i.test(info.name || '');
     return {
-      id: pkg, name: d ? d.name : info.name || pkg, about: d ? d.about : null, package: info.name || pkg,
+      id: pkg, name: d ? d.name : info.name || pkg,
+      about: d ? d.about : vip ? 'The VIP code package: unlocks the VIP license. It adds no maps of its own.' : null,
+      package: info.name || pkg,
       update: info.update ?? null, size: info.size ?? null,
       installed: info.installed || null, enabled: isEnabled(D, pkg), maps: d ? d.maps : info.maps || [],
     };
@@ -380,7 +385,7 @@ function runs(root, id, packs) {
   const ok = !!builtSha(root, id) && xexSha(programFor(root, id, top)) === builtSha(root, id);
   return { ok, pack: top };
 }
-const notBuilt = (p) => `With ${p.name} on, the game runs the program that comes with it (update ${p.update}), and this build doesn't include it. `
+const notBuilt = (p) => `With ${p.name} on, the game runs the program that comes with it (Update ${p.update}), and this build doesn't include it. `
   + 'Use Build DLC support first, otherwise the game would crash.';
 
 // Whether the packs can be switched on, and what the build supports.
@@ -656,7 +661,7 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
     const update = register(root, id, pkg, {
       name: label, source: file, nameBe: p.nameBe.toString('hex'), licenseMask: p.licenseMask, packageVersion: p.version,
     }, on);
-    job.log(`Installed ${label}${update ? ` (update ${update})` : ''}.`);
+    job.log(`Installed ${label}${update ? ` (Update ${update})` : ''}.`);
     res.done.push(pkg);
     if (inTmp(file)) rmrf(file);
   };
@@ -686,7 +691,7 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
     }
     const nameBe = Buffer.from(name.slice(0, 63), 'utf16le').swap16();
     register(root, id, pkg, { name, source: dir, nameBe: nameBe.toString('hex'), licenseMask: 0, loose: true }, on);
-    job.log(`Installed ${name}${update ? ` (update ${update})` : ''}.`);
+    job.log(`Installed ${name}${update ? ` (Update ${update})` : ''}.`);
     res.done.push(pkg);
   };
 
@@ -748,13 +753,13 @@ function overview(root, id) {
   const tus = updates(root, id).map((t) => ({
     id: `${UPDATE_PREFIX}${t.id}`, name: t.name, package: t.id, update: null, size: t.size, installed: t.installed,
     enabled: t.enabled, canEnable: true, why: '', maps: [],
-    about: t.program ? 'Newer multiplayer program (game_03.xex) for Multiplayer Update 3, needed for PS Restored\'s servers.' : 'Not Title Update 6.',
+    about: t.program ? 'A newer game program (game_03.xex) for Update 3. Required by the PS Restored plugin.' : 'Not Title Update 6.',
   }));
   const pp = pluginPaths(root, id);
   const plugin = pp && (fs.existsSync(pp.on) || fs.existsSync(pp.off)) ? [{
     id: PLUGIN_ID, name: 'PS Restored plugin', package: PLUGIN[id].file, update: null, size: null, installed: null,
     enabled: fs.existsSync(pp.on), canEnable: true, why: '', maps: [],
-    about: 'Online play on PS Restored\'s servers. Needs Title Update 6 and Multiplayer Update 3, then Build DLC support. '
+    about: 'Online play on PS Restored\'s servers. Requires Update 3 and Title Update 6, then Build DLC support. '
       + 'Its console.key (in userdata\\plugins\\454108A8) is your identity there: keep it safe and never share it.',
   }] : [];
   return { packs: [...s.packs, ...tus, ...plugin], built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };

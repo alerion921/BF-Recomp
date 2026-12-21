@@ -916,6 +916,31 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
       const auto* picture_driver = REX_GRAPHICS();
       if (picture_driver && picture_driver->GetDriverName() == "native") {
         ImGui::Separator();
+        constexpr std::array<const char*, 6> kLooks = {"stock", "enhanced", "vivid", "toon", "noir", "ww2"};
+        const std::string look = rex::cvar::Query<std::string>("native_x_renderer.look");
+        int look_index = 0;
+        for (int i = 0; i < 6; ++i) {
+          if (look == kLooks[i]) look_index = i;
+        }
+        if (ImGui::Combo("Look", &look_index, "Stock\0Enhanced\0Vivid\0Toon\0Noir\0WW2 film\0")) {
+          Apply("native_x_renderer.look", kLooks[look_index]);
+        }
+        ImGui::TextDisabled("Live. Applied to the finished picture, including the HUD.");
+        constexpr auto kPictureBrightness = "native_x_renderer.picture_brightness";
+        float picture_brightness =
+            static_cast<float>(rex::cvar::Query<double>(kPictureBrightness));
+        if (ImGui::SliderFloat("Brightness", &picture_brightness, -0.3f, 0.3f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+          Apply(kPictureBrightness, std::to_string(picture_brightness));
+        }
+        ImGui::TextDisabled("Live. Lifts or darkens the finished picture after the look. 0.00 is neutral.");
+        constexpr auto kPictureGamma = "native_x_renderer.picture_gamma";
+        float picture_gamma = static_cast<float>(rex::cvar::Query<double>(kPictureGamma));
+        if (ImGui::SliderFloat("Gamma", &picture_gamma, 0.7f, 1.3f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+          Apply(kPictureGamma, std::to_string(picture_gamma));
+        }
+        ImGui::TextDisabled("Live. Bends midtones without changing black or white. 1.00 is neutral.");
         constexpr auto kGrain = "native_x_renderer.film_grain";
         float grain = static_cast<float>(rex::cvar::Query<double>(kGrain));
         if (ImGui::SliderFloat("Film grain", &grain, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
@@ -933,7 +958,12 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         if (ImGui::SliderFloat("Shadow brightness", &lift, 0.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
           Apply(kShadowLift, std::to_string(lift));
         }
-        ImGui::TextDisabled("Live. 0 = original, 1 = corrected. Also affects the in-game HUD.");
+        ImGui::TextDisabled("0 keeps the original shadows. Higher values reduce contrast.");
+        if (ImGui::Button("Restore original color curve")) {
+          if (Apply(kBrightness, "1.0") && Apply(kShadowLift, "0.0")) {
+            status_ = "Restored the game's midtones and shadows.";
+          }
+        }
         ImGui::Separator();
         ImGui::TextUnformatted("Texture detail (restart)");
         float texture_lod =
@@ -942,16 +972,64 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
                                ImGuiSliderFlags_AlwaysClamp)) {
           SaveNativeRestart("native_x_renderer.texture_lod_bias", std::to_string(texture_lod));
         }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Negative sharpens scene textures; positive softens them. 0 is neutral.");
+        }
         float upscaler_lod =
             static_cast<float>(rex::cvar::Query<double>("native_x_renderer.upscaler_lod_bias"));
         if (ImGui::SliderFloat("Upscaler LOD bias", &upscaler_lod, -2.f, 1.f, "%.2f",
                                ImGuiSliderFlags_AlwaysClamp)) {
           SaveNativeRestart("native_x_renderer.upscaler_lod_bias", std::to_string(upscaler_lod));
         }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Extra scene texture bias with DLSS, DLAA or FSR 3.1. Negative restores detail.");
+        }
       }
+      ImGui::Separator();
+      ImGui::TextUnformatted("Game picture (restart)");
+      constexpr std::array<const char*, 3> kGameStates = {"game", "on", "off"};
+      const auto game_toggle = [this, &kGameStates](const char* key, const char* label,
+                                                   const char* description) {
+        const std::string current = rex::cvar::Query<std::string>(key);
+        int state = current == "on" ? 1 : current == "off" ? 2 : 0;
+        if (ImGui::Combo(label, &state, "Game\0On\0Off\0")) {
+          SaveRestart(key, kGameStates[state]);
+        }
+        if (description && ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("%s", description);
+        }
+      };
+      game_toggle("bfbc2_shadows", "Shadows",
+                  "Sets BC2's Render.ShadowsEnable. Game keeps the game's configured value.");
+      game_toggle("bfbc2_nice_shadows", "High-quality shadows",
+                  "Sets BC2's Render.NiceShadowsEnable. Game keeps the game's configured value.");
+      constexpr auto kShadowDistance = "bfbc2_shadow_distance";
+      float shadow_distance =
+          static_cast<float>(rex::cvar::Query<double>(kShadowDistance));
+      if (ImGui::SliderFloat("Shadow distance", &shadow_distance, 0.f, 400.f,
+                             shadow_distance < 0.5f ? "Game" : "%.0f",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+        SaveRestart(kShadowDistance, std::to_string(std::round(shadow_distance)));
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Sets WorldRender.ShadowmapViewDistance. Game keeps the game's configured value; BC2 normally uses about 100 to 150.");
+      }
+      game_toggle("bfbc2_motion_blur", "Motion blur",
+                  "Sets BC2's Render.BlurEnable. Game keeps the game's configured value.");
+      game_toggle("bfbc2_foreground_blur", "Foreground blur",
+                  "Sets BC2's Render.ForegroundBlurEnable. Game keeps the game's configured value.");
       ImGui::EndTabItem();
     }
     if (embedded && ImGui::BeginTabItem("Effects")) {
+      // Camera shake (src/bfbc2_camera_shake.cpp): scales the game's own shake curves, live.
+      constexpr auto kCameraShake = "bfbc2_camera_shake";
+      float camera_shake = static_cast<float>(rex::cvar::Query<double>(kCameraShake));
+      if (ImGui::SliderFloat("Camera shake", &camera_shake, 0.f, 2.f, "%.2f",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+        Apply(kCameraShake, std::to_string(camera_shake));
+      }
+      ImGui::TextDisabled("Live. 1.00 is the game's own shake from blasts and hits; 0 disables it.");
+      ImGui::Separator();
       const auto* effects_driver = REX_GRAPHICS();
       if (effects_driver && effects_driver->GetDriverName() == "native") {
         ImGui::TextDisabled("NativeXRenderer effects. These take effect after restarting BC2.");
@@ -972,6 +1050,9 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
                                  "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
             SaveNativeRestart("native_x_renderer.ao_radius", std::to_string(ao_radius));
           }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("0 uses the game's profile radius.");
+          }
           float ao_strength =
               static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_strength"));
           if (ImGui::SliderFloat("AO strength", &ao_strength, 0.f, 3.f, "%.2f",
@@ -984,15 +1065,47 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
                                  ImGuiSliderFlags_AlwaysClamp)) {
             SaveNativeRestart("native_x_renderer.ao_bright", std::to_string(ao_bright));
           }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Occlusion fades out from this luminance, keeping lamps and fire bright. 1 never fades.");
+          }
           const std::string ao_resolution =
               rex::cvar::Query<std::string>("native_x_renderer.ao_resolution");
           int ao_res = ao_resolution == "half" ? 1 : 0;
           if (ImGui::Combo("AO resolution", &ao_res, "Full\0Half\0"))
             SaveNativeRestart("native_x_renderer.ao_resolution", ao_res == 1 ? "half" : "full");
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Half costs about a quarter of the work and is enlarged by depth onto the scene.");
+          }
           int ao_denoise =
               std::clamp(rex::cvar::Query<int32_t>("native_x_renderer.ao_denoise"), 0, 4);
-          if (ImGui::SliderInt("AO denoise passes", &ao_denoise, 0, 4, "%d"))
+          if (ImGui::Combo("AO denoise passes", &ao_denoise, "Auto\0" "1\0" "2\0" "3\0" "4\0"))
             SaveNativeRestart("native_x_renderer.ao_denoise", std::to_string(ao_denoise));
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Auto uses one pass with DLSS or FSR 3.1, two without.");
+          }
+          float ao_denoise_blur =
+              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_denoise_blur"));
+          if (ImGui::SliderFloat("AO denoise blur", &ao_denoise_blur, 0.05f, 10.f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+            SaveNativeRestart("native_x_renderer.ao_denoise_blur", std::to_string(ao_denoise_blur));
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("1.20 is XeGTAO's default. Lower blurs the AO grain more; higher keeps more edge detail.");
+          }
+          bool ao_noise_moves = rex::cvar::Query<bool>("native_x_renderer.ao_noise_moves");
+          if (ImGui::Checkbox("AO grain moves", &ao_noise_moves))
+            SaveNativeRestart("native_x_renderer.ao_noise_moves", ao_noise_moves ? "true" : "false");
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Changes the AO noise every frame without a temporal upscaler. May smooth grain at high FPS or shimmer.");
+          }
+          bool ao_spare_translucent =
+              rex::cvar::Query<bool>("native_x_renderer.ao_spare_translucent");
+          if (ImGui::Checkbox("AO spares translucent light", &ao_spare_translucent))
+            SaveNativeRestart("native_x_renderer.ao_spare_translucent",
+                              ao_spare_translucent ? "true" : "false");
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Keeps light from beams, haze and other translucent effects from being darkened by AO.");
+          }
         }
 
         ImGui::Separator();
@@ -1006,6 +1119,17 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
 
       } else {
         ImGui::TextDisabled("Effects need NativeXRenderer (Renderer: Automatic or NativeXRenderer).");
+      }
+      ImGui::Separator();
+      ImGui::TextUnformatted("Game effects (restart)");
+      constexpr std::array<const char*, 3> kGameStates = {"game", "on", "off"};
+      const std::string plant_wind = rex::cvar::Query<std::string>("bfbc2_plant_wind");
+      int plant_state = plant_wind == "on" ? 1 : plant_wind == "off" ? 2 : 0;
+      if (ImGui::Combo("Plant wind", &plant_state, "Game\0On\0Off\0")) {
+        SaveRestart("bfbc2_plant_wind", kGameStates[plant_state]);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Sets BC2's Overgrowth.WindEnable. Game keeps the game's configured value.");
       }
       ImGui::EndTabItem();
     }

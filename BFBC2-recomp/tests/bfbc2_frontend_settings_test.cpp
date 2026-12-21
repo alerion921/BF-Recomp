@@ -103,6 +103,14 @@ int main() {
         "Server.Level Levels/SP_01\r\n");
   CHECK(!bfbc2::BuildDirectCampaignSettings(source, "SP_05", settings, error));
   CHECK(!error.empty());
+  CHECK(bfbc2::BuildDirectCampaignSettings(
+      "", "SP_01", {"Render.ShadowsEnable false"}, settings, error));
+  CHECK(settings ==
+        "Client.LoadMenu false\r\nClient.Level Levels/SP_01\r\n"
+        "Server.Level Levels/SP_01\r\nRender.ShadowsEnable false\r\n");
+  CHECK(!bfbc2::BuildDirectCampaignSettings(
+      "", "SP_01", {"Render.ShadowsEnable false\n"}, settings, error));
+  CHECK(!error.empty());
   CHECK(!bfbc2::BuildDirectCampaignSettings(std::string("a\0b", 3), "SP_02",
                                             settings, error));
   CHECK(!bfbc2::BuildNormalFrontendSettings(std::string("a\0b", 3), settings,

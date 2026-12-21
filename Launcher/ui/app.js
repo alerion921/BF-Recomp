@@ -272,12 +272,14 @@ function renderDlc(g) {
   for (const p of packs) {
     const sub = [p.update != null ? `Update ${p.update}` : null, p.size ? fmtBytes(p.size) : null,
       p.installed ? `added ${new Date(p.installed).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}` : null].filter(Boolean).join(' · ');
+    const badge = p.update != null ? `#${p.update}`
+      : p.id.startsWith('tu:') ? 'TU6' : p.id === 'psr:plugin' ? 'PSR' : /^vip\b/i.test(p.name) ? 'VIP' : 'DLC';
     const canToggle = !busy && !g.running && (p.enabled || p.canEnable);
     list.append(h('div', { class: 'li' },
-      h('div', { class: 'dlc-badge' }, p.update != null ? `#${p.update}` : 'DLC'),
+      h('div', { class: 'dlc-badge' }, badge),
       h('div', { class: 'li-main' },
         h('div', { class: 'li-title' }, p.name),
-        p.about ? h('div', { class: 'li-sub' }, p.about) : null,
+        p.about ? h('div', { class: 'li-sub dlc-about' }, p.about) : null,
         h('div', { class: 'li-sub' }, sub),
         p.maps.length ? h('div', { class: 'dlc-maps' }, p.maps.map((m) => h('span', { class: 'chip' }, m))) : null),
       h('span', { class: `dlc-state ${p.enabled ? 'ok' : ''}` }, p.enabled ? 'On' : 'Off'),
@@ -489,12 +491,23 @@ const BC2_SECTIONS = {
     'Image quality': ['native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa', 'filtering', 'present_dither'],
   },
   Picture: {
-    View: ['bfbc2_fov'],
-    Image: ['native_x_renderer_shadow_lift', 'native_x_renderer_film_grain', 'native_x_renderer_texture_lod_bias'],
+    View: ['bfbc2_fov', 'bfbc2_motion_blur', 'bfbc2_foreground_blur'],
+    Shadows: ['bfbc2_shadows', 'bfbc2_nice_shadows', 'bfbc2_shadow_distance'],
+    'Color & tone': ['native_x_renderer_look', 'native_x_renderer_picture_brightness',
+      'native_x_renderer_picture_gamma', 'native_x_renderer_film_grain', 'bfbc2_brightness',
+      'native_x_renderer_shadow_lift'],
+    'Texture detail': ['native_x_renderer_texture_lod_bias', 'native_x_renderer_upscaler_lod_bias'],
   },
   Effects: {
-    Lighting: ['native_x_renderer_ao'],
+    Camera: ['bfbc2_camera_shake'],
+    'Ambient occlusion': [
+      'native_x_renderer_ao', 'native_x_renderer_ao_radius', 'native_x_renderer_ao_strength',
+      'native_x_renderer_ao_bright', 'native_x_renderer_ao_resolution', 'native_x_renderer_ao_denoise',
+      'native_x_renderer_ao_denoise_blur', 'native_x_renderer_ao_noise_moves',
+      'native_x_renderer_ao_spare_translucent',
+    ],
     Shadows: ['native_x_renderer_shadow_scale'],
+    Vegetation: ['bfbc2_plant_wind'],
   },
   Display: {
     'Window & monitor': ['window', 'monitor', 'resolution', 'aspect'],
@@ -521,6 +534,7 @@ function bc2Slider(s, raw, disabled, save) {
   const scale = s.id === 'native_x_renderer_resolution_scale';
   const sharp = s.id === 'native_x_renderer_sharpness';
   const shadow = s.id === 'native_x_renderer_shadow_scale';
+  const shadowDistance = s.id === 'bfbc2_shadow_distance';
   const fov = s.id === 'bfbc2_fov';
   // Reserve a single stop below the usable range for each automatic value.
   const min = scale ? 0.20 : sharp ? -sl.step : scene ? 0.125 : sl.min;
@@ -541,6 +555,7 @@ function bc2Slider(s, raw, disabled, save) {
     let text = n.toFixed(digits);
     if (scene) text = Number((n * 100).toFixed(1)) + '%';
     if (scale || shadow) text = n === 0 ? 'Auto' : n + '×';
+    if (shadowDistance) text = n === 0 ? 'Game' : n.toFixed(0);
     if (sharp && n < 0) text = 'Auto';
     if (fov) text = n === 0 ? 'Game' : '+' + n + '\u00b0';
     out.textContent = text;
@@ -627,6 +642,11 @@ function renderManifestSettings(g, data, body) {
       case 'native_x_renderer_frame_generation': return temporal;
       case 'native_x_renderer_scene_scale':
         return !temporal && (!v.native_x_renderer_resolution_scale || v.native_x_renderer_resolution_scale >= 1);
+      case 'native_x_renderer_ao_radius': case 'native_x_renderer_ao_strength':
+      case 'native_x_renderer_ao_bright': case 'native_x_renderer_ao_resolution':
+      case 'native_x_renderer_ao_denoise': case 'native_x_renderer_ao_denoise_blur':
+      case 'native_x_renderer_ao_noise_moves': case 'native_x_renderer_ao_spare_translucent':
+        return String(v.native_x_renderer_ao ?? 'off') !== 'off';
       case 'native_x_renderer_window_present_mode': return !nativeFG;
       default: return true;
     }

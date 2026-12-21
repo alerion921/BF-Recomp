@@ -65,6 +65,15 @@ name = "Bfbc2ZoomFov"
 registers = ["f0"]
 after_instruction = false
 
+# The three shake curve values (f28 yaw, f29 roll, f0 pitch), loaded from
+# curve+8 in the camera shake function, before they become a rotation:
+# the camera-shake setting scales them (src/bfbc2_camera_shake.cpp).
+[[midasm_hook]]
+address = 0x82DD6888
+name = "Bfbc2CameraShake"
+registers = ["f28", "f29", "f0"]
+after_instruction = false
+
 # The seat's input mapping (sub_82CCC088(mapper, state), once a tick): the pad input each concept reads
 # (r3, concept r26), in its analog and digital paths, then the end of the mapping (mapper r27, state
 # r28), where the keyboard and mouse are written in vehicles (src/bfbc2_vehicle_input.cpp).

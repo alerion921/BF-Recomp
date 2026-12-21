@@ -51,6 +51,12 @@ struct BlitOptions {
   bool gamma_pwl = false;
   // kColorGamma: the result rounded to a 16-bit float, as a 16-bit float target would hold it (D163).
   bool gamma_half = false;
+  // kColorGamma: BC2's picture look (0 stock, 1 enhanced, 2 vivid, 3 toon, 4 noir, 5 ww2), gamma, brightness and
+  // time in seconds for film grain and flicker.
+  int look = 0;
+  float look_gamma = 1.0f;
+  float look_brightness = 0.0f;
+  float look_time = 0.0f;
   // kDepthStencilPacked: the stencil view of the depth target, and whether its depth is float24 (20e4,
   // D24FS8) rather than unorm24; kPackedToDepth: whether the words' depth is.
   Diligent::ITextureView* stencil = nullptr;

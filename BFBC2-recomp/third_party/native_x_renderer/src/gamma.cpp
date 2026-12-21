@@ -13,6 +13,7 @@
 #include <rex/logging/log_category.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -182,6 +183,17 @@ bool DisplayGamma::RampOptions(uint32_t guest_format, uint32_t width, uint32_t h
   options.swizzle = swizzle;
   options.gamma_pwl =
       format == xenos::TextureFormat::k_2_10_10_10 || format == xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16;
+  if (bc2_) {
+    const std::string look = GetSettings().look.Get();
+    options.look = look == "enhanced" ? 1 : look == "vivid" ? 2 : look == "toon" ? 3
+                 : look == "noir" ? 4 : look == "ww2" ? 5 : 0;
+    const double gamma = GetSettings().picture_gamma.Get();
+    const double brightness = GetSettings().picture_brightness.Get();
+    options.look_gamma = std::isfinite(gamma) ? float(std::clamp(gamma, 0.7, 1.3)) : 1.0f;
+    options.look_brightness = std::isfinite(brightness) ? float(std::clamp(brightness, -0.3, 0.3)) : 0.0f;
+    static const auto start = std::chrono::steady_clock::now();
+    options.look_time = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+  }
   if (logged_format_ != guest_format) {
     logged_format_ = guest_format;
     REXLOG_INFO("[native_x_renderer] front buffer format {} ({}x{}): presented through the {}", guest_format, width,

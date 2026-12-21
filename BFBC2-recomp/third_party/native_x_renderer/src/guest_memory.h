@@ -108,6 +108,8 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   // stays set and the SDK's request skips the upload: the load shader then reads the stale mirror. Copy the guest's
   // bytes into the mirror before a texture load reads them.
   void SyncResolveMarkedRange(uint32_t start, uint32_t length);
+  // Called after the normal draw range requests, including prefetch, before inline overrides.
+  void CheckGeometryRange(uint32_t start, uint32_t length);
   // The guest's bytes of [start, start + length) copied into the mirror now, whole pages (the particles' light ring,
   // renderer.cpp).
   void UploadRange(uint32_t start, uint32_t length);
@@ -260,6 +262,8 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   std::vector<bool> copy_valid_;
   // Per page: marked valid by a host resolve, which writes nothing into the mirror (SyncResolveMarkedRange).
   std::vector<uint8_t> resolve_marked_;
+  std::vector<uint32_t> geometry_checked_;
+  uint32_t geometry_reports_ = 0;
   uint64_t copy_committed_bytes_ = 0;
   bool compare_unwatched_ = false;
   // MapAhead's thread, and the flag that stops it early (the destructor).

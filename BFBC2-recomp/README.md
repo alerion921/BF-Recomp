@@ -107,6 +107,12 @@ sets a ceiling on presentation while the simulation keeps its original tick
 rate. The main menu defaults to 30 FPS. Choose 60 FPS or **Follow gameplay**
 to change it. Turn off **Unlock gameplay FPS** to restore console timing.
 
+Bad Company 2's **F1 → Picture** and **F1 → Effects** hold its own
+NativeXRenderer controls: field of view, film grain, midtone and shadow
+brightness, texture detail, ambient occlusion and shadow resolution. They
+are saved in BC2's config and do not change the shared BF1943 or Bad
+Company 1 settings.
+
 See [Graphics and upscaling](docs/GraphicsOptions.md) for the differences
 between ReXGlue and ReGPU, the 1440p presets, and how to read the FPS overlay.
 
@@ -144,7 +150,7 @@ The [PC controls](https://strategywiki.org/wiki/Battlefield:_Bad_Company_2/Contr
 are adapted to the Xbox input mapper. The two weapon keys share one switch
 action. Seat shortcuts use the game's change-seat action, so occupied seats
 can be skipped. Spot, scoreboard and campaign binoculars share Back on foot.
-The native mapper hooks cover the base game, Multiplayer Update 3 and Title
+The native mapper hooks cover the base game, Update 3 and Title
 Update 6. Other builds fall back to the keyboard pad.
 
 **1:1 infantry mouse aim** is enabled by default. Use mouse capture for raw

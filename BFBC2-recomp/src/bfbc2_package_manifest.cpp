@@ -1033,7 +1033,7 @@ bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
         std::memcpy(variant, updated, sizeof(variant));
         title_update = true;
       } else {
-        REXLOG_WARN("Title Update 6 is installed at '{}', but this build translated Multiplayer Update "
+        REXLOG_WARN("Title Update 6 is installed at '{}', but this build translated Update "
                     "3's own game.xex: running that one. Build DLC support again to use the update.",
                     title_update_root.string());
       }

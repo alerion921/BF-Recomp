@@ -33,6 +33,15 @@ class Settings final : public rex::SettingOwner {
   REX_SETTING(f64, shadow_lift, 1.0,
               "BC2 display shadow brightness (live). 0 uses the console gamma table unchanged, "
               "1 compensates for its dark shadows, 2 gives the strongest lift.");
+  REX_SETTING(std::string, look, "stock",
+              "BC2 final picture look applied after the display gamma ramp (live): stock, enhanced, vivid, toon, "
+              "noir or ww2.",
+              ::rex::Allowed{"stock", "enhanced", "vivid", "toon", "noir", "ww2"});
+  REX_SETTING(f64, picture_gamma, 1.0,
+              "BC2 final picture gamma after the look (live), 0.7 to 1.3. Above 1 brightens midtones while "
+              "keeping black and white.");
+  REX_SETTING(f64, picture_brightness, 0.0,
+              "BC2 final picture brightness after the look (live), -0.3 to 0.3. 0 is neutral.");
 
   // device.cpp
   REX_SETTING(std::string, present_mode, "",
@@ -495,6 +504,9 @@ inline constexpr struct {
     {"native_x_renderer_scaling", "native_x_renderer.scaling"},
     {"native_x_renderer_film_grain", "native_x_renderer.film_grain"},
     {"native_x_renderer_shadow_lift", "native_x_renderer.shadow_lift"},
+    {"native_x_renderer_look", "native_x_renderer.look"},
+    {"native_x_renderer_picture_gamma", "native_x_renderer.picture_gamma"},
+    {"native_x_renderer_picture_brightness", "native_x_renderer.picture_brightness"},
     {"native_x_renderer_sharpness", "native_x_renderer.sharpness"},
     {"native_x_renderer_resolution_scale", "native_x_renderer.resolution_scale"},
     {"native_x_renderer_scene_scale", "native_x_renderer.scene_scale"},

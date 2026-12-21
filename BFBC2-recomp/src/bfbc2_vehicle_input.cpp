@@ -122,6 +122,10 @@ struct State {
   Clock::time_point last{};
   uint32_t aim_updates = 0;
   Clock::time_point aim_seen{};
+  // A seat may stop producing vehicle input before the soldier aim hook runs.
+  Clock::time_point last_layout{};
+  bool in_seat = false, awaiting_aim = false;
+  unsigned exit_logs = 0;
   // Seat keys: the role wanted, Change seat presses so far, ticks to wait for the seat to change.
   int seek = -1, presses = 0, wait = 0;
   bool pulse = false;
@@ -346,6 +350,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   const uint32_t state = state_reg.u32;
   if (!memory || !in || !state || !g.node_reset) return;
   if (!in->GetSettings().mnk_mode.Get()) {
+    g.in_seat = g.awaiting_aim = false;
     SetFeed(*in, true);
     return;
   }
@@ -355,7 +360,8 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   const double dt = std::clamp(std::chrono::duration<double>(now - g.last).count(), 0.0, 0.1);
   g.last = now;
   const uint32_t aim_updates = bfbc2::g_aim_motion.updates.load(std::memory_order_acquire);
-  if (aim_updates != g.aim_updates) {
+  const bool aim_advanced = aim_updates != g.aim_updates;
+  if (aim_advanced) {
     g.aim_updates = aim_updates;
     g.aim_seen = now;
   }
@@ -390,7 +396,34 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     }
   }
   const bool on_foot = role == kOnFoot;
-  const bool native = on_foot ? bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true) && soldier_aims
+  // An unmapped tick can occur between the pilot and soldier layouts. Keep
+  // the transition through that tick, but never carry it across a loading screen.
+  if (now - g.last_layout > std::chrono::milliseconds(500)) g.in_seat = g.awaiting_aim = false;
+  if (role != kUnknown) g.last_layout = now;
+  const bool just_exited = on_foot && g.in_seat;
+  if (just_exited) {
+    g.in_seat = false;
+    g.awaiting_aim = !aim_advanced;
+    g.stick_x = g.stick_y = 0;
+    g.seek = -1;
+    g.pulse = false;
+    g.was_held.fill(false);
+    g.menu = false;
+    g.menu_release = {};
+    g.move_held = 0;
+    if (g.exit_logs++ < 4) {
+      REXLOG_INFO("[NativeInput] seat exit: soldier aim {}, pointer locked {}",
+                  aim_advanced ? "active" : "pending",
+                  in->GetPointerModeToApply() == rex::PointerMode::kLocked);
+    }
+  } else if (on_foot && aim_advanced) {
+    g.awaiting_aim = false;
+  } else if (!on_foot && role != kUnknown) {
+    g.in_seat = true;
+    g.awaiting_aim = false;
+  }
+  const bool native = on_foot ? bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true) &&
+                                    (soldier_aims || g.awaiting_aim)
                               : bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_mnk", true);
   // The window has no focus, or the F1 menu has the pointer: the pad is blocked, so are these.
   const bool blocked = in->GetPointerModeToApply() == rex::PointerMode::kFree &&
@@ -404,7 +437,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     SetFeed(*in, true);
   };
   if (role == kUnknown || !native || blocked ||
-      (soldier_aims && !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true))) return leave();
+      ((on_foot || soldier_aims) && !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true))) return leave();
 
   // Leave a release tick between notches even when both wheel directions
   // share the switch button. Bound the backlog after a fast scroll.
@@ -482,6 +515,19 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.pulse = false;
     g.stick_x = g.stick_y = 0;
     g.was_held.fill(false);
+    // Let the raw hook have the first tick. If it hasn't resumed by the
+    // next mapping, feed actual mouse motion to the soldier's yaw/pitch
+    // inputs until it does. Use the SDK keyboard pad's 200 units/count.
+    // TakeMotion drains these counts exactly once. Never synthesize fire.
+    if (g.awaiting_aim && !just_exited &&
+        in->GetPointerModeToApply() == rex::PointerMode::kLocked &&
+        Reads(kYaw, kRightX) && Reads(kPitch, kRightY)) {
+      const auto motion = in->TakeMotion();
+      const double scale = in->GetSettings().mnk_sensitivity.Get() * (200.0 / 32767.0);
+      const double y_sign = bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false) ? 1.0 : -1.0;
+      analog(kYaw, motion.dx * scale);
+      analog(kPitch, motion.dy * scale * y_sign);
+    }
     // The PC layout's rows, by the pad input this layout reads each concept from.
     const double forward = RowHeld(*in, "keybind_lstick_up"), back = RowHeld(*in, "keybind_lstick_down");
     const double steer = double(RowHeld(*in, "keybind_lstick_right")) - double(RowHeld(*in, "keybind_lstick_left"));

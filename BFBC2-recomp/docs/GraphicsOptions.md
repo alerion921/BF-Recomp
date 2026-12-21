@@ -146,6 +146,48 @@ temporal pass with depth covering the entire render area.
   geometry cannot cast shadows. Depth edges, thin objects and changes to
   the camera can cause missing or unstable shadows.
 
+## Picture and Effects in BC2
+
+BC2's **Picture** and **Effects** tabs (in the launcher and under **F1** in
+the game) contain BC2's own NativeXRenderer controls and BC2 game settings.
+They are saved in `bfbc2_recomp.toml` and are independent of BF1943 and Bad
+Company 1's linked settings. Controls marked live apply while playing; the
+rest apply after restarting BC2.
+
+* **Picture**
+  * **Field of view** widens the game's view without changing aim or scope
+    zoom.
+  * **Motion blur** and **Foreground blur** control BC2's own blur passes
+    (`Render.BlurEnable` and `Render.ForegroundBlurEnable`). **Game** leaves the
+    game's configured value unchanged.
+  * **Shadows**, **High-quality shadows** and **Shadow distance** control BC2's
+    world shadows (`Render.ShadowsEnable`, `Render.NiceShadowsEnable` and
+    `WorldRender.ShadowmapViewDistance`). **Game** leaves the game's configured
+    value unchanged. The game's normal shadow distance is about 100 to 150.
+  * **Film grain** scales the grain from BC2's final color pass; 0 disables
+    it and 1 restores the original strength.
+  * **Midtone brightness** and **Shadow brightness** adjust the display
+    gamma ramp without changing pure black or white.
+  * **Texture detail bias** sharpens or softens scene textures. **Upscaler
+    texture bias** adds extra bias when DLSS, DLAA or FSR 3.1 is active.
+* **Effects**
+  * **Camera shake** scales the game's shake curves from blasts and hits.
+  * **Ambient occlusion** adds contact shadows to the main 3D view, with
+    radius, strength, fade-out luminance, resolution, denoise passes, denoise
+    blur, animated grain and a toggle that spares the light of translucent
+    effects.
+  * **Shadow resolution** raises shadow map resolution above the render
+    scale.
+  * **Plant wind** controls BC2's overgrowth wind animation
+    (`Overgrowth.WindEnable`). **Game** leaves the game's configured value
+    unchanged.
+
+The BC2 game-setting controls are written into the launch-time copy of
+`XenonGameSettings.cfg`; changing them requires restarting BC2.
+
+BC2 does not include BF1943 and BC1's blood toggle, HDR, ultrawide HUD, ray
+tracing, or water, fog, cloud and other atmosphere controls.
+
 ## Comparison with BF1943 and Bad Company 1
 
 BF1943 and Bad Company 1 share a Xenia Vulkan renderer and launcher
@@ -155,14 +197,15 @@ recognizing specific game shaders, which even varies between 1943 and BC1.
 | Launcher feature | BF1943 and BC1 | BC2 |
 | --- | --- | --- |
 | Upscaling | FSR, FSR 3, DLSS, Auto, CAS, Off | Choose the method directly on the appropriate renderer above |
-| Frame generation | FSR 3.1 on Vulkan | AMD FidelityFX on ReGPU Direct3D 12 |
-| Picture | Stock, Enhanced, Vivid, Toon, Noir, WW2 | Same six choices with BC2-specific filters on ReGPU |
-| Camera and display | FOV, motion blur, HDR and ultrawide HUD controls | These controls have not been ported |
-| Shadows and atmosphere | Shadow detail and distance, fog, clouds, light shafts and more | Optional visible-surface DXR. The game handles atmosphere and world shadows |
+| Frame generation | FSR 3.1 on Vulkan | FSR 3.1 frame generation on NativeXRenderer; DLSS frame generation on Direct3D 12 |
+| Picture | Looks (Stock, Enhanced, Vivid, Toon, Noir, WW2), motion blur, HDR, sharpness and grain | Looks, FOV, motion blur and foreground blur, shadow toggle/quality/distance, film grain, brightness, sharpness and texture detail (NativeXRenderer and BC2 settings) |
+| Camera and display | FOV, motion blur, HDR and ultrawide HUD controls | FOV and motion blur; HDR and ultrawide HUD have not been ported |
+| Shadows and atmosphere | Shadow detail and distance, ambient occlusion, fog, clouds, light shafts and more | Ambient occlusion with its shape controls, shadow map resolution, BC2 shadow controls and plant wind; other atmosphere controls have not been ported |
 
 BC1 retains the game's world sun shadows because BF1943's ray tracing
 uses different mesh shaders. It also hides BF1943's plant wind control.
-The BC2 integration does not include those ray tracing or wind shaders.
+The BC2 integration does not include those ray tracing shaders; its plant
+wind control drives BC2's own overgrowth setting instead.
 
 ## Diagnosing uneven frames
 
@@ -184,19 +227,8 @@ timing and the gameplay FPS limit.
 
 ## Build integration
 
-The Windows launcher enables `BFBC2_GRAPHICS_PACK`. The build uses the
-pinned ReGPU and AMD FidelityFX revisions and BF1943's hash-checked NGX
-fetcher. It uses the Windows D3DCompiler library through the launcher's
-Python environment. No standalone fxc executable is required. DXR shaders
-use a local DXC or a hash-verified Microsoft DXC archive. Set
-`BFBC2_DXC` to a current dxc.exe to override discovery. If DXC is
-unavailable, CMake warns and omits ray tracing. The AMD loader,
-upscaler and frame generation DLLs, plus the NVIDIA runtime when acquired, are staged
-beside the executable. The NVIDIA SDK and runtime stay outside source
-control. If the NVIDIA fetch fails, CMake warns and the build continues
-with spatial fallback for DLSS requests.
-
-For a ReXGlue-only manual build set both `BFBC2_GRAPHICS_PACK` and
-`BFBC2_ENABLE_REGPU` to `OFF` and keep the renderer set to ReXGlue.
-The SDK patches and generated source must be current. Rebuild through
-the launcher after pulling changes to the patch series.
+Current launcher builds compile BC2 for ReXGlue with ReGPU disabled:
+CMake forces `BFBC2_ENABLE_REGPU` off, and the launcher passes
+`-DBFBC2_ENABLE_REGPU=OFF -DBFBC2_GRAPHICS_PACK=OFF`. ReGPU sources and
+its Direct3D 12 effects remain in the tree for reference and older
+experimental builds, but their settings are not active in current builds.

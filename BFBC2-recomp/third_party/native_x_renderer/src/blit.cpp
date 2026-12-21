@@ -40,6 +40,7 @@ layout(set = 0, binding = 1) uniform BlitConstants {
   ivec4 gamma;           // x: the gamma ramp to apply, 0: the 256-entry table, 1: piecewise linear
   ivec4 depth;           // x: kDepthStencilPacked, 1 for float24 (20e4) depth, 0 for unorm24
   vec4 fill;             // kFillColor: the color; kFillDepthStencil: x the depth
+  vec4 grade;            // kColorGamma: x look mode, y gamma, z brightness, w seconds
 };
 // A 2_10_10_10_FLOAT render target's value as the guest's format holds it: RGB in the 7e3 range, alpha in 0
 // to 1, at 2 bits (scale.y 1) or at the host's precision (scale.y 2, D137).
@@ -258,14 +259,162 @@ float ApplyRamp(float value, int channel) {
   float result = float(entry & 0xFFFFu) + float((v & 7u) * (entry >> 16u)) * 0.125;
   return clamp(result * 1.52737048e-05, 0.0, 1.0);
 }
-void main() {
-  vec4 c = texelFetch(source, ivec2(gl_FragCoord.xy) - target_origin.xy + source_origin.xy, 0);
+float BfLuma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+float BfHash(vec2 p) {
+  float h = sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453;
+  return h - floor(h);
+}
+float BfNoise(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = BfHash(i), b = BfHash(i + vec2(1.0, 0.0));
+  float c = BfHash(i + vec2(0.0, 1.0)), d = BfHash(i + vec2(1.0, 1.0));
+  return a + (b - a) * u.x + (c - a) * u.y + (a - b - c + d) * u.x * u.y;
+}
+vec4 FetchSwizzled(ivec2 p) {
+  p = clamp(p, source_origin.xy, source_origin.xy + source_origin.zw - ivec2(1));
+  vec4 c = texelFetch(source, p, 0);
   vec4 swizzled;
   for (int i = 0; i < 4; ++i) {
     int component = (options.w >> (3 * i)) & 7;
     swizzled[i] = component < 4 ? c[component] : float(component & 1);
   }
-  color = vec4(ApplyRamp(swizzled.r, 0), ApplyRamp(swizzled.g, 1), ApplyRamp(swizzled.b, 2), 1.0);
+  return swizzled;
+}
+vec3 SampleRaw(ivec2 p) { return FetchSwizzled(p).rgb; }
+void main() {
+  ivec2 sp = ivec2(gl_FragCoord.xy) - target_origin.xy + source_origin.xy;
+  vec4 c = texelFetch(source, sp, 0);
+  vec4 swizzled;
+  for (int i = 0; i < 4; ++i) {
+    int component = (options.w >> (3 * i)) & 7;
+    swizzled[i] = component < 4 ? c[component] : float(component & 1);
+  }
+  vec3 rgb = vec3(ApplyRamp(swizzled.r, 0), ApplyRamp(swizzled.g, 1), ApplyRamp(swizzled.b, 2));
+  float mode = grade.x;
+  if (mode > 0.5 || abs(grade.y - 1.0) > 0.001 || abs(grade.z) > 0.001) {
+    vec2 look_pixel = vec2(sp - source_origin.xy) + 0.5;
+    vec2 look_uv = look_pixel / vec2(source_origin.zw);
+    vec3 look_color = rgb;
+    if (mode > 0.5 && mode < 1.5) {
+      // Enhanced: local contrast, S curve, vibrance, warm highlights and cool shadows.
+      vec3 blur = vec3(0.0);
+      for (int k = -2; k <= 2; k += 4) {
+        blur += SampleRaw(sp + ivec2(k, 0)) + SampleRaw(sp + ivec2(0, k));
+      }
+      blur *= 0.25;
+      vec3 g = clamp(look_color + (look_color - blur) * 0.3, 0.0, 1.0);
+      vec3 curve = g * g * (3.0 - 2.0 * g);
+      g += (curve - g) * 0.3;
+      vec3 over = max(g - 0.72, vec3(0.0));
+      g -= over * 0.45;
+      g = clamp((g - 0.02) / 0.98, 0.0, 1.0);
+      g *= vec3(1.0) + vec3(0.03, 0.005, -0.035);
+      float luma = BfLuma(g);
+      float sat = max(max(g.r, g.g), g.b) - min(min(g.r, g.g), g.b);
+      float cyan = clamp((min(g.g, g.b) - g.r) * 6.0, 0.0, 1.0) *
+                   (1.0 - clamp(abs(g.g - g.b) * 8.0, 0.0, 1.0));
+      float boost = 1.0 + (0.12 + 0.25 * (1.0 - clamp(sat * 2.5, 0.0, 1.0))) * (1.0 - 0.8 * cyan);
+      vec3 grey = vec3(luma);
+      g = clamp(grey + (g - grey) * boost, 0.0, 1.0);
+      float hi = smoothstep(0.45, 1.0, luma), lo = 1.0 - smoothstep(0.0, 0.35, luma);
+      g *= vec3(1.0) + vec3(0.05, 0.02, -0.04) * hi + vec3(-0.02, 0.0, 0.03) * lo;
+      look_color = clamp(g, 0.0, 1.0);
+    } else if (mode > 1.5 && mode < 2.5) {
+      // Vivid: grain smoothing, lifted midtones, vibrance, blue sky, S curve and warm highlights.
+      vec3 look_smooth = look_color;
+      vec3 c0 = SampleRaw(sp);
+      vec3 n = c0;
+      for (int k = 1; k <= 2; ++k) {
+        n += SampleRaw(sp + ivec2(-k, 0)) + SampleRaw(sp + ivec2(k, 0)) +
+             SampleRaw(sp + ivec2(0, -k)) + SampleRaw(sp + ivec2(0, k));
+      }
+      vec3 avg = n / 9.0;
+      look_smooth = clamp(look_color + (avg - c0), 0.0, 1.0);
+      float diff = abs(BfLuma(c0) - BfLuma(avg));
+      look_color += (avg - c0) * (1.0 - smoothstep(0.04, 0.12, diff));
+      vec3 s = pow(clamp(look_color, 0.0, 1.0), vec3(0.82));
+      vec3 sm = pow(look_smooth, vec3(0.82));
+      float l = BfLuma(sm);
+      float sat0 = max(max(sm.r, sm.g), sm.b) - min(min(sm.r, sm.g), sm.b);
+      float bluish = clamp((sm.b - sm.r) * 6.0, 0.0, 1.0);
+      float sky = (1.0 - smoothstep(0.3, 0.62, look_uv.y)) * smoothstep(0.2, 0.36, l) *
+                  max(1.0 - smoothstep(0.08, 0.2, sat0), bluish);
+      float cloud = smoothstep(0.78, 0.95, l);
+      vec3 pale = vec3(0.62, 0.78, 0.98), deep = vec3(0.36, 0.58, 0.95);
+      vec3 blue = pale + (deep - pale) * clamp(1.0 - look_uv.y * 2.2, 0.0, 1.0);
+      vec3 clear = blue * (0.85 + 0.35 * l);
+      vec3 white = vec3(1.0) * min(1.0, l * 1.12);
+      vec3 sky_color = clear + (white - clear) * cloud;
+      s += (sky_color - s) * (sky * 0.75);
+      float luma = BfLuma(s);
+      float sat = max(max(s.r, s.g), s.b) - min(min(s.r, s.g), s.b);
+      float boost = 1.25 + 0.45 * (1.0 - clamp(sat * 2.0, 0.0, 1.0));
+      vec3 grey = vec3(luma);
+      s = clamp(grey + (s - grey) * boost, 0.0, 1.0);
+      vec3 curve = s * s * (3.0 - 2.0 * s);
+      s += (curve - s) * 0.3;
+      s *= vec3(1.0) + vec3(0.03, 0.01, -0.02) * smoothstep(0.4, 1.0, luma);
+      look_color = clamp(s, 0.0, 1.0);
+    } else if (mode > 2.5 && mode < 3.5) {
+      // Toon: four colour bands and dark outlines from luminance edges.
+      float luma = BfLuma(look_color);
+      float steps = luma * 4.0;
+      float band = (floor(steps) + smoothstep(0.4, 0.6, steps - floor(steps))) / 4.0;
+      band = max(band, 0.08);
+      vec3 flat_color = look_color * (band / max(luma, 0.02));
+      vec3 grey = vec3(band);
+      flat_color = clamp(grey + (flat_color - grey) * 1.35, 0.0, 1.0);
+      float l_l = BfLuma(SampleRaw(sp + ivec2(-1, 0)));
+      float l_r = BfLuma(SampleRaw(sp + ivec2(1, 0)));
+      float l_u = BfLuma(SampleRaw(sp + ivec2(0, -1)));
+      float l_d = BfLuma(SampleRaw(sp + ivec2(0, 1)));
+      float edge = abs(l_r - l_l) + abs(l_d - l_u);
+      float line_amount = smoothstep(0.12, 0.3, edge);
+      look_color = flat_color * (1.0 - 0.85 * line_amount);
+    } else if (mode > 3.5 && mode < 4.5) {
+      // Noir: hard black and white, strong reds kept.
+      float luma = BfLuma(look_color);
+      float other = max(look_color.g, look_color.b) / max(look_color.r, 0.001);
+      float red_amount = (1.0 - smoothstep(0.25, 0.42, other)) * smoothstep(0.18, 0.35, look_color.r);
+      float g = clamp((luma - 0.45) * 1.45 + 0.5, 0.0, 1.0);
+      g += (BfHash(look_pixel + floor(grade.w * 24.0) * 17.0) - 0.5) * 0.07;
+      vec2 from_center = look_uv - 0.5;
+      float vignette = 1.0 - 0.9 * dot(from_center, from_center);
+      vec3 grey = vec3(g) * vignette;
+      vec3 red = vec3(clamp(0.22 + luma * 1.7, 0.0, 1.0), 0.02, 0.03) * vignette;
+      look_color = clamp(grey + (red - grey) * red_amount, 0.0, 1.0);
+    } else if (mode > 4.5) {
+      // WW2: muted colour newsreel film with grain, flicker, scratches and a vignette.
+      float film_frame = floor(grade.w * 24.0);
+      float luma = BfLuma(look_color);
+      vec3 grey = vec3(luma);
+      float blue = clamp((look_color.b - max(look_color.r, look_color.g)) * 4.0, 0.0, 1.0);
+      vec3 muted = grey + (look_color - grey) * (0.55 - 0.4 * blue);
+      muted *= vec3(1.1, 0.98, 0.78);
+      muted += vec3(0.012, 0.0, -0.01) * (1.0 - luma);
+      vec3 curve = muted * muted * (3.0 - 2.0 * muted);
+      vec3 film = clamp(0.06 + (muted + (curve - muted) * 0.5) * 0.88, 0.0, 1.0);
+      float grain = BfHash(floor(look_pixel * 0.5) + film_frame * 31.0) - 0.5;
+      film += grain * (0.05 + 0.06 * luma * (1.0 - luma));
+      film *= 1.0 + (BfHash(vec2(film_frame, 7.0)) - 0.5) * 0.05;
+      float scratch_x = BfHash(vec2(film_frame, 3.0));
+      if (BfHash(vec2(film_frame, 11.0)) > 0.875) {
+        float width = 1.5 / float(source_origin.z);
+        film += 0.12 * (1.0 - smoothstep(0.0, width, abs(look_uv.x - scratch_x))) *
+                BfNoise(vec2(look_uv.y * 40.0, film_frame));
+      }
+      vec2 from_center = look_uv - 0.5;
+      film *= 1.0 - 0.7 * dot(from_center, from_center);
+      look_color = clamp(film, 0.0, 1.0);
+    }
+    if (grade.y > 0.0 && abs(grade.y - 1.0) > 0.001)
+      look_color = pow(clamp(look_color, 0.0, 1.0), vec3(1.0 / grade.y));
+    if (abs(grade.z) > 0.001)
+      look_color = clamp(look_color * (1.0 + 0.5 * grade.z) + vec3(0.08) * grade.z, 0.0, 1.0);
+    rgb = look_color;
+  }
+  color = vec4(rgb, 1.0);
   if (gamma.y != 0) {
     color.rg = unpackHalf2x16(packHalf2x16(color.rg));
     color.b = unpackHalf2x16(packHalf2x16(vec2(color.b, 0.0))).x;
@@ -281,6 +430,7 @@ struct Constants {
   int32_t gamma[4];
   int32_t depth[4];
   float fill[4];
+  float grade[4];
 };
 
 RefCntAutoPtr<IShader> CreateShader(IRenderDevice* device, SHADER_TYPE type, const std::vector<uint32_t>& spirv,
@@ -437,6 +587,10 @@ void Blitter::Copy(IDeviceContext* context, ITextureView* source, Source kind, c
     c.gamma[0] = options.gamma_pwl ? 1 : 0;
     c.gamma[1] = options.gamma_half ? 1 : 0;
     c.depth[0] = options.depth_float24 ? 1 : 0;
+    c.grade[0] = float(options.look);
+    c.grade[1] = options.look_gamma;
+    c.grade[2] = options.look_brightness;
+    c.grade[3] = options.look_time;
     std::memcpy(data, &c, sizeof(c));
     context->UnmapBuffer(constants_, MAP_WRITE);
   }

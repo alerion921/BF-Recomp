@@ -949,7 +949,7 @@ bool RegisterPsRestored(rex::filesystem::IFileSystem& file_system, const std::fi
     return false;
   }
   if (!packages.title_update) {
-    REXLOG_WARN("[PS Restored] the plugin needs Title Update 6 and Multiplayer Update 3 switched on");
+    REXLOG_WARN("[PS Restored] the plugin needs Title Update 6 and Update 3 switched on");
     return false;
   }
   const std::filesystem::path folder = user_root / kPsRestoredFolder;

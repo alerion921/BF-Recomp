@@ -291,25 +291,53 @@
       "defaults": {"bfbc2_fov":"0.0"}
     },
     {
-      "id": "native_x_renderer_film_grain", "label": "Film grain", "group": "Graphics",
+      "id": "native_x_renderer_film_grain", "label": "Film grain", "group": "Picture",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Controls the grain added by BC2's final color pass. Zero disables it. One restores the original strength. Adjust live in F1.",
+      "help": "Controls the grain added by BC2's final color pass. Zero disables it. One restores the original strength. Live in F1 > Picture.",
       "slider": {"key":"native_x_renderer_film_grain", "min":0, "max":1, "step":0.05, "format":"%.2f"},
       "defaults": {"native_x_renderer_film_grain":"0.0"}
     },
     {
-      "id": "bfbc2_brightness", "label": "Midtone brightness", "group": "Graphics",
+      "id": "bfbc2_brightness", "label": "Midtone brightness", "group": "Picture",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Brightens the picture and HUD without changing black or white. 1.00 is neutral. Also adjustable while playing in F1.",
+      "help": "Brightens the picture and HUD without changing black or white. 1.00 is neutral. Live in F1 > Picture.",
       "slider": {"key":"bfbc2_brightness", "min":0.5, "max":1.5, "step":0.05, "format":"%.2f"},
       "defaults": {"bfbc2_brightness":"1.0"}
     },
     {
-      "id": "native_x_renderer_shadow_lift", "label": "Shadow brightness", "group": "Graphics",
+      "id": "native_x_renderer_shadow_lift", "label": "Shadow brightness", "group": "Picture",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Lifts dark tones in the game and HUD. 0 uses the original curve, 1 compensates for dark shadows. Adjust live in F1 under Graphics.",
+      "help": "Lifts dark tones in the game and HUD. 0 keeps the original shadows, 1 compensates for dark shadows and 2 is strongest. Live in F1 > Picture.",
       "slider": {"key":"native_x_renderer_shadow_lift", "min":0, "max":2, "step":0.05, "format":"%.2f"},
       "defaults": {"native_x_renderer_shadow_lift":"1.0"}
+    },
+    {
+      "id": "native_x_renderer_look", "label": "Look", "group": "Picture",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Final picture look applied to the game and HUD. Stock keeps the game's color. Live in F1 > Picture.",
+      "choices": [
+        {"label":"Stock", "set":{"native_x_renderer_look":"\"stock\""}},
+        {"label":"Enhanced", "set":{"native_x_renderer_look":"\"enhanced\""}},
+        {"label":"Vivid", "set":{"native_x_renderer_look":"\"vivid\""}},
+        {"label":"Toon", "set":{"native_x_renderer_look":"\"toon\""}},
+        {"label":"Noir", "set":{"native_x_renderer_look":"\"noir\""}},
+        {"label":"WW2 film", "set":{"native_x_renderer_look":"\"ww2\""}}
+      ],
+      "defaults": {"native_x_renderer_look":"\"stock\""}
+    },
+    {
+      "id": "native_x_renderer_picture_brightness", "label": "Picture brightness", "group": "Picture",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Lifts or darkens the finished picture and HUD after the look. 0.00 is neutral. Live in F1 > Picture.",
+      "slider": {"key":"native_x_renderer_picture_brightness", "min":-0.3, "max":0.3, "step":0.01, "format":"%.2f"},
+      "defaults": {"native_x_renderer_picture_brightness":"0.0"}
+    },
+    {
+      "id": "native_x_renderer_picture_gamma", "label": "Picture gamma", "group": "Picture",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Bends the finished picture and HUD midtones without changing black or white. 1.00 is neutral. Live in F1 > Picture.",
+      "slider": {"key":"native_x_renderer_picture_gamma", "min":0.7, "max":1.3, "step":0.01, "format":"%.2f"},
+      "defaults": {"native_x_renderer_picture_gamma":"1.0"}
     },
     {
       "id": "native_x_renderer_sharpness", "label": "Output sharpening", "group": "Upscaling",
@@ -333,9 +361,9 @@
       "defaults": {"native_x_renderer_scene_scale":"0.0"}
     },
     {
-      "id": "native_x_renderer_ao", "label": "Ambient occlusion", "group": "Graphics",
+      "id": "native_x_renderer_ao", "label": "Ambient occlusion", "group": "Effects",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Adds contact shadows where surfaces meet. Higher levels cost more GPU time.",
+      "help": "Adds contact shadows where surfaces meet. Higher levels cost more GPU time. Applies after restarting BC2; also in F1 > Effects.",
       "choices": [
         {"label":"Off", "set":{"native_x_renderer_ao":"\"off\""}},
         {"label":"Low", "set":{"native_x_renderer_ao":"\"low\""}},
@@ -346,18 +374,158 @@
       "defaults": {"native_x_renderer_ao":"\"off\""}
     },
     {
-      "id": "native_x_renderer_texture_lod_bias", "label": "Texture detail bias", "group": "Graphics",
+      "id": "native_x_renderer_ao_radius", "label": "AO radius", "group": "Effects",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Negative values sharpen textures but can increase shimmer. Positive values soften them.",
-      "slider": {"key":"native_x_renderer_texture_lod_bias", "min":-3, "max":1, "step":0.25, "format":"%.2f"},
+      "help": "Reach of the ambient occlusion in world units. Zero uses the game's profile radius. Applies after restarting BC2.",
+      "slider": {"key":"native_x_renderer_ao_radius", "min":0, "max":100, "step":0.5, "format":"%.1f"},
+      "defaults": {"native_x_renderer_ao_radius":"0.0"}
+    },
+    {
+      "id": "native_x_renderer_ao_strength", "label": "AO strength", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Darkening strength. 1.0 is the computed amount, 2.0 doubles it. Applies after restarting BC2.",
+      "slider": {"key":"native_x_renderer_ao_strength", "min":0, "max":3, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_ao_strength":"1.0"}
+    },
+    {
+      "id": "native_x_renderer_ao_bright", "label": "AO fade-out luminance", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Luminance from which occlusion fades out, so lamps, screens and fire stay bright. 1.00 never fades. Applies after restarting BC2.",
+      "slider": {"key":"native_x_renderer_ao_bright", "min":0, "max":1, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_ao_bright":"0.85"}
+    },
+    {
+      "id": "native_x_renderer_ao_resolution", "label": "AO resolution", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Half resolution costs about a quarter of the work and is enlarged by depth onto the scene. Applies after restarting BC2.",
+      "choices": [
+        {"label":"Full", "set":{"native_x_renderer_ao_resolution":"\"full\""}},
+        {"label":"Half", "set":{"native_x_renderer_ao_resolution":"\"half\""}}
+      ],
+      "defaults": {"native_x_renderer_ao_resolution":"\"full\""}
+    },
+    {
+      "id": "native_x_renderer_ao_denoise", "label": "AO denoise passes", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "More passes smooth the occlusion noise and soften it slightly. Auto uses one pass with DLSS or FSR 3.1, two without. Applies after restarting BC2.",
+      "choices": [
+        {"label":"Auto", "set":{"native_x_renderer_ao_denoise":"0"}},
+        {"label":"1", "set":{"native_x_renderer_ao_denoise":"1"}},
+        {"label":"2", "set":{"native_x_renderer_ao_denoise":"2"}},
+        {"label":"3", "set":{"native_x_renderer_ao_denoise":"3"}},
+        {"label":"4", "set":{"native_x_renderer_ao_denoise":"4"}}
+      ],
+      "defaults": {"native_x_renderer_ao_denoise":"0"}
+    },
+    {
+      "id": "native_x_renderer_ao_denoise_blur", "label": "AO denoise blur", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "How strongly denoise blends each AO pixel with its neighbors. 1.20 is the XeGTAO default; lower values blur the grain more, higher values keep edges sharper. Applies after restarting BC2.",
+      "slider": {"key":"native_x_renderer_ao_denoise_blur", "min":0.05, "max":10, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_ao_denoise_blur":"1.2"}
+    },
+    {
+      "id": "native_x_renderer_ao_noise_moves", "label": "AO grain moves", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Changes the AO noise pattern every frame even without DLSS or FSR 3.1. At high frame rates this can smooth the grain, but it may shimmer. Applies after restarting BC2.",
+      "choices": [
+        {"label":"Off", "set":{"native_x_renderer_ao_noise_moves":"false"}},
+        {"label":"On", "set":{"native_x_renderer_ao_noise_moves":"true"}}
+      ],
+      "defaults": {"native_x_renderer_ao_noise_moves":"false"}
+    },
+    {
+      "id": "native_x_renderer_ao_spare_translucent", "label": "AO spares translucent light", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Keeps light from beams, haze and other translucent effects from being darkened by AO. Off darkens the whole pixel. Applies after restarting BC2.",
+      "choices": [
+        {"label":"On", "set":{"native_x_renderer_ao_spare_translucent":"true"}},
+        {"label":"Off", "set":{"native_x_renderer_ao_spare_translucent":"false"}}
+      ],
+      "defaults": {"native_x_renderer_ao_spare_translucent":"true"}
+    },
+    {
+      "id": "native_x_renderer_texture_lod_bias", "label": "Texture detail bias", "group": "Picture",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Negative values sharpen scene textures but can increase shimmer; positive values soften them. Applies after restarting BC2.",
+      "slider": {"key":"native_x_renderer_texture_lod_bias", "min":-2, "max":1, "step":0.05, "format":"%.2f"},
       "defaults": {"native_x_renderer_texture_lod_bias":"0.0"}
     },
     {
-      "id": "native_x_renderer_shadow_scale", "label": "Shadow resolution", "group": "Graphics",
+      "id": "native_x_renderer_upscaler_lod_bias", "label": "Upscaler texture bias", "group": "Picture",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Auto follows render scale. A higher multiplier increases shadow detail and memory use.",
+      "help": "Extra scene texture bias with DLSS, DLAA or FSR 3.1; negative values restore detail the temporal upscaler resolves. Applies after restarting BC2.",
+      "slider": {"key":"native_x_renderer_upscaler_lod_bias", "min":-2, "max":1, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_upscaler_lod_bias":"0.0"}
+    },
+    {
+      "id": "native_x_renderer_shadow_scale", "label": "Shadow resolution", "group": "Effects",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Auto follows render scale. A higher multiplier increases shadow map detail and memory use. Applies after restarting BC2; also in F1 > Effects.",
       "slider": {"key":"native_x_renderer_shadow_scale", "min":0, "max":4, "step":0.5, "format":"%.2f"},
       "defaults": {"native_x_renderer_shadow_scale":"0.0"}
+    },
+    {
+      "id": "bfbc2_camera_shake", "label": "Camera shake", "group": "Effects",
+      "help": "How hard the view shakes from blasts and hits. 1.00 is the game's own, 0 disables it. Live in F1 > Effects.",
+      "slider": {"key":"bfbc2_camera_shake", "min":0, "max":2, "step":0.05, "format":"%.2f"},
+      "defaults": {"bfbc2_camera_shake":"1.0"}
+    },
+    {
+      "id": "bfbc2_motion_blur", "label": "Motion blur", "group": "Picture",
+      "help": "Controls BC2's blur pass (Render.BlurEnable). Game keeps the game's own setting. Applies after restarting BC2; also in F1 > Picture.",
+      "choices": [
+        {"label":"Game", "set":{"bfbc2_motion_blur":"\"game\""}},
+        {"label":"On", "set":{"bfbc2_motion_blur":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_motion_blur":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_motion_blur":"\"game\""}
+    },
+    {
+      "id": "bfbc2_foreground_blur", "label": "Foreground blur", "group": "Picture",
+      "help": "Controls BC2's foreground blur pass (Render.ForegroundBlurEnable). Game keeps the game's own setting. Applies after restarting BC2; also in F1 > Picture.",
+      "choices": [
+        {"label":"Game", "set":{"bfbc2_foreground_blur":"\"game\""}},
+        {"label":"On", "set":{"bfbc2_foreground_blur":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_foreground_blur":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_foreground_blur":"\"game\""}
+    },
+    {
+      "id": "bfbc2_shadows", "label": "Shadows", "group": "Shadows",
+      "help": "Turns BC2's world shadows on or off (Render.ShadowsEnable). Game keeps the game's own setting. Applies after restarting BC2; also in F1 > Picture.",
+      "choices": [
+        {"label":"Game", "set":{"bfbc2_shadows":"\"game\""}},
+        {"label":"On", "set":{"bfbc2_shadows":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_shadows":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_shadows":"\"game\""}
+    },
+    {
+      "id": "bfbc2_nice_shadows", "label": "High-quality shadows", "group": "Shadows",
+      "help": "Controls BC2's higher-quality shadow pass (Render.NiceShadowsEnable). Game keeps the game's own setting. Applies after restarting BC2; also in F1 > Picture.",
+      "choices": [
+        {"label":"Game", "set":{"bfbc2_nice_shadows":"\"game\""}},
+        {"label":"On", "set":{"bfbc2_nice_shadows":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_nice_shadows":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_nice_shadows":"\"game\""}
+    },
+    {
+      "id": "bfbc2_shadow_distance", "label": "Shadow distance", "group": "Shadows",
+      "help": "Sets WorldRender.ShadowmapViewDistance. Game keeps the game's own value; BC2 normally uses about 100 to 150. Applies after restarting BC2; also in F1 > Picture.",
+      "slider": {"key":"bfbc2_shadow_distance", "min":0, "max":400, "step":10, "format":"%.0f"},
+      "defaults": {"bfbc2_shadow_distance":"0.0"}
+    },
+    {
+      "id": "bfbc2_plant_wind", "label": "Plant wind", "group": "Effects",
+      "help": "Controls BC2's overgrowth wind animation (Overgrowth.WindEnable). Game keeps the game's own setting. Applies after restarting BC2; also in F1 > Effects.",
+      "choices": [
+        {"label":"Game", "set":{"bfbc2_plant_wind":"\"game\""}},
+        {"label":"On", "set":{"bfbc2_plant_wind":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_plant_wind":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_plant_wind":"\"game\""}
     },
     {
       "id": "present_dither", "label": "Output dithering", "group": "Graphics",

@@ -70,6 +70,7 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
             src/bfbc2_ui_clock.cpp
             src/bfbc2_effect_frames.cpp
             src/bfbc2_fov.cpp
+            src/bfbc2_camera_shake.cpp
             src/bfbc2_vehicle_input.cpp
         )
     endif()

@@ -1081,7 +1081,12 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
       if (fetch.type != xenos::FetchConstantType::kVertex) continue;
       if (!first_vertex_address) first_vertex_address = fetch.address;
       if (request_vertices) memory_->RequestRange(fetch.address << 2, fetch.size << 2);
+      memory_->CheckGeometryRange(fetch.address << 2, fetch.size << 2);
     }
+  }
+  if (primitives.index_buffer_type == rg::PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {
+    const uint32_t index_bytes = primitives.host_index_format == xenos::IndexFormat::kInt16 ? 2u : 4u;
+    memory_->CheckGeometryRange(primitives.guest_index_base, primitives.host_draw_vertex_count * index_bytes);
   }
   // An inline draw's data, if the game reused its memory since the draw was captured (D71).
   for (const Copy& copy : copies) {

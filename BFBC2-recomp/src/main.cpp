@@ -5,10 +5,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <exception>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -64,6 +66,28 @@ REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_objects, true, "BFBC2",
 REXCVAR_DEFINE_DOUBLE(bfbc2_fov, 0.0, "BFBC2",
                       "Degrees added to the camera's field of view (0 the game's own; aiming and scopes keep their zoom)")
     .range(0.0, 30.0);
+REXCVAR_DEFINE_DOUBLE(bfbc2_camera_shake, 1.0, "BFBC2",
+                      "Camera shake strength from hits and blasts (1 the game's own, 0 none)")
+    .range(0.0, 2.0);
+REXCVAR_DEFINE_STRING(bfbc2_shadows, "game", "BFBC2",
+                      "Game shadows on or off (game keeps Render.ShadowsEnable as configured)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(bfbc2_nice_shadows, "game", "BFBC2",
+                      "Higher-quality game shadows (game keeps Render.NiceShadowsEnable as configured)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(bfbc2_shadow_distance, 0.0, "BFBC2",
+                      "WorldRender.ShadowmapViewDistance (0 keeps the game's own value)")
+    .range(0.0, 400.0)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(bfbc2_motion_blur, "game", "BFBC2",
+                      "Game motion blur (game keeps Render.BlurEnable as configured)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(bfbc2_foreground_blur, "game", "BFBC2",
+                      "Game foreground blur (game keeps Render.ForegroundBlurEnable as configured)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(bfbc2_plant_wind, "game", "BFBC2",
+                      "Overgrowth wind animation (game keeps Overgrowth.WindEnable as configured)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(bfbc2_native_keys, true, "BFBC2",
                     "On foot the keys press the game's own actions, not a pretend controller (false: as a controller)");
 REXCVAR_DEFINE_BOOL(bfbc2_vehicle_mnk, true, "BFBC2",
@@ -170,6 +194,26 @@ bool RegisterGameplayTestSettings(rex::filesystem::IFileSystem& files) {
   }
   REXLOG_INFO("Using isolated gameplay-test settings '{}'", settings_path.string());
   return true;
+}
+
+std::vector<std::string> GameGraphicsSettingsDirectives() {
+  std::vector<std::string> lines;
+  const auto choice = [&lines](std::string_view value, const char* directive) {
+    if (value == "on") lines.push_back(std::string(directive) + " true");
+    else if (value == "off") lines.push_back(std::string(directive) + " false");
+  };
+  choice(REXCVAR_GET(bfbc2_shadows), "Render.ShadowsEnable");
+  choice(REXCVAR_GET(bfbc2_nice_shadows), "Render.NiceShadowsEnable");
+  const double shadow_distance = REXCVAR_GET(bfbc2_shadow_distance);
+  if (std::isfinite(shadow_distance) && shadow_distance > 0.0) {
+    char line[64];
+    std::snprintf(line, sizeof(line), "WorldRender.ShadowmapViewDistance %.1f", shadow_distance);
+    lines.emplace_back(line);
+  }
+  choice(REXCVAR_GET(bfbc2_motion_blur), "Render.BlurEnable");
+  choice(REXCVAR_GET(bfbc2_foreground_blur), "Render.ForegroundBlurEnable");
+  choice(REXCVAR_GET(bfbc2_plant_wind), "Overgrowth.WindEnable");
+  return lines;
 }
 
 #ifdef _WIN32
@@ -371,10 +415,15 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   if (!RegisterGameplayTestSettings(files))
     return fail("Cannot register isolated gameplay-test settings");
   std::string error;
-  if (normal && !bfbc2::MountNormalFrontendSettings(
-          files, game_root, bfbc2::OnlineSettingsDirectives(), error))
-    return fail("Cannot use normal frontend settings: " + error);
-  if (!direct.empty() && !bfbc2::MountDirectCampaignSettings(files, game_root, direct, error))
+  if (normal) {
+    std::vector<std::string> directives = bfbc2::OnlineSettingsDirectives();
+    for (std::string& line : GameGraphicsSettingsDirectives()) directives.push_back(std::move(line));
+    if (!bfbc2::MountNormalFrontendSettings(files, game_root, directives, error))
+      return fail("Cannot use normal frontend settings: " + error);
+  }
+  if (!direct.empty() &&
+      !bfbc2::MountDirectCampaignSettings(files, game_root, direct,
+                                          GameGraphicsSettingsDirectives(), error))
     return fail("Cannot use direct campaign settings: " + error);
   if (!level.empty()) {
     if (level.size() != 5) return fail("campaign_level must look like SP_02");

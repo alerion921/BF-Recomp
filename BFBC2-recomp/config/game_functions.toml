@@ -52,6 +52,15 @@ name = "Bfbc2WeaponView"
 registers = ["r3", "f1"]
 after_instruction = false
 
+# The three shake curve values (f28 yaw, f29 roll, f0 pitch), loaded from
+# curve+8 in the camera shake function, before they become a rotation:
+# the camera-shake setting scales them (src/bfbc2_camera_shake.cpp).
+[[midasm_hook]]
+address = 0x82E2EDD0
+name = "Bfbc2CameraShake"
+registers = ["f28", "f29", "f0"]
+after_instruction = false
+
 # Milliseconds (r4) by which an interface update advances the Flash movies.
 [[midasm_hook]]
 address = 0x8333B1E0

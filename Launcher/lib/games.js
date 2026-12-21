@@ -564,7 +564,7 @@ const bfbc2 = (() => {
     const T = tree(root);
     const src = dlc.pluginXex(root, id);
     if (!src || entry !== PLUGIN_ENTRY) {
-      if (src) job.log('PS Restored\'s plugin is installed, but it needs Title Update 6 with Multiplayer Update 3; building without it.');
+      if (src) job.log('PS Restored\'s plugin is installed, but it needs Title Update 6 with Update 3; building without it.');
       setPluginModule(root, false);
       rmrf(path.join(T, PLUGIN_XEX));
       rmrf(path.join(T, 'generated', 'psrestored'));
@@ -632,7 +632,7 @@ const bfbc2 = (() => {
       fs.copyFileSync(n.xex, dest);
     }
     setDlcModule(root, entry);
-    job.log(`Adding ${n.pack.name}${n.titleUpdate ? ' with Title Update 6' : ''} (update ${n.pack.update}, game.xex#${e}) to the build.`);
+    job.log(`Adding ${n.pack.name}${n.titleUpdate ? ' with Title Update 6' : ''} (Update ${n.pack.update}, game.xex#${e}) to the build.`);
     preparePlugin(job, root, entry);
     return sha;
   }
@@ -760,6 +760,12 @@ const bfbc2 = (() => {
     vulkan_pipeline_creation_threads: 'gpu.vulkan.pipeline_creation_threads',
     show_fps_counter: 'bfbc2.show_fps_counter', bfbc2_realtime_frames: 'bfbc2.bfbc2_realtime_frames',
     skip_splash: 'bfbc2.skip_splash', bfbc2_fov: 'bfbc2.bfbc2_fov',
+    bfbc2_camera_shake: 'bfbc2.bfbc2_camera_shake',
+    bfbc2_shadows: 'bfbc2.bfbc2_shadows', bfbc2_nice_shadows: 'bfbc2.bfbc2_nice_shadows',
+    bfbc2_shadow_distance: 'bfbc2.bfbc2_shadow_distance',
+    bfbc2_motion_blur: 'bfbc2.bfbc2_motion_blur',
+    bfbc2_foreground_blur: 'bfbc2.bfbc2_foreground_blur',
+    bfbc2_plant_wind: 'bfbc2.bfbc2_plant_wind',
     bfbc2_menu_fps: 'bfbc2.bfbc2_menu_fps', bfbc2_gpu_system: 'bfbc2.bfbc2_gpu_system',
     bfbc2_brightness: 'native_x_renderer.midtone_brightness',
     bfbc2_native_keys: 'bfbc2.bfbc2_native_keys', bfbc2_vehicle_mnk: 'bfbc2.bfbc2_vehicle_mnk',
@@ -778,7 +784,13 @@ const bfbc2 = (() => {
   for (const k of ['native_x_renderer_antialiasing', 'native_x_renderer_dlss_model',
     'native_x_renderer_frame_generation', 'native_x_renderer_scaling', 'native_x_renderer_sharpness',
     'native_x_renderer_resolution_scale', 'native_x_renderer_scene_scale', 'native_x_renderer_ao',
-    'native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale', 'native_x_renderer_shadow_lift', 'native_x_renderer_film_grain',
+    'native_x_renderer_ao_radius', 'native_x_renderer_ao_strength', 'native_x_renderer_ao_bright',
+    'native_x_renderer_ao_resolution', 'native_x_renderer_ao_denoise',
+    'native_x_renderer_ao_denoise_blur', 'native_x_renderer_ao_noise_moves',
+    'native_x_renderer_ao_spare_translucent',
+    'native_x_renderer_look', 'native_x_renderer_picture_gamma', 'native_x_renderer_picture_brightness',
+    'native_x_renderer_texture_lod_bias', 'native_x_renderer_upscaler_lod_bias',
+    'native_x_renderer_shadow_scale', 'native_x_renderer_shadow_lift', 'native_x_renderer_film_grain',
     'native_x_renderer_present_mode', 'native_x_renderer_window_present_mode'])
     keys[k] = k.replace(/^native_x_renderer_/, 'native_x_renderer.');
 
