@@ -958,6 +958,8 @@ bool RegisterPsRestored(rex::filesystem::IFileSystem& file_system, const std::fi
   entry.path = kPluginDevice;
   entry.source = folder;
   entry.type = rex::filesystem::ProviderType::kHostDirectory;
+  // The plugin writes plugin.log and creates console.key here.
+  entry.flags = rex::filesystem::MountFlags::kWritable;
   if (auto result = file_system.Mount(entry); !result) {
     REXLOG_ERROR("[PS Restored] cannot use '{}': {}", folder.string(), result.error().GetDescription());
     return false;

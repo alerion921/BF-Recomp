@@ -2,9 +2,19 @@
 # launcher's DLC support step adds as game/plugins/PsRestored.xex when it is installed. Not part of
 # the repository: it is PS Restored's, downloaded by the user.
 
+# Its indirect call table. By default the table goes right after the image (0x93018000), but the
+# runtime keeps every table in the 0x80000000 heap with its 64 KB pages, so it must be put there.
+# 0x8F000000 is far above the game (0x82A00000-0x83E60000) and its table, and the plugin's table
+# needs only about 0x38000 bytes.
+function_table_base = 0x8F000000
+
 # The code it jumps to from the places it patches in game_03.xex, or puts in the game's vtables
 # (src/bfbc2_psrestored_hooks.cpp). Only data refers to them, so analysis alone would miss them.
 [functions]
+# Its entry point and a small wrapper (DbgPrint) right after trap padding, which analysis would
+# otherwise fold into a function starting at the padding.
+0x93012040 = {}
+0x93013490 = {}
 0x93012354 = {}
 0x93012404 = {}
 0x930124B4 = {}
@@ -30,3 +40,32 @@
 0x93013274 = {}
 0x93013324 = {}
 0x930133D4 = {}
+
+# Instructions in the plugin that the runtime does not implement. A hook runs in place of each and
+# execution goes on after it (src/bfbc2_psrestored_plugin.cpp).
+# isync and icbi: syncing the instruction cache after it patches code. Recompiled code does not run
+# from memory, so there is nothing to sync.
+[[midasm_hook]]
+address = 0x930094A8
+name = "Bfbc2PsrCacheSync"
+registers = ["r3"]
+jump_address = 0x930094AC
+
+[[midasm_hook]]
+address = 0x93009898
+name = "Bfbc2PsrCacheSync"
+registers = ["r3"]
+jump_address = 0x9300989C
+
+[[midasm_hook]]
+address = 0x930098A8
+name = "Bfbc2PsrCacheSync"
+registers = ["r3"]
+jump_address = 0x930098AC
+
+# mfspr r3, 268: the time base, as mftb reads it.
+[[midasm_hook]]
+address = 0x93009E70
+name = "Bfbc2PsrTimeBase"
+registers = ["r3"]
+jump_address = 0x93009E74

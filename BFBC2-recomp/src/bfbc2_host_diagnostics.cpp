@@ -12,10 +12,17 @@
 #pragma comment(lib, "dbghelp.lib")
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include <rex/logging.h>
+#include <rex/ppc/image.h>
+#include <rex/ppc/recompiled_code.h>
 
 namespace bfbc2 {
 namespace {
@@ -39,6 +46,100 @@ void EnsureSymbols(HANDLE process) {
   }
 }
 
+// The recompiled modules: each guest function's host code, to name frames in generated code.
+struct GuestModule {
+  const char* name = "";
+  uintptr_t low = 0;
+  uintptr_t high = 0;
+  std::vector<std::pair<uintptr_t, uint32_t>> functions;  // host start, guest address; sorted
+};
+
+void AddGuestModule(std::vector<GuestModule>& modules, const char* name,
+                    const PPCFuncMapping* mappings) {
+  if (!mappings) {
+    return;
+  }
+  GuestModule module;
+  module.name = name;
+  for (const PPCFuncMapping* m = mappings; m->address != 0; ++m) {
+    if (m->host) {
+      module.functions.emplace_back(reinterpret_cast<uintptr_t>(m->host),
+                                    static_cast<uint32_t>(m->address));
+    }
+  }
+  if (module.functions.empty()) {
+    return;
+  }
+  std::sort(module.functions.begin(), module.functions.end());
+  module.low = module.functions.front().first;
+  // The last function's code ends somewhere after its start: allow 1 MB.
+  module.high = module.functions.back().first + 0x100000;
+  modules.push_back(std::move(module));
+}
+
+const std::vector<GuestModule>& GuestModules() {
+  static const std::vector<GuestModule> modules = [] {
+    std::vector<GuestModule> list;
+    AddGuestModule(list, "Default", kPPCFuncMappings);
+    using GetImage = const rex::ppc::PPCImage* (*)();
+    for (const auto& [file, name] :
+         {std::pair{L"bfbc2_recomp_Game.dll", "Game"}, std::pair{L"bfbc2_recomp_GameDlc.dll", "GameDlc"},
+          std::pair{L"bfbc2_recomp_PsRestored.dll", "PsRestored"},
+          std::pair{L"bfbc2_recomp_Splash.dll", "Splash"}}) {
+      HMODULE handle = GetModuleHandleW(file);
+      auto get = handle ? reinterpret_cast<GetImage>(GetProcAddress(handle, "ReXGetModuleImage"))
+                        : nullptr;
+      const rex::ppc::PPCImage* image = get ? get() : nullptr;
+      if (image) {
+        AddGuestModule(list, name, image->func_mappings);
+      }
+    }
+    return list;
+  }();
+  return modules;
+}
+
+// " [GameDlc sub_82D90D10+0x34]" for a frame in generated code, or nothing.
+std::string GuestFrameName(uintptr_t address) {
+  for (const GuestModule& module : GuestModules()) {
+    if (address < module.low || address >= module.high) {
+      continue;
+    }
+    auto it = std::upper_bound(module.functions.begin(), module.functions.end(),
+                               std::pair{address, ~uint32_t{0}});
+    if (it == module.functions.begin()) {
+      continue;
+    }
+    --it;
+    char text[96];
+    std::snprintf(text, sizeof(text), " [%s sub_%08X+0x%llx]", module.name, it->second,
+                  static_cast<unsigned long long>(address - it->first));
+    return text;
+  }
+  return {};
+}
+
+// "module.dll+0x1234" for an address in a loaded module.
+std::string ModuleOffset(uintptr_t address) {
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(address), &module) ||
+      !module) {
+    return {};
+  }
+  wchar_t path[MAX_PATH] = {};
+  GetModuleFileNameW(module, path, MAX_PATH);
+  const wchar_t* base = wcsrchr(path, L'\\');
+  base = base ? base + 1 : path;
+  char name[MAX_PATH] = {};
+  WideCharToMultiByte(CP_UTF8, 0, base, -1, name, MAX_PATH, nullptr, nullptr);
+  char text[MAX_PATH + 32];
+  std::snprintf(text, sizeof(text), "%s+0x%llx", name,
+                static_cast<unsigned long long>(address - reinterpret_cast<uintptr_t>(module)));
+  return text;
+}
+
 void AppendFrames(std::string& out, void* const* frames, int count) {
   std::lock_guard lock(SymbolMutex());
   HANDLE process = GetCurrentProcess();
@@ -53,9 +154,12 @@ void AppendFrames(std::string& out, void* const* frames, int count) {
                                    &displacement, symbol)
                            ? symbol->Name
                            : "?";
-    char line[384];
-    std::snprintf(line, sizeof(line), "  #%02d %p %s+0x%llx\n", i, frames[i], name,
-                  static_cast<unsigned long long>(displacement));
+    const uintptr_t address = reinterpret_cast<uintptr_t>(frames[i]);
+    const std::string where = ModuleOffset(address);
+    const std::string guest = GuestFrameName(address);
+    char line[512];
+    std::snprintf(line, sizeof(line), "  #%02d %p %s+0x%llx (%s)%s\n", i, frames[i], name,
+                  static_cast<unsigned long long>(displacement), where.c_str(), guest.c_str());
     out += line;
   }
 }
@@ -255,6 +359,48 @@ std::string ThreadCpuUsageText(double wall_seconds) {
     out += item;
   }
   return out;
+}
+
+void StartHangReporter() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    std::thread([] {
+      bool was_down = false;
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F12) & 0x8000);
+        if (!down || was_down) {
+          was_down = down;
+          continue;
+        }
+        was_down = true;
+        REXLOG_WARN("[HangReport] Ctrl+F12: measuring each thread's CPU use for one second");
+        ThreadCpuUsageText(1.0);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const std::string cpu = ThreadCpuUsageText(1.0);
+        const std::string stacks = AllThreadStacksText(48);
+        std::string report = "=== hang report ===\nCPU over one second:" + cpu + "\n" + stacks;
+        if (g_abort_report_path[0] != L'\0') {
+          std::wstring path = g_abort_report_path;
+          const size_t slash = path.find_last_of(L"\\/");
+          path = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) +
+                 L"bfbc2_hang_report.txt";
+          FILE* file = nullptr;
+          if (_wfopen_s(&file, path.c_str(), L"a") == 0 && file) {
+            std::fputs(report.c_str(), file);
+            std::fclose(file);
+          }
+        }
+        size_t start = 0;
+        while (start < report.size()) {
+          size_t end = report.find('\n', start);
+          if (end == std::string::npos) end = report.size();
+          REXLOG_WARN("[HangReport] {}", report.substr(start, end - start));
+          start = end + 1;
+        }
+      }
+    }).detach();
+  });
 }
 
 std::vector<HostThreadCpuSample> QueryHostThreadCpuSamples() {

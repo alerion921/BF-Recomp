@@ -13,7 +13,8 @@
     "rexglue-v015-bc2-vulkan-vertices.patch",
     "rexglue-v015-bc2-vulkan-readback.patch",
     "rexglue-v015-native-x-renderer-sdk.patch",
-    "rexglue-v015-optional-pdata.patch"
+    "rexglue-v015-optional-pdata.patch",
+    "rexglue-v015-wsa-event-select.patch"
   ],
   "imgui": {
     "repo": "https://github.com/ocornut/imgui.git",

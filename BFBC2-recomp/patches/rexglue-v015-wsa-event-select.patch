@@ -1,0 +1,602 @@
+--- a/src/kernel/xam/xam_forwards.cpp
++++ b/src/kernel/xam/xam_forwards.cpp
+@@ -28,8 +28,10 @@
+ REX_XAM_FORWARD(__imp__NetDll_WSACleanup)
+ REX_XAM_FORWARD(__imp__NetDll_WSACloseEvent)
+ REX_XAM_FORWARD(__imp__NetDll_WSACreateEvent)
++REX_XAM_FORWARD(__imp__NetDll_WSAEventSelect)
+ REX_XAM_FORWARD(__imp__NetDll_WSAGetLastError)
+ REX_XAM_FORWARD(__imp__NetDll_WSAGetOverlappedResult)
++REX_XAM_FORWARD(__imp__NetDll_WSARecv)
+ REX_XAM_FORWARD(__imp__NetDll_WSARecvFrom)
+ REX_XAM_FORWARD(__imp__NetDll_WSAResetEvent)
+ REX_XAM_FORWARD(__imp__NetDll_WSASendTo)
+@@ -59,6 +61,7 @@
+ REX_XAM_FORWARD(__imp__NetDll_bind)
+ REX_XAM_FORWARD(__imp__NetDll_closesocket)
+ REX_XAM_FORWARD(__imp__NetDll_connect)
++REX_XAM_FORWARD(__imp__NetDll_getpeername)
+ REX_XAM_FORWARD(__imp__NetDll_getsockname)
+ REX_XAM_FORWARD(__imp__NetDll_getsockopt)
+ REX_XAM_FORWARD(__imp__NetDll_inet_addr)
+--- a/src/kernel/xam/xam_stub.cpp
++++ b/src/kernel/xam/xam_stub.cpp
+@@ -1146,8 +1146,6 @@
+ REX_EXPORT_STUB(__imp__NetDll_UpnpSearchCreate);
+ REX_EXPORT_STUB(__imp__NetDll_UpnpSearchGetDevices);
+ REX_EXPORT_STUB(__imp__NetDll_UpnpStartup);
+-REX_EXPORT_STUB(__imp__NetDll_WSAEventSelect);
+-REX_EXPORT_STUB(__imp__NetDll_WSARecv);
+ REX_EXPORT_STUB(__imp__NetDll_WSASend);
+ REX_EXPORT_STUB(__imp__NetDll_WSAStartupEx);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpCloseHandle);
+@@ -1241,7 +1239,6 @@
+ REX_EXPORT_STUB(__imp__NetDll_XnpToolSetCallbacks);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
+-REX_EXPORT_STUB(__imp__NetDll_getpeername);
+ REX_EXPORT_STUB(__imp__XNotifyBroadcast);
+ REX_EXPORT_STUB(__imp__XNotifyQueueUI);
+ REX_EXPORT_STUB(__imp__XNotifyQueueUIEx);
+--- a/src/xam/socket_object.h
++++ b/src/xam/socket_object.h
+@@ -29,6 +29,7 @@
+ #include <rex/kernel/object/xam_object.h>
+ #include <rex/kernel/object/object_pin.h>
+ #include <rex/kernel/object/object_table.h>
++#include <rex/kernel/object/event_object.h>
+ #include <rex/kernel/types/status.h>
+ #include <rex/types.h>
+ 
+@@ -41,6 +42,7 @@
+ inline constexpr u32 kMaxSocketLength = static_cast<u32>(std::numeric_limits<i32>::max());
+ 
+ struct PendingReceive;
++struct EventSelect;
+ 
+ /** Guest layout of a generic socket address. */
+ struct XSOCKADDR {
+@@ -137,7 +139,6 @@
+ 
+   SocketObject(SocketAddressFamily af_in, SocketType type_in, SocketProtocol proto_in);
+ 
+-  ~SocketObject() override;
+ 
+   u32 GetTag() const override { return kTag; }
+ 
+@@ -215,6 +216,9 @@
+    */
+   kernel::X_STATUS GetName(N_XSOCKADDR* name) const;
+ 
++  /** Reads the address of the connected peer. */
++  kernel::X_STATUS GetPeerName(N_XSOCKADDR* name) const;
++
+   kernel::X_STATUS Listen(int backlog) const;
+ 
+   /**
+@@ -258,6 +262,21 @@
+   int SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u32 to_len) const;
+ 
+   int Send(const u8* buf, u32 buf_len, u32 flags) const;
++
++  /**
++   * Signals a guest event for the network events of WSAEventSelect, and makes the socket non
++   * blocking, as WSAEventSelect does. A later call replaces the event and the events, and an empty
++   * event or no events stop the signals.
++   *
++   * @param event The event to set, empty to stop.
++   * @param network_events The FD_ flags: read, write, out of band, accept, connect and close.
++   */
++  void SelectEvents(kernel::Pinned<kernel::IGuestEvent> event, u32 network_events);
++
++  ~SocketObject() override;
++
++  /** The watch of WSAEventSelect, destroyed first so that its thread ends before the socket. */
++  std::unique_ptr<EventSelect> event_select;
+ };
+ 
+ /**
+--- a/src/xam/socket_object.cpp
++++ b/src/xam/socket_object.cpp
+@@ -15,6 +15,7 @@
+ #include <atomic>
+ #include <cerrno>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstring>
+ #include <limits>
+ #include <stop_token>
+@@ -59,6 +60,20 @@
+   std::jthread thread;                        /**< The thread that waits and receives. */
+ };
+ 
++/**
++ * The watch of WSAEventSelect: a thread that looks at the socket every few milliseconds and sets
++ * the guest event when an event the title asked for happens. It only polls the socket, so it
++ * takes no wakeup from the socket's own event, which blocking calls and receives wait on.
++ */
++struct EventSelect {
++  std::mutex mutex;
++  std::condition_variable_any wake;
++  kernel::Pinned<kernel::IGuestEvent> event; /**< The event to set, guarded by mutex. */
++  u32 network_events = 0;                    /**< The FD_ flags, guarded by mutex. */
++  u64 generation = 0;                        /**< Counts the selections, guarded by mutex. */
++  std::jthread thread;                       /**< Declared last: ends first. */
++};
++
+ namespace {
+ 
+ using rex::platform::SocketReady;
+@@ -257,6 +272,106 @@
+ 
+ SocketObject::~SocketObject() = default;
+ 
++namespace {
++
++// The FD_ flags of WSAEventSelect.
++constexpr u32 kFdRead = 0x01;
++constexpr u32 kFdWrite = 0x02;
++constexpr u32 kFdOob = 0x04;
++constexpr u32 kFdAccept = 0x08;
++constexpr u32 kFdConnect = 0x10;
++constexpr u32 kFdClose = 0x20;
++
++/**
++ * Sets the event as Windows posts network events: data, a connection or a close to read when it
++ * arrives, and again every 10 ms while it is left unread (Windows posts FD_READ again after each
++ * receive that leaves data); space to send or a finished connect when it appears; out of band
++ * data like data. A new selection posts what is already pending, as WSAEventSelect does.
++ */
++void WatchEvents(const std::stop_token& stop, const SocketObject& sock, EventSelect& watch) {
++  using namespace std::chrono_literals;
++  std::unique_lock lock(watch.mutex);
++  u64 seen = ~u64{0};
++  bool was_readable = false;
++  bool was_writable = false;
++  auto last_read = std::chrono::steady_clock::time_point{};
++  while (!stop.stop_requested() && !sock.closed.load()) {
++    if (watch.generation != seen) {
++      seen = watch.generation;
++      was_readable = false;
++      was_writable = false;
++    }
++    const u32 events = watch.event ? watch.network_events : 0;
++    if (!events) {
++      watch.wake.wait(lock, stop, [&] { return watch.generation != seen || sock.closed.load(); });
++      continue;
++    }
++    SocketReady want = SocketReady::kNone;
++    if (events & (kFdRead | kFdAccept | kFdClose)) {
++      want |= SocketReady::kRead;
++    }
++    if (events & (kFdWrite | kFdConnect)) {
++      want |= SocketReady::kWrite;
++    }
++    if (events & kFdOob) {
++      want |= SocketReady::kExcept;
++    }
++    lock.unlock();
++    const rex::platform::SocketWait wait{sock.socket.GetHandle(), nullptr, want};
++    SocketReady ready = SocketReady::kNone;
++    const bool polled = rex::platform::PollSockets({&wait, 1}, {&ready, 1}) >= 0;
++    lock.lock();
++    if (polled && watch.generation == seen && watch.event) {
++      const bool readable =
++          (ready & (SocketReady::kRead | SocketReady::kExcept)) != SocketReady::kNone;
++      const bool writable = (ready & SocketReady::kWrite) != SocketReady::kNone;
++      const auto now = std::chrono::steady_clock::now();
++      bool signal = writable && !was_writable;
++      if (readable && (!was_readable || now - last_read >= 10ms)) {
++        signal = true;
++        last_read = now;
++      }
++      was_readable = readable;
++      was_writable = writable;
++      if (signal) {
++        watch.event->Set();
++      }
++    }
++    watch.wake.wait_for(lock, stop, 2ms, [&] { return watch.generation != seen; });
++  }
++}
++
++}  // namespace
++
++void SocketObject::SelectEvents(kernel::Pinned<kernel::IGuestEvent> guest_event,
++                                u32 network_events) {
++  nonblocking = true;
++  if (!event_select) {
++    if (!guest_event || !network_events) {
++      return;
++    }
++    event_select = std::make_unique<EventSelect>();
++    EventSelect& watch = *event_select;
++    {
++      std::lock_guard lock(watch.mutex);
++      watch.event = std::move(guest_event);
++      watch.network_events = network_events;
++      ++watch.generation;
++    }
++    watch.thread = std::jthread(
++        [this, &watch](const std::stop_token& stop) { WatchEvents(stop, *this, watch); });
++    return;
++  }
++  EventSelect& watch = *event_select;
++  {
++    std::lock_guard lock(watch.mutex);
++    watch.event = std::move(guest_event);
++    watch.network_events = watch.event ? network_events : 0;
++    ++watch.generation;
++  }
++  watch.wake.notify_all();
++}
++
+ kernel::X_STATUS SocketObject::Initialize() {
+   SocketProtocol native_proto = proto;
+   if (native_proto == kXIPProtoVDP) {
+@@ -280,6 +395,9 @@
+   if (event) {
+     event->Set();
+   }
++  if (event_select) {
++    event_select->wake.notify_all();
++  }
+   return true;
+ }
+ 
+@@ -567,6 +685,16 @@
+   FromHost(host, *name);
+   return kernel::X_STATUS_SUCCESS;
+ }
++
++kernel::X_STATUS SocketObject::GetPeerName(N_XSOCKADDR* name) const {
++  sockaddr_in host{};
++  i32 host_len = sizeof(host);
++  if (socket.GetPeerName(reinterpret_cast<sockaddr*>(&host), &host_len) < 0) {
++    return kernel::X_STATUS_UNSUCCESSFUL;
++  }
++  FromHost(host, *name);
++  return kernel::X_STATUS_SUCCESS;
++}
+ 
+ kernel::X_STATUS SocketObject::Listen(int backlog) const {
+   int ret = socket.Listen(backlog);
+--- a/src/xam/xam_net.cpp
++++ b/src/xam/xam_net.cpp
+@@ -10,6 +10,14 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <format>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <type_traits>
+ #include <bit>
+ #include <cstring>
+ #include <limits>
+@@ -417,6 +425,19 @@
+ }
+ 
+ /**
++ * Receives into buffer 0, at once or overlapped: WSARecvFrom without the sender.
++ *
++ * @return As WSARecvFrom.
++ */
++u32 NetDll_WSARecv_entry(u32 caller, u32 socket_handle, GuestPtrT<XWSABUF> buffers,
++                         u32 buffer_count, MappedU32 num_bytes_recv, MappedU32 flags_ptr,
++                         GuestPtrT<XWSAOVERLAPPED> overlapped, MappedVoid completion_routine) {
++  return NetDll_WSARecvFrom_entry(caller, socket_handle, buffers, buffer_count, num_bytes_recv,
++                                  flags_ptr, GuestPtrT<XSOCKADDR_IN>{}, MappedU32{}, overlapped,
++                                  completion_routine);
++}
++
++/**
+  * Cancels the pending overlapped receive of a socket, which then reports WSAECANCELLED.
+  *
+  * @param socket_handle The socket to cancel the receive on.
+@@ -548,10 +569,12 @@
+   be_u32* guest_handles = events;
+   const std::vector<kernel::X_HANDLE> handles(guest_handles, guest_handles + num_events);
+ 
++  // fWaitAll TRUE waits for every event; the kernel's wait types are 0 for all and 1 for any.
++  const u32 wait_type = wait_all ? 0 : 1;
+   kernel::X_STATUS result = 0;
+   do {
+     result = CurrentTitle().threads.GetObjectWaiter().WaitGuestObjects(
+-        handles, wait_all, 6, 1, alertable, timeout != ~u32{0} ? &timeout_wait : nullptr);
++        handles, wait_type, 6, 1, alertable, timeout != ~u32{0} ? &timeout_wait : nullptr);
+   } while (result == kernel::X_STATUS_ALERTED);
+ 
+   if (kernel::XFAILED(result)) {
+@@ -562,6 +585,32 @@
+   return result;
+ }
+ 
++/**
++ * Sets an event for network events of a socket and makes the socket non blocking.
++ *
++ * @param socket_handle The socket.
++ * @param event_handle The event to set, 0 with network_events 0 to stop.
++ * @param network_events The FD_ flags.
++ * @return 0, or -1 with the last error set.
++ */
++u32 NetDll_WSAEventSelect_entry([[maybe_unused]] u32 caller, u32 socket_handle, u32 event_handle,
++                                u32 network_events) {
++  auto socket = GetSocket(socket_handle);
++  if (!socket) {
++    return -1;
++  }
++  kernel::Pinned<kernel::IGuestEvent> event;
++  if (network_events) {
++    event = CurrentTitle().objects.Get<kernel::IGuestEvent>(event_handle);
++    if (!event) {
++      CurrentThread().SetLastError(kWSAEINVAL);
++      return -1;
++    }
++  }
++  socket->SelectEvents(std::move(event), network_events);
++  return 0;
++}
++
+ u32 NetDll_WSACreateEvent_entry() {
+   auto added = CurrentTitle().objects.AddEvent(true, false);
+   if (!added) {
+@@ -922,6 +971,27 @@
+   return 0;
+ }
+ 
++u32 NetDll_getpeername_entry([[maybe_unused]] u32 caller, u32 socket_handle,
++                             GuestPtrT<XSOCKADDR> name_ptr, MappedU32 namelen_ptr) {
++  auto socket = GetSocket(socket_handle);
++  if (!socket) {
++    return -1;
++  }
++  if (!name_ptr || !namelen_ptr || *namelen_ptr < sizeof(XSOCKADDR_IN)) {
++    CurrentThread().SetLastError(kWSAEFAULT);
++    return -1;
++  }
++  N_XSOCKADDR native_name;
++  if (kernel::XFAILED(socket->GetPeerName(&native_name))) {
++    SetCallError(*socket);
++    return -1;
++  }
++  name_ptr->address_family = native_name.address_family;
++  std::memcpy(name_ptr->sa_data, native_name.sa_data, sizeof(native_name.sa_data));
++  *namelen_ptr = sizeof(XSOCKADDR_IN);
++  return 0;
++}
++
+ u32 NetDll_connect_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<XSOCKADDR> name,
+                          u32 namelen) {
+   auto socket = GetSocket(socket_handle);
+@@ -1228,6 +1298,166 @@
+   CurrentThread().SetLastError(error_code);
+ }
+ 
++
++/*
++ * Network trace (BFBC2 recomp diagnostics): each socket call the title makes is logged with its
++ * number arguments, result, last error and time, and calls still running after 3 s are reported by
++ * a watchdog. "Would block" and "incomplete" results are counted and logged every 500th.
++ */
++namespace nettrace {
++
++struct InFlight {
++  std::atomic<const char*> name{nullptr};
++  std::atomic<i64> start_ms{0};
++  std::atomic<u32> thread{0};
++  std::atomic<u32> first_arg{0};
++  std::atomic<bool> reported{false};
++};
++
++inline std::array<InFlight, 64> g_slots;
++inline std::atomic<u32> g_lines{0};
++inline std::atomic<u32> g_quiet{0};
++
++inline i64 NowMs() {
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++inline u32 HostThreadId() {
++#if REX_PLATFORM_WIN32
++  return static_cast<u32>(::GetCurrentThreadId());
++#else
++  return static_cast<u32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
++#endif
++}
++
++inline void StartWatchdog() {
++  static std::once_flag once;
++  std::call_once(once, [] {
++    static std::jthread watchdog([](const std::stop_token& stop) {
++      while (!stop.stop_requested()) {
++        std::this_thread::sleep_for(std::chrono::seconds(1));
++        const i64 now = NowMs();
++        for (InFlight& slot : g_slots) {
++          const char* name = slot.name.load();
++          if (name && now - slot.start_ms.load() >= 3000 && !slot.reported.exchange(true)) {
++            REXXAM_WARN("[net] {}({:X}, ...) on thread t{:05} has not returned after {} ms", name,
++                        slot.first_arg.load(), slot.thread.load(), now - slot.start_ms.load());
++          }
++        }
++      }
++    });
++  });
++}
++
++template <typename T>
++void AddArg(std::string& out, const T& value) {
++  if constexpr (std::is_integral_v<T>) {
++    out += out.empty() ? "" : ", ";
++    out += std::format("{:X}", static_cast<u64>(value) & 0xFFFFFFFFu);
++  } else {
++    out += out.empty() ? "*" : ", *";
++  }
++}
++
++template <typename T>
++u32 FirstNumber(const T& value) {
++  if constexpr (std::is_integral_v<T>) {
++    return static_cast<u32>(value);
++  } else {
++    return 0;
++  }
++}
++
++template <auto Fn, const char* Name>
++struct Traced;
++
++template <typename R, typename... A, R (*Fn)(A...), const char* Name>
++struct Traced<Fn, Name> {
++  static R Call(A... args) {
++    StartWatchdog();
++    InFlight* slot = nullptr;
++    for (InFlight& candidate : g_slots) {
++      const char* expected = nullptr;
++      if (candidate.name.compare_exchange_strong(expected, Name)) {
++        slot = &candidate;
++        break;
++      }
++    }
++    const i64 start = NowMs();
++    u32 second_arg = 0;
++    {
++      int index = 0;
++      ((index++ == 1 ? (second_arg = FirstNumber(args), 0) : 0), ...);
++    }
++    if (slot) {
++      slot->start_ms = start;
++      slot->thread = HostThreadId();
++      slot->first_arg = second_arg;
++      slot->reported = false;
++    }
++    const R result = Fn(args...);
++    const i64 took = NowMs() - start;
++    if (slot) {
++      const bool late = slot->reported.load();
++      slot->name = nullptr;
++      if (late) {
++        REXXAM_WARN("[net] {}({:X}, ...) returned after {} ms", Name, second_arg, took);
++      }
++    }
++    const bool failed = static_cast<u32>(result) == ~u32{0} ||
++                        (std::string_view(Name) == "WSAGetOverlappedResult" && result == 0);
++    const u32 error = failed ? CurrentThread().GetLastError() : 0;
++    if (error == kWSAEWOULDBLOCK || error == kWSAIOIncomplete) {
++      const u32 quiet = g_quiet.fetch_add(1) + 1;
++      if (quiet % 500 != 0) {
++        return result;
++      }
++    }
++    const u32 line = g_lines.fetch_add(1);
++    if (line < 6000 || line % 500 == 0 || took >= 1000) {
++      std::string text;
++      (AddArg(text, args), ...);
++      REXXAM_INFO("[net] {}({}) -> {:X}{}{} ({} ms, {} quiet)", Name, text,
++                  static_cast<u32>(result) , failed ? " error " : "",
++                  failed ? std::format("{}", error) : std::string(), took, g_quiet.load());
++    }
++    return result;
++  }
++};
++
++}  // namespace nettrace
++
++#define REX_NET_TRACED(x)                                       \
++  inline constexpr char kTraceName_##x[] = #x;                  \
++  inline constexpr auto kTraced_##x =                           \
++      &nettrace::Traced<&NetDll_##x##_entry, kTraceName_##x>::Call;
++
++REX_NET_TRACED(socket)
++REX_NET_TRACED(closesocket)
++REX_NET_TRACED(shutdown)
++REX_NET_TRACED(setsockopt)
++REX_NET_TRACED(ioctlsocket)
++REX_NET_TRACED(bind)
++REX_NET_TRACED(connect)
++REX_NET_TRACED(getsockname)
++REX_NET_TRACED(getpeername)
++REX_NET_TRACED(listen)
++REX_NET_TRACED(accept)
++REX_NET_TRACED(select)
++REX_NET_TRACED(recv)
++REX_NET_TRACED(recvfrom)
++REX_NET_TRACED(send)
++REX_NET_TRACED(sendto)
++REX_NET_TRACED(WSARecv)
++REX_NET_TRACED(WSARecvFrom)
++REX_NET_TRACED(WSASendTo)
++REX_NET_TRACED(WSAGetOverlappedResult)
++REX_NET_TRACED(WSAWaitForMultipleEvents)
++REX_NET_TRACED(WSAEventSelect)
++REX_NET_TRACED(WSACancelOverlappedIO)
++
+ }  // namespace xam
+ }  // namespace rex
+ 
+@@ -1238,12 +1468,13 @@
+ REX_XAM_BODY(__imp__NetDll_WSAStartup, rex::xam::NetDll_WSAStartup_entry)
+ REX_XAM_BODY(__imp__NetDll_WSACleanup, rex::xam::NetDll_WSACleanup_entry)
+ REX_XAM_BODY(__imp__NetDll_WSAGetLastError, rex::xam::NetDll_WSAGetLastError_entry)
+-REX_XAM_BODY(__imp__NetDll_WSARecvFrom, rex::xam::NetDll_WSARecvFrom_entry)
+-REX_XAM_BODY(__imp__NetDll_WSASendTo, rex::xam::NetDll_WSASendTo_entry)
+-REX_XAM_BODY(__imp__NetDll_WSAGetOverlappedResult, rex::xam::NetDll_WSAGetOverlappedResult_entry)
+-REX_XAM_BODY(__imp__NetDll_WSAWaitForMultipleEvents,
+-             rex::xam::NetDll_WSAWaitForMultipleEvents_entry)
++REX_XAM_BODY(__imp__NetDll_WSARecv, rex::xam::kTraced_WSARecv)
++REX_XAM_BODY(__imp__NetDll_WSARecvFrom, rex::xam::kTraced_WSARecvFrom)
++REX_XAM_BODY(__imp__NetDll_WSASendTo, rex::xam::kTraced_WSASendTo)
++REX_XAM_BODY(__imp__NetDll_WSAGetOverlappedResult, rex::xam::kTraced_WSAGetOverlappedResult)
++REX_XAM_BODY(__imp__NetDll_WSAWaitForMultipleEvents, rex::xam::kTraced_WSAWaitForMultipleEvents)
+ REX_XAM_BODY(__imp__NetDll_WSACreateEvent, rex::xam::NetDll_WSACreateEvent_entry)
++REX_XAM_BODY(__imp__NetDll_WSAEventSelect, rex::xam::kTraced_WSAEventSelect)
+ REX_XAM_BODY(__imp__NetDll_WSACloseEvent, rex::xam::NetDll_WSACloseEvent_entry)
+ REX_XAM_BODY(__imp__NetDll_WSAResetEvent, rex::xam::NetDll_WSAResetEvent_entry)
+ REX_XAM_BODY(__imp__NetDll_WSASetEvent, rex::xam::NetDll_WSASetEvent_entry)
+@@ -1262,23 +1493,24 @@
+ REX_XAM_BODY(__imp__NetDll_XNetQosRelease, rex::xam::NetDll_XNetQosRelease_entry)
+ REX_XAM_BODY(__imp__NetDll_XNetQosListen, rex::xam::NetDll_XNetQosListen_entry)
+ REX_XAM_BODY(__imp__NetDll_inet_addr, rex::xam::NetDll_inet_addr_entry)
+-REX_XAM_BODY(__imp__NetDll_socket, rex::xam::NetDll_socket_entry)
+-REX_XAM_BODY(__imp__NetDll_closesocket, rex::xam::NetDll_closesocket_entry)
+-REX_XAM_BODY(__imp__NetDll_shutdown, rex::xam::NetDll_shutdown_entry)
+-REX_XAM_BODY(__imp__NetDll_setsockopt, rex::xam::NetDll_setsockopt_entry)
+-REX_XAM_BODY(__imp__NetDll_ioctlsocket, rex::xam::NetDll_ioctlsocket_entry)
+-REX_XAM_BODY(__imp__NetDll_bind, rex::xam::NetDll_bind_entry)
+-REX_XAM_BODY(__imp__NetDll_connect, rex::xam::NetDll_connect_entry)
+-REX_XAM_BODY(__imp__NetDll_getsockname, rex::xam::NetDll_getsockname_entry)
++REX_XAM_BODY(__imp__NetDll_socket, rex::xam::kTraced_socket)
++REX_XAM_BODY(__imp__NetDll_closesocket, rex::xam::kTraced_closesocket)
++REX_XAM_BODY(__imp__NetDll_shutdown, rex::xam::kTraced_shutdown)
++REX_XAM_BODY(__imp__NetDll_setsockopt, rex::xam::kTraced_setsockopt)
++REX_XAM_BODY(__imp__NetDll_ioctlsocket, rex::xam::kTraced_ioctlsocket)
++REX_XAM_BODY(__imp__NetDll_bind, rex::xam::kTraced_bind)
++REX_XAM_BODY(__imp__NetDll_connect, rex::xam::kTraced_connect)
++REX_XAM_BODY(__imp__NetDll_getsockname, rex::xam::kTraced_getsockname)
++REX_XAM_BODY(__imp__NetDll_getpeername, rex::xam::kTraced_getpeername)
+ REX_XAM_BODY(__imp__NetDll_getsockopt, rex::xam::NetDll_getsockopt_entry)
+-REX_XAM_BODY(__imp__NetDll_listen, rex::xam::NetDll_listen_entry)
+-REX_XAM_BODY(__imp__NetDll_accept, rex::xam::NetDll_accept_entry)
+-REX_XAM_BODY(__imp__NetDll_select, rex::xam::NetDll_select_entry)
+-REX_XAM_BODY(__imp__NetDll_recv, rex::xam::NetDll_recv_entry)
+-REX_XAM_BODY(__imp__NetDll_recvfrom, rex::xam::NetDll_recvfrom_entry)
+-REX_XAM_BODY(__imp__NetDll_send, rex::xam::NetDll_send_entry)
+-REX_XAM_BODY(__imp__NetDll_sendto, rex::xam::NetDll_sendto_entry)
++REX_XAM_BODY(__imp__NetDll_listen, rex::xam::kTraced_listen)
++REX_XAM_BODY(__imp__NetDll_accept, rex::xam::kTraced_accept)
++REX_XAM_BODY(__imp__NetDll_select, rex::xam::kTraced_select)
++REX_XAM_BODY(__imp__NetDll_recv, rex::xam::kTraced_recv)
++REX_XAM_BODY(__imp__NetDll_recvfrom, rex::xam::kTraced_recvfrom)
++REX_XAM_BODY(__imp__NetDll_send, rex::xam::kTraced_send)
++REX_XAM_BODY(__imp__NetDll_sendto, rex::xam::kTraced_sendto)
+ REX_XAM_BODY(__imp__NetDll___WSAFDIsSet, rex::xam::NetDll___WSAFDIsSet_entry)
+ REX_XAM_BODY(__imp__NetDll_WSASetLastError, rex::xam::NetDll_WSASetLastError_entry)
+ 
+-REX_XAM_BODY(__imp__NetDll_WSACancelOverlappedIO, rex::xam::NetDll_WSACancelOverlappedIO_entry)
++REX_XAM_BODY(__imp__NetDll_WSACancelOverlappedIO, rex::xam::kTraced_WSACancelOverlappedIO)

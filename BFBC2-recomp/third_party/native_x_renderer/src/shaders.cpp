@@ -32,7 +32,8 @@ using namespace Diligent;
 
 namespace {
 
-// BC2 terrain uses repeated "if !p0 jump past layer" blocks. Every operation in the
+// BC2 terrain uses repeated "if !p0 jump past layer" blocks (one per layer; the lighter
+// variants have one or two layers and fewer texture slots). Every operation in the
 // layer already tests p0. Keeping both tests sends adjacent pixels through different
 // iterations of the SPIR-V program-counter loop for implicit-LOD texture samples.
 // Remove only redundant forward skips, preserving all ALU and fetch predicates.
@@ -84,7 +85,7 @@ bool FoldLayerJumps(const std::vector<uint32_t>& code, std::vector<uint32_t>& fo
     if (!samples) return false;
     ++jumps;
   }
-  if (jumps < 2) return false;
+  if (jumps < 1) return false;
   folded = code;
   // Two 48-bit CF instructions share three words. NOP is all zeros.
   for (uint32_t i = 0; i < pairs; ++i) {
@@ -213,13 +214,14 @@ rg::SPIRVShader* ShaderCache::Get(rg::xenos::ShaderType type, const uint32_t* uc
     shader.reset();
     if (new_failure) *new_failure = true;
   }
-  // Keep the original analysis and dump as the fallback. The terrain family samples the
-  // shadow, material and height slots 0..4 and has multiple independently guarded layers.
-  if (shader && type == rg::xenos::ShaderType::kPixel && shader->GetLabelAddresses().size() >= 2) {
-    uint32_t slots = 0;
-    for (const auto& binding : shader->GetTextureBindings()) slots |= 1u << binding.fetch_constant;
+  // Keep the original analysis and dump as the fallback. Every pixel shader whose jumps are all
+  // such layer skips is folded: the terrain family (shadow, height and material slots, one to
+  // several guarded layers; the lighter variants of some maps use only slots 0..3) and any other
+  // shader of the same shape. FoldLayerJumps accepts only jumps whose skipped instructions all
+  // test p0 themselves, so removing them changes no result.
+  if (shader && type == rg::xenos::ShaderType::kPixel && !shader->GetLabelAddresses().empty()) {
     std::vector<uint32_t> folded;
-    if ((slots & 31u) == 31u && FoldLayerJumps(shader->GetUcodeData(), folded)) {
+    if (FoldLayerJumps(shader->GetUcodeData(), folded)) {
       auto candidate = std::make_unique<rg::SPIRVShader>(type, hash, folded.data(), folded.size(), std::endian::native);
       try {
         if (AnalyzeProtected(*candidate, disassembly_buffer_, false) && candidate->GetLabelAddresses().empty() &&

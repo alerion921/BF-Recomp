@@ -298,6 +298,7 @@ rex::Result<void> Bfbc2RecompApp::OnInit() {
 #endif
 #ifdef _WIN32
   bfbc2::SetAbortReportDirectory(log_root.Get());
+  bfbc2::StartHangReporter();
 #endif
   // Title defaults sit below explicit TOML, environment and CLI values.
   // NativeXRenderer owns its resolves and does not use the Xenos setting.

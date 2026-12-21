@@ -16,7 +16,20 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
@@ -39,12 +52,57 @@ bool JumpsTo(uint32_t site, uint32_t target) {
          Load(site + 8) == 0x7D6903A6u && Load(site + 12) == 0x4E800420u;
 }
 
-// The host address of guest address 0, for calling recompiled code.
+// The host address of guest address 0, for calling recompiled code. The plugin's code pages are
+// read only, so this asks only for read access.
 uint8_t* Base(uint32_t mapped) {
   auto* memory = REX_GUEST_MEMORY();
   if (!memory) return nullptr;
-  auto span = memory->GetWritableSpan(mapped, 4);
-  return span ? reinterpret_cast<uint8_t*>(span->data()) - mapped : nullptr;
+  auto span = memory->GetReadOnlySpan(mapped, 4);
+  return span ? const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(span->data())) - mapped : nullptr;
+}
+
+// Diagnostics: each call into the plugin is logged (the first 400, then every 500th, and any that
+// takes a second or more), and a watchdog reports a call that has not returned after 3 s.
+struct PluginCall {
+  std::atomic<uint32_t> site{0};
+  std::atomic<int64_t> start_ms{0};
+  std::atomic<uint32_t> thread{0};
+  std::atomic<bool> reported{false};
+};
+std::array<PluginCall, 32> g_calls;
+std::atomic<uint32_t> g_call_count{0};
+
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+uint32_t ThreadId() {
+#if defined(_WIN32)
+  return static_cast<uint32_t>(::GetCurrentThreadId());
+#else
+  return 0;
+#endif
+}
+
+void StartWatchdog() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    static std::jthread watchdog([](const std::stop_token& stop) {
+      while (!stop.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const int64_t now = NowMs();
+        for (PluginCall& call : g_calls) {
+          const uint32_t site = call.site.load();
+          if (site && now - call.start_ms.load() >= 3000 && !call.reported.exchange(true)) {
+            REXLOG_WARN("[PS Restored] the plugin's code for {:08X} on thread t{:05} has not returned after {} ms",
+                        site, call.thread.load(), now - call.start_ms.load());
+          }
+        }
+      }
+    });
+  });
 }
 
 // Runs the plugin's code at function on the game's registers, as the patched code would.
@@ -62,7 +120,35 @@ bool CallPlugin(PPCContext& ctx, uint32_t site, uint32_t function) {
   }
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true)) REXLOG_INFO("[PS Restored] the plugin's patches are in effect");
+  StartWatchdog();
+  PluginCall* slot = nullptr;
+  for (PluginCall& call : g_calls) {
+    uint32_t expected = 0;
+    if (call.site.compare_exchange_strong(expected, site)) {
+      slot = &call;
+      break;
+    }
+  }
+  const int64_t start = NowMs();
+  if (slot) {
+    slot->start_ms = start;
+    slot->thread = ThreadId();
+    slot->reported = false;
+  }
+  const uint32_t r3_in = ctx.r3.u32;
   code(ctx, base);
+  const int64_t took = NowMs() - start;
+  if (slot) {
+    if (slot->reported.load()) {
+      REXLOG_WARN("[PS Restored] the plugin's code for {:08X} returned after {} ms", site, took);
+    }
+    slot->site = 0;
+  }
+  const uint32_t count = g_call_count.fetch_add(1);
+  if (count < 400 || count % 500 == 0 || took >= 1000) {
+    REXLOG_INFO("[PS Restored] call #{} at {:08X} -> {:08X}: r3 {:08X} -> {:08X} ({} ms)", count, site,
+                function, r3_in, ctx.r3.u32, took);
+  }
   return true;
 }
 

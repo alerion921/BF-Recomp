@@ -173,6 +173,8 @@ endif()
 # The main program loads PS Restored's plugin only when this build translated it.
 if(TARGET bfbc2_recomp_PsRestored)
     target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_HAS_PSRESTORED=1)
+    # The plugin's own hooks: instructions the runtime does not implement (config/plugins/psrestored.toml).
+    target_sources(bfbc2_recomp_PsRestored PRIVATE src/bfbc2_psrestored_plugin.cpp)
 endif()
 
 # The launcher links "game" to the selected disc and keeps extracted DLC
