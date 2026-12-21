@@ -19,7 +19,9 @@
 #include <rex/string/text.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <cstring>
 #include <mutex>
@@ -36,6 +38,12 @@
 
 
 namespace native_x_renderer {
+
+namespace {
+std::atomic<TextureUpscaleFn> g_texture_upscaler{nullptr};  // D200: SetTextureUpscaler
+}  // namespace
+
+void SetTextureUpscaler(TextureUpscaleFn fn) { g_texture_upscaler.store(fn, std::memory_order_release); }
 
 // The SDK's precompiled SPIR-V texture load shaders (generated with Xenia's `xb buildshaders`).
 namespace load_shaders {
@@ -513,9 +521,11 @@ ITextureView* GuestTextures::GetView(uint32_t fetch_constant, xenos::FetchOpDime
   texture->MarkAsUsed();
   // D176, D177: an image for the base level's hash, for a flat texture whose host components are the guest's (RGBA:
   // the shader's swizzle and sign constants, D146, stay right for an RGBA8 image); not for a signed reading.
+  // A k_8 texture (its host components RRRR) takes an image whose four components are the same (D200's copies).
   if (replacements_ && texture->base_hash && !is_signed && binding->key.GetDepthOrArraySize() == 1 &&
       binding->key.dimension == xenos::DataDimension::k2DOrStacked &&
-      GetHostFormat(binding->key).swizzle == REXGPU_SWIZZLE_RGBA) {
+      (GetHostFormat(binding->key).swizzle == REXGPU_SWIZZLE_RGBA ||
+       binding->key.format == xenos::TextureFormat::k_8)) {
     if (ITextureView* replacement = replacements_->Find(*texture->base_hash)) return replacement;
   }
   // A signed binding reads the same bits as signed normalized values, as the SDK's Vulkan backend does (D85). The
@@ -804,6 +814,31 @@ bool GuestTextures::LoadHostTextureDataFromResidentMemory(Texture& texture, bool
                     key.dimension == xenos::DataDimension::kCube ? ", cube"
                     : key.dimension == xenos::DataDimension::k3D ? ", 3D"
                                                                  : "");
+      }
+    }
+  }
+  // D200 (Battlefield 1943 Reborn's, ported): a tiled k_8 2D texture with a single mip may get a larger copy from the
+  // game's upscaler (its glyph atlases), drawn as a replacement image for this data. Once per data.
+  if (load_base && replacements_ && key.format == xenos::TextureFormat::k_8 &&
+      key.dimension == xenos::DataDimension::k2DOrStacked && key.GetDepthOrArraySize() == 1 && key.mip_max_level == 0 &&
+      key.tiled && key.GetWidth() <= 4096 && key.GetHeight() <= 4096) {
+    if (TextureUpscaleFn upscale = g_texture_upscaler.load(std::memory_order_acquire)) {
+      static std::mutex upscaled_mutex;
+      static std::unordered_set<uint64_t> upscaled;
+      bool first;
+      {
+        std::lock_guard lock(upscaled_mutex);
+        first = upscaled.insert(base_hash).second;
+      }
+      std::vector<uint8_t> out;
+      uint32_t scale = 0;
+      const uint32_t w = key.GetWidth(), h = key.GetHeight();
+      if (first &&
+          upscale(w, h, static_cast<const uint8_t*>(internal::PhysicalPointer(key.base_page << 12)), out, scale) &&
+          scale >= 2 &&
+          scale <= 8 && out.size() == size_t(w) * scale * h * scale) {
+        replacements_->AddGrey(base_hash, std::format("a {}x{} k_8 texture {} times as large (D200)", w, h, scale),
+                               w * scale, h * scale, out);
       }
     }
   }

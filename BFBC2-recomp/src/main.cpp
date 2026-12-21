@@ -41,6 +41,8 @@
 #include "bfbc2_online.h"
 #include "bfbc2_package_manifest.h"
 #include "bfbc2_pc_text.h"
+#include "bfbc2_sharp_text.h"
+#include "bfbc2_profiler.h"
 #include "bfbc2_pc_ui.h"
 #include "bfbc2_recomp_app.h"
 #include "bfbc2_regpu_settings.h"
@@ -445,6 +447,8 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   bfbc2::RegisterPsRestored(files, game_root, paths.user_root.Get(), package_view_);
   if (!bfbc2::pc_text::Install(files, game_root, error))
     REXLOG_WARN("PC prompt text overlay unavailable: {}", error);
+  bfbc2::sharp_text::Install(game_root);  // sharper copies of the game's glyph atlases (bfbc2_sharp_text)
+  bfbc2::profiler::Start();                // the sampling profiler, if bfbc2_profile asks for it
 
   pending_intro_skip = IntroSkip::kOff;
   if (REXCVAR_GET(skip_splash)) {

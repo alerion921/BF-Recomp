@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <format>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -385,6 +387,28 @@ void TextureReplacements::BeginFrame() {
       chosen_.emplace(request.hash, std::move(replacement));
     }
   }
+}
+
+void TextureReplacements::AddGrey(uint64_t hash, std::string name, uint32_t width, uint32_t height,
+                                  const std::vector<uint8_t>& grey) {
+  if (!width || !height || grey.size() != size_t(width) * height) return;
+  Decoded decoded;
+  decoded.file = std::move(name);
+  decoded.width = width;
+  decoded.height = height;
+  std::vector<uint8_t> base(size_t(width) * height * 4);
+  for (size_t i = 0; i < grey.size(); ++i) std::memset(&base[i * 4], grey[i], 4);
+  decoded.levels.push_back(std::move(base));
+  uint32_t lw = width, lh = height;
+  while (lw > 1 || lh > 1) {
+    uint32_t nw, nh;
+    decoded.levels.push_back(HalfLevel(decoded.levels.back(), lw, lh, nw, nh));
+    lw = nw;
+    lh = nh;
+  }
+  std::lock_guard lock(mutex_);
+  decoded_.emplace_back(hash, std::move(decoded));
+  pending_ = true;
 }
 
 ITextureView* TextureReplacements::Find(uint64_t hash) {

@@ -191,6 +191,16 @@ class Settings final : public rex::SettingOwner {
               "A texture the GPU resolved into, locked by the game, is copied back into guest memory before the "
                     "lock returns, as the console's memory holds the resolve (D171): the CPU reads what the GPU drew "
                     "(Rock Band 2's faces and instrument finishes). Needs the game's TextureLock hook");
+  // draw.cpp
+  REX_SETTING(bool, hud_log, true,
+              "BC2 HUD survey (for HUD and marker scaling, as BF1943 Reborn's D166/D167): each kind of 2D draw after the "
+                    "game's composite logged once, with its inline vertices and constants (at most 96 lines a run)");
+  // renderer.cpp
+  REX_SETTING(bool, async_luminance, true,
+              "BC2's 1x1 luminance (its exposure, read by the game's CPU) read back without waiting: its copy queued "
+                    "with a fence, its value written into guest memory at the next one (a frame late). The wait for "
+                    "the GPU to finish everything before it, every frame, held the game's thread (profile, 21 Dec "
+                    "2026: the renderer thread 27 % in WaitForIdle). false: read back at once, the game waiting");
   // renderer.cpp
   REX_SETTING(bool, mirror_write_gpu, true,
               "Resolves only the GPU reads back (BC2's particle light, other float data drawn as vertices) are written "
@@ -376,7 +386,7 @@ class Settings final : public rex::SettingOwner {
                      "something writes there; above it the least recently used are freed (D96). 0: freed after a "
                      "minute unused, as before D96");
   // renderer.cpp
-  REX_SETTING(bool, record_thread, false,
+  REX_SETTING(bool, record_thread, true,  // on: BC2 is limited by this thread (as BF1943 Reborn ships it)
               "The DiligentCore calls recorded on a thread of their own while the renderer's thread prepares the "
                     "next commands (D154)");
   // renderer.cpp
@@ -505,6 +515,8 @@ inline constexpr struct {
     {"native_x_renderer_quad_predication", "native_x_renderer.quad_predication"},
     {"native_x_renderer_partition_overlap", "native_x_renderer.partition_overlap"},
     {"native_x_renderer_mirror_write_gpu", "native_x_renderer.mirror_write_gpu"},
+    {"native_x_renderer_async_luminance", "native_x_renderer.async_luminance"},
+    {"native_x_renderer_hud_log", "native_x_renderer.hud_log"},
     {"native_x_renderer_queries_per_use", "native_x_renderer.queries_per_use"},
     {"native_x_renderer_query_wait_ms", "native_x_renderer.query_wait_ms"},
     {"native_x_renderer_query_submit", "native_x_renderer.query_submit"},

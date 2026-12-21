@@ -5,6 +5,12 @@
 cmake_minimum_required(VERSION 3.25)
 project(bfbc2_recomp LANGUAGES CXX)
 
+# The linker map of every module (the functions' addresses): bfbc2_profile names samples as module+offset, the
+# maps give their functions (no PDBs are written).
+if(WIN32)
+    add_link_options("LINKER:/MAP")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -120,6 +126,8 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_pc_text.cpp
     src/bfbc2_pc_ui.cpp
     src/bfbc2_regpu_settings.cpp
+    src/bfbc2_sharp_text.cpp
+    src/bfbc2_profiler.cpp
     src/bfbc2_settings_dialog.cpp
     src/main.cpp
 )
@@ -212,7 +220,7 @@ add_custom_target(bfbc2_recomplauncher_manifest ALL
     VERBATIM
 )
 if(WIN32)
-    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt dbghelp gdi32 user32)
+    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt dbghelp gdi32 user32 winmm)
 endif()
 
 if(BFBC2_ENABLE_REGPU)

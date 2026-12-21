@@ -378,6 +378,16 @@ inline constexpr float kAutoBrightness = -1.0f;
 inline constexpr float kAutoLuminance = 0.20f;
 inline constexpr float kAutoLeast = 0.35f;
 void ReplaceTexture(uint64_t hash, const std::filesystem::path& image, float brightness);
+// Battlefield 1943 Reborn's D200, ported: sharper copies of a game's 8 bit textures (a game whose text is drawn from
+// glyph atlases made for 720p: at a higher resolution each letter is a 720p glyph stretched). After each load of the
+// base level of a tiled guest k_8 2D texture with a single mip, `fn` gets its size and its guest data (as the game
+// holds it: tiled, width * height bytes) and may fill `out` with a picture `scale` (2 to 8) times as wide and as high,
+// one byte a texel, top row first, and return true: draws then sample that copy (as a replacement image, D176) in
+// place of the game's texture, for that data, for the session. False: the game's own. Null: none. Called once per
+// texture data, on the thread that loads textures.
+using TextureUpscaleFn = bool (*)(uint32_t width, uint32_t height, const uint8_t* guest_data, std::vector<uint8_t>& out,
+                                  uint32_t& scale);
+void SetTextureUpscaler(TextureUpscaleFn fn);
 // The same image decoded now, not shown, so a later ReplaceTexture with it is at once. Two at most are kept.
 void PreloadTextureImage(const std::filesystem::path& image, float brightness);
 

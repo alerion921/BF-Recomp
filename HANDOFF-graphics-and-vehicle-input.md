@@ -162,3 +162,61 @@ All in NXR, unbuilt (no DiligentCore headers in Claude's environment, so not eve
 Remaining per-frame stall: the 1x1 luminance read back (the game's CPU reads it; the game thread waits, the GPU
 drains). BF1943's hotfix 0.4.8.11 has `Blitter::ReadBackStart/ReadBackDone/ReadBackTake` (async CPU read back) for
 its masks; using it for BC2's luminance and masks would mean the CPU reads a value a frame late. Not done.
+
+### HUD and fonts, first step (Claude, 21 Dec evening): sharp text (BF1943 Reborn's D200, fonts part)
+- BC2's fonts are the same system as 1943's: `Output/xenon/Fonts/<lang>/<name>_texture.res` in
+  `dist/xenon/build_overlay-00.fbrb`, format 10 (8 bit), tiled, behind a 0x40 RES wrapper + 0x5C header (verified by
+  untiling us/font2: clean glyphs). 9 atlases for us.
+- NXR: `native_x_renderer::SetTextureUpscaler(fn)` (include/native_x_renderer/native_x_renderer.h); `guest_textures.cpp`
+  calls it once per data for a tiled k_8 2D single-mip texture and registers the copy with
+  `TextureReplacements::AddGrey` (RGBA8 with the coverage in all four components, mips on the CPU); k_8 textures may
+  now take replacements (their host swizzle is RRRR).
+- Game: `src/bfbc2_sharp_text.cpp/.h` (exe; Catmull-Rom 2-4x by screen height, edge re-sharpened, as Reborn's);
+  `main.cpp` calls `bfbc2::sharp_text::Install(game_root)` after pc_text. Setting `bfbc2_sharp_text` (true).
+  Log: `BC2 sharp text: N of the game's font textures known`, then one line per font drawn from a copy.
+- Next (not done): the icon atlases (Reborn's UpscaleRgba/UpscaleImage need their HD-pack patcher path, which this
+  NXR lacks); world markers (name tags, arrows, objective icons) with `bfbc2_fov` above 0 may be placed with the
+  game's unwidened projection (Reborn fov.cpp / D166 kPoint); a HUD scale option (Reborn D167). Need screenshots.
+
+### FPS and HUD (Claude, 21 Dec ~18:00)
+- FPS at about 100 on the 16:43 map: 2100-2200 draws a frame, GPU only 2.3-2.7 ms, renderer thread 5.5-6.3 ms CPU a
+  frame (about 2.9 us a draw), the command processor waiting 6.5-7.9 ms a frame for it (D142 signals). The renderer
+  thread is the limit. **`native_x_renderer.record_thread` now defaults to true** (settings.h; BF1943 Reborn ships it
+  on): the DiligentCore calls go to their own thread (D154, about 40 % of the renderer thread's work in its notes).
+  False = as before.
+- HUD: our NXR has none of Reborn's D166/D167 machinery (ClassifyHudDraw, SetHudScale, NoteHudMarker; about 1000 lines
+  in their draw.cpp 3384-3470 and 8800-9050). Reborn's HUD scale leaves world markers at the game's size on purpose;
+  Kristian wants name tags and markers smaller too, so a marker scale about each marker's own point is needed.
+  Added a bounded survey (`native_x_renderer.hud_log`, default true, 96 lines a run): `[nxr-hud] vs .. ps .. prim ..
+  vertices .. copies .. | stride N: (x,y)... | cN=(...)` for each kind of 2D draw after BC2's composite
+  (ps 1944D8806C47E5B2). It shows whether BC2's HUD is Reborn-style inline quads placed by constants.
+- BC2's UI config classes in game_03: UIHudConfig {TaggedVehicleCrosshair, Revive/Medicbox/Ammobox/Grenade
+  DistanceThreshold, Outer/InnerNametagRadius, NametagHealthVisibleForAll, Nametags (UINametag {MinSize, Icon}),
+  MaxOrderIconDistance}, UIMinimapConfig, UITextureAtlasData. No global scale field found.
+
+### 21 Dec ~18:10 (Claude)
+- Record thread confirmed on (log: `record thread (D154): on`, 24 % of a core; renderer thread 47 -> 39 %). FPS only
+  about 100 -> 110: the command processor still waits about 5.8 ms a frame at 2 signals for the renderer, and BC2
+  draws about 2300 draws a frame (Reborn's 1943 about 840 at about 3.5 us each). Next FPS step: profile the renderer's
+  per-draw CPU cost (not done).
+- Shadows "stopping": checked: no steady pass skipped (D126 count 0), object smoothing leaves 0 objects alone (the
+  shadow pass's second update gets the same blend). Not found; needs a description or a clip.
+- Sharp text: `bfbc2_sharp_text_strength` (0..1, default 0.45: edge gain 1.3 at scale 2; Reborn's was 1.7 and looked
+  rough on BC2's small HUD text).
+- **HUD survey results (BC2's 2D layer):** inline quads in local pixel units placed by vertex constants, as 1943's:
+  text vs 1C7F6FDB320CF824 / ps FA31CE97682E5DF1 (glyph quads, stride 16); shapes and panels vs BCFA50F3EA22BAE7
+  (stride 8, ps 90AC5F14E9463FB2 or none); a centred icon vs 36821E5A79089F68 (-19..19 x -16..16: the objective
+  diamond); unit quads (-1..1) vs 3AD91AC329562B35 and 21DD70E4B611FA93; full screen layers vs 962547C8BB566F8B
+  (0..1280 x 0..720). The survey now prints each draw's first 6 used vertex constants from the register file (it
+  printed none before: `vertex_constants_` is only kept with temporal AA or object motion).
+- Plan for HUD/marker scale: as Reborn's D166/D167, the draw's viewport scaled about an anchor (edge/corner for panels,
+  the element's own centre for world markers and their distance text), the anchor from the element's placed extent.
+
+### FPS work, step 1: measure (Claude, 21 Dec ~18:30). HUD on hold by Kristian's call (logs kept).
+- `src/bfbc2_profiler.cpp/.h`: BF1943 Reborn's sampling profiler (dev_profiler.cpp) ported: `[bfbc2] bfbc2_profile =
+  "60,20"` samples every thread using 5 %+ of a core, about 1000 times a second, from 60 s after start for 20 s, and
+  logs `BC2 profile: <thread> (N% busy): <top functions>` and the callers of its waits. Off when empty.
+- CMakeLists.txt: `add_link_options("LINKER:/MAP")` (every module writes a linker map beside it in the build folder;
+  no PDBs are made) so module+offset samples can be named; `winmm` linked for the 1 ms timer.
+- Why: at about 110 FPS neither the renderer thread (39 %) nor the record thread (24 %) is saturated, the GPU is 2.5 ms;
+  the time is likely the game's render thread (2300 draws through the capture hooks) and the waits between threads.

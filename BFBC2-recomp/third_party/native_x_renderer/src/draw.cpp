@@ -1760,6 +1760,59 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
     viewport.MinDepth = z[0];
     viewport.MaxDepth = z[1];
   }
+  // BC2 HUD survey (native_x_renderer.hud_log): the 2D layer is what the game draws into the output after its composite
+  // (pixel shader 1944D8806C47E5B2). Each kind of draw there once (vertex and pixel shader, vertex count, inline data):
+  // its first vertices' first two floats (big endian, as BF1943 Reborn's ClassifyHudDraw reads a HUD quad) and its
+  // first vertex constants, to find how the game places a HUD element, a text batch and a world marker. 96 lines a run.
+  {
+    static uint64_t composite_frame = ~0ull;
+    const uint64_t frame_now = device_->frames_presented();
+    if (bc2_composite) composite_frame = frame_now;
+    static uint32_t hud_logged = 0;
+    if (GetSettings().hud_log.Get() && !bc2_composite && composite_frame == frame_now && hud_logged < 96 &&
+        sized->guest_width == 1280 && sized->guest_height == 720) {
+      static std::vector<uint64_t> seen;
+      const uint32_t count = registers_->values[rg::XE_GPU_REG_VGT_DRAW_INITIATOR] >> 16;
+      const uint64_t key = vertex_shader->GetUcodeDataHash() ^ (pixel_shader ? pixel_shader->GetUcodeDataHash() : 0) * 31 ^
+                           uint64_t(std::min<uint32_t>(count, 64)) << 56 ^ uint64_t(copies.size()) << 48;
+      if (std::find(seen.begin(), seen.end(), key) == seen.end()) {
+        seen.push_back(key);
+        ++hud_logged;
+        std::string verts;
+        if (!copies.empty() && copies[0].data && count) {
+          const uint32_t stride = copies[0].size / count;
+          verts = std::format("stride {}:", stride);
+          for (uint32_t v = 0; v < std::min<uint32_t>(count, 4) && stride >= 8; ++v) {
+            float xy[2];
+            for (int i = 0; i < 2; ++i) {
+              uint32_t word;
+              std::memcpy(&word, copies[0].data + size_t(v) * stride + i * 4, 4);
+              word = rex::byte_swap(word);
+              std::memcpy(&xy[i], &word, 4);
+            }
+            verts += std::format(" ({:.3f},{:.3f})", xy[0], xy[1]);
+          }
+        }
+        // The vertex shader's float constants it uses (the first 6), from the register file.
+        std::string constants;
+        const rg::Shader::ConstantRegisterMap& used_map = vertex_shader->GetConstantRegisterMap();
+        uint32_t listed = 0;
+        for (uint32_t c = 0; c < 256 && listed < 6; ++c) {
+          if (!(used_map.float_bitmap[c >> 6] & (uint64_t(1) << (c & 63)))) continue;
+          const float* f = reinterpret_cast<const float*>(&regs.values[rg::XE_GPU_REG_SHADER_CONSTANT_000_X + c * 4]);
+          constants += std::format(" c{}=({:.4f},{:.4f},{:.4f},{:.4f})", c, f[0], f[1], f[2], f[3]);
+          ++listed;
+        }
+        REXLOG_INFO("[nxr-hud] vs {:016X} ps {:016X} prim {} vertices {} copies {} ({} bytes) depth {} blend {} "
+                    "viewport {}x{}+{},{} | {} |{}",
+                    vertex_shader->GetUcodeDataHash(), pixel_shader ? pixel_shader->GetUcodeDataHash() : 0ull,
+                    uint32_t(registers_->values[rg::XE_GPU_REG_VGT_DRAW_INITIATOR] & 0x3F), count, copies.size(),
+                    copies.empty() ? 0u : copies[0].size, state.depth_enable ? 1 : 0, DrawBlendsRt0(regs) ? 1 : 0,
+                    viewport_info.xy_extent[0], viewport_info.xy_extent[1], viewport_info.xy_offset[0],
+                    viewport_info.xy_offset[1], verts, constants);
+      }
+    }
+  }
   // The temporal antialiasing's jitter (D47): the main 3D view's image is shifted by a sub-pixel offset,
   // different every frame. The scissor stays. A view found from the draws (D119) starts at its first depth-writing
   // draw of that size with a perspective matrix; a paused view's second frame (D159) at its first that tests depth.

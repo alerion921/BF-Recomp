@@ -40,6 +40,10 @@ class TextureReplacements {
   void BeginFrame();
   // The view of the image replacing a texture whose base level hashed to `hash`, or null.
   Diligent::ITextureView* Find(uint64_t hash);
+  // D200: a one channel picture (`width` x `height` bytes, top row first) replacing the texture whose base level hashed
+  // to `hash`, from the next frame on: RGBA8 with the byte in all four components (what a k_8 texture's reading
+  // takes, whichever component the shader reads), mips made on the CPU. From any thread.
+  void AddGrey(uint64_t hash, std::string name, uint32_t width, uint32_t height, const std::vector<uint8_t>& grey);
 
   // An image decoded: RGBA8 levels, the base first.
   struct Decoded {
