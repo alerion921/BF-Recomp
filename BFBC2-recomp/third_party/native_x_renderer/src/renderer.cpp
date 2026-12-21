@@ -1629,13 +1629,14 @@ void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false,
       const bool oy = (y % step) == 0;
       for (uint32_t x = 0; x < w; ++x) {
         float rgb[3] = {0, 0, 0};
-        if (d.Format == TEX_FORMAT_RGBA8_UNORM || d.Format == TEX_FORMAT_RGBA8_UNORM_SRGB) {
+        if (d.Format == TEX_FORMAT_RGBA8_UNORM || d.Format == TEX_FORMAT_RGBA8_UNORM_SRGB ||
+            d.Format == TEX_FORMAT_RGBA8_TYPELESS) {
           const uint8_t* p = row + 4 * size_t(x);
           rgb[0] = p[0] / 255.0f, rgb[1] = p[1] / 255.0f, rgb[2] = p[2] / 255.0f;
         } else if (d.Format == TEX_FORMAT_BGRA8_UNORM) {
           const uint8_t* p = row + 4 * size_t(x);
           rgb[0] = p[2] / 255.0f, rgb[1] = p[1] / 255.0f, rgb[2] = p[0] / 255.0f;
-        } else if (d.Format == TEX_FORMAT_BC1_UNORM) {
+        } else if (d.Format == TEX_FORMAT_BC1_UNORM || d.Format == TEX_FORMAT_BC1_UNORM_SRGB) {
           const uint8_t* blk = static_cast<const uint8_t*>(mapped.pData) + size_t(y / 4) * size_t(mapped.Stride) +
                                size_t(x / 4) * 8;
           uint16_t c0 = uint16_t(blk[0] | (blk[1] << 8)), c1 = uint16_t(blk[2] | (blk[3] << 8));
@@ -1673,6 +1674,14 @@ void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false,
           else if (sel == 7) val = 255.0f;
           else val = ((6 - int(sel)) * int(r0) + (int(sel) - 1) * int(r1)) / 5.0f;
           rgb[0] = rgb[1] = rgb[2] = val / 255.0f;
+        } else if (d.Format == TEX_FORMAT_R16_UNORM || d.Format == TEX_FORMAT_R16_TYPELESS) {
+          uint16_t u;
+          std::memcpy(&u, row + 2 * size_t(x), 2);
+          rgb[0] = rgb[1] = rgb[2] = u / 65535.0f;
+        } else if (d.Format == TEX_FORMAT_R16_SNORM) {
+          int16_t sv;
+          std::memcpy(&sv, row + 2 * size_t(x), 2);
+          rgb[0] = rgb[1] = rgb[2] = std::max(0.0f, float(sv) / 32767.0f);
         } else if (d.Format == TEX_FORMAT_RGBA16_FLOAT) {
           uint16_t u[4];
           std::memcpy(u, row + 8 * size_t(x), 8);
@@ -1695,7 +1704,7 @@ void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false,
           float f;
           std::memcpy(&f, row + 4 * size_t(x), 4);
           rgb[0] = rgb[1] = rgb[2] = f;
-        } else if (d.Format == TEX_FORMAT_R8_UNORM) {
+        } else if (d.Format == TEX_FORMAT_R8_UNORM || d.Format == TEX_FORMAT_R8_TYPELESS) {
           const uint8_t v = row[x];
           rgb[0] = rgb[1] = rgb[2] = v / 255.0f;
         } else if (d.Format == TEX_FORMAT_R32_UINT || d.Format == TEX_FORMAT_R32_SINT) {
@@ -4563,5 +4572,9 @@ void Execute(Command& c) {
 }
 
 }  // namespace
+
+void DebugDumpTexture(const char* tag, ITexture* texture, bool save_file, uint32_t slice) {
+  DebugDumpTarget(tag, texture, save_file, slice);
+}
 
 }  // namespace native_x_renderer::renderer
