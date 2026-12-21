@@ -110,6 +110,14 @@ name = "Bfbc2EmitterFrames"
 registers = ["r11", "r10", "f13"]
 after_instruction = false
 
+# The particle manager's step (bl sub_82F73948): stepped only on frames a tick ran, with the time since its
+# last step, as BF1943 Reborn's bf_effects_tick (src/bfbc2_effects_tick.cpp). True skips the call.
+[[midasm_hook]]
+address = 0x82CE93D8
+name = "Bfbc2EffectsTick"
+registers = ["ctx"]
+jump_address_on_true = 0x82CE93DC
+
 # Interface updates (r11) since the Onslaught clock was last sent to the HUD.
 [[midasm_hook]]
 address = 0x82D9C938

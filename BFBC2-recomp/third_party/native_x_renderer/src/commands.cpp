@@ -199,6 +199,8 @@ void CommandQueue::Run() {
   uint64_t consumed = consumed_.load(std::memory_order_relaxed);
   while (!stop_.load(std::memory_order_acquire)) {
     if (produced_.load(std::memory_order_acquire) == consumed) {
+      // (BF1943 Reborn's hotfix 0.4.8.11: the idle work first, and while it has more, short naps.)
+      const bool more = idle_work_ && idle_work_();
       // Empty: spin briefly (the game's thread is usually inside its next call), then sleep.
       for (uint32_t i = 0; i < 1024 && produced_.load(std::memory_order_acquire) == consumed; ++i) Pause();
       if (produced_.load(std::memory_order_acquire) == consumed) {
@@ -208,8 +210,12 @@ void CommandQueue::Run() {
         // Sequentially consistent with Wake: one of the two sees the other.
         while (produced_.load(std::memory_order_seq_cst) == consumed && !stop_.load(std::memory_order_acquire) &&
                !wake_requested_.load(std::memory_order_seq_cst)) {
-          produced_cv_.wait_for(lock, kWaitSlice);
-          if (poll_) break;  // the poller also runs every slice
+          if (more) {
+            produced_cv_.wait_for(lock, std::chrono::microseconds(250));
+          } else {
+            produced_cv_.wait_for(lock, kWaitSlice);
+          }
+          if (poll_ || more) break;  // the poller also runs every slice (and the idle work while it has more)
         }
         consumer_sleeping_.store(false, std::memory_order_relaxed);
       }

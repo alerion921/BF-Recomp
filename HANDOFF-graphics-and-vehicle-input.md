@@ -220,3 +220,78 @@ its masks; using it for BC2's luminance and masks would mean the CPU reads a val
   no PDBs are made) so module+offset samples can be named; `winmm` linked for the 1 ms timer.
 - Why: at about 110 FPS neither the renderer thread (39 %) nor the record thread (24 %) is saturated, the GPU is 2.5 ms;
   the time is likely the game's render thread (2300 draws through the capture hooks) and the waits between threads.
+
+### FPS, step 2: the profile's answer (Claude, 21 Dec ~18:45)
+Profile (bfbc2_profile "180,30", 135 FPS, map files resolved with a small script, `$HOME/mapres.py` in Claude's shell):
+- **Main XThread 91 % busy**; about 45 % of it in TU6 `sub_83004DD0` (a scan for the lowest entry of a table, unoptimised
+  code) called from `sub_82D1E8B8`'s loop: `do { sub_83001c70(sched, 1); } while (!sub_830026c8(this+0xd10))`, a poll
+  until a handle completes. The game's main thread is waiting, by polling, not working.
+- Everyone else waits too: JobManager threads 70-75 % in waits, GPU Commands 90 % waiting, record thread 74 %.
+- **NativeXRenderer thread: 27 % of its time in `CommandQueueVkImpl::WaitForIdle`** (resolved from
+  native_x_renderer.map): a whole GPU drain, every frame. Its callers: `ReadBackResolved` (the 1x1 luminance every frame,
+  the undergrowth masks when they change), `ExecuteReadBack` (8_8_8_8 locks), a debug dump. While it drains, the game's
+  signals wait (D142) and the main thread polls.
+- Also found: DiligentCore warned 3 times a frame ("bound as render target and will be unset", 21916 lines) from the
+  GPU mirror write's commit; fixed by unbinding first.
+Changed (NXR renderer.cpp/settings.h, unbuilt):
+- `native_x_renderer.async_luminance` (true): `QueueAsyncLuminance` copies the luminance into a staging texture of its own
+  and signals a fence (both queued, no wait); `DeliverAsyncLuminance`, at the next luminance resolve, maps each copy whose
+  fence passed and writes it into guest memory as ReadBackResolved does (on the record thread, in order). The game's
+  thread no longer waits at that resolve (`GameWaitsForResolve`: the masks only). The CPU reads its exposure a frame
+  late. false = as before.
+- Next if FPS is still short: the masks' read back the same way (Reborn hotfix 0.4.8.11 ReadBackStart/Done/Take, with
+  the command processor's next signal gated on it), and `sub_83004DD0`'s poll (Reborn's job-wait changes, PERFORMANCE.md).
+
+### 18:45 test of async_luminance (Kristian)
+- FPS 200-300 (was 110-135). Profile run 243: the main thread's poll (sub_83004DD0) down from ~45 % to ~20 %; no
+  WaitForIdle in the renderer's top entries.
+- NEW with this build: big translucent spikes in the sky (look like smoke particles with bad vertex data), on Arica
+  and in the kit-selection background. Only behaviour change in the build: async_luminance. Test 1:
+  `async_luminance = false`. If the spikes go: the game running ahead of the GPU (no longer blocked at the luminance
+  each frame) exposes a race; the fix to try is Reborn's D620: gate the command processor's next signal on the queued
+  copy (WaitReadBacks) instead of delivering a frame late.
+- Guard added (unbuilt): a queued luminance copy older than 2 frames is dropped, not written (memory may be reused
+  after a map change; the log showed 0x15af1000 reallocated right after a luminance resolve).
+- Kit selection: red/green checker blocks over the lower right (the soldier preview's area). Unknown age; asked.
+- Dark gun: only in shade (lit fine in sun). The user's toml has `shadow_lift = 0.0` (console gamma table as is;
+  default 1.0 compensates its dark shadows). Live setting: try 0.5-1.0.
+
+### 18:55: the luminance read back done as BF1943 Reborn's hotfix 0.4.8.11 (D620), replacing the "frame late" version
+Kristian: "do it like bf1943 does, adapted". The frame-late version (no gate) let the game run past the GPU; spikes
+followed. Now (NXR renderer.cpp, commands.h/.cpp, settings.h; backups in Claude's shell `$HOME/bak/d620/`):
+- `QueueLuminanceReadBack`: copy into a staging texture of its own + fence, queued with the draws, context flushed,
+  record batch handed over. Pending list on the renderer's thread; (command, fence value) list shared with the gate.
+- `CompleteLuminanceReadBacks`: after each command and as the queue's idle work (new `CommandQueue::SetIdleWork`, 0.25
+  ms naps while some are pending, as Reborn): fence passed -> a record-thread operation writes the texel into guest
+  memory (`WriteLuminance`, as ReadBackResolved, only where it differs) and tells the gate; then the renderer's thread
+  re-Touches the resolve if not resolved again since.
+- `WaitLuminanceReadBacks(tag)` in both signal gates after WaitGate/WaitIdle (max 2 s, logged once): the game's next
+  signal waits until the value is in memory, so it reads the same value at the same point as with the old wait.
+- The game's thread no longer waits at the resolve itself (GameWaitsForResolve), only with the renderer's own thread.
+- The earlier 2-frame drop guard is gone (not needed: the gate keeps order).
+Not ported: Reborn's D630 (GPU kept 1 frame behind while read backs come; for weak hardware).
+
+### 19:05: Reborn's D630 ported (device.h/.cpp, settings.h, renderer.cpp; backups in $HOME/bak/d620/)
+- `native_x_renderer.read_back_frames_in_flight` (1): for 120 frames after a queued luminance read back, both of
+  Present's waits (WaitForFramesInFlight on the record thread, WaitForExpectedFrames on the renderer's) keep the GPU at
+  most 1 frame behind instead of 2 (`Device::FramesInFlight`). The copy then has less GPU work ahead of it and the
+  game's wait at its next signal is shorter. Reborn measured it on an RTX 4070 Ti: FPS 79.4 -> 80.6, slowest 1 %
+  28.4 -> 21.9 ms. 0 = off.
+- Checked and NOT ported (Reborn PERFORMANCE.md): job-wait yield/wake (#1, #7) and job-thread 5 ms waits (#3) only
+  save CPU on PCs with spare cores (Reborn: same FPS on 16 threads); the timer-thread spin (#2) is already gone in
+  SDK 0.15 (condition variable). No Reborn decision about shadows that stop (theirs are look changes: turned and
+  cloud shadows).
+
+### 20:10: particles stepped with the ticks (BF1943 Reborn's bf_effects_tick), new
+Kristian at 300 FPS: explosions/flames "super speedy", flicker on burning wrecks and smoke (Valparaiso), some effects
+slow. Log: 270-300 client frames, 30.0 simulation ticks a second.
+- TU6 call chain found (game_03 disassembly, Claude's `$HOME/unxex/up.py` caller walk): client frame sub_82C093E8 ->
+  sub_82CE92D8 -> `bl sub_82F73948` at 0x82CE93D8 (manager = client+0x5C, r5 = (client+0x9C)->+4, r6 camera, f1 frame
+  time; returns a job stored at *r29, waited at 82C09974 only when non-zero). No-manager path: sub_831FCBE8(r5, 1) at
+  82CE93E4; the manager makes the same call (82F73A74, r28 = r5). Same shape as Reborn's sub_82739138 / sub_825CFEE8.
+- New `src/bfbc2_effects_tick.cpp` (GameDlc, TU6 only, CMakeLists next to psrestored hooks), midasm hook
+  `Bfbc2EffectsTick` at 0x82CE93D8 (ctx, jump_address_on_true 0x82CE93DC) in config/dlc/83201ac8.toml, cvar
+  `bfbc2_effects_tick` (main.cpp, on). On frames without a tick (Bfbc2ClientStep's TickFrame, which runs earlier in the
+  same frame; only while `active`, i.e. a match with fill-in frames): call sub_831FCBE8(r5,1), return job 0. On tick
+  frames: the manager steps with the time accumulated since its last step. Max hold 0.25 s. Backups: $HOME/bak/fxtick/.
+- Still open: kit-selection screen's right ~40 % garbage (menu only); Arica's far high mountains see-through/untextured.

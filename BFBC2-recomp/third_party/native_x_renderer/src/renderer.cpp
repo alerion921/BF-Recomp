@@ -57,7 +57,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <cstring>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1781,7 +1783,7 @@ bool IsLuminanceResolve(const Command& c) {
 // is read back without a wait (native_x_renderer.async_luminance).
 bool GameWaitsForResolve(const Command& c) {
   if (!CpuReadsResolve(c)) return false;
-  return !(IsLuminanceResolve(c) && GetSettings().async_luminance.Get());
+  return !(IsLuminanceResolve(c) && GetSettings().async_luminance.Get() && g_queue.threaded());
 }
 
 // Those, and the particles' light (256x32 RGBA32F, not part of the luminance chain): only the GPU reads it, as
@@ -1888,95 +1890,189 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
   return written;
 }
 
-// The luminance read back without a wait (native_x_renderer.async_luminance; the idea of BF1943 Reborn's hotfix
-// 0.4.8.11 for its masks): the resolve's texture copied into a staging texture of its own and a fence signalled after
-// it, both queued; at the next luminance resolve, each earlier copy whose fence has passed is mapped and written into
-// guest memory as ReadBackResolved writes it (the game's CPU reads a value a frame late; its exposure eases anyway).
-struct AsyncReadBack {
+// BF1943 Reborn's hotfix 0.4.8.11 (its D620, for its undergrowth masks), here for BC2's luminance
+// (native_x_renderer.async_luminance): the 1x1 the game's CPU reads (its exposure) read back without waiting for the
+// GPU. ReadBackResolved's WaitForIdle drained every frame queued before it, every frame (profile, 21 Dec 2026: the
+// renderer's thread 27 % in WaitForIdle, the game's main thread polling for the GPU meanwhile). Now the resolve's
+// texture is copied into a staging texture of its own and a fence signalled after it, queued in order with the draws
+// (the context flushed, so the GPU starts on it); once the GPU is done (looked at after each command, and while the
+// queue is empty: CommandQueue::SetIdleWork), the record thread writes the texel into guest memory as ReadBackResolved
+// writes it, and the renderer's thread marks the memory the resolve's again (Touch, only if it was not resolved again
+// since). The command processor's next signal waits for those queued before it (WaitLuminanceReadBacks, at most 2 s),
+// as it waits for the commands before it (D142), so the game, which reads the value after waiting for the GPU's
+// signal, reads the same value at the same point as before. (Adapted: Reborn takes its staging buffer on the renderer's
+// thread; here the context is the record thread's (D154), so the copy and the write are operations queued there.)
+struct LuminanceSlot {
   RefCntAutoPtr<ITexture> staging;
-  uint64_t value = 0;  // the fence's value after its copy; 0: free
+  bool busy = false;
+};
+struct PendingLuminance {
+  uint64_t value = 0;    // the fence's value after its copy
+  uint64_t command = 0;  // the resolve's command (the gate's tag counts commands)
+  uint64_t resolve = 0;  // the texture's resolve counter after this resolve's Touch
+  uint32_t slot = 0;
+  bool writing = false;  // its write queued on the record thread
   uint8_t* guest = nullptr;
   uint32_t width = 0, height = 0, host_width = 0, host_height = 0, pitch_div_32 = 0, row_pitch = 0, extent = 0;
   uint32_t base_x = 0, base_y = 0;
   bool tiled = false;
   rg::xenos::Endian endian = rg::xenos::Endian::kNone;
+  // The texture's key as ExecuteResolve's GetOrCreate has it, to find it again once written.
+  uint32_t address = 0, guest_format = 0, guest_bytes = 0;
+  bool shadow = false, native = false, reduced = false;
 };
-std::array<AsyncReadBack, 4> g_async_luminance;
-RefCntAutoPtr<IFence> g_async_fence;
-uint64_t g_async_value = 0;
+std::vector<LuminanceSlot> g_luminance_slots;
+std::deque<PendingLuminance> g_luminance_pending;  // the renderer's thread's
+RefCntAutoPtr<IFence> g_luminance_fence;
+uint64_t g_luminance_value = 0;
+// Shared with the command processor's thread: the (command, fence value) of each copy not yet in guest memory.
+std::mutex g_luminance_mutex;
+std::condition_variable g_luminance_cv;
+std::deque<std::pair<uint64_t, uint64_t>> g_luminance_unwritten;
+uint64_t g_luminance_written = 0;  // the newest value written (under the mutex)
 
-// Each earlier copy that is done: written into guest memory, on the record thread, in order with what was queued.
-void DeliverAsyncLuminance() {
-  if (!g_async_fence) return;
-  const uint64_t done = g_async_fence->GetCompletedValue();
-  for (AsyncReadBack& r : g_async_luminance) {
-    if (!r.value || r.value > done || !r.staging || !r.guest) continue;
-    Record([r](IDeviceContext* context) {
-      MappedTextureSubresource mapped{};
-      context->MapTextureSubresource(r.staging, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, mapped);
-      if (!mapped.pData) return;
-      constexpr uint32_t pixel_log2 = 3, pixel_bytes = 8;  // RGBA16F
-      const auto* host = static_cast<const uint8_t*>(mapped.pData);
-      for (uint32_t y = 0; y < r.height; ++y) {
-        const uint32_t host_y =
-            std::min(r.host_height - 1, uint32_t(uint64_t(2 * y + 1) * r.host_height / (2 * uint64_t(r.height))));
-        const uint8_t* row = host + size_t(host_y) * size_t(mapped.Stride);
-        for (uint32_t x = 0; x < r.width; ++x) {
-          const uint32_t host_x =
-              std::min(r.host_width - 1, uint32_t(uint64_t(2 * x + 1) * r.host_width / (2 * uint64_t(r.width))));
-          uint32_t value[2];
-          std::memcpy(value, row + pixel_bytes * size_t(host_x), pixel_bytes);
-          for (uint32_t& v : value) v = rg::xenos::GPUSwap(v, r.endian);
-          const uint32_t offset =
-              r.tiled ? uint32_t(rg::texture_util::GetTiledOffset2D(int32_t(r.base_x + x), int32_t(r.base_y + y),
-                                                                    r.pitch_div_32 * 32, pixel_log2))
-                      : (r.base_y + y) * r.row_pitch + (r.base_x + x) * pixel_bytes;
-          if (offset > r.extent - pixel_bytes) continue;
-          std::memcpy(r.guest + offset, value, pixel_bytes);
-        }
+// The record thread: the staging texture's texel into guest memory (as ReadBackResolved), then the gate told.
+void WriteLuminance(IDeviceContext* context, const PendingLuminance& r, ITexture* staging) {
+  MappedTextureSubresource mapped{};
+  // (DO_NOT_WAIT: the fence has passed.)
+  context->MapTextureSubresource(staging, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, mapped);
+  if (mapped.pData) {
+    constexpr uint32_t pixel_log2 = 3, pixel_bytes = 8;  // RGBA16F
+    const auto* host = static_cast<const uint8_t*>(mapped.pData);
+    for (uint32_t y = 0; y < r.height; ++y) {
+      const uint32_t host_y =
+          std::min(r.host_height - 1, uint32_t(uint64_t(2 * y + 1) * r.host_height / (2 * uint64_t(r.height))));
+      const uint8_t* row = host + size_t(host_y) * size_t(mapped.Stride);
+      for (uint32_t x = 0; x < r.width; ++x) {
+        const uint32_t host_x =
+            std::min(r.host_width - 1, uint32_t(uint64_t(2 * x + 1) * r.host_width / (2 * uint64_t(r.width))));
+        uint32_t value[2];
+        std::memcpy(value, row + pixel_bytes * size_t(host_x), pixel_bytes);
+        for (uint32_t& v : value) v = rg::xenos::GPUSwap(v, r.endian);
+        const uint32_t offset =
+            r.tiled ? uint32_t(rg::texture_util::GetTiledOffset2D(int32_t(r.base_x + x), int32_t(r.base_y + y),
+                                                                  r.pitch_div_32 * 32, pixel_log2))
+                    : (r.base_y + y) * r.row_pitch + (r.base_x + x) * pixel_bytes;
+        if (offset > r.extent - pixel_bytes) continue;
+        // Written only where it differs: the memory is watched (a resolve's, D70), and a write there invalidates it.
+        if (std::memcmp(r.guest + offset, value, pixel_bytes) != 0) std::memcpy(r.guest + offset, value, pixel_bytes);
       }
-      context->UnmapTextureSubresource(r.staging, 0, 0);
+    }
+    context->UnmapTextureSubresource(staging, 0, 0);
+  } else {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      REXLOG_WARN("[native_x_renderer] the luminance's queued read back could not be mapped: the game keeps the "
+                  "value before");
+    }
+  }
+  {
+    std::lock_guard lock(g_luminance_mutex);
+    g_luminance_written = std::max(g_luminance_written, r.value);
+    while (!g_luminance_unwritten.empty() && g_luminance_unwritten.front().second <= g_luminance_written) {
+      g_luminance_unwritten.pop_front();
+    }
+  }
+  g_luminance_cv.notify_all();
+}
+
+// The renderer's thread (after each command, and while the queue is empty): each copy the GPU is done with written
+// (an operation on the record thread), and each one written marked the resolve's again. True while some are queued.
+bool CompleteLuminanceReadBacks() {
+  if (g_luminance_pending.empty()) return false;
+  const uint64_t done = g_luminance_fence ? g_luminance_fence->GetCompletedValue() : 0;
+  bool handed = false;
+  for (PendingLuminance& p : g_luminance_pending) {
+    if (p.writing) continue;
+    if (p.value > done) break;
+    p.writing = true;
+    Record([p, staging = g_luminance_slots[p.slot].staging](IDeviceContext* context) {
+      WriteLuminance(context, p, staging);
     });
-    r.value = 0;
+    handed = true;
+  }
+  if (handed) g_device->queue().HandOver();  // (to the record thread now, not once enough commands came)
+  uint64_t written;
+  {
+    std::lock_guard lock(g_luminance_mutex);
+    written = g_luminance_written;
+  }
+  while (!g_luminance_pending.empty() && g_luminance_pending.front().writing &&
+         g_luminance_pending.front().value <= written) {
+    const PendingLuminance& p = g_luminance_pending.front();
+    // The renderer's own write: the memory the resolve's again, if nothing was resolved into the texture since.
+    ResolvedTexture* t = g_resolved.Find(p.address, p.guest_format, p.width, p.height, 1, false, p.shadow, p.native,
+                                         p.reduced);
+    if (t && t->last_resolve == p.resolve) g_resolved.Touch(t, p.guest_bytes);
+    g_luminance_slots[p.slot].busy = false;
+    g_luminance_pending.pop_front();
+  }
+  return !g_luminance_pending.empty();
+}
+
+// The command processor's thread, at a signal (after the commands before it ran): until the luminance read backs
+// queued by those commands are in guest memory. (At most 2 s: a GPU that never gets there leaves the game the value
+// before.)
+void WaitLuminanceReadBacks(uint64_t tag) {
+  std::unique_lock lock(g_luminance_mutex);
+  auto unwritten_before = [&] {
+    return !g_luminance_unwritten.empty() && g_luminance_unwritten.front().first < tag;
+  };
+  if (!unwritten_before()) return;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (unwritten_before()) {
+    if (std::chrono::steady_clock::now() >= until) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXLOG_WARN("[native_x_renderer] a signal waited 2 s for the luminance's queued read back; going on");
+      }
+      return;
+    }
+    g_luminance_cv.wait_for(lock, std::chrono::milliseconds(2));
   }
 }
 
 // The resolve's copy queued; false when this resolve cannot be read back so (then read back at once, as before).
-bool QueueAsyncLuminance(ResolvedTexture* target, const Command& c) {
+PendingLuminance* QueueLuminanceReadBack(ResolvedTexture* target, const Command& c) {
   if (!target || !target->texture || target->format != TEX_FORMAT_RGBA16_FLOAT || target->cube || target->volume ||
       target->slices != 1 || !target->width || !target->height) {
-    return false;
+    return nullptr;
   }
   const uint32_t width = target->guest_width, height = target->guest_height;
   const bool tiled = (c.fetch[0] >> 31) != 0;
   const uint32_t pitch_div_32 = (c.fetch[0] >> 22) & 0x1FF;
-  if (!width || !height || pitch_div_32 * 32 < width) return false;
+  if (!width || !height || pitch_div_32 * 32 < width) return nullptr;
   const auto format = rg::xenos::TextureFormat(target->guest_format);
   const auto layout = rg::texture_util::GetGuestTextureLayout(rg::xenos::DataDimension::k2DOrStacked, pitch_div_32,
                                                               width, height, 1, tiled, format,
                                                               ((c.fetch[5] >> 11) & 1) != 0, true, 0);
   const uint32_t extent = layout.base.level_data_extent_bytes;
-  if (extent < 8 || uint64_t(target->address) + extent > (1ull << 29)) return false;
+  if (extent < 8 || uint64_t(target->address) + extent > (1ull << 29)) return nullptr;
   uint8_t* guest = g_resolved.GuestData(target->address);
-  if (!guest) return false;
-  if (!g_async_fence) {
+  if (!guest) return nullptr;
+  if (!g_luminance_fence) {
     FenceDesc desc;
-    desc.Name = "NativeXRenderer luminance read back";
+    desc.Name = "NativeXRenderer luminance read backs";
     desc.Type = FENCE_TYPE_CPU_WAIT_ONLY;
-    g_device->device()->CreateFence(desc, &g_async_fence);
-    if (!g_async_fence) return false;
+    g_device->device()->CreateFence(desc, &g_luminance_fence);
+    if (!g_luminance_fence) return nullptr;
   }
-  // A free slot, else the oldest (its copy not delivered yet: dropped).
-  AsyncReadBack* slot = &g_async_luminance[0];
-  for (AsyncReadBack& r : g_async_luminance) {
-    if (!r.value) {
-      slot = &r;
+  uint32_t free = uint32_t(g_luminance_slots.size());
+  for (uint32_t i = 0; i < g_luminance_slots.size(); ++i) {
+    if (!g_luminance_slots[i].busy) {
+      free = i;
       break;
     }
-    if (r.value < slot->value) slot = &r;
   }
-  if (!slot->staging || slot->staging->GetDesc().Width != target->width ||
-      slot->staging->GetDesc().Height != target->height) {
+  if (free == g_luminance_slots.size()) {
+    if (g_luminance_slots.size() >= 16) return nullptr;  // (read back at once then, as before)
+    g_luminance_slots.emplace_back();
+  }
+  LuminanceSlot& slot = g_luminance_slots[free];
+  if (!slot.staging || slot.staging->GetDesc().Width != target->width ||
+      slot.staging->GetDesc().Height != target->height) {
     TextureDesc desc;
     desc.Name = "NativeXRenderer luminance read back";
     desc.Type = RESOURCE_DIM_TEX_2D;
@@ -1986,35 +2082,52 @@ bool QueueAsyncLuminance(ResolvedTexture* target, const Command& c) {
     desc.Usage = USAGE_STAGING;
     desc.CPUAccessFlags = CPU_ACCESS_READ;
     desc.BindFlags = BIND_NONE;
-    slot->staging.Release();
-    g_device->device()->CreateTexture(desc, nullptr, &slot->staging);
-    if (!slot->staging) return false;
+    slot.staging.Release();
+    g_device->device()->CreateTexture(desc, nullptr, &slot.staging);
+    if (!slot.staging) return nullptr;
   }
-  uint32_t base_x = 0, base_y = 0, base_z = 0;
-  if (layout.packed_level == 0) rg::texture_util::GetPackedMipOffset(width, height, 1, format, 0, base_x, base_y, base_z);
-  slot->guest = guest;
-  slot->width = width, slot->height = height;
-  slot->host_width = target->width, slot->host_height = target->height;
-  slot->pitch_div_32 = pitch_div_32, slot->row_pitch = layout.base.row_pitch_bytes, slot->extent = extent;
-  slot->base_x = base_x, slot->base_y = base_y, slot->tiled = tiled;
-  slot->endian = rg::xenos::Endian((c.fetch[1] >> 6) & 3);
-  slot->value = ++g_async_value;
-  Record([texture = target->texture, staging = slot->staging, fence = g_async_fence,
-          value = slot->value](IDeviceContext* context) {
+  slot.busy = true;
+  PendingLuminance p;
+  uint32_t base_z = 0;
+  if (layout.packed_level == 0) {
+    rg::texture_util::GetPackedMipOffset(width, height, 1, format, 0, p.base_x, p.base_y, base_z);
+  }
+  p.slot = free;
+  p.command = g_queue.running_index();
+  p.guest = guest;
+  p.width = width, p.height = height;
+  p.host_width = target->width, p.host_height = target->height;
+  p.pitch_div_32 = pitch_div_32, p.row_pitch = layout.base.row_pitch_bytes, p.extent = extent;
+  p.tiled = tiled;
+  p.endian = rg::xenos::Endian((c.fetch[1] >> 6) & 3);
+  p.address = target->address, p.guest_format = target->guest_format;
+  p.shadow = target->shadow, p.native = target->native, p.reduced = target->reduced;
+  p.value = ++g_luminance_value;
+  Record([texture = target->texture, staging = slot.staging, fence = g_luminance_fence,
+          value = p.value](IDeviceContext* context) {
     context->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
     CopyTextureAttribs copy{texture, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, staging,
                             RESOURCE_STATE_TRANSITION_MODE_TRANSITION};
     context->CopyTexture(copy);
     context->EnqueueSignal(fence, value);
+    context->Flush();  // (the GPU starts on it now)
   });
+  {
+    std::lock_guard lock(g_luminance_mutex);
+    g_luminance_unwritten.emplace_back(p.command, p.value);
+  }
+  g_luminance_pending.push_back(p);
+  g_device->queue().HandOver();
+  g_device->NoteReadBack();  // BF1943 Reborn's D630: the GPU kept closer behind while they come
   if (g_draw) g_draw->TargetsChanged();
   static bool said = false;
   if (!said) {
     said = true;
-    REXLOG_INFO("[native_x_renderer] the luminance ({}x{} at {:#x}) read back without a wait, a frame late "
-                "(native_x_renderer.async_luminance)", width, height, target->address);
+    REXLOG_INFO("[native_x_renderer] the luminance ({}x{} at {:#x}) read back queued, the game's next signal waiting "
+                "for it (BF1943 Reborn's hotfix 0.4.8.11; native_x_renderer.async_luminance)",
+                width, height, target->address);
   }
-  return true;
+  return &g_luminance_pending.back();
 }
 
 void ExecuteResolve(const Command& c) {
@@ -2441,12 +2554,12 @@ void ExecuteResolve(const Command& c) {
   const bool mirror_gpu = gpu_only && GetSettings().mirror_write_gpu.Get() && !source->depth && !cube && !volume &&
                           slice == 0 && level == 0 && target && target->texture && target->ArrayView() && memory &&
                           memory->buffer() && memory->uav();
-  // The luminance read back without a wait (QueueAsyncLuminance): earlier copies delivered, this one queued.
-  bool async_queued = false;
-  if (IsLuminanceResolve(c) && GetSettings().async_luminance.Get() && !source->depth) {
-    DeliverAsyncLuminance();
-    async_queued = QueueAsyncLuminance(target, c);
+  // The luminance read back queued (QueueLuminanceReadBack, BF1943 Reborn's hotfix 0.4.8.11).
+  PendingLuminance* luminance_queued = nullptr;
+  if (IsLuminanceResolve(c) && GetSettings().async_luminance.Get() && g_queue.threaded() && !source->depth) {
+    luminance_queued = QueueLuminanceReadBack(target, c);
   }
+  const bool async_queued = luminance_queued != nullptr;
   const bool immediate = (NeedsImmediateReadBack(c) || vertex_data) && !mirror_gpu && !async_queued;
   const bool read_back = immediate && !source->depth && ReadBackResolved(target, c);
   if (immediate && !read_back) {
@@ -2458,6 +2571,12 @@ void ExecuteResolve(const Command& c) {
     }
   }
   g_resolved.Touch(target, ResolveGuestBytes(c.fetch[0], c.fetch[5], format, width, height, slices, cube, volume));
+  if (luminance_queued) {
+    // (Touch's counter is now this resolve's: the write, once done, marks the memory this resolve's again.)
+    luminance_queued->resolve = target->last_resolve;
+    luminance_queued->guest_bytes =
+        ResolveGuestBytes(c.fetch[0], c.fetch[5], format, width, height, slices, cube, volume);
+  }
   // BF1943 Reborn's D530: the particles' light, one chain over the game's buffers. The game resolves each frame's
   // light into one of a few rotating buffers (256 x 32 floats, one texel per particle), and each frame's light pass
   // steps every particle's value from the buffer it is about to write, written some frames before: separate chains of
@@ -4083,6 +4202,13 @@ bool Initialize(const Profile& profile, GpuHooks* graphics, void* native_window,
       if (g_queries_per_use) PollQueryWaits();  // D192
     };
   }
+  // BF1943 Reborn's hotfix 0.4.8.11: the luminance's queued read backs written while the queue is empty too.
+  if (threaded) {
+    g_queue.SetIdleWork([] { return CompleteLuminanceReadBacks(); });
+    // BF1943 Reborn's D630: while they come, the GPU kept at most this many frames behind.
+    const int32_t depth = GetSettings().read_back_frames_in_flight.Get();
+    if (depth > 0 && g_device) g_device->SetReadBackDepth(uint64_t(depth), 120);
+  }
   g_queue.Start(threaded, &Execute, poller);
   bool precise_gate = false;
   if (threaded) {
@@ -4095,12 +4221,21 @@ bool Initialize(const Profile& profile, GpuHooks* graphics, void* native_window,
                        [](void*, uint64_t tag, GpuSignalKind kind) {
                          const bool everything = kind == GpuSignalKind::kOcclusionQuery ||
                                                  (kind == GpuSignalKind::kSwap && g_present_with_swaps);
-                         g_queue.WaitGate(everything || tag == kGpuSignalTagUnknown
-                                              ? CommandQueue::kUnknownTag
-                                              : tag);
+                         const uint64_t until = everything || tag == kGpuSignalTagUnknown
+                                                    ? CommandQueue::kUnknownTag
+                                                    : tag;
+                         g_queue.WaitGate(until);
+                         WaitLuminanceReadBacks(until);  // BF1943 Reborn's hotfix 0.4.8.11
                        },
                        nullptr);
-    if (!precise_gate) graphics->SetSignalGate([](void*) { g_queue.WaitIdle(); }, nullptr);
+    if (!precise_gate) {
+      graphics->SetSignalGate(
+          [](void*) {
+            g_queue.WaitIdle();
+            WaitLuminanceReadBacks(CommandQueue::kUnknownTag);  // BF1943 Reborn's hotfix 0.4.8.11
+          },
+          nullptr);
+    }
     std::atexit([] { g_queue.Stop(); });
   }
   if (g_present_with_swaps) {
@@ -4809,6 +4944,7 @@ void Execute(Command& c) {
       break;
   }
   if (g_device) g_device->queue().EndCommand();
+  if (!g_luminance_pending.empty()) CompleteLuminanceReadBacks();  // BF1943 Reborn's hotfix 0.4.8.11
 }
 
 }  // namespace

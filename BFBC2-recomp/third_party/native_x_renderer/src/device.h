@@ -79,6 +79,12 @@ class Device {
   double FinishHiddenFrame();
 
   static constexpr uint64_t kMaxFramesInFlight = 2;
+  // BF1943 Reborn's D630 (hotfix 0.4.8.11): a read back the game waits for (BC2's luminance, every frame in a match)
+  // was queued in the frame being prepared. For `frames` frames after one, Present keeps the GPU at most `depth` frames
+  // behind instead of kMaxFramesInFlight: the read back then has less GPU work ahead of it, and the game's wait for it
+  // (its next signal) is shorter. depth 0: off. NoteReadBack on the renderer's thread; SetReadBackDepth before frames.
+  void NoteReadBack() { last_read_back_frame_.store(expected_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+  void SetReadBackDepth(uint64_t depth, uint64_t frames) { read_back_depth_ = depth, read_back_frames_ = frames; }
   // V-Sync whatever native_x_renderer_present_mode says (frame generation, D123: FIFO shows the generated frame and
   // the game's a refresh apart; without it the game's would take the generated one's place).
   void ForceVsync(bool on) {
@@ -123,6 +129,10 @@ class Device {
   Diligent::RefCntAutoPtr<Diligent::ISwapChain> swap_chain_;
   Diligent::RefCntAutoPtr<Diligent::IFence> frame_fence_;
   std::atomic<uint64_t> frame_{0}, expected_{0};
+  // D630 (Reborn): the frames the GPU may be behind at frame `frame` (kMaxFramesInFlight, or the read backs' depth).
+  uint64_t FramesInFlight(uint64_t frame) const;
+  std::atomic<uint64_t> last_read_back_frame_{0};
+  uint64_t read_back_depth_ = 0, read_back_frames_ = 0;
   // native_x_renderer_present_mode as the swap chain was last given it (with V-Sync in a window that does not cover
   // its display, native_x_renderer_window_present_mode's: D182).
   void ApplyPresentMode();

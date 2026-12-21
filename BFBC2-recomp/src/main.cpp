@@ -65,6 +65,9 @@ REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_camera, true, "BFBC2",
                     "Move the view between the 30 simulation ticks a second of multiplayer and Onslaught");
 REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_objects, true, "BFBC2",
                     "Move soldiers, bots, vehicles, weapons and effects between those ticks as well");
+REXCVAR_DEFINE_BOOL(bfbc2_effects_tick, true, "BFBC2",
+                    "Particles (smoke, fire, dust, explosions) step with the 30 simulation ticks a second, as at 30 FPS "
+                    "(BF1943 Reborn's bf_effects_tick): no speed-up or flicker of effects at high frame rates");
 REXCVAR_DEFINE_DOUBLE(bfbc2_fov, 0.0, "BFBC2",
                       "Degrees added to the camera's field of view (0 the game's own; aiming and scopes keep their zoom)")
     .range(0.0, 30.0);

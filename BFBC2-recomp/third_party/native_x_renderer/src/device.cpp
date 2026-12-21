@@ -720,11 +720,21 @@ double Device::Present(bool wait, bool show) {
   return wait ? WaitForFramesInFlight() : 0.0;
 }
 
+uint64_t Device::FramesInFlight(uint64_t frame) const {
+  // BF1943 Reborn's D630: shallower while the game's read backs come (one queued in the last read_back_frames_ frames).
+  if (read_back_depth_ && read_back_depth_ < kMaxFramesInFlight &&
+      last_read_back_frame_.load(std::memory_order_relaxed) + read_back_frames_ >= frame) {
+    return read_back_depth_;
+  }
+  return kMaxFramesInFlight;
+}
+
 double Device::WaitForExpectedFrames() {
   const uint64_t expected = expected_.load(std::memory_order_relaxed);
-  if (expected <= kMaxFramesInFlight) return 0.0;
+  const uint64_t in_flight = FramesInFlight(expected);
+  if (expected <= in_flight) return 0.0;
   auto start = std::chrono::steady_clock::now();
-  frame_fence_->Wait(expected - kMaxFramesInFlight);
+  frame_fence_->Wait(expected - in_flight);
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
@@ -738,9 +748,11 @@ double Device::FinishHiddenFrame() {
 }
 
 double Device::WaitForFramesInFlight() {
-  if (frame_ <= kMaxFramesInFlight) return 0.0;
+  const uint64_t frame = frame_.load(std::memory_order_relaxed);
+  const uint64_t in_flight = FramesInFlight(frame);
+  if (frame <= in_flight) return 0.0;
   auto start = std::chrono::steady_clock::now();
-  frame_fence_->Wait(frame_ - kMaxFramesInFlight);
+  frame_fence_->Wait(frame - in_flight);
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 

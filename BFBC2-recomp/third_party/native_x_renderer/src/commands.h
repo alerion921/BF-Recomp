@@ -170,6 +170,9 @@ class CommandQueue {
   const Command* Peek(uint32_t ahead) const;
   // On the renderer's thread: the position of the command it runs, counted from the start.
   uint64_t running_index() const { return running_index_; }
+  // BF1943 Reborn's hotfix 0.4.8.11: work the renderer's thread does while the queue is empty (the queued read backs);
+  // true while it has more, and then it naps 0.25 ms instead of sleeping a whole slice. Set before Start.
+  void SetIdleWork(bool (*work)()) { idle_work_ = work; }
 
   struct Waits {
     uint64_t count = 0;
@@ -210,6 +213,7 @@ class CommandQueue {
   alignas(64) uint64_t consumed_seen_ = 0;  // the producer's last reading of consumed_
   bool unfenced_ = false;                   // the producer's last publish was not urgent (D140)
   uint64_t running_index_ = 0;              // the renderer's thread only: the command it runs (D98)
+  bool (*idle_work_)() = nullptr;           // SetIdleWork
   // Waking: the renderer's thread when it sleeps on an empty queue; the waiters for `wake_at_` commands run.
   alignas(64) std::atomic<bool> consumer_sleeping_{false};
   std::atomic<bool> wake_requested_{false};  // Wake
