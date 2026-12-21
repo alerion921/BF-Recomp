@@ -324,6 +324,13 @@
       "defaults": {"native_x_renderer_scaling":"\"bilinear\""}
     },
     {
+      "id": "native_x_renderer_film_grain", "label": "Film grain", "group": "Graphics",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Controls the grain added by BC2's final color pass. Zero disables it. One restores the original strength. Adjust live in F1.",
+      "slider": {"key":"native_x_renderer_film_grain", "min":0, "max":1, "step":0.05, "format":"%.2f"},
+      "defaults": {"native_x_renderer_film_grain":"0.0"}
+    },
+    {
       "id": "native_x_renderer_shadow_lift", "label": "Shadow brightness", "group": "Graphics",
       "when": {"gpu_backend":"\"native\""},
       "help": "Lifts dark tones in the game and HUD. 0 uses the original curve, 1 compensates for dark shadows. Adjust live in F1 under Graphics.",
@@ -333,7 +340,7 @@
     {
       "id": "native_x_renderer_sharpness", "label": "Output sharpening", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
-      "help": "Auto uses the filter default. Zero disables sharpening.",
+      "help": "Auto uses the filter default and skips NIS sharpening at native size to reduce grain. Zero disables sharpening.",
       "slider": {"key":"native_x_renderer_sharpness", "min":-1, "max":1, "step":0.05, "format":"%.2f"},
       "defaults": {"native_x_renderer_sharpness":"-1.0"}
     },

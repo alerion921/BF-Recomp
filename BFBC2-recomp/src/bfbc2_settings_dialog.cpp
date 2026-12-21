@@ -692,6 +692,12 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         ImGui::TextDisabled("Most NativeXRenderer options take effect after restarting BC2.");
         ImGui::Separator();
 
+        constexpr auto kGrain = "native_x_renderer.film_grain";
+        float grain = static_cast<float>(rex::cvar::Query<double>(kGrain));
+        if (ImGui::SliderFloat("Film grain", &grain, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          Apply(kGrain, std::to_string(grain));
+        }
+        ImGui::TextDisabled("Live. 0 = off, 1 = original.");
         constexpr auto kShadowLift = "native_x_renderer.shadow_lift";
         float lift = static_cast<float>(rex::cvar::Query<double>(kShadowLift));
         if (ImGui::SliderFloat("Shadow brightness", &lift, 0.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {

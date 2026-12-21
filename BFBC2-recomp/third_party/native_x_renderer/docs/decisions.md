@@ -7206,3 +7206,18 @@ across the display's blank, and D172 leaves a few unshown at each pass.
 6.26 ms frames, nothing waited for the GPU and no frame unshown after the loading. One earlier boot, the first after
 the build, waited for the GPU in every window (57 frames unshown); not seen again, its cause not known. The player's
 display not tried yet.
+
+## D-next-6 — BC2's 64 x 64 CPU masks read back as they are resolved (2026-12-21, Claude for BFBC2)
+
+**Why:** grass, plants and ground debris missing and black patches on the ground (Valparaiso and Atacama Onslaught),
+worse after Title Update 6. Battlefield 1943 Reborn's NativeXRenderer (D165, D430) found the same Frostbite system:
+for each undergrowth cell the game draws a 64 x 64 mask (guest format 6), resolves it, and CPU jobs read the
+texture's memory to place the plants. Resolves stay on the host (D70), so the jobs read zeros or the heap's
+leftovers. BC2 log 206: 52 such resolve targets (0x4000 apart, 3 colour targets and a depth at 64 x 64), none sampled
+by a draw, none read back.
+**What:** `IsCpuMaskResolve` (64 x 64 k_8_8_8_8, 2D, base level) joins BC2's immediate read backs: the game thread waits
+for the resolve as for the luminance chain, and `ReadBackResolved` (now RGBA8 too, the copy's endian from
+RB_COPY_DEST_INFO) writes the texels to guest memory before Touch. `native_x_renderer.read_back_cpu_masks` (default
+true) turns it off. The log lists the first 24 and every 500th with their callers and how many bytes were set.
+**Not taken (yet):** BF1943's D264 quad predication of the ground shaders (a translator change across their SDK fork);
+FoldLayerJumps stands in for it here.

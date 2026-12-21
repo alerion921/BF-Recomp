@@ -157,6 +157,12 @@ struct Profile {
   // that copy, a texture of the game's output size (resolves from the same caller to other sizes are not
   // the scene). 0: no antialiasing.
   uint32_t scene_resolve_caller = 0;
+  // Alternate modules can link the same scene-copy wrapper at other addresses.
+  std::array<uint32_t, 2> scene_resolve_aliases{};
+  bool IsSceneResolve(uint32_t caller) const {
+    return scene_resolve_caller && caller &&
+           (caller == scene_resolve_caller || caller == scene_resolve_aliases[0] || caller == scene_resolve_aliases[1]);
+  }
   // When the game resolves through a function of its own that every resolve goes through (GRAW), the return
   // address one level up as well, in the function that called that one (D65; the trace prints both, as
   // "from <caller> < <its caller>"). It is read from the frame's LR slot, which __savegprlr fills: a game

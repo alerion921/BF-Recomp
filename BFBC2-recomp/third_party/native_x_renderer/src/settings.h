@@ -27,6 +27,7 @@ class Settings final : public rex::SettingOwner {
               ::rex::kInitOnly);
 
   // gamma.cpp
+  REX_SETTING(f64, film_grain, 0.0, "BC2 composite film grain strength (live). 0 disables it, 1 is original.");
   REX_SETTING(f64, shadow_lift, 1.0,
               "BC2 display shadow brightness (live). 0 uses the console gamma table unchanged, "
               "1 compensates for its dark shadows, 2 gives the strongest lift.");
@@ -179,6 +180,12 @@ class Settings final : public rex::SettingOwner {
               "A texture the GPU resolved into, locked by the game, is copied back into guest memory before the "
                     "lock returns, as the console's memory holds the resolve (D171): the CPU reads what the GPU drew "
                     "(Rock Band 2's faces and instrument finishes). Needs the game's TextureLock hook");
+  // renderer.cpp
+  REX_SETTING(bool, read_back_cpu_masks, true,
+              "Battlefield: Bad Company 2: the 64 x 64 RGBA8 masks the game draws and resolves, then reads on the CPU "
+                    "(its undergrowth: grass, plants and ground debris, as BF1943 Reborn's D165/D430), are copied back "
+                    "into guest memory as the resolve runs, so the CPU finds what the console's resolve wrote instead "
+                    "of zeros or another level's leftovers. false: left on the host (as before)");
   // renderer.cpp
   REX_SETTING(bool, queries_per_use, true,
               "For a game whose profile asks for it (The Beatles: Rock Band's flares), Query GetData answers each "
@@ -466,6 +473,7 @@ inline constexpr struct {
     {"native_x_renderer_pipeline_storage", "native_x_renderer.pipeline_storage"},
     {"native_x_renderer_wait_offscreen_pipelines", "native_x_renderer.wait_offscreen_pipelines"},
     {"native_x_renderer_read_back_locks", "native_x_renderer.read_back_locks"},
+    {"native_x_renderer_read_back_cpu_masks", "native_x_renderer.read_back_cpu_masks"},
     {"native_x_renderer_queries_per_use", "native_x_renderer.queries_per_use"},
     {"native_x_renderer_query_wait_ms", "native_x_renderer.query_wait_ms"},
     {"native_x_renderer_query_submit", "native_x_renderer.query_submit"},
@@ -476,6 +484,7 @@ inline constexpr struct {
     {"native_x_renderer_precise_gate", "native_x_renderer.precise_gate"},
     {"native_x_renderer_present_with_swaps", "native_x_renderer.present_with_swaps"},
     {"native_x_renderer_scaling", "native_x_renderer.scaling"},
+    {"native_x_renderer_film_grain", "native_x_renderer.film_grain"},
     {"native_x_renderer_shadow_lift", "native_x_renderer.shadow_lift"},
     {"native_x_renderer_sharpness", "native_x_renderer.sharpness"},
     {"native_x_renderer_resolution_scale", "native_x_renderer.resolution_scale"},

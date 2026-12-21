@@ -1105,11 +1105,14 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
                    sized->scale,
                    textures_kept};
   FillSystemConstants(draw);
-  // Log the exposure input to BC2's final color pass without dumping frames.
-  if (pixel_shader && pixel_shader->GetUcodeDataHash() == 0x1944D8806C47E5B2ull) {
+  // BC2's composite samples a single-channel noise texture at tf2. Only
+  // the final MAD uses c4.rgb, to add (noise - 0.5) * c4 to the graded image.
+  const bool bc2_composite = pixel_shader && pixel_shader->GetUcodeDataHash() == 0x1944D8806C47E5B2ull;
+  const float grain = bc2_composite ? float(std::clamp(GetSettings().film_grain.Get(), 0.0, 1.0)) : 1.0f;
+  if (bc2_composite) {
     static uint32_t samples = 0;
     if (samples++ < 8 || (samples % 600) == 0) {
-      REXLOG_INFO("[native_x_renderer] BC2 composite c3={} frame={}",
+      REXLOG_INFO("[native_x_renderer] BC2 composite film grain={} c3={} frame={}", grain,
                   std::bit_cast<float>(regs[rg::XE_GPU_REG_SHADER_CONSTANT_256_X + 3 * 4]),
                   device_->frames_presented());
     }
@@ -1447,6 +1450,14 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
           std::memcpy(out + size_t(sized_constant - first_register) * 16, host_size, 16);
         }
         apply_offsets(out, first_register, count);
+        // Only change the host upload. Never edit the guest state or read
+        // back the write-combined mapping. Use the packed range's own offset.
+        if (stage && bc2_composite && grain < 1.0f && first_register <= 4 && first_register + count > 4) {
+          float amplitude[3];
+          std::memcpy(amplitude, &regs[first + 4 * 4], sizeof(amplitude));
+          for (float& channel : amplitude) channel *= grain;
+          std::memcpy(out + (4 - first_register) * 16, amplitude, sizeof(amplitude));
+        }
         if (keep) {
           // From the register file, not from `out`: the mapped buffer is write-combined memory, slow to read back
           // (with DLAA in a GH Metallica song, a sixth of the renderer thread's time, D120).

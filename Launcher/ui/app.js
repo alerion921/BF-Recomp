@@ -487,7 +487,7 @@ const BC2_SECTIONS = {
       'native_x_renderer_antialiasing', 'native_x_renderer_dlss_model', 'native_x_renderer_scene_scale',
       'bfbc2_dx_dlssg', 'bfbc2_dx_adaptive_fg', 'bfbc2_vk_dlssg', 'native_x_renderer_frame_generation',
     ],
-    'Image quality': ['native_x_renderer_shadow_lift', 'native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa',
+    'Image quality': ['native_x_renderer_shadow_lift', 'native_x_renderer_film_grain', 'native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa',
       'filtering', 'native_x_renderer_ao', 'present_dither'],
   },
   Display: {

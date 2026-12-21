@@ -102,6 +102,7 @@ Blitter g_blit;
 // The SDK's dialogs over the presented frame (D75). Never destroyed: the runtime's ImGuiDrawer keeps a pointer.
 Overlay& g_overlay = *new Overlay;
 DisplayGamma g_gamma;  // the guest's display gamma ramp, applied when presenting (D36)
+bool g_nis_upscale_only = false;
 Scaling g_scaling;     // the image scaled into the window by FSR 1 or NIS, and sharpened (D115)
 Antialiasing g_aa;     // on the finished scene (D41)
 bool g_scene_antialiased = false;  // this frame's scene copy antialiased already (Profile::scene_resolve_once, D94)
@@ -326,7 +327,7 @@ FrameImage g_frame_generation_image;
 // composed as the frame is: FidelityFX takes the HUD from where the frame differs from it, and does not move it.
 Diligent::RefCntAutoPtr<Diligent::ITexture> g_hudless_copy;
 bool g_hudless_this_frame = false;
-Diligent::RefCntAutoPtr<Diligent::ITexture> g_readback_staging, g_luminance_staging;
+Diligent::RefCntAutoPtr<Diligent::ITexture> g_readback_staging, g_luminance_staging, g_mask_staging;
 FrameImage g_hudless_image;
 int32_t g_present_area[4] = {};
 double g_game_frame_ms = 16.7;
@@ -1736,6 +1737,15 @@ bool IsHalfFloatResolve(rg::xenos::TextureFormat format) {
          format == rg::xenos::TextureFormat::k_16_16_16_16_EXPAND;
 }
 
+// BC2's undergrowth cell masks (as Battlefield 1943's, BF1943 Reborn's D165/D430): 64 x 64 k_8_8_8_8 targets the
+// game draws and resolves, then its jobs read the texture's memory on the CPU to place grass, plants and ground debris.
+// Resolves stay on the host (D70), so without a read back the jobs read zeros (no undergrowth) or the heap's leftovers
+// from an earlier use (plants where none belong, black patches): what moved when the title update changed the heap.
+bool IsCpuMaskResolve(const Command& c) {
+  return c.has_texture && (c.fetch[1] & 0x3F) == uint32_t(rg::xenos::TextureFormat::k_8_8_8_8) &&
+         (c.fetch[2] & 0x1FFF) == 63 && ((c.fetch[2] >> 13) & 0x1FFF) == 63 && (c.fetch[2] >> 26) == 0;
+}
+
 // The final level of BC2's log-luminance reduction is 1x1 RGBA16F.
 // The separate 256x32 RGBA32F target is not the end of that chain.
 // A direct CPU read can bypass TextureLock. Both queues must finish first.
@@ -1744,6 +1754,7 @@ bool NeedsImmediateReadBack(const Command& c) {
       c.surfaces[0].depth || c.r[5] || c.r[6] ||
       ((c.fetch[5] >> 9) & 3) != uint32_t(rg::xenos::DataDimension::k2DOrStacked)) return false;
   const auto format = rg::xenos::TextureFormat(c.fetch[1] & 0x3F);
+  if (IsCpuMaskResolve(c)) return GetSettings().read_back_cpu_masks.Get();
   return (IsHalfFloatResolve(format) && c.fetch[2] == 0) ||
          (format == rg::xenos::TextureFormat::k_32_32_32_32_FLOAT &&
           (c.fetch[2] & 0x1FFF) == 255 && (c.fetch[2] >> 13) == 31);
@@ -1754,10 +1765,12 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
   if (!target || !target->texture) return false;
   const auto format = rg::xenos::TextureFormat(target->guest_format);
   const bool half = IsHalfFloatResolve(format);
-  if (half ? target->format != TEX_FORMAT_RGBA16_FLOAT
-           : (format != rg::xenos::TextureFormat::k_32_32_32_32_FLOAT ||
-              target->format != TEX_FORMAT_RGBA32_FLOAT)) return false;
-  const uint32_t pixel_log2 = half ? 3u : 4u;
+  const bool rgba8 = format == rg::xenos::TextureFormat::k_8_8_8_8;  // the CPU masks (IsCpuMaskResolve)
+  if (rgba8 ? target->format != TEX_FORMAT_RGBA8_UNORM
+      : half ? target->format != TEX_FORMAT_RGBA16_FLOAT
+             : (format != rg::xenos::TextureFormat::k_32_32_32_32_FLOAT ||
+                target->format != TEX_FORMAT_RGBA32_FLOAT)) return false;
+  const uint32_t pixel_log2 = rgba8 ? 2u : half ? 3u : 4u;
   const uint32_t pixel_bytes = 1u << pixel_log2;
   const uint32_t width = target->guest_width, height = target->guest_height;
   if (!width || !height || !target->width || !target->height || target->cube ||
@@ -1766,7 +1779,10 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
   const bool tiled = (c.fetch[0] >> 31) != 0;
   const uint32_t pitch_div_32 = (c.fetch[0] >> 22) & 0x1FF;
   if (pitch_div_32 * 32 < width) return false;
-  const auto endian = rg::xenos::Endian((c.fetch[1] >> 6) & 3);
+  // The masks: the copy's own endian (RB_COPY_DEST_INFO), as BF1943 Reborn's D430, else the fetch constant's.
+  const uint32_t copy_endian = c.dest_info & 7;
+  const auto endian = rg::xenos::Endian(rgba8 && c.dest_info && copy_endian <= 3 ? copy_endian
+                                                                                 : (c.fetch[1] >> 6) & 3);
   const auto layout = rg::texture_util::GetGuestTextureLayout(
       rg::xenos::DataDimension::k2DOrStacked, pitch_div_32, width, height, 1, tiled,
       rg::xenos::TextureFormat(target->guest_format), ((c.fetch[5] >> 11) & 1) != 0, true, 0);
@@ -1784,7 +1800,7 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
                  : (base_y + y) * row_pitch + (base_x + x) * pixel_bytes;
   };
   // Keep the luminance and particle staging textures alive independently.
-  auto& staging = half ? g_luminance_staging : g_readback_staging;
+  auto& staging = rgba8 ? g_mask_staging : half ? g_luminance_staging : g_readback_staging;
   if (!staging || staging->GetDesc().Width != target->width ||
       staging->GetDesc().Height != target->height ||
       staging->GetDesc().Format != target->format) {
@@ -1863,8 +1879,11 @@ void ExecuteResolve(const Command& c) {
   // chosen: with reduced targets (D121) it is then the upscaled image's, at the render scale. With an outer caller in
   // the profile, only the copy from there (D159: the game's other copies of that size through the same function, its
   // composite's after the screen effects, a material's copy in the middle of the scene, do not end the view).
+  const bool upscale_caller = g_profile->upscale_resolve_caller == g_profile->scene_resolve_caller
+                                  ? g_profile->IsSceneResolve(c.caller)
+                                  : c.caller == g_profile->upscale_resolve_caller;
   const bool upscale_copy =
-      g_auto_views && !pause_copy && output_color && c.caller == g_profile->upscale_resolve_caller &&
+      g_auto_views && !pause_copy && output_color && upscale_caller &&
       (!g_profile->upscale_resolve_outer_caller || c.outer_caller == g_profile->upscale_resolve_outer_caller);
   // D159: a second frame that drew nothing of the paused view (no perspective draw into the scene with its depth bound:
   // GH Warriors of Rock's menus, a shot without the band) takes it up at its upscale point, the copy's source and the
@@ -2254,8 +2273,23 @@ void ExecuteResolve(const Command& c) {
   if (immediate && !read_back) {
     static bool warned = false;
     if (!warned) {
-      REXLOG_WARN("[native_x_renderer] BC2 {}x{} float readback failed at {:#x}", width, height, address);
+      REXLOG_WARN("[native_x_renderer] BC2 {}x{} readback failed at {:#x} (guest format {}, host format {})", width,
+                  height, address, format, int(target ? target->format : 0));
       warned = true;
+    }
+  }
+  if (read_back && IsCpuMaskResolve(c)) {
+    // A line for the first 24 and every 500th: whether the masks hold anything, and from where the game resolves them.
+    static uint32_t masks = 0, holding = 0;
+    ++masks;
+    uint32_t set = 0;
+    if (const uint8_t* guest = g_resolved.GuestData(address)) {
+      for (uint32_t i = 0; i < 64 * 64 * 4; ++i) set += guest[i] != 0;
+    }
+    if (set) ++holding;
+    if (masks <= 24 || masks % 500 == 0) {
+      REXLOG_INFO("[native_x_renderer] CPU mask read back #{} ({} held anything): {:#x}, {} of 16384 bytes set, from "
+                  "{:#x} < {:#x}", masks, holding, address, set, c.caller, c.outer_caller);
     }
   }
   g_resolved.Touch(target, ResolveGuestBytes(c.fetch[0], c.fetch[5], format, width, height, slices, cube, volume));
@@ -2648,7 +2682,7 @@ void ComposePicture(ITextureView* srv, uint32_t width, uint32_t height, uint32_t
   auto* context = g_device->context();
   // D163: of the window's size with nothing to scale or sharpen it, the ramp straight into the target.
   const auto& window = g_device->swap_chain()->GetDesc();
-  if (srv && width == window.Width && height == window.Height && !g_scaling.active() &&
+  if (srv && width == window.Width && height == window.Height && (!g_scaling.active() || g_nis_upscale_only) &&
       GetSettings().present_one_pass.Get() &&
       g_gamma.ApplyInto(context, g_blit, srv, width, height, format, swizzle, target)) {
     g_present_area[0] = g_present_area[1] = 0;
@@ -2684,7 +2718,8 @@ void ComposePicture(ITextureView* srv, uint32_t width, uint32_t height, uint32_t
   g_present_area[2] = int32_t(to.width);
   g_present_area[3] = int32_t(to.height);
   // FSR 1, NIS or CAS (D115) take the image after the gamma ramp, its swizzle applied; the stretch otherwise.
-  if (gamma_applied && g_scaling.Apply(context, g_blit, source, width, height, target, to)) return;
+  const bool skip_sharpen = g_nis_upscale_only && width == to.width && height == to.height;
+  if (gamma_applied && !skip_sharpen && g_scaling.Apply(context, g_blit, source, width, height, target, to)) return;
   g_blit.Copy(context, source, Blitter::Source::kColorScaled, from, target, to, options);
 }
 
@@ -3226,7 +3261,7 @@ bool CaptureResolve(const uint8_t* base, const Arguments& a, const PacketScan& s
     for (uint32_t i = 0; i < 4; ++i) c.color[i] = GuestFloat(base, a.r[7] + 4 * i);
   }
   if (flags & 0x200) c.surfaces[4] = ReadBoundSurface(base, device, 4);
-  c.scene_caller = a.lr == g_profile->scene_resolve_caller &&
+  c.scene_caller = g_profile->IsSceneResolve(a.lr) &&
                    (!g_profile->scene_resolve_outer_caller || a.outer_lr == g_profile->scene_resolve_outer_caller);
   c.caller = a.lr;
   c.outer_caller = a.outer_lr;
@@ -3348,6 +3383,7 @@ void DetachTitle() {
   }
   g_readback_staging.Release();
   g_luminance_staging.Release();
+  g_mask_staging.Release();
   g_graphics = nullptr;
   // The guest memory's mirror, the primitive processor and the resolved textures' watch each hold a write listener of
   // the title's context, which the SDK's unload waits for (D196).
@@ -3749,6 +3785,11 @@ bool Initialize(const Profile& profile, GpuHooks* graphics, void* native_window,
   }
   // The filter that scales the image into the window, and sharpens it (D115). With the 3D view scaled up on its own
   // (D174) the filter and the sharpening are the view's: the image is presented as it is.
+  // At native size NVSharpen amplifies BC2's film grain. Keep NIS for
+  // upscaling, and honour an explicit sharpness even at native size.
+  g_nis_upscale_only = profile.title_id == 0x454108A8 && !g_spatial &&
+                       Scaling::ParseFilter(GetSettings().scaling.Get()) == Scaling::Filter::kNis &&
+                       GetSettings().sharpness.Get() < 0.0;
   if (g_spatial) {
     g_scaling.Initialize(device->device(), Scaling::Filter::kBilinear, 0.0f);
   } else {

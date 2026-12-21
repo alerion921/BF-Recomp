@@ -774,7 +774,7 @@ const bfbc2 = (() => {
   for (const k of ['native_x_renderer_antialiasing', 'native_x_renderer_dlss_model',
     'native_x_renderer_frame_generation', 'native_x_renderer_scaling', 'native_x_renderer_sharpness',
     'native_x_renderer_resolution_scale', 'native_x_renderer_scene_scale', 'native_x_renderer_ao',
-    'native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale', 'native_x_renderer_shadow_lift',
+    'native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale', 'native_x_renderer_shadow_lift', 'native_x_renderer_film_grain',
     'native_x_renderer_present_mode', 'native_x_renderer_window_present_mode'])
     keys[k] = k.replace(/^native_x_renderer_/, 'native_x_renderer.');
 

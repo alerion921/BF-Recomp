@@ -16,8 +16,11 @@ const native_x_renderer::Profile& NativeXRendererProfile() {
     // pass goes through that wrapper at the same size check, so take the frame's first 1280x720
     // resolve; the output-size copy from 0x833C38C0 is a later post-process composite.
     p.scene_resolve_caller = 0x833AF1AC;
+    // Multiplayer Update 3 and TU6 game_03 call the DLC's Resolve (82B5A330)
+    // from their copies of the wrapper. Skip each one's later composite too.
+    p.scene_resolve_aliases = {0x82EDB74C, 0x82EDC324};
     p.scene_resolve_once = true;
-    p.scene_resolve_skip_outer_callers = {0x833C38C0, 0, 0, 0};
+    p.scene_resolve_skip_outer_callers = {0x833C38C0, 0x82EF0448, 0x82EF0A10, 0};
     p.upscale_resolve_caller = 0x833AF1AC;
     p.unscaled_screen_fractions = true;
 

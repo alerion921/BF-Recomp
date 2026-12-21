@@ -25,20 +25,10 @@ includes = [
 ]
 # BEGIN launcher DLC module (written by BF Recomp Launcher's DLC support step)
 [[modules]]
-guest_path = "game:/game.xex#83201ac8"
+guest_path = "game:/game.xex#83200e28"
 file_path = "game/recomp-dlc/GameDlc.xex"
 out_directory_path = "generated/gamedlc"
 includes = [
-    "config/dlc/83201ac8.toml",
+    "config/dlc/83200e28.toml",
 ]
 # END launcher DLC module
-
-# BEGIN launcher PS Restored module (written by BF Recomp Launcher's DLC support step)
-[[modules]]
-guest_path = "game:/plugins/psrestored-bfbc2.xex"
-file_path = "game/plugins/PsRestored.xex"
-out_directory_path = "generated/psrestored"
-includes = [
-    "config/plugins/psrestored.toml",
-]
-# END launcher PS Restored module

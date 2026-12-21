@@ -1,0 +1,586 @@
+diff --git a/BFBC2-recomp/recomplauncher.json b/BFBC2-recomp/recomplauncher.json
+index befdd1d..74cc174 100644
+--- a/BFBC2-recomp/recomplauncher.json
++++ b/BFBC2-recomp/recomplauncher.json
+@@ -323,6 +323,13 @@
+       ],
+       "defaults": {"native_x_renderer_scaling":"\"bilinear\""}
+     },
++    {
++      "id": "native_x_renderer_film_grain", "label": "Film grain", "group": "Graphics",
++      "when": {"gpu_backend":"\"native\""},
++      "help": "Controls the grain added by BC2's final color pass. Zero disables it. One restores the original strength. Adjust live in F1.",
++      "slider": {"key":"native_x_renderer_film_grain", "min":0, "max":1, "step":0.05, "format":"%.2f"},
++      "defaults": {"native_x_renderer_film_grain":"0.0"}
++    },
+     {
+       "id": "native_x_renderer_shadow_lift", "label": "Shadow brightness", "group": "Graphics",
+       "when": {"gpu_backend":"\"native\""},
+@@ -333,7 +340,7 @@
+     {
+       "id": "native_x_renderer_sharpness", "label": "Output sharpening", "group": "Upscaling",
+       "when": {"gpu_backend":"\"native\""},
+-      "help": "Auto uses the filter default. Zero disables sharpening.",
++      "help": "Auto uses the filter default and skips NIS sharpening at native size to reduce grain. Zero disables sharpening.",
+       "slider": {"key":"native_x_renderer_sharpness", "min":-1, "max":1, "step":0.05, "format":"%.2f"},
+       "defaults": {"native_x_renderer_sharpness":"-1.0"}
+     },
+diff --git a/BFBC2-recomp/src/bfbc2_settings_dialog.cpp b/BFBC2-recomp/src/bfbc2_settings_dialog.cpp
+index 64c5e92..e914e2a 100644
+--- a/BFBC2-recomp/src/bfbc2_settings_dialog.cpp
++++ b/BFBC2-recomp/src/bfbc2_settings_dialog.cpp
+@@ -692,12 +692,36 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
+         ImGui::TextDisabled("Most NativeXRenderer options take effect after restarting BC2.");
+         ImGui::Separator();
+ 
++        constexpr auto kGrain = "native_x_renderer.film_grain";
++        float grain = static_cast<float>(rex::cvar::Query<double>(kGrain));
++        if (ImGui::SliderFloat("Film grain", &grain, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
++          Apply(kGrain, std::to_string(grain));
++        }
++        ImGui::TextDisabled("Live. 0 = off, 1 = original.");
+         constexpr auto kShadowLift = "native_x_renderer.shadow_lift";
+         float lift = static_cast<float>(rex::cvar::Query<double>(kShadowLift));
+         if (ImGui::SliderFloat("Shadow brightness", &lift, 0.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+           Apply(kShadowLift, std::to_string(lift));
+         }
+         ImGui::TextDisabled("Live. 0 = original, 1 = corrected. Also affects the in-game HUD.");
++        if (ImGui::TreeNode("Terrain diagnostics")) {
++          constexpr auto kView = "native_x_renderer.terrain_view";
++          constexpr auto kHeight = "native_x_renderer.terrain_offset";
++          int view = rex::cvar::Query<int32_t>(kView);
++          if (ImGui::Combo("Terrain view", &view, "Dynamic\0Specialized (previous)\0Neutral lighting\0")) {
++            rex::cvar::SetFlagByName(kView, std::to_string(view));
++          }
++          float height = static_cast<float>(rex::cvar::Query<double>(kHeight));
++          if (ImGui::SliderFloat("Height offset", &height, -2.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
++            rex::cvar::SetFlagByName(kHeight, std::to_string(height));
++          }
++          ImGui::TextDisabled("Visual comparison only. Resets on exit. Collision stays unchanged.");
++          if (ImGui::Button("Reset terrain view")) {
++            rex::cvar::SetFlagByName(kView, "0");
++            rex::cvar::SetFlagByName(kHeight, "0");
++          }
++          ImGui::TreePop();
++        }
+         ImGui::Separator();
+         ImGui::TextUnformatted("Upscaling and antialiasing");
+         constexpr std::array<const char*, 13> kNativeAaModes = {
+diff --git a/BFBC2-recomp/src/native_x_renderer_bfbc2.cpp b/BFBC2-recomp/src/native_x_renderer_bfbc2.cpp
+index 8e9b266..898b4b3 100644
+--- a/BFBC2-recomp/src/native_x_renderer_bfbc2.cpp
++++ b/BFBC2-recomp/src/native_x_renderer_bfbc2.cpp
+@@ -16,8 +16,11 @@ const native_x_renderer::Profile& NativeXRendererProfile() {
+     // pass goes through that wrapper at the same size check, so take the frame's first 1280x720
+     // resolve; the output-size copy from 0x833C38C0 is a later post-process composite.
+     p.scene_resolve_caller = 0x833AF1AC;
++    // Multiplayer Update 3 and TU6 game_03 call the DLC's Resolve (82B5A330)
++    // from their copies of the wrapper. Skip each one's later composite too.
++    p.scene_resolve_aliases = {0x82EDB74C, 0x82EDC324};
+     p.scene_resolve_once = true;
+-    p.scene_resolve_skip_outer_callers = {0x833C38C0, 0, 0, 0};
++    p.scene_resolve_skip_outer_callers = {0x833C38C0, 0x82EF0448, 0x82EF0A10, 0};
+     p.upscale_resolve_caller = 0x833AF1AC;
+     p.unscaled_screen_fractions = true;
+ 
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/docs/decisions.md b/BFBC2-recomp/third_party/native_x_renderer/docs/decisions.md
+index 3939c6d..6e40f2e 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/docs/decisions.md
++++ b/BFBC2-recomp/third_party/native_x_renderer/docs/decisions.md
+@@ -7206,3 +7206,18 @@ across the display's blank, and D172 leaves a few unshown at each pass.
+ 6.26 ms frames, nothing waited for the GPU and no frame unshown after the loading. One earlier boot, the first after
+ the build, waited for the GPU in every window (57 frames unshown); not seen again, its cause not known. The player's
+ display not tried yet.
++
++## D-next-6 — BC2's 64 x 64 CPU masks read back as they are resolved (2026-12-21, Claude for BFBC2)
++
++**Why:** grass, plants and ground debris missing and black patches on the ground (Valparaiso and Atacama Onslaught),
++worse after Title Update 6. Battlefield 1943 Reborn's NativeXRenderer (D165, D430) found the same Frostbite system:
++for each undergrowth cell the game draws a 64 x 64 mask (guest format 6), resolves it, and CPU jobs read the
++texture's memory to place the plants. Resolves stay on the host (D70), so the jobs read zeros or the heap's
++leftovers. BC2 log 206: 52 such resolve targets (0x4000 apart, 3 colour targets and a depth at 64 x 64), none sampled
++by a draw, none read back.
++**What:** `IsCpuMaskResolve` (64 x 64 k_8_8_8_8, 2D, base level) joins BC2's immediate read backs: the game thread waits
++for the resolve as for the luminance chain, and `ReadBackResolved` (now RGBA8 too, the copy's endian from
++RB_COPY_DEST_INFO) writes the texels to guest memory before Touch. `native_x_renderer.read_back_cpu_masks` (default
++true) turns it off. The log lists the first 24 and every 500th with their callers and how many bytes were set.
++**Not taken (yet):** BF1943's D264 quad predication of the ground shaders (a translator change across their SDK fork);
++FoldLayerJumps stands in for it here.
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/include/native_x_renderer/native_x_renderer.h b/BFBC2-recomp/third_party/native_x_renderer/include/native_x_renderer/native_x_renderer.h
+index ddc2f20..cd86080 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/include/native_x_renderer/native_x_renderer.h
++++ b/BFBC2-recomp/third_party/native_x_renderer/include/native_x_renderer/native_x_renderer.h
+@@ -157,6 +157,12 @@ struct Profile {
+   // that copy, a texture of the game's output size (resolves from the same caller to other sizes are not
+   // the scene). 0: no antialiasing.
+   uint32_t scene_resolve_caller = 0;
++  // Alternate modules can link the same scene-copy wrapper at other addresses.
++  std::array<uint32_t, 2> scene_resolve_aliases{};
++  bool IsSceneResolve(uint32_t caller) const {
++    return scene_resolve_caller && caller &&
++           (caller == scene_resolve_caller || caller == scene_resolve_aliases[0] || caller == scene_resolve_aliases[1]);
++  }
+   // When the game resolves through a function of its own that every resolve goes through (GRAW), the return
+   // address one level up as well, in the function that called that one (D65; the trace prints both, as
+   // "from <caller> < <its caller>"). It is read from the frame's LR slot, which __savegprlr fills: a game
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/src/draw.cpp b/BFBC2-recomp/third_party/native_x_renderer/src/draw.cpp
+index ba8537e..aeae499 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/src/draw.cpp
++++ b/BFBC2-recomp/third_party/native_x_renderer/src/draw.cpp
+@@ -47,6 +47,27 @@ namespace reg = rex::xenos::reg;
+ namespace draw_util = rg::draw_util;
+ using Translator = rg::SPIRVShaderTranslator;
+ 
++// BC2's terrain meshes and their depth passes read the same unscaled R16
++// height field at tf22. The two depth-only programs place the world offset
++// in c9, while the material programs place it in c21. Never move other meshes.
++static uint32_t TerrainOffsetRegister(uint64_t vertex_hash) {
++  switch (vertex_hash) {
++    case 0x1FE4245B0455594CULL:
++    case 0xFF2941C69F2D97DAULL:
++      return 9;
++    case 0x46A43941EA0DCE82ULL:
++    case 0x4F74A5A930C7C279ULL:
++    case 0x774B76EF88B3F90AULL:
++    case 0x8D409C5AC74EBA62ULL:
++    case 0x9F1B9D1FA545C4C5ULL:
++    case 0xA3DE0120414D58A8ULL:
++    case 0xBA255752A90AEE0EULL:
++      return 21;
++    default:
++      return 0;
++  }
++}
++
+ // What one draw computed, for the system constants.
+ struct DrawContext {
+   const rg::RegisterFile* regs;
+@@ -1105,11 +1126,14 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
+                    sized->scale,
+                    textures_kept};
+   FillSystemConstants(draw);
+-  // Log the exposure input to BC2's final color pass without dumping frames.
+-  if (pixel_shader && pixel_shader->GetUcodeDataHash() == 0x1944D8806C47E5B2ull) {
++  // BC2's composite samples a single-channel noise texture at tf2. Only
++  // the final MAD uses c4.rgb, to add (noise - 0.5) * c4 to the graded image.
++  const bool bc2_composite = pixel_shader && pixel_shader->GetUcodeDataHash() == 0x1944D8806C47E5B2ull;
++  const float grain = bc2_composite ? float(std::clamp(GetSettings().film_grain.Get(), 0.0, 1.0)) : 1.0f;
++  if (bc2_composite) {
+     static uint32_t samples = 0;
+     if (samples++ < 8 || (samples % 600) == 0) {
+-      REXLOG_INFO("[native_x_renderer] BC2 composite c3={} frame={}",
++      REXLOG_INFO("[native_x_renderer] BC2 composite film grain={} c3={} frame={}", grain,
+                   std::bit_cast<float>(regs[rg::XE_GPU_REG_SHADER_CONSTANT_256_X + 3 * 4]),
+                   device_->frames_presented());
+     }
+@@ -1216,7 +1240,13 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
+   }
+   // D146: the pipeline with the pixel shader specialized to those constants, once compiled.
+   IPipelineState* pso = pipeline->pso;
+-  if (vertex_shader && vertex_shader->GetUcodeDataHash() == 0xA3DE0120414D58A8ULL) {
++  const uint32_t terrain_offset_reg = (used_texture_mask & (1u << 22)) &&
++      regs.GetTextureFetch(22).format == xenos::TextureFormat::k_16
++      ? TerrainOffsetRegister(vertex_shader->GetUcodeDataHash()) : 0;
++  const int terrain_view = terrain_offset_reg ? GetSettings().terrain_view.Get() : 0;
++  const float terrain_offset = terrain_offset_reg
++      ? float(std::clamp(GetSettings().terrain_offset.Get(), -2.0, 2.0)) : 0.0f;
++  if (terrain_offset_reg && vertex_shader->GetUcodeDataHash() == 0xA3DE0120414D58A8ULL) {
+     uint32_t dbg_bucket = uint32_t(device_->frames_presented() / 450);
+     static int gameplay_terrain_logs = 0;
+     if (dbg_bucket == 8 && gameplay_terrain_logs < 8) {
+@@ -1307,7 +1337,10 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
+       }
+     }
+   }
+-  if (pixel_shader && shaders_->specialize() && pipeline->signature && !pipeline->motion) {
++  // Keep terrain texture signs, swizzles and scale flags dynamic across
++  // tile changes. Leave the old specialized variants available for comparison.
++  if ((!terrain_offset_reg || terrain_view == 1) && pixel_shader && shaders_->specialize() &&
++      pipeline->signature && !pipeline->motion) {
+     pso = ChoosePipeline(*pipeline, state, *pixel_shader, pixel_modification_value);
+   }
+   {
+@@ -1447,6 +1480,31 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
+           std::memcpy(out + size_t(sized_constant - first_register) * 16, host_size, 16);
+         }
+         apply_offsets(out, first_register, count);
++        // Only change the host upload. Never edit the guest state or read
++        // back the write-combined mapping. Use the packed range's own offset.
++        if (stage && bc2_composite && grain < 1.0f && first_register <= 4 && first_register + count > 4) {
++          float amplitude[3];
++          std::memcpy(amplitude, &regs[first + 4 * 4], sizeof(amplitude));
++          for (float& channel : amplitude) channel *= grain;
++          std::memcpy(out + (4 - first_register) * 16, amplitude, sizeof(amplitude));
++        }
++        if (terrain_offset_reg) {
++          if (!stage && terrain_offset != 0.0f && terrain_offset_reg >= first_register &&
++              terrain_offset_reg < first_register + count) {
++            const float y = std::bit_cast<float>(uint32_t(regs[first + terrain_offset_reg * 4 + 1])) + terrain_offset;
++            std::memcpy(out + (terrain_offset_reg - first_register) * 16 + 4, &y, sizeof(y));
++          }
++          // Terrain PS combines ambient c4/c5 and direct illumination c6.
++          // Leave the texture blend, heights, shadow lookup and alpha intact.
++          if (stage && terrain_view == 2 && terrain_offset_reg == 21) {
++            for (uint32_t r = 4; r <= 6; ++r) {
++              if (r < first_register || r >= first_register + count) continue;
++              const float light = r == 6 ? 0.0f : 0.25f;
++              const float rgb[] = {light, light, light};
++              std::memcpy(out + (r - first_register) * 16, rgb, sizeof(rgb));
++            }
++          }
++        }
+         if (keep) {
+           // From the register file, not from `out`: the mapped buffer is write-combined memory, slow to read back
+           // (with DLAA in a GH Metallica song, a sixth of the renderer thread's time, D120).
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/src/gamma.cpp b/BFBC2-recomp/third_party/native_x_renderer/src/gamma.cpp
+index 3dce0b6..e82f342 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/src/gamma.cpp
++++ b/BFBC2-recomp/third_party/native_x_renderer/src/gamma.cpp
+@@ -69,7 +69,11 @@ void DisplayGamma::Update(IDeviceContext* context) {
+   if (lift > 0.0) {
+     for (uint32_t i = 1; i < 255; ++i) {
+       const double x = i / 255.0;
+-      const uint32_t delta = uint32_t(std::lround(1023.0 * lift * std::min(0.5 * x, 0.09 * (1.0 - x))));
++      // The shadow compensation alone brings the middle of BC2's ramp
++      // nearly back to neutral. Lift the midtones too, without a black offset.
++      const double shadows = std::min(0.5 * x, 0.09 * (1.0 - x));
++      const double midtones = 0.30 * x * (1.0 - x);
++      const uint32_t delta = uint32_t(std::lround(1023.0 * lift * (shadows + midtones)));
+       const uint32_t entry = ramp_.table[i];
+       uint32_t result = entry & 0xC0000000u;
+       for (uint32_t shift : {0u, 10u, 20u}) {
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.cpp b/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.cpp
+index 5023536..bba066a 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.cpp
++++ b/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.cpp
+@@ -193,8 +193,8 @@ const std::vector<spirv::ResourceName> kLoadShaderNames = {
+ // Indexed by xenos::TextureFormat. The SDK's D3D12 table (DiligentCore's formats are DXGI's), with these
+ // changes:
+ //   - formats whose DiligentCore Vulkan mapping does not match the DXGI layout: 2_10_10_10 keeps the format
+-//     and swaps red and blue in the swizzle; 5_6_5 and 4_4_4_4 are expanded to RGBA8 (as the SDK's Vulkan
+-//     backend does when the 16-bit formats are unsupported); DXT3A_AS_1_1_1_1 is not supported yet;
++//     and swaps red and blue in the swizzle; 4_4_4_4 and the fallback for 5_6_5 expand to RGBA8;
++//     DXT3A_AS_1_1_1_1 is not supported yet;
+ //   - Y'CbCr formats use their RGB8 decompression.
+ // 1_5_5_5 is the D3D12 table's B5G5R5A1 (D105): with NativeXRenderer's DiligentCore patch 0008, B5G5R5A1_UNORM is
+ // Vulkan's A1R5G5B5_UNORM_PACK16, Direct3D's bit layout, as in the SDK's Vulkan backend.
+@@ -280,6 +280,16 @@ const GuestTextures::HostFormat GuestTextures::kHostFormats[64] = {
+ };
+ 
+ const GuestTextures::HostFormat& GuestTextures::GetHostFormat(TextureKey key) const {
++  // BC2 uses packed RGB565 for the terrain layer inputs on some maps. Xenos
++  // puts red in bits 0..4, as does Diligent Vulkan's B5G6R5_UNORM_PACK16.
++  // The existing raw 16-bit loader handles tiling, endianness and packed mips.
++  // Keep the Xenos blue replication for guest swizzles reading alpha.
++  if (packed_565_ && key.format == xenos::TextureFormat::k_5_6_5 &&
++      key.dimension == xenos::DataDimension::k2DOrStacked) {
++    static const HostFormat packed{TEX_FORMAT_B5G6R5_UNORM, kLoadShaderIndex16bpb, false,
++                                   REXGPU_SWIZZLE_RGBB};
++    return packed;
++  }
+   const HostFormat& host_format = kHostFormats[uint32_t(key.format)];
+   if (!host_format.block_compressed) return host_format;
+   // Decompressed when the size is not a multiple of the block (as the SDK's D3D12 backend does), or without
+@@ -386,6 +396,13 @@ GuestTextures::GuestTextures(const rg::RegisterFile& registers, GuestMemory& mem
+ GuestTextures::~GuestTextures() { DestroyAllTextures(true); }
+ 
+ bool GuestTextures::Initialize() {
++  if (device_->GetDeviceInfo().IsVulkanDevice()) {
++    const auto& info = device_->GetTextureFormatInfoExt(TEX_FORMAT_B5G6R5_UNORM);
++    packed_565_ = info.Supported && info.Filterable && (info.BindFlags & BIND_SHADER_RESOURCE) &&
++                  (info.Dimensions & RESOURCE_DIMENSION_SUPPORT_TEX_2D_ARRAY);
++  }
++  REXLOG_INFO("[native_x_renderer] RGB565 2D material textures: {}",
++              packed_565_ ? "native B5G6R5" : "RGBA8 expansion");
+   block_compression_ = device_->GetDeviceInfo().Features.TextureCompressionBC == DEVICE_FEATURE_STATE_ENABLED;
+   if (!block_compression_) REXLOG_WARN("[native_x_renderer] no BC texture formats: compressed textures are decompressed");
+   struct Code {
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.h b/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.h
+index c954f32..8107f53 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.h
++++ b/BFBC2-recomp/third_party/native_x_renderer/src/guest_textures.h
+@@ -119,6 +119,7 @@ class GuestTextures final : public rex::gpu::TextureCache {
+   // The load shaders' output, copied into the textures: one buffer for every load, grown as a texture needs (D108).
+   Diligent::RefCntAutoPtr<Diligent::IBuffer> scratch_;
+   uint64_t scratch_size_ = 0;
++  bool packed_565_ = false;
+   bool block_compression_ = false;  // the device has the BC formats
+   // The fetch constants as RequestTextures last saw them, for the ones in `seen_mask_` (D83).
+   std::array<std::array<uint32_t, 6>, 32> seen_{};
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/src/renderer.cpp b/BFBC2-recomp/third_party/native_x_renderer/src/renderer.cpp
+index 4bfba18..3ba0747 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/src/renderer.cpp
++++ b/BFBC2-recomp/third_party/native_x_renderer/src/renderer.cpp
+@@ -102,6 +102,7 @@ Blitter g_blit;
+ // The SDK's dialogs over the presented frame (D75). Never destroyed: the runtime's ImGuiDrawer keeps a pointer.
+ Overlay& g_overlay = *new Overlay;
+ DisplayGamma g_gamma;  // the guest's display gamma ramp, applied when presenting (D36)
++bool g_nis_upscale_only = false;
+ Scaling g_scaling;     // the image scaled into the window by FSR 1 or NIS, and sharpened (D115)
+ Antialiasing g_aa;     // on the finished scene (D41)
+ bool g_scene_antialiased = false;  // this frame's scene copy antialiased already (Profile::scene_resolve_once, D94)
+@@ -326,7 +327,7 @@ FrameImage g_frame_generation_image;
+ // composed as the frame is: FidelityFX takes the HUD from where the frame differs from it, and does not move it.
+ Diligent::RefCntAutoPtr<Diligent::ITexture> g_hudless_copy;
+ bool g_hudless_this_frame = false;
+-Diligent::RefCntAutoPtr<Diligent::ITexture> g_readback_staging, g_luminance_staging;
++Diligent::RefCntAutoPtr<Diligent::ITexture> g_readback_staging, g_luminance_staging, g_mask_staging;
+ FrameImage g_hudless_image;
+ int32_t g_present_area[4] = {};
+ double g_game_frame_ms = 16.7;
+@@ -1736,6 +1737,15 @@ bool IsHalfFloatResolve(rg::xenos::TextureFormat format) {
+          format == rg::xenos::TextureFormat::k_16_16_16_16_EXPAND;
+ }
+ 
++// BC2's undergrowth cell masks (as Battlefield 1943's, BF1943 Reborn's D165/D430): 64 x 64 k_8_8_8_8 targets the
++// game draws and resolves, then its jobs read the texture's memory on the CPU to place grass, plants and ground debris.
++// Resolves stay on the host (D70), so without a read back the jobs read zeros (no undergrowth) or the heap's leftovers
++// from an earlier use (plants where none belong, black patches): what moved when the title update changed the heap.
++bool IsCpuMaskResolve(const Command& c) {
++  return c.has_texture && (c.fetch[1] & 0x3F) == uint32_t(rg::xenos::TextureFormat::k_8_8_8_8) &&
++         (c.fetch[2] & 0x1FFF) == 63 && ((c.fetch[2] >> 13) & 0x1FFF) == 63 && (c.fetch[2] >> 26) == 0;
++}
++
+ // The final level of BC2's log-luminance reduction is 1x1 RGBA16F.
+ // The separate 256x32 RGBA32F target is not the end of that chain.
+ // A direct CPU read can bypass TextureLock. Both queues must finish first.
+@@ -1744,6 +1754,7 @@ bool NeedsImmediateReadBack(const Command& c) {
+       c.surfaces[0].depth || c.r[5] || c.r[6] ||
+       ((c.fetch[5] >> 9) & 3) != uint32_t(rg::xenos::DataDimension::k2DOrStacked)) return false;
+   const auto format = rg::xenos::TextureFormat(c.fetch[1] & 0x3F);
++  if (IsCpuMaskResolve(c)) return GetSettings().read_back_cpu_masks.Get();
+   return (IsHalfFloatResolve(format) && c.fetch[2] == 0) ||
+          (format == rg::xenos::TextureFormat::k_32_32_32_32_FLOAT &&
+           (c.fetch[2] & 0x1FFF) == 255 && (c.fetch[2] >> 13) == 31);
+@@ -1754,10 +1765,12 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
+   if (!target || !target->texture) return false;
+   const auto format = rg::xenos::TextureFormat(target->guest_format);
+   const bool half = IsHalfFloatResolve(format);
+-  if (half ? target->format != TEX_FORMAT_RGBA16_FLOAT
+-           : (format != rg::xenos::TextureFormat::k_32_32_32_32_FLOAT ||
+-              target->format != TEX_FORMAT_RGBA32_FLOAT)) return false;
+-  const uint32_t pixel_log2 = half ? 3u : 4u;
++  const bool rgba8 = format == rg::xenos::TextureFormat::k_8_8_8_8;  // the CPU masks (IsCpuMaskResolve)
++  if (rgba8 ? target->format != TEX_FORMAT_RGBA8_UNORM
++      : half ? target->format != TEX_FORMAT_RGBA16_FLOAT
++             : (format != rg::xenos::TextureFormat::k_32_32_32_32_FLOAT ||
++                target->format != TEX_FORMAT_RGBA32_FLOAT)) return false;
++  const uint32_t pixel_log2 = rgba8 ? 2u : half ? 3u : 4u;
+   const uint32_t pixel_bytes = 1u << pixel_log2;
+   const uint32_t width = target->guest_width, height = target->guest_height;
+   if (!width || !height || !target->width || !target->height || target->cube ||
+@@ -1766,7 +1779,10 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
+   const bool tiled = (c.fetch[0] >> 31) != 0;
+   const uint32_t pitch_div_32 = (c.fetch[0] >> 22) & 0x1FF;
+   if (pitch_div_32 * 32 < width) return false;
+-  const auto endian = rg::xenos::Endian((c.fetch[1] >> 6) & 3);
++  // The masks: the copy's own endian (RB_COPY_DEST_INFO), as BF1943 Reborn's D430, else the fetch constant's.
++  const uint32_t copy_endian = c.dest_info & 7;
++  const auto endian = rg::xenos::Endian(rgba8 && c.dest_info && copy_endian <= 3 ? copy_endian
++                                                                                 : (c.fetch[1] >> 6) & 3);
+   const auto layout = rg::texture_util::GetGuestTextureLayout(
+       rg::xenos::DataDimension::k2DOrStacked, pitch_div_32, width, height, 1, tiled,
+       rg::xenos::TextureFormat(target->guest_format), ((c.fetch[5] >> 11) & 1) != 0, true, 0);
+@@ -1784,7 +1800,7 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
+                  : (base_y + y) * row_pitch + (base_x + x) * pixel_bytes;
+   };
+   // Keep the luminance and particle staging textures alive independently.
+-  auto& staging = half ? g_luminance_staging : g_readback_staging;
++  auto& staging = rgba8 ? g_mask_staging : half ? g_luminance_staging : g_readback_staging;
+   if (!staging || staging->GetDesc().Width != target->width ||
+       staging->GetDesc().Height != target->height ||
+       staging->GetDesc().Format != target->format) {
+@@ -1863,8 +1879,11 @@ void ExecuteResolve(const Command& c) {
+   // chosen: with reduced targets (D121) it is then the upscaled image's, at the render scale. With an outer caller in
+   // the profile, only the copy from there (D159: the game's other copies of that size through the same function, its
+   // composite's after the screen effects, a material's copy in the middle of the scene, do not end the view).
++  const bool upscale_caller = g_profile->upscale_resolve_caller == g_profile->scene_resolve_caller
++                                  ? g_profile->IsSceneResolve(c.caller)
++                                  : c.caller == g_profile->upscale_resolve_caller;
+   const bool upscale_copy =
+-      g_auto_views && !pause_copy && output_color && c.caller == g_profile->upscale_resolve_caller &&
++      g_auto_views && !pause_copy && output_color && upscale_caller &&
+       (!g_profile->upscale_resolve_outer_caller || c.outer_caller == g_profile->upscale_resolve_outer_caller);
+   // D159: a second frame that drew nothing of the paused view (no perspective draw into the scene with its depth bound:
+   // GH Warriors of Rock's menus, a shot without the band) takes it up at its upscale point, the copy's source and the
+@@ -2254,10 +2273,25 @@ void ExecuteResolve(const Command& c) {
+   if (immediate && !read_back) {
+     static bool warned = false;
+     if (!warned) {
+-      REXLOG_WARN("[native_x_renderer] BC2 {}x{} float readback failed at {:#x}", width, height, address);
++      REXLOG_WARN("[native_x_renderer] BC2 {}x{} readback failed at {:#x} (guest format {}, host format {})", width,
++                  height, address, format, int(target ? target->format : 0));
+       warned = true;
+     }
+   }
++  if (read_back && IsCpuMaskResolve(c)) {
++    // A line for the first 24 and every 500th: whether the masks hold anything, and from where the game resolves them.
++    static uint32_t masks = 0, holding = 0;
++    ++masks;
++    uint32_t set = 0;
++    if (const uint8_t* guest = g_resolved.GuestData(address)) {
++      for (uint32_t i = 0; i < 64 * 64 * 4; ++i) set += guest[i] != 0;
++    }
++    if (set) ++holding;
++    if (masks <= 24 || masks % 500 == 0) {
++      REXLOG_INFO("[native_x_renderer] CPU mask read back #{} ({} held anything): {:#x}, {} of 16384 bytes set, from "
++                  "{:#x} < {:#x}", masks, holding, address, set, c.caller, c.outer_caller);
++    }
++  }
+   g_resolved.Touch(target, ResolveGuestBytes(c.fetch[0], c.fetch[5], format, width, height, slices, cube, volume));
+   if (read_back) g_resolved.ReadBackDone(*target);
+   ++g_stats.resolves;
+@@ -2648,7 +2682,7 @@ void ComposePicture(ITextureView* srv, uint32_t width, uint32_t height, uint32_t
+   auto* context = g_device->context();
+   // D163: of the window's size with nothing to scale or sharpen it, the ramp straight into the target.
+   const auto& window = g_device->swap_chain()->GetDesc();
+-  if (srv && width == window.Width && height == window.Height && !g_scaling.active() &&
++  if (srv && width == window.Width && height == window.Height && (!g_scaling.active() || g_nis_upscale_only) &&
+       GetSettings().present_one_pass.Get() &&
+       g_gamma.ApplyInto(context, g_blit, srv, width, height, format, swizzle, target)) {
+     g_present_area[0] = g_present_area[1] = 0;
+@@ -2684,7 +2718,8 @@ void ComposePicture(ITextureView* srv, uint32_t width, uint32_t height, uint32_t
+   g_present_area[2] = int32_t(to.width);
+   g_present_area[3] = int32_t(to.height);
+   // FSR 1, NIS or CAS (D115) take the image after the gamma ramp, its swizzle applied; the stretch otherwise.
+-  if (gamma_applied && g_scaling.Apply(context, g_blit, source, width, height, target, to)) return;
++  const bool skip_sharpen = g_nis_upscale_only && width == to.width && height == to.height;
++  if (gamma_applied && !skip_sharpen && g_scaling.Apply(context, g_blit, source, width, height, target, to)) return;
+   g_blit.Copy(context, source, Blitter::Source::kColorScaled, from, target, to, options);
+ }
+ 
+@@ -3226,7 +3261,7 @@ bool CaptureResolve(const uint8_t* base, const Arguments& a, const PacketScan& s
+     for (uint32_t i = 0; i < 4; ++i) c.color[i] = GuestFloat(base, a.r[7] + 4 * i);
+   }
+   if (flags & 0x200) c.surfaces[4] = ReadBoundSurface(base, device, 4);
+-  c.scene_caller = a.lr == g_profile->scene_resolve_caller &&
++  c.scene_caller = g_profile->IsSceneResolve(a.lr) &&
+                    (!g_profile->scene_resolve_outer_caller || a.outer_lr == g_profile->scene_resolve_outer_caller);
+   c.caller = a.lr;
+   c.outer_caller = a.outer_lr;
+@@ -3348,6 +3383,7 @@ void DetachTitle() {
+   }
+   g_readback_staging.Release();
+   g_luminance_staging.Release();
++  g_mask_staging.Release();
+   g_graphics = nullptr;
+   // The guest memory's mirror, the primitive processor and the resolved textures' watch each hold a write listener of
+   // the title's context, which the SDK's unload waits for (D196).
+@@ -3749,6 +3785,11 @@ bool Initialize(const Profile& profile, GpuHooks* graphics, void* native_window,
+   }
+   // The filter that scales the image into the window, and sharpens it (D115). With the 3D view scaled up on its own
+   // (D174) the filter and the sharpening are the view's: the image is presented as it is.
++  // At native size NVSharpen amplifies BC2's film grain. Keep NIS for
++  // upscaling, and honour an explicit sharpness even at native size.
++  g_nis_upscale_only = profile.title_id == 0x454108A8 && !g_spatial &&
++                       Scaling::ParseFilter(GetSettings().scaling.Get()) == Scaling::Filter::kNis &&
++                       GetSettings().sharpness.Get() < 0.0;
+   if (g_spatial) {
+     g_scaling.Initialize(device->device(), Scaling::Filter::kBilinear, 0.0f);
+   } else {
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/src/settings.h b/BFBC2-recomp/third_party/native_x_renderer/src/settings.h
+index 7cb1c83..8153d74 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/src/settings.h
++++ b/BFBC2-recomp/third_party/native_x_renderer/src/settings.h
+@@ -27,6 +27,11 @@ class Settings final : public rex::SettingOwner {
+               ::rex::kInitOnly);
+ 
+   // gamma.cpp
++  REX_SETTING(f64, film_grain, 0.0, "BC2 composite film grain strength (live). 0 disables it, 1 is original.");
++  REX_SETTING(i32, terrain_view, 0, "BC2 terrain comparison: 0 dynamic, 1 specialized, 2 neutral lighting.",
++              ::rex::kNoSave);
++  REX_SETTING(f64, terrain_offset, 0.0, "BC2 terrain height comparison in world units, for this session only.",
++              ::rex::kNoSave);
+   REX_SETTING(f64, shadow_lift, 1.0,
+               "BC2 display shadow brightness (live). 0 uses the console gamma table unchanged, "
+               "1 compensates for its dark shadows, 2 gives the strongest lift.");
+@@ -180,6 +185,12 @@ class Settings final : public rex::SettingOwner {
+                     "lock returns, as the console's memory holds the resolve (D171): the CPU reads what the GPU drew "
+                     "(Rock Band 2's faces and instrument finishes). Needs the game's TextureLock hook");
+   // renderer.cpp
++  REX_SETTING(bool, read_back_cpu_masks, true,
++              "Battlefield: Bad Company 2: the 64 x 64 RGBA8 masks the game draws and resolves, then reads on the CPU "
++                    "(its undergrowth: grass, plants and ground debris, as BF1943 Reborn's D165/D430), are copied back "
++                    "into guest memory as the resolve runs, so the CPU finds what the console's resolve wrote instead "
++                    "of zeros or another level's leftovers. false: left on the host (as before)");
++  // renderer.cpp
+   REX_SETTING(bool, queries_per_use, true,
+               "For a game whose profile asks for it (The Beatles: Rock Band's flares), Query GetData answers each "
+                     "use of an occlusion query with its own count (D192); false: the latest count for its address, as "
+@@ -466,6 +477,7 @@ inline constexpr struct {
+     {"native_x_renderer_pipeline_storage", "native_x_renderer.pipeline_storage"},
+     {"native_x_renderer_wait_offscreen_pipelines", "native_x_renderer.wait_offscreen_pipelines"},
+     {"native_x_renderer_read_back_locks", "native_x_renderer.read_back_locks"},
++    {"native_x_renderer_read_back_cpu_masks", "native_x_renderer.read_back_cpu_masks"},
+     {"native_x_renderer_queries_per_use", "native_x_renderer.queries_per_use"},
+     {"native_x_renderer_query_wait_ms", "native_x_renderer.query_wait_ms"},
+     {"native_x_renderer_query_submit", "native_x_renderer.query_submit"},
+@@ -476,6 +488,7 @@ inline constexpr struct {
+     {"native_x_renderer_precise_gate", "native_x_renderer.precise_gate"},
+     {"native_x_renderer_present_with_swaps", "native_x_renderer.present_with_swaps"},
+     {"native_x_renderer_scaling", "native_x_renderer.scaling"},
++    {"native_x_renderer_film_grain", "native_x_renderer.film_grain"},
+     {"native_x_renderer_shadow_lift", "native_x_renderer.shadow_lift"},
+     {"native_x_renderer_sharpness", "native_x_renderer.sharpness"},
+     {"native_x_renderer_resolution_scale", "native_x_renderer.resolution_scale"},
+diff --git a/BFBC2-recomp/third_party/native_x_renderer/src/shaders.cpp b/BFBC2-recomp/third_party/native_x_renderer/src/shaders.cpp
+index 24a90eb..022a9d5 100644
+--- a/BFBC2-recomp/third_party/native_x_renderer/src/shaders.cpp
++++ b/BFBC2-recomp/third_party/native_x_renderer/src/shaders.cpp
+@@ -51,7 +51,9 @@ bool FoldLayerJumps(const std::vector<uint32_t>& code, std::vector<uint32_t>& fo
+   if (first.GetOpcode() != Op::kExec) return false;
+   const uint32_t pairs = first.exec.GetAddress();
+   if (!pairs || pairs >= code.size() / 3) return false;
+-  uint32_t jumps = 0;
++  // Some BC2 layers accumulate a constant colour with no fetch (for example
++  // B292BB928CB387C9). Still require a sampled layer in the same shader.
++  bool samples = false;
+   for (uint32_t i = 0; i < 2 * pairs; ++i) {
+     const auto cf = at(i);
+     const auto op = cf.GetOpcode();
+@@ -62,7 +64,6 @@ bool FoldLayerJumps(const std::vector<uint32_t>& code, std::vector<uint32_t>& fo
+         !cf.cond_jmp.IsPredicated() || cf.cond_jmp.GetCondition()) return false;
+     const uint32_t target = cf.cond_jmp.GetAddress();
+     if (target <= i + 1 || target >= 2 * pairs) return false;
+-    bool samples = false;
+     for (uint32_t j = i + 1; j < target; ++j) {
+       const auto block = at(j);
+       if (block.GetOpcode() != Op::kExec && block.GetOpcode() != Op::kCondExecPred) return false;
+@@ -82,10 +83,8 @@ bool FoldLayerJumps(const std::vector<uint32_t>& code, std::vector<uint32_t>& fo
+         }
+       }
+     }
+-    if (!samples) return false;
+-    ++jumps;
+   }
+-  if (jumps < 1) return false;
++  if (!samples) return false;
+   folded = code;
+   // Two 48-bit CF instructions share three words. NOP is all zeros.
+   for (uint32_t i = 0; i < pairs; ++i) {
+diff --git a/Launcher/lib/games.js b/Launcher/lib/games.js
+index 80fed9d..acc8df5 100644
+--- a/Launcher/lib/games.js
++++ b/Launcher/lib/games.js
+@@ -774,7 +774,7 @@ const bfbc2 = (() => {
+   for (const k of ['native_x_renderer_antialiasing', 'native_x_renderer_dlss_model',
+     'native_x_renderer_frame_generation', 'native_x_renderer_scaling', 'native_x_renderer_sharpness',
+     'native_x_renderer_resolution_scale', 'native_x_renderer_scene_scale', 'native_x_renderer_ao',
+-    'native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale', 'native_x_renderer_shadow_lift',
++    'native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale', 'native_x_renderer_shadow_lift', 'native_x_renderer_film_grain',
+     'native_x_renderer_present_mode', 'native_x_renderer_window_present_mode'])
+     keys[k] = k.replace(/^native_x_renderer_/, 'native_x_renderer.');
+ 
+diff --git a/Launcher/ui/app.js b/Launcher/ui/app.js
+index 33ac181..cdce83a 100644
+--- a/Launcher/ui/app.js
++++ b/Launcher/ui/app.js
+@@ -487,7 +487,7 @@ const BC2_SECTIONS = {
+       'native_x_renderer_antialiasing', 'native_x_renderer_dlss_model', 'native_x_renderer_scene_scale',
+       'bfbc2_dx_dlssg', 'bfbc2_dx_adaptive_fg', 'bfbc2_vk_dlssg', 'native_x_renderer_frame_generation',
+     ],
+-    'Image quality': ['native_x_renderer_shadow_lift', 'native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa',
++    'Image quality': ['native_x_renderer_shadow_lift', 'native_x_renderer_film_grain', 'native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa',
+       'filtering', 'native_x_renderer_ao', 'present_dither'],
+   },
+   Display: {
