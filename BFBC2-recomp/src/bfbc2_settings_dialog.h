@@ -21,10 +21,9 @@ class RuntimeSettingsView {
   void Draw(ImGuiIO& io, bool embedded);
 
  private:
-  void DrawKeybinds();
+  void DrawKeybinds(unsigned vehicle_context = 0);
   void DrawCapture(ImGuiIO& io);
   void SetKeys(size_t action, const std::vector<std::string>& keys);
-  void DrawVehicleKeybinds();
   void SetVehicleKeys(size_t action, const std::vector<std::string>& keys);
   static constexpr int kVehicleCapture = 1000;  // capture_action_ from here: a vehicle action
   void ReGpuGraphics();

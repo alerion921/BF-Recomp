@@ -298,6 +298,13 @@
       "defaults": {"native_x_renderer_film_grain":"0.0"}
     },
     {
+      "id": "bfbc2_brightness", "label": "Midtone brightness", "group": "Graphics",
+      "when": {"gpu_backend":"\"native\""},
+      "help": "Brightens the picture and HUD without changing black or white. 1.00 is neutral. Also adjustable while playing in F1.",
+      "slider": {"key":"bfbc2_brightness", "min":0.5, "max":1.5, "step":0.05, "format":"%.2f"},
+      "defaults": {"bfbc2_brightness":"1.0"}
+    },
+    {
       "id": "native_x_renderer_shadow_lift", "label": "Shadow brightness", "group": "Graphics",
       "when": {"gpu_backend":"\"native\""},
       "help": "Lifts dark tones in the game and HUD. 0 uses the original curve, 1 compensates for dark shadows. Adjust live in F1 under Graphics.",
@@ -439,13 +446,23 @@
     },
     {
       "id": "mouse", "label": "Mouse and keyboard", "group": "Controls",
-      "help": "Plays with mouse and keyboard as well as a controller. Capture keeps the cursor in the game while you play.",
+      "help": "Press F1 in game and open Controls to rebind infantry, vehicle, helicopter and UAV keys. Capture keeps the cursor in the game.",
       "choices": [
         { "label": "On, capture mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "true" } },
         { "label": "On, free mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "false" } },
         { "label": "Controller only", "set": { "mnk_mode": "false", "mnk_capture_mouse": "false" } }
       ],
       "defaults": { "mnk_mode": "false", "mnk_capture_mouse": "false" }
+    },
+    {
+      "id": "bfbc2_native_keys", "label": "Infantry input", "group": "Controls",
+      "help": "Use direct movement and combat keys with 1:1 mouse aim. Menus always use the keyboard pad.",
+      "choices": [
+        { "label": "Native keys", "set": { "bfbc2_native_keys": "true" } },
+        { "label": "Keyboard pad", "set": { "bfbc2_native_keys": "false" } }
+      ],
+      "defaults": { "bfbc2_native_keys": "true" },
+      "when": { "mnk_mode": "true", "mnk_raw_aim": "true" }
     },
     {
       "id": "raw_aim", "label": "1:1 infantry mouse aim", "group": "Controls",
@@ -480,6 +497,33 @@
       ],
       "defaults": { "mnk_invert_y": "false" },
       "when": { "mnk_mode": "true" }
+    },
+    {
+      "id": "bfbc2_vehicle_mnk", "label": "Vehicle input", "group": "Controls",
+      "help": "Drive with WASD and aim turrets with the mouse. In helicopters, use W/S for altitude, A/D for yaw and the mouse for roll and pitch.",
+      "choices": [
+        { "label": "Native keys", "set": { "bfbc2_vehicle_mnk": "true" } },
+        { "label": "Keyboard pad", "set": { "bfbc2_vehicle_mnk": "false" } }
+      ],
+      "defaults": { "bfbc2_vehicle_mnk": "true" },
+      "when": { "mnk_mode": "true" }
+    },
+    {
+      "id": "bfbc2_vehicle_mouse_sensitivity", "label": "Vehicle mouse speed", "group": "Controls",
+      "help": "Adjusts turret and helicopter response independently of infantry aim.",
+      "slider": { "key": "bfbc2_vehicle_mouse_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
+      "defaults": { "bfbc2_vehicle_mouse_sensitivity": "1.0" },
+      "when": { "mnk_mode": "true", "bfbc2_vehicle_mnk": "true" }
+    },
+    {
+      "id": "bfbc2_vehicle_invert_y", "label": "Invert vehicle mouse Y", "group": "Controls",
+      "help": "Reverse vertical mouse movement in vehicles only.",
+      "choices": [
+        { "label": "Off", "set": { "bfbc2_vehicle_invert_y": "false" } },
+        { "label": "On", "set": { "bfbc2_vehicle_invert_y": "true" } }
+      ],
+      "defaults": { "bfbc2_vehicle_invert_y": "false" },
+      "when": { "mnk_mode": "true", "bfbc2_vehicle_mnk": "true" }
     }
   ],
   "actions": [

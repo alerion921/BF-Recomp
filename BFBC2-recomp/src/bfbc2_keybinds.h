@@ -11,66 +11,76 @@
 // is set or shown goes through here.
 namespace bfbc2::keybinds {
 
+enum VehicleContext : unsigned { kGround = 1, kPilot = 2, kUav = 4 };
+inline constexpr unsigned kAllVehicles = kGround | kPilot | kUav;
+
 struct Action {
   const char* cvar;
   const char* label;
   const char* keys;  // the PC layout
+  // Bindings in disjoint vehicle layouts can share a key.
+  unsigned contexts = kAllVehicles;
 };
 
-// The game's controller actions: A jump, B use/enter, X reload, Y switch weapon,
-// LB grenade, RB melee, right-stick click crouch, Back scoreboard/spot, d-pad
-// gadgets.
+// The same bindings also drive the keyboard pad in menus and the HUD prompts.
+// The console exposes one switch action for both weapons and a shared Back button.
 inline constexpr std::array<Action, 20> kActions = {{
+    {"keybind_start", "Pause / menu", "Escape"},
+    {"keybind_back", "Spot / scoreboard / binoculars", "Q,Tab,5"},
+    {"keybind_b", "Use / enter vehicle / back", "E,Backspace"},
     {"keybind_lstick_up", "Move forward", "W"},
     {"keybind_lstick_down", "Move backward", "S"},
-    {"keybind_lstick_left", "Move left", "A"},
-    {"keybind_lstick_right", "Move right", "D"},
-    {"keybind_lstick_press", "Sprint (LS click)", "Shift"},
-    {"keybind_right_trigger", "Fire (RT)", "LMB"},
-    {"keybind_left_trigger", "Zoom / aim (LT)", "RMB"},
-    {"keybind_a", "Jump / menu confirm (A)", "Space,Return"},
-    {"keybind_b", "Use / enter vehicle / back (B)", "E,Backspace"},
-    {"keybind_x", "Reload (X)", "R"},
-    {"keybind_y", "Switch weapon (Y)", "1,2,WheelUp,WheelDown"},
-    {"keybind_left_shoulder", "Grenade (LB)", "G"},
-    {"keybind_right_shoulder", "Melee (RB)", "F,V"},
-    {"keybind_rstick_press", "Crouch (RS click)", "C,Control"},
-    {"keybind_dpad_up", "Camera / D-pad up", "Up,T"},
-    {"keybind_dpad_down", "Gadget 2 / D-pad down", "Down,5"},
-    {"keybind_dpad_left", "Grenade launcher / D-pad left", "Left,3"},
-    {"keybind_dpad_right", "Gadget 1 / D-pad right", "Right,4"},
-    {"keybind_back", "Scoreboard / spot (Back)", "Tab,Q"},
-    {"keybind_start", "Pause menu (Start)", "Escape"},
+    {"keybind_lstick_left", "Strafe left", "A"},
+    {"keybind_lstick_right", "Strafe right", "D"},
+    {"keybind_lstick_press", "Sprint", "Shift"},
+    {"keybind_rstick_press", "Crouch", "Control,C"},
+    {"keybind_a", "Jump / parachute / confirm", "Space,Return"},
+    {"keybind_right_trigger", "Fire / use weapon", "LMB"},
+    {"keybind_left_trigger", "Aim / detonate C4", "RMB"},
+    {"keybind_x", "Reload", "R"},
+    {"keybind_y", "Switch weapon", "WheelUp,WheelDown,1,2"},
+    {"keybind_left_shoulder", "Throw grenade", "F"},
+    {"keybind_right_shoulder", "Melee", "MMB"},
+    {"keybind_dpad_left", "Primary gadget / menu left", "3,Left"},
+    {"keybind_dpad_right", "Secondary gadget / menu right", "4,Right"},
+    {"keybind_dpad_up", "D-pad up", "Up,T"},
+    {"keybind_dpad_down", "D-pad down", "Down"},
 }};
 
 // The input system's name of a key written in any common way ("enter", "Esc",
 // "Mouse1", "Shift+W"), or empty when it is no key.
 std::string KeyName(std::string_view written);
 
-// The vehicle keys (bfbc2_vehicle_input.cpp writes them into the seat's own input; F1 > Controls > Vehicle
-// keys). In this order: the module's Action enum follows it.
-inline constexpr std::array<Action, 21> kVehicleActions = {{
-    {"bfbc2_vkey_forward", "Accelerate / climb", "W"},
-    {"bfbc2_vkey_back", "Brake, reverse / descend", "S"},
-    {"bfbc2_vkey_left", "Steer / turn left", "A"},
-    {"bfbc2_vkey_right", "Steer / turn right", "D"},
-    {"bfbc2_vkey_fire", "Fire", "LMB"},
-    {"bfbc2_vkey_zoom", "Zoom", "RMB"},
-    {"bfbc2_vkey_alt_fire", "Secondary weapon (AltFire)", "F"},
+// Order matches Action in bfbc2_vehicle_input.cpp. Shared rows are edited once.
+inline constexpr std::array<Action, 28> kVehicleActions = {{
+    {"bfbc2_vkey_forward", "Accelerate", "W", kGround | kUav},
+    {"bfbc2_vkey_back", "Brake / reverse", "S", kGround | kUav},
+    {"bfbc2_vkey_left", "Steer left", "A", kGround | kUav},
+    {"bfbc2_vkey_right", "Steer right", "D", kGround | kUav},
+    {"bfbc2_vkey_fire", "Fire / horn", "LMB"},
+    {"bfbc2_vkey_zoom", "Zoom", "Z"},
+    {"bfbc2_vkey_alt_fire", "Alternate fire", "F", kGround | kPilot},
     {"bfbc2_vkey_countermeasure", "Countermeasure / smoke", "X"},
-    {"bfbc2_vkey_handbrake", "Handbrake", "Space"},
+    {"bfbc2_vkey_handbrake", "Handbrake", "Space", kGround},
     {"bfbc2_vkey_exit", "Exit vehicle", "E"},
-    {"bfbc2_vkey_next_seat", "Next seat", ""},
-    {"bfbc2_vkey_seat_driver", "Seat: driver / pilot", "1"},
-    {"bfbc2_vkey_seat_passenger", "Seat: passenger", "2"},
-    {"bfbc2_vkey_seat_gunner", "Seat: gunner", "3"},
-    {"bfbc2_vkey_camera", "Camera view", "C"},
-    {"bfbc2_vkey_look_back", "Look back", "B"},
-    {"bfbc2_vkey_reload", "Reload", "R"},
+    {"bfbc2_vkey_next_seat", "Cycle available seats", "4,5"},
+    {"bfbc2_vkey_seat_driver", "Find driver / pilot seat", "1"},
+    {"bfbc2_vkey_seat_passenger", "Find passenger seat", "2"},
+    {"bfbc2_vkey_seat_gunner", "Find gunner seat", "3"},
+    {"bfbc2_vkey_camera", "Change camera", "C"},
+    {"bfbc2_vkey_look_back", "Snap view", "V,B"},
+    {"bfbc2_vkey_reload", "Reload", "R", kGround | kPilot},
     {"bfbc2_vkey_switch_weapon", "Switch weapon", "T"},
     {"bfbc2_vkey_scoreboard", "Scoreboard", "Tab"},
-    {"bfbc2_vkey_spot", "Spot / order", "Q"},
+    {"bfbc2_vkey_spot", "Spot / give order", "Q"},
     {"bfbc2_vkey_menu", "Pause menu", "Escape"},
+    {"bfbc2_vkey_secondary", "Secondary fire / specialization", "RMB"},
+    {"bfbc2_vkey_climb", "Ascend", "W", kPilot},
+    {"bfbc2_vkey_descend", "Descend", "S", kPilot},
+    {"bfbc2_vkey_yaw_left", "Yaw left", "A", kPilot},
+    {"bfbc2_vkey_yaw_right", "Yaw right", "D", kPilot},
+    {"bfbc2_vkey_uav_up", "UAV ascend", "R", kUav},
+    {"bfbc2_vkey_uav_down", "UAV descend", "F", kUav},
 }};
 
 // The keys in a setting's text, by those names. What is no key is left out.

@@ -116,23 +116,36 @@ window loses focus or a host overlay takes input. Mouse-and-keyboard mode and
 capture are enabled by default in the launcher and by both campaign test
 scripts.
 
-Default mouse-and-keyboard controls:
+Open **F1 > Controls** to change the PC layout. Click a key to replace it,
+right-click to remove it, or use **+** to add an alternative. Vehicle and
+helicopter movement bindings are independent. Shared seat and camera keys
+change across the vehicle tabs.
 
-| Input | Xbox control | Typical BFBC2 action |
-| --- | --- | --- |
-| W / A / S / D | Left stick | Move |
-| Mouse | Direct infantry aim or right stick | Look |
-| Left mouse | Right trigger | Fire |
-| Right mouse | Left trigger | Aim |
-| Space | A | Jump / select |
-| C | B | Crouch / back |
-| E | X | Interact / reload |
-| F | Y | Switch weapon |
-| Q / R | Left / right shoulder | Class-specific shoulder actions |
-| Shift | Left-stick click | Sprint |
-| Middle mouse | Right-stick click | Melee |
-| Arrow keys | D-pad | D-pad actions |
-| Tab / Enter | Back / Start | Scoreboard / pause |
+| Action | Default |
+| --- | --- |
+| Move, sprint, crouch | WASD, Shift, Ctrl or C |
+| Jump or deploy parachute | Space |
+| Use, enter or leave a vehicle | E |
+| Fire, aim or detonate, melee | Left, right, middle mouse |
+| Reload, throw grenade | R, F |
+| Switch weapon | Mouse wheel, 1 or 2 |
+| Primary and secondary gadgets | 3 and 4 |
+| Spot or give an order, scoreboard, campaign binoculars | Tap Q, hold Tab, 5 |
+| Pause, confirm, back | Escape, Enter, Backspace |
+| Drive, aim turret | WASD, mouse |
+| Helicopter altitude, yaw, roll and pitch | W/S, A/D, mouse X/Y |
+| UAV altitude on supported layouts | R/F |
+| Vehicle fire or horn, secondary action | Left and right mouse |
+| Vehicle camera, snap view, zoom | C, V, Z |
+| Seek driver, passenger or gunner | 1, 2, 3 |
+| Cycle available seats | 4 or 5 |
+
+The [PC controls](https://strategywiki.org/wiki/Battlefield:_Bad_Company_2/Controls)
+are adapted to the Xbox input mapper. The two weapon keys share one switch
+action. Seat shortcuts use the game's change-seat action, so occupied seats
+can be skipped. Spot, scoreboard and campaign binoculars share Back on foot.
+The native mapper hooks cover the base game, Multiplayer Update 3 and Title
+Update 6. Other builds fall back to the keyboard pad.
 
 **1:1 infantry mouse aim** is enabled by default. Use mouse capture for raw
 relative movement. At `mnk_sensitivity = 1.0`, each mouse count turns the view
@@ -141,9 +154,9 @@ turn distance when zoomed. Lower it for finer adjustments.
 `mnk_invert_y` reverses vertical movement. The game still applies its own
 pitch limits and aim assist. Controller input stays on the original path.
 
-Set `mnk_raw_aim = false` to use stick emulation everywhere. The stick curve
-and deadzone settings apply to that path. When the soldier aim update stops,
-the driver falls back to stick emulation after 150 ms.
+Set `mnk_raw_aim = false` to use stick emulation on foot. The stick curve
+and deadzone settings apply to that path. Set `bfbc2_vehicle_mnk = false`
+to use the keyboard pad in vehicles as well.
 
 Use `--mnk_sensitivity=<value>` to tune look speed. Bindings are cvars such as
 `--keybind_b=E,C` and accept comma-separated alternatives. Mouse button names

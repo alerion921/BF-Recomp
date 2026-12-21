@@ -72,27 +72,14 @@ REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_mouse_sensitivity, 1.0, "BFBC2",
                       "Mouse speed for vehicle turrets and helicopters")
     .range(0.1, 5.0);
 REXCVAR_DEFINE_BOOL(bfbc2_vehicle_invert_y, false, "BFBC2", "Invert the mouse's vertical axis in vehicles");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_forward, "W", "BFBC2", "Vehicle key: Accelerate / climb");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_back, "S", "BFBC2", "Vehicle key: Brake, reverse / descend");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_left, "A", "BFBC2", "Vehicle key: Steer / turn left");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_right, "D", "BFBC2", "Vehicle key: Steer / turn right");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_fire, "LMB", "BFBC2", "Vehicle key: Fire");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_zoom, "RMB", "BFBC2", "Vehicle key: Zoom");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_alt_fire, "F", "BFBC2", "Vehicle key: Secondary weapon (AltFire)");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_countermeasure, "X", "BFBC2", "Vehicle key: Countermeasure / smoke");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_handbrake, "Space", "BFBC2", "Vehicle key: Handbrake");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_exit, "E", "BFBC2", "Vehicle key: Exit vehicle");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_next_seat, "", "BFBC2", "Vehicle key: Next seat");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_seat_driver, "1", "BFBC2", "Vehicle key: Seat: driver / pilot");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_seat_passenger, "2", "BFBC2", "Vehicle key: Seat: passenger");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_seat_gunner, "3", "BFBC2", "Vehicle key: Seat: gunner");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_camera, "C", "BFBC2", "Vehicle key: Camera view");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_look_back, "B", "BFBC2", "Vehicle key: Look back");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_reload, "R", "BFBC2", "Vehicle key: Reload");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_switch_weapon, "T", "BFBC2", "Vehicle key: Switch weapon");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_scoreboard, "Tab", "BFBC2", "Vehicle key: Scoreboard");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_spot, "Q", "BFBC2", "Vehicle key: Spot / order");
-REXCVAR_DEFINE_STRING(bfbc2_vkey_menu, "Escape", "BFBC2", "Vehicle key: Pause menu");
+// Register the same defaults that the DLLs and the in-game reset buttons use.
+static const bool vehicle_keys_registered = [] {
+  for (const auto& action : bfbc2::keybinds::kVehicleActions) {
+    rex::cvar::Registered<std::string> setting{
+        rex::cvar::Definition<std::string>(action.cvar, action.keys, action.label)};
+  }
+  return true;
+}();
 REXCVAR_DEFINE_INT32(bfbc2_menu_fps, 30, "BFBC2",
                      "Additional main menu frame limit (0 follows gameplay)").range(0, 240);
 REXCVAR_DEFINE_STRING(
@@ -317,6 +304,9 @@ rex::Result<void> Bfbc2RecompApp::OnConfigure(rex::SettingsRegistry& settings) {
     settings.AddAlias(key, std::string("gpu.xenos.") + key);
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
   REX_TRY_VOID(native_x_renderer::RegisterSettings(settings));
+#if !BFBC2_HAS_REGPU
+  settings.AddAlias("bfbc2_brightness", "native_x_renderer.midtone_brightness");
+#endif
   native_x_renderer::SetProfile(bfbc2::NativeXRendererProfile());
 #endif
   return rex::Ok();

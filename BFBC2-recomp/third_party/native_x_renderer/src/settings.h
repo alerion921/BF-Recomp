@@ -28,6 +28,8 @@ class Settings final : public rex::SettingOwner {
 
   // gamma.cpp
   REX_SETTING(f64, film_grain, 0.0, "BC2 composite film grain strength (live). 0 disables it, 1 is original.");
+  REX_SETTING(f64, midtone_brightness, 1.0,
+              "BC2 display midtones after shadow correction (live). 1 leaves the curve unchanged.");
   REX_SETTING(f64, shadow_lift, 1.0,
               "BC2 display shadow brightness (live). 0 uses the console gamma table unchanged, "
               "1 compensates for its dark shadows, 2 gives the strongest lift.");

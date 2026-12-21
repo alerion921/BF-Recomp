@@ -8,6 +8,8 @@
 #include <rex/input_keys.h>
 #include <rex/logging.h>
 
+REXCVAR_DEFINE_BOOL(bfbc2_pc_layout_v2, false, "BFBC2", "PC binding migration completed");
+
 namespace bfbc2::keybinds {
 namespace {
 
@@ -143,12 +145,83 @@ std::string DisplayName(std::string_view key) {
   return std::string(key);
 }
 
-void ApplyDefaults() {
-  for (const Action& action : kActions) {
-    if (!rex::cvar::HasNonDefaultValue(action.cvar)) {
-      rex::cvar::SetFlagByName(action.cvar, action.keys);
-      continue;
+static void MigratePcLayout() {
+  // The old PC preset was saved as ordinary bindings. Move only intact
+  // groups, so a partial remap or an intentionally empty row survives.
+  auto matches = [](const char* row, const char* legacy) {
+    const auto* setting = rex::cvar::Find(row);
+    return setting && setting->GetLayer() == rex::SettingLayer::kFile && BoundKeys(row) == ParseKeys(legacy);
+  };
+  auto restore = [](const char* row) {
+    for (const Action& a : kActions) {
+      if (std::string_view(row) == a.cvar) rex::cvar::SetFlagByName(row, a.keys);
     }
+  };
+  auto taken = [](std::string_view key, std::string_view except) {
+    for (const auto& a : kActions) {
+      const auto* setting = rex::cvar::Find(a.cvar);
+      if (a.cvar == except || !setting || setting->GetLayer() < rex::SettingLayer::kFile) continue;
+      const auto keys = BoundKeys(a.cvar);
+      if (std::ranges::find(keys, key) != keys.end()) return true;
+    }
+    return false;
+  };
+  if (matches("keybind_left_shoulder", "G") && matches("keybind_right_shoulder", "F,V") &&
+      !taken("MMB", "keybind_right_shoulder") && !taken("F", "keybind_right_shoulder")) {
+    restore("keybind_left_shoulder");
+    restore("keybind_right_shoulder");
+  }
+  if (matches("keybind_dpad_down", "Down,5") && matches("keybind_back", "Tab,Q") &&
+      !taken("5", "keybind_dpad_down")) {
+    restore("keybind_dpad_down");
+    restore("keybind_back");
+  }
+  for (const auto& [row, legacy] : {std::pair{"keybind_a", "Return,Space"},
+                                   std::pair{"keybind_y", "1,2,WheelUp,WheelDown"},
+                                   std::pair{"keybind_rstick_press", "C,Control"},
+                                   std::pair{"keybind_dpad_left", "Left,3"},
+                                   std::pair{"keybind_dpad_right", "Right,4"}}) {
+    if (matches(row, legacy)) restore(row);
+  }
+  // Older profiles may have saved zoom on RMB explicitly. Transfer that
+  // untouched default to the contextual secondary action, keeping custom zoom.
+  const auto* secondary = rex::cvar::Find("bfbc2_vkey_secondary");
+  if (matches("bfbc2_vkey_zoom", "RMB") && secondary && secondary->GetLayer() < rex::SettingLayer::kFile) {
+    bool taken_zoom = false;
+    for (const auto& a : kVehicleActions) {
+      const auto* setting = rex::cvar::Find(a.cvar);
+      if (!setting || setting->GetLayer() < rex::SettingLayer::kFile) continue;
+      const auto keys = BoundKeys(a.cvar);
+      if (std::ranges::find(keys, "Z") != keys.end()) taken_zoom = true;
+    }
+    if (!taken_zoom) rex::cvar::SetFlagByName("bfbc2_vkey_zoom", "Z");
+  }
+  // A later manual remap to the old preset must survive the next launch.
+  rex::cvar::SetFlagByName("bfbc2_pc_layout_v2", "true");
+}
+
+void ApplyDefaults() {
+  if (!rex::cvar::Query<bool>("bfbc2_pc_layout_v2")) MigratePcLayout();
+  auto apply_defaults = [](const auto& actions) {
+    for (const auto& action : actions) {
+      const auto* setting = rex::cvar::Find(action.cvar);
+      if (!setting || setting->GetLayer() >= rex::SettingLayer::kFile) continue;
+      auto standard = ParseKeys(action.keys);
+      // Never shadow an explicit binding. Separate flight and ground
+      // actions can still use the same key.
+      for (const auto& other : actions) {
+        if (&other == &action || !(other.contexts & action.contexts)) continue;
+        const auto* bound = rex::cvar::Find(other.cvar);
+        if (!bound || bound->GetLayer() < rex::SettingLayer::kFile) continue;
+        for (const auto& key : BoundKeys(other.cvar)) std::erase(standard, key);
+      }
+      const auto value = JoinKeys(standard);
+      if (value != setting->GetText()) rex::cvar::SetFlagByName(action.cvar, value);
+    }
+  };
+  apply_defaults(kActions);
+  apply_defaults(kVehicleActions);
+  for (const auto& action : kActions) {
     const std::string text = rex::cvar::GetFlagByName(action.cvar);
     std::string keys = JoinKeys(ParseKeys(text));
     // Without a key on purpose, or the same but for spaces.

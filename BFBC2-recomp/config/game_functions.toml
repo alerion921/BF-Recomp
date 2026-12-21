@@ -7,6 +7,27 @@ address = 0x82CCE3F0
 name = "Bfbc2MouseLook"
 registers = ["f12", "f31", "r30"]
 
+# Base Game.xex input mapper sub_82D288E8. Capture r3 after each mapping
+# lookup and before the analog / digital readers consume it. At loop exit
+# the mapper and input state are still in r27 and r28.
+[[midasm_hook]]
+address = 0x82D28A2C
+name = "Bfbc2InputNode"
+registers = ["r3", "r26", "r27"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D28B04
+name = "Bfbc2InputNode"
+registers = ["r3", "r26", "r27"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D28B80
+name = "Bfbc2VehicleInput"
+registers = ["r27", "r28"]
+after_instruction = false
+
 # Main client clock only, immediately before the game's timer mode setter.
 [[midasm_hook]]
 address = 0x82C6CFAC

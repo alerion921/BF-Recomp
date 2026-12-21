@@ -48,6 +48,7 @@ class DisplayGamma {
   GpuHooks* graphics_ = nullptr;
   bool bc2_ = false;
   double uploaded_lift_ = 0.0;
+  double uploaded_brightness_ = 1.0;
   GammaRamp ramp_{};
   std::optional<uint64_t> uploaded_version_;
   std::optional<uint32_t> logged_format_;

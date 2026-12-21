@@ -761,6 +761,10 @@ const bfbc2 = (() => {
     show_fps_counter: 'bfbc2.show_fps_counter', bfbc2_realtime_frames: 'bfbc2.bfbc2_realtime_frames',
     skip_splash: 'bfbc2.skip_splash', bfbc2_fov: 'bfbc2.bfbc2_fov',
     bfbc2_menu_fps: 'bfbc2.bfbc2_menu_fps', bfbc2_gpu_system: 'bfbc2.bfbc2_gpu_system',
+    bfbc2_brightness: 'native_x_renderer.midtone_brightness',
+    bfbc2_native_keys: 'bfbc2.bfbc2_native_keys', bfbc2_vehicle_mnk: 'bfbc2.bfbc2_vehicle_mnk',
+    bfbc2_vehicle_mouse_sensitivity: 'bfbc2.bfbc2_vehicle_mouse_sensitivity',
+    bfbc2_vehicle_invert_y: 'bfbc2.bfbc2_vehicle_invert_y',
     mnk_capture_mouse: 'bfbc2.mnk_capture_mouse', mnk_raw_aim: 'bfbc2.mnk_raw_aim',
     mnk_ads_sensitivity: 'bfbc2.mnk_ads_sensitivity', mnk_invert_y: 'bfbc2.mnk_invert_y',
   };
