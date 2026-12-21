@@ -315,6 +315,8 @@ class ResolvedTextures {
   // pages valid without writing the mirror, so a draw that reads them as vertices (BC2's particle light, the 256x32
   // float buffers its smoke and dust are lit from) would read whatever the mirror held before: wrong, flickering light.
   void MirrorReadBack(const ResolvedTexture& texture);
+  // Guest memory written by the renderer outside a resolve (the particles' light ring): copied into the mirror.
+  void MirrorRange(uint32_t address, uint32_t bytes);
   // After a frame: every 600 frames, the textures not used for `unused_frames` are freed if invalidated, or while
   // all the resolved textures take more than `keep_bytes`, the least recently used first (D96). Pointers to them
   // become invalid.

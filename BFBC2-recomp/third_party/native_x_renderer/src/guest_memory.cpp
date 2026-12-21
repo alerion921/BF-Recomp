@@ -465,6 +465,14 @@ void GuestMemory::SyncResolveMarkedRange(uint32_t start, uint32_t length) {
   }
 }
 
+void GuestMemory::UploadRange(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize) return;
+  length = std::min(length, kBufferSize - start);
+  const uint32_t page_shift = GetPageSizeLog2();
+  const uint32_t first = start >> page_shift, last = (start + length - 1) >> page_shift;
+  Upload(first, last - first + 1);
+}
+
 void GuestMemory::EndFrame() {
   ++frame_;
   unwatch_ = GetSettings().unwatch_rewritten.Get();

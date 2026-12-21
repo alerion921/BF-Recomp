@@ -695,4 +695,8 @@ void ResolvedTextures::MirrorReadBack(const ResolvedTexture& texture) {
   if (memory_ && texture.guest_bytes) memory_->SyncResolveMarkedRange(texture.address, texture.guest_bytes);
 }
 
+void ResolvedTextures::MirrorRange(uint32_t address, uint32_t bytes) {
+  if (memory_ && bytes) memory_->UploadRange(address, bytes);
+}
+
 }  // namespace native_x_renderer

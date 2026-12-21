@@ -28,7 +28,7 @@ after_instruction = false
 [[midasm_hook]]
 address = 0x82CA2C74
 name = "Bfbc2WeaponView"
-registers = ["r3"]
+registers = ["r3", "f1"]
 after_instruction = false
 
 # Milliseconds (r4) by which an interface update advances the Flash movies.

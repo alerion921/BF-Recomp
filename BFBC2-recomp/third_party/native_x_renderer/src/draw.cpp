@@ -1698,6 +1698,19 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   last_depth_test_ = state.depth_enable;
   last_depth_write_ = state.depth_write;
   last_perspective_ = false;
+  // The depth ranges the main view's depth-writing draws use, each once (at most 16 a run): Frostbite may draw the
+  // world in depth partitions, each with its own projection and range, and where two leave a gap the sky (or nothing)
+  // shows through the ground (Battlefield 1943 Reborn's D263). Ranges that do not meet are such a gap.
+  if (output_sized && state.depth_write) {
+    static std::vector<std::pair<float, float>> ranges;
+    const std::pair<float, float> range{viewport_info.z_min, viewport_info.z_max};
+    if (ranges.size() < 16 && std::find(ranges.begin(), ranges.end(), range) == ranges.end()) {
+      ranges.push_back(range);
+      REXLOG_INFO("[nxr-partition] depth range {:.7f} to {:.7f} first used by vs {:016X} ps {:016X} at frame {}",
+                  range.first, range.second, vertex_shader->GetUcodeDataHash(),
+                  pixel_shader ? pixel_shader->GetUcodeDataHash() : 0ull, device_->frames_presented());
+    }
+  }
   if (waiting_for_scene_ && !jitter_on_ && output_sized && (depth_drawn || scene_testing_depth_) &&
       !vertex_registers_.empty()) {
     uint32_t matrix = 0;

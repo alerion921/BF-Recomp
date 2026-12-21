@@ -2281,6 +2281,43 @@ void ExecuteResolve(const Command& c) {
   if (read_back) {
     g_resolved.ReadBackDone(*target);
     g_resolved.MirrorReadBack(*target);
+    // BF1943 Reborn's D530: the particles' light, one chain over the game's buffers. The game resolves each frame's
+    // light into one of a few rotating buffers (256 x 32 floats, one texel per particle), and each frame's light pass
+    // steps every particle's value from the buffer it is about to write, written some frames before: separate
+    // chains of the same particles, the smoke a little lighter or darker by which buffer a frame read (a beat in its
+    // brightness). Each resolve is copied into the other buffers of the ring (the same size and format, resolved in
+    // the last 8 frames), guest memory and mirror, so that the next pass steps on from the newest.
+    if (format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) && width == 256 && height == 32 &&
+        target->guest_bytes) {
+      struct RingBuffer {
+        uint32_t address = 0;
+        uint64_t frame = 0;
+      };
+      static std::array<RingBuffer, 4> ring{};
+      const uint64_t frame = g_device->frames_presented();
+      RingBuffer* slot = nullptr;
+      for (RingBuffer& r : ring) {
+        if (r.address == address) slot = &r;
+      }
+      if (!slot) {
+        slot = &ring[0];
+        for (RingBuffer& r : ring) {
+          if (r.frame < slot->frame) slot = &r;
+        }
+        slot->address = address;
+      }
+      slot->frame = frame;
+      const uint8_t* source = g_resolved.GuestData(address);
+      for (const RingBuffer& r : ring) {
+        if (!source || !r.address || r.address == address || frame - r.frame > 8) continue;
+        ResolvedTexture* other = g_resolved.FindNewest(r.address);
+        uint8_t* dest = g_resolved.GuestData(r.address);
+        if (!dest || !other || other->guest_bytes != target->guest_bytes) continue;
+        std::memcpy(dest, source, target->guest_bytes);
+        g_resolved.MirrorRange(r.address, target->guest_bytes);
+        g_resolved.ReadBackDone(*other);  // its memory as written here, not the CPU's
+      }
+    }
   }
   ++g_stats.resolves;
 }

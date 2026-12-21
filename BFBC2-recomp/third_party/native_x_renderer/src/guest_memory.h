@@ -108,6 +108,9 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   // stays set and the SDK's request skips the upload: the load shader then reads the stale mirror. Copy the guest's
   // bytes into the mirror before a texture load reads them.
   void SyncResolveMarkedRange(uint32_t start, uint32_t length);
+  // The guest's bytes of [start, start + length) copied into the mirror now, whole pages (the particles' light ring,
+  // renderer.cpp).
+  void UploadRange(uint32_t start, uint32_t length);
 
   // Around the texture cache's requests (GuestTextures::RequestTextures): the pages they upload stay watched (D97).
   void BeginTextureRequests() { ++texture_requests_; }

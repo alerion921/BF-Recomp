@@ -42,15 +42,43 @@ after_instruction = false
 [[midasm_hook]]
 address = 0x82C400AC
 name = "Bfbc2WeaponView"
-registers = ["r3"]
+registers = ["r3", "f1"]
 after_instruction = false
 
-# The camera's base field of view in degrees (f0), just before the offset is added and the sum handed
-# to the view as radians: the field-of-view setting adds to it (src/bfbc2_fov.cpp).
+# The camera's field of view in degrees (f0), right after its offset is added and before the sum is
+# handed to the view as radians: the field-of-view setting adds to it (src/bfbc2_fov.cpp).
 [[midasm_hook]]
 address = 0x82DE4CFC
 name = "Bfbc2CameraFov"
 registers = ["f0"]
+after_instruction = true
+
+# A scope's field of view in degrees (f0), before it becomes radians (src/bfbc2_fov.cpp).
+[[midasm_hook]]
+address = 0x82DE4D54
+name = "Bfbc2ZoomFov"
+registers = ["f0"]
+after_instruction = false
+
+# The seat's input mapping (sub_82CCBBE0(mapper, state), once a tick): the pad input each concept reads
+# (r3, concept r26), in its analog and digital paths, then the end of the mapping (mapper r27, state
+# r28), where the keyboard and mouse are written in vehicles (src/bfbc2_vehicle_input.cpp).
+[[midasm_hook]]
+address = 0x82CCBD24
+name = "Bfbc2InputNode"
+registers = ["r3", "r26", "r27"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82CCBDFC
+name = "Bfbc2InputNode"
+registers = ["r3", "r26", "r27"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82CCBE78
+name = "Bfbc2VehicleInput"
+registers = ["r27", "r28"]
 after_instruction = false
 
 # Milliseconds (r4) by which an interface update advances the Flash movies.

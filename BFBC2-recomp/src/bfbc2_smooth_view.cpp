@@ -357,7 +357,12 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
 // (bfbc2_smooth_objects.cpp), so it is drawn through that one, whichever of the
 // two the game copied. Without, they are where the game put them, in front of
 // its own camera, and it is drawn through that.
-void Bfbc2WeaponView(PPCRegister& view) {
+double Bfbc2SmoothFov(int slot, double value);  // bfbc2_fov.cpp
+
+// f1: the weapon's field of view in radians, about to be given to the view. Aiming in narrows it once a tick: it is
+// blended between ticks (bfbc2_fov.cpp), or the weapon zooms in steps.
+void Bfbc2WeaponView(PPCRegister& view, PPCRegister& fov) {
+  if (fov.f64 > 0.0 && fov.f64 < 3.2) fov.f64 = Bfbc2SmoothFov(2, fov.f64);
   auto* memory = REX_GUEST_MEMORY();
   if (!memory) return;
   const auto guest = memory->Load<GuestMatrix>(view.u32 + 80);
@@ -380,7 +385,30 @@ void Bfbc2WeaponView(PPCRegister& view) {
         found = true;
       }
     }
-    if (!found) return;  // a view that is neither
+    if (!found) {
+      // Aiming down sights: the game builds the weapon's view from its camera plus a small offset (the sights'),
+      // so it is neither view exactly. Drawn through it, the weapon (whose bones are placed for the shown view,
+      // bfbc2_smooth_objects.cpp) moved by the difference of the two cameras, which changes every frame between
+      // ticks: it flickered while zoomed. The offset is kept and put on the shown view of the frame whose camera
+      // it is closest to (its own: the sights turn with the camera). Not near any: a view that is neither.
+      float best = 0.5f;
+      for (size_t i = 1; i <= count; ++i) {
+        const MovedView& entry = g_moved[(g_moved_next - i) % g_moved.size()];
+        const Matrix& want = to_shown ? entry.shown : entry.raw;
+        const Matrix& have = to_shown ? entry.raw : entry.shown;
+        const Matrix offset = bfbc2::ToView(have, current);
+        const float turn = 3.0f - (offset[0] + offset[5] + offset[10]);  // 0 when the axes agree
+        const float distance = bfbc2::Length3(offset[12], offset[13], offset[14]);
+        if (!(turn < 0.05f && distance < 1.0f)) continue;
+        const float score = turn + distance;
+        if (score < best) {
+          best = score;
+          target = bfbc2::FromView(want, offset);
+          found = true;
+        }
+      }
+      if (!found) return;  // a view that is neither
+    }
   }
 
   // The game recalculates only what depends on the field of view, so the world

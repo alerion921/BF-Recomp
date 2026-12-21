@@ -1,0 +1,562 @@
+// Compiled into Game and GameDlc. Keyboard and mouse in vehicles, written into the game's own input concepts.
+//
+// Once a tick the local player's input update maps the pad to the seat's input concepts with the mapper's
+// virtual sub_82CCC088(mapper r3, state r4) (Title Update 6; sub_82CCBBE0 in Multiplayer Update 3, 0x4A8 lower).
+// Its first loop asks the seat's mapping which of the 32 concepts (EntryInputActionEnum, below) are analog; its
+// second asks, for each concept, the pad inputs that feed it in this seat (the mapper's virtual +0x10, a list of
+// InputNodeTypes: a stick, a trigger, a button) and reads them: an analog value is a float at state+8+4c (concepts
+// 0 to 7), a digital one a bit of the big-endian u64 at state+0x68 (bits 0 to 7 there are the analog flags).
+// BF1943 Reborn found the same function in 1943 (sub_822BDB90, docs/native-input.md): what is written right after
+// it is the tick's input exactly as the game would have mapped it, and what the server gets.
+//
+// Bfbc2InputNode, at the two places the second loop has a concept's input (r3, the concept r26), keeps the
+// seat's layout. Bfbc2VehicleInput, at the loop's end (mapper r27, state r28), writes the keyboard and mouse in
+// any seat that is not on foot (on foot the controls stay as they are: the keys as a pad, the mouse through the
+// soldier's aim, bfbc2_mouse_look.cpp):
+//   - by the concept and the pad input this seat reads it from: W and S throttle and brake/reverse a land
+//     vehicle and climb and descend a helicopter (its throttle is a stick), A and D steer and yaw;
+//   - the mouse drives whatever this seat reads from the right stick (a turret or gun's turn and elevation, a
+//     helicopter's pitch and roll) as a stick the mouse moves and that springs back to the centre (BF1943
+//     Reborn's plane and turret mouse): the mouse's speed is the turn's speed, a still mouse leaves it still.
+//     The turning parts are physics driven and the server steps them too, so a stick is what reaches them;
+//   - the buttons from the Vehicle keys (bfbc2_vkey_*, F1 > Controls), each written where the seat has it;
+//   - the seat keys (1 driver or pilot, 2 passenger, 3 gunner) press the game's own Change seat until the seat's
+//     layout is that role: the game has no "seat N" action, and which free seat comes next is its own.
+// In a seat where the soldier aims his own weapon (the soldier aim hook has run this second), the keys and
+// mouse stay as on foot; only the seat keys are added.
+//
+// On foot (bfbc2.bfbc2_native_keys) the keys of the PC layout (the keybind_* rows, F1 > Controls) are written the
+// same way: each concept gets the keys of the pad input the game's on-foot layout reads it from (Space jumps
+// because the layout jumps on the pad's A), so the bindings and the HUD's key prompts stay one; the movement keys
+// give exactly +1 or -1 (no stick curve or dead zone), the wheel's notches press their action for a tick.
+//
+// While the player is in the world with these (alive on foot, the soldier's aim running, or in a vehicle seat),
+// the keyboard and mouse stop feeding the SDK's pad (IInputSystem::SetKeyboardPadFeed, our SDK patch
+// rexglue-v015-keyboard-pad-feed.patch), so a key presses only its own actions; a controller's pad stays and adds
+// to them (the stronger value, any press). Out of the world (dead, the spawn and loading screens, the main menu:
+// no mapping for a quarter of a second) and while the game's own pause menu is open (its key pressed, until it is
+// pressed again, a movement key is held or fire is pressed), the keyboard is the pad again, as before.
+#include "bfbc2_recomp_init.h"
+
+#include <algorithm>
+#include <atomic>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <rex/hid/input_system.h>
+#include <rex/logging/log_category.h>
+#include <rex/input_keys.h>
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/title_runtime.h>
+
+#include "bfbc2_aim_motion.h"
+#include "bfbc2_keybinds.h"
+#include "bfbc2_settings_access.h"
+
+namespace {
+using Clock = std::chrono::steady_clock;
+namespace keybinds = bfbc2::keybinds;
+
+// EntryInputActionEnum (Title Update 6's reflection, the names' records 0x18 apart from 0x83D501F0).
+enum Concept : uint32_t {
+  kThrottle = 0, kStrafe = 1, kBrake = 2, kHandBrake = 3, kYaw = 4, kPitch = 5, kRoll = 6, kFire = 7,
+  kCountermeasure = 8, kAltFire = 9, kZoom = 11, kChangeVehicle = 13, kChangeEntry = 14, kReload = 18,
+  kToggleCamera = 19, kIngameMenu = 21, kScoreboard = 22, kSwitchWeapon = 23, kOrder = 30, kSnapView = 31,
+};
+constexpr uint32_t kConcepts = 32;
+// InputNodeType (from 0x83D50508): 0 Start ... 16 LeftThumbX, 17 LeftThumbY, 20 RightThumbX, 21 RightThumbY,
+// their Squared and Normalized forms and halves, 46 Undefined.
+constexpr uint8_t kUndefined = 46;
+enum Family { kOther, kLeftX, kLeftY, kRightX, kRightY };
+struct Node {
+  Family family = kOther;
+  int half = 0;  // a stick's half: +1 right or up, -1 left or down, 0 the whole axis
+};
+Node NodeOf(uint8_t n) {
+  switch (n) {
+    case 16: case 18: return {kLeftX, 0};
+    case 17: case 19: return {kLeftY, 0};
+    case 20: case 22: case 24: return {kRightX, 0};
+    case 21: case 23: case 25: return {kRightY, 0};
+    case 26: case 30: return {kLeftX, -1};
+    case 27: case 31: return {kLeftX, +1};
+    case 28: case 32: return {kLeftY, +1};
+    case 29: case 33: return {kLeftY, -1};
+    case 34: case 38: case 42: return {kRightX, -1};
+    case 35: case 39: case 43: return {kRightX, +1};
+    case 36: case 40: case 44: return {kRightY, +1};
+    case 37: case 41: case 45: return {kRightY, -1};
+    default: return {};
+  }
+}
+
+// The vehicle actions, in keybinds::kVehicleActions' order.
+enum Action : size_t {
+  aForward, aBack, aLeft, aRight, aFire, aZoom, aAltFire, aCountermeasure, aHandBrake, aExit, aNextSeat,
+  aSeatDriver, aSeatPassenger, aSeatGunner, aCamera, aLookBack, aReload, aSwitchWeapon, aScoreboard, aSpot,
+  aMenu, aActionCount,
+};
+static_assert(aActionCount == keybinds::kVehicleActions.size());
+
+enum Role { kUnknown, kOnFoot, kDriver, kPassenger, kGunner };
+
+struct State {
+  // Each concept's pad inputs in this seat (InputNodeType, kUndefined-free; at most 4 kept) and the one its
+  // direction is taken from (a stick's first, else the first; kUndefined: none; 255: a list this cannot read).
+  std::array<std::array<uint8_t, 4>, kConcepts> nodes{};
+  std::array<uint8_t, kConcepts> node_count{};
+  std::array<uint8_t, kConcepts> node{};
+  std::array<uint32_t, kConcepts> raw{};  // the mapping's entry for each concept (kUndefined: not asked this tick)
+  bool node_reset = false;
+  std::array<std::string, aActionCount> text{};
+  std::array<std::vector<rex::InputSource>, aActionCount> sources{};
+  std::array<bool, aActionCount> was_held{};
+  double stick_x = 0, stick_y = 0;
+  Clock::time_point last{};
+  uint32_t aim_updates = 0;
+  Clock::time_point aim_seen{};
+  // Seat keys: the role wanted, Change seat presses so far, ticks to wait for the seat to change.
+  int seek = -1, presses = 0, wait = 0;
+  bool pulse = false;
+  // On foot: the keybind_* rows' keys, by their text, and whether each was held last tick.
+  std::array<std::string, 16> pad_text{};
+  std::array<std::vector<rex::InputSource>, 16> pad_sources{};
+  // The wheel's notches: ticks left of a press up and down.
+  int wheel_up = 0, wheel_down = 0;
+  // The keyboard feeds the pad (SDK) unless the player is in the world; the game's pause menu has it back.
+  std::atomic<bool> feed{true};
+  bool menu = false, menu_key_was = false;
+  Clock::time_point menu_release{};  // the pad keeps the keyboard until then (the menu's own close)
+  double move_held = 0;
+  std::atomic<int64_t> last_native{0};  // steady clock ticks of the last tick written natively
+};
+State g;
+
+void ResetNodes() {
+  g.node.fill(kUndefined);
+  g.node_count.fill(0);
+  g.raw.fill(kUndefined);
+  g.node_reset = true;
+}
+
+// The keys in a binding's text ("W,Up", "LMB", "Shift+F"). The keybind code (bfbc2_keybinds.cpp, in the
+// executable, not in this module) writes the settings with the input system's own names.
+std::vector<std::string> SplitKeys(std::string_view text) {
+  std::vector<std::string> keys;
+  while (!text.empty()) {
+    const size_t comma = text.find(',');
+    std::string_view key = text.substr(0, comma);
+    while (!key.empty() && (key.front() == ' ' || key.front() == '\t')) key.remove_prefix(1);
+    while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+    if (!key.empty()) keys.emplace_back(key);
+    if (comma == std::string_view::npos) break;
+    text.remove_prefix(comma + 1);
+  }
+  return keys;
+}
+
+bool SourceHeld(rex::hid::IInputSystem& in, const rex::InputSource& s) {
+  if (s.type == rex::InputSourceType::kMouseWheel) return s.sign > 0 ? g.wheel_up > 0 : g.wheel_down > 0;
+  if (s.type != rex::InputSourceType::kKey) return false;  // pad inputs are the controller's
+  if (s.modifiers != rex::KeyModifiers::kNone) {
+    const auto held = static_cast<uint8_t>(in.GetModifiers()), want = static_cast<uint8_t>(s.modifiers);
+    if ((held & want) != want) return false;
+  }
+  switch (s.code) {
+    case 0x01: return in.IsButtonDown(rex::MouseButton::kLeft);
+    case 0x02: return in.IsButtonDown(rex::MouseButton::kRight);
+    case 0x04: return in.IsButtonDown(rex::MouseButton::kMiddle);
+    case 0x05: return in.IsButtonDown(rex::MouseButton::kX1);
+    case 0x06: return in.IsButtonDown(rex::MouseButton::kX2);
+    default: return in.IsKeyDown(static_cast<rex::VirtualKey>(s.code));
+  }
+}
+
+bool Held(rex::hid::IInputSystem& in, size_t action) {
+  const keybinds::Action& a = keybinds::kVehicleActions[action];
+  std::string text = bfbc2::ReadSetting<std::string>(std::string("bfbc2.") + a.cvar, std::string(a.keys));
+  if (text != g.text[action]) {
+    g.sources[action].clear();
+    for (const std::string& key : SplitKeys(text)) {
+      if (auto parsed = rex::ParseInputSource(key)) g.sources[action].push_back(*parsed);
+    }
+    g.text[action] = std::move(text);
+  }
+  return std::ranges::any_of(g.sources[action], [&](const auto& s) { return SourceHeld(in, s); });
+}
+
+// The keybind_* row whose keys press pad input n (InputNodeType 0 to 15), or null.
+const char* PadRow(uint8_t n) {
+  static constexpr const char* kRows[16] = {
+      "keybind_start", "keybind_back", "keybind_y", "keybind_a", "keybind_x", "keybind_b",
+      "keybind_dpad_up", "keybind_dpad_down", "keybind_dpad_left", "keybind_dpad_right",
+      "keybind_left_trigger", "keybind_left_shoulder", "keybind_right_trigger", "keybind_right_shoulder",
+      "keybind_lstick_press", "keybind_rstick_press"};
+  return n < 16 ? kRows[n] : nullptr;
+}
+
+bool PadRowHeld(rex::hid::IInputSystem& in, uint8_t n) {
+  const char* row = PadRow(n);
+  if (!row) return false;
+  std::string text = bfbc2::ReadSetting<std::string>(std::string("hid.") + row, std::string());
+  if (text != g.pad_text[n]) {
+    g.pad_sources[n].clear();
+    for (const std::string& key : SplitKeys(text)) {
+      if (auto parsed = rex::ParseInputSource(key)) g.pad_sources[n].push_back(*parsed);
+    }
+    g.pad_text[n] = std::move(text);
+  }
+  return std::ranges::any_of(g.pad_sources[n], [&](const auto& s) { return SourceHeld(in, s); });
+}
+
+bool RowHeld(rex::hid::IInputSystem& in, const char* row) {
+  for (uint8_t n = 0; n < 16; ++n) {
+    if (std::string_view(PadRow(n)) == row) return PadRowHeld(in, n);
+  }
+  std::vector<rex::InputSource> sources;
+  for (const std::string& key :
+       SplitKeys(bfbc2::ReadSetting<std::string>(std::string("hid.") + row, std::string()))) {
+    if (auto parsed = rex::ParseInputSource(key)) sources.push_back(*parsed);
+  }
+  return std::ranges::any_of(sources, [&](const auto& s) { return SourceHeld(in, s); });
+}
+
+void SetFeed(rex::hid::IInputSystem& in, bool on) {
+  if (g.feed.exchange(on) != on) in.SetKeyboardPadFeed(on);
+}
+
+// The keyboard back to the pad when no mapping has been written natively for a quarter of a second.
+void StartWatchdog() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    static std::jthread watchdog([](const std::stop_token& stop) {
+      while (!stop.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const int64_t last = g.last_native.load(std::memory_order_acquire);
+        if (!last) continue;
+        if (Clock::now().time_since_epoch().count() - last > std::chrono::duration_cast<Clock::duration>(
+                                                                 std::chrono::milliseconds(250)).count()) {
+          g.last_native.store(0, std::memory_order_release);
+          if (!g.feed.exchange(true)) {
+            if (auto* in = REX_INPUT()) in->SetKeyboardPadFeed(true);
+          }
+        }
+      }
+    });
+  });
+}
+
+// What the seat is, from the pad inputs its layout reads; kUnknown (nothing is changed) when it is none of these.
+// Whether concept c reads any pad input of this family.
+bool Reads(uint32_t c, Family family) {
+  for (uint8_t i = 0; i < g.node_count[c]; ++i) {
+    if (NodeOf(g.nodes[c][i]).family == family) return true;
+  }
+  return false;
+}
+
+Role RoleOf(bool soldier_aims) {
+  if (std::ranges::all_of(g.node, [](uint8_t n) { return n == kUndefined; })) return kUnknown;
+  // A list that is not InputNodeTypes: a layout this does not read.
+  if (std::ranges::any_of(g.node, [](uint8_t n) { return n > kUndefined; })) return kUnknown;
+  if (Reads(kThrottle, kLeftY) && Reads(kStrafe, kLeftX)) return kOnFoot;
+  const bool moves = g.node[kThrottle] != kUndefined || g.node[kStrafe] != kUndefined;
+  if (soldier_aims) return moves ? kUnknown : kPassenger;  // a passenger with his own weapon cannot walk
+  if (g.node[kThrottle] != kUndefined) return kDriver;
+  const bool turns = Reads(kYaw, kRightX) || Reads(kRoll, kRightX) || Reads(kPitch, kRightY);
+  return g.node[kFire] != kUndefined && turns ? kGunner : kPassenger;
+}
+
+template <typename Memory>
+void StoreF(Memory& m, uint32_t a, double v) {
+  const rex::be_u32 bits = std::bit_cast<uint32_t>(static_cast<float>(v));
+  (void)m.Store(a, bits);
+}
+}  // namespace
+
+// r3: the mapper r27's virtual +0x10 for concept r26 (sub_82CC88C8 -> sub_82C7E818): its entry in the seat's
+// mapping, 16 bytes per concept, a list of the pad inputs that feed it (begin, end, capacity: u32 InputNodeTypes,
+// as sub_82C7E848 walks it, 46 none), or 0 past the mapping's end. The device's readers take the same pointer.
+void Bfbc2InputNode(PPCRegister& node, PPCRegister& concept_index, PPCRegister& mapper) {
+  (void)mapper;
+  if (!g.node_reset) ResetNodes();
+  const uint32_t c = concept_index.u32;
+  if (c >= kConcepts) return;
+  g.raw[c] = node.u32;
+  g.node_count[c] = 0;
+  g.node[c] = kUndefined;
+  if (!node.u32) return;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory) return;
+  const auto begin_value = memory->Load<rex::be_u32>(node.u32);
+  const auto end_value = memory->Load<rex::be_u32>(node.u32 + 4);
+  const uint32_t begin = begin_value ? static_cast<uint32_t>(*begin_value) : 0;
+  const uint32_t end = end_value ? static_cast<uint32_t>(*end_value) : 0;
+  if (begin == end) return;
+  if (!begin || end < begin || (end - begin) % 4 || end - begin > 4 * 16) {
+    g.node[c] = 255;
+    return;
+  }
+  uint8_t stick = kUndefined, first = kUndefined;
+  for (uint32_t a = begin; a < end; a += 4) {
+    const auto value = memory->Load<rex::be_u32>(a);
+    const uint32_t n = value ? static_cast<uint32_t>(*value) : 0xFFFFFFFFu;
+    if (n == kUndefined) continue;
+    if (n > kUndefined) {
+      g.node[c] = 255;
+      return;
+    }
+    if (g.node_count[c] < g.nodes[c].size()) g.nodes[c][g.node_count[c]++] = static_cast<uint8_t>(n);
+    if (first == kUndefined) first = static_cast<uint8_t>(n);
+    if (stick == kUndefined && NodeOf(static_cast<uint8_t>(n)).family != kOther) stick = static_cast<uint8_t>(n);
+  }
+  g.node[c] = stick != kUndefined ? stick : first;
+}
+
+// The mapping is done: r27 the mapper, r28 the state the game keeps and sends.
+void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
+  struct Reset {
+    ~Reset() { ResetNodes(); }
+  } reset;
+  auto* memory = REX_GUEST_MEMORY();
+  auto* in = REX_INPUT();
+  const uint32_t state = state_reg.u32;
+  if (!memory || !in || !state || !g.node_reset) return;
+  if (!in->GetSettings().mnk_mode.Get()) {
+    SetFeed(*in, true);
+    return;
+  }
+  StartWatchdog();
+
+  const auto now = Clock::now();
+  const double dt = std::clamp(std::chrono::duration<double>(now - g.last).count(), 0.0, 0.1);
+  g.last = now;
+  const uint32_t aim_updates = bfbc2::g_aim_motion.updates.load(std::memory_order_acquire);
+  if (aim_updates != g.aim_updates) {
+    g.aim_updates = aim_updates;
+    g.aim_seen = now;
+  }
+  const bool soldier_aims = now - g.aim_seen < std::chrono::milliseconds(400);
+  const Role role = RoleOf(soldier_aims);
+  {
+    // Each new seat layout once (at most 24 in a session): the pad input of each concept, 2e = none.
+    static std::vector<uint64_t> seen;
+    uint64_t hash = 0xCBF29CE484222325ull ^ (uint64_t(role) << 1) ^ uint64_t(soldier_aims);
+    for (uint32_t c = 0; c < kConcepts; ++c) {
+      hash = (hash ^ g.node[c]) * 0x100000001B3ull;
+      for (uint8_t k = 0; k < g.node_count[c]; ++k) hash = (hash ^ g.nodes[c][k]) * 0x100000001B3ull;
+    }
+    if (seen.size() < 24 && std::ranges::find(seen, hash) == seen.end()) {
+      seen.push_back(hash);
+      static constexpr const char* kRoles[] = {"unknown", "on foot", "driver", "passenger", "gunner"};
+      std::string inputs;  // concept:input[/input...], the concepts this seat has
+      for (uint32_t c = 0; c < kConcepts; ++c) {
+        if (g.node[c] == kUndefined) continue;
+        inputs += std::to_string(c) + ':';
+        if (g.node[c] == 255) inputs += '?';
+        for (uint8_t k = 0; k < g.node_count[c]; ++k) inputs += (k ? "/" : "") + std::to_string(g.nodes[c][k]);
+        inputs += ' ';
+      }
+      REXLOG_INFO("[NativeInput] seat layout: {}{}; concept:input {}", kRoles[role],
+                  soldier_aims ? " (soldier aims)" : "", inputs);
+    }
+  }
+  if (role == kUnknown) return;  // not a layout this knows: the keyboard stays as it is
+  const bool on_foot = role == kOnFoot;
+  const bool native = on_foot ? bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true) && soldier_aims
+                              : bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_mnk", true);
+  // The window has no focus, or the F1 menu has the pointer: the pad is blocked, so are these.
+  const bool blocked = in->GetPointerModeToApply() == rex::PointerMode::kFree &&
+                       bfbc2::ReadSetting<bool>("bfbc2.mnk_capture_mouse", false);
+  auto leave = [&]() {
+    g.seek = -1;
+    g.pulse = false;
+    g.stick_x = g.stick_y = 0;
+    g.was_held.fill(false);
+    SetFeed(*in, true);
+  };
+  if (!native || blocked) return leave();
+
+  // The wheel's notches since the last tick: a press of a tick or two.
+  g.wheel_up = std::max(0, g.wheel_up - 1);
+  g.wheel_down = std::max(0, g.wheel_down - 1);
+  if (const int32_t wheel = in->TakeWheel(); wheel > 0) g.wheel_up = 2;
+  else if (wheel < 0) g.wheel_down = 2;
+
+  // The game's pause menu takes the keys as a pad: its key gives it the keyboard until it is pressed again, a
+  // movement key is held or fire is pressed.
+  const bool menu_key = on_foot ? RowHeld(*in, "keybind_start") : Held(*in, aMenu);
+  const bool moving = on_foot ? RowHeld(*in, "keybind_lstick_up") || RowHeld(*in, "keybind_lstick_down") ||
+                                    RowHeld(*in, "keybind_lstick_left") || RowHeld(*in, "keybind_lstick_right")
+                              : Held(*in, aForward) || Held(*in, aBack) || Held(*in, aLeft) || Held(*in, aRight);
+  const bool firing = on_foot ? RowHeld(*in, "keybind_right_trigger") : Held(*in, aFire);
+  const bool menu_pressed = menu_key && !g.menu_key_was;
+  g.menu_key_was = menu_key;
+  if (menu_pressed) {
+    g.menu = !g.menu;
+    // Closed by its key: the pad keeps the keyboard a little longer, for the menu to see the key and close.
+    if (!g.menu) g.menu_release = now + std::chrono::milliseconds(300);
+  }
+  g.move_held = moving ? g.move_held + dt : 0.0;
+  if (g.menu && (g.move_held >= 0.4 || (firing && !menu_key))) g.menu = false;
+  if (g.menu || now < g.menu_release) {
+    g.seek = -1;
+    g.stick_x = g.stick_y = 0;
+    SetFeed(*in, true);
+    // Opened this tick: the pad was read before the keyboard was its again, so the game's own action is pressed.
+    if (menu_pressed && g.menu && g.node[kIngameMenu] != kUndefined) {
+      const auto old = memory->Load<rex::be_u64>(state + 0x68);
+      const rex::be_u64 out = (old ? static_cast<uint64_t>(*old) : 0) | (uint64_t(1) << kIngameMenu);
+      (void)memory->Store(state + 0x68, out);
+    }
+    return;
+  }
+  SetFeed(*in, false);
+  g.last_native.store(now.time_since_epoch().count(), std::memory_order_release);
+
+  const auto bits_value = memory->Load<rex::be_u64>(state + 0x68);
+  uint64_t bits = bits_value ? static_cast<uint64_t>(*bits_value) : 0;
+  // A digital concept this seat has: set while held (a controller's press stays).
+  auto press = [&](uint32_t c, bool on) {
+    if (c >= 8 && c < kConcepts && g.node[c] != kUndefined && on) bits |= uint64_t(1) << c;
+  };
+  // Any of concept c's pad buttons held, by the keybind_* rows (the on-foot layout's keys).
+  auto buttons = [&](uint32_t c) {
+    for (uint8_t k = 0; k < g.node_count[c]; ++k) {
+      if (PadRowHeld(*in, g.nodes[c][k])) return true;
+    }
+    return false;
+  };
+  // An analog concept: the keys' or mouse's value where it is stronger than the controller's.
+  auto analog = [&](uint32_t c, double v) {
+    if (g.node[c] == kUndefined) return;
+    if (c == kBrake || c == kHandBrake || c == kFire) v = std::clamp(v, 0.0, 1.0);
+    v = std::clamp(v, -1.0, 1.0);
+    const auto old = memory->Load<rex::be_u32>(state + 8 + 4 * c);
+    const float pad = old ? std::bit_cast<float>(static_cast<uint32_t>(*old)) : 0.0f;
+    if (std::abs(v) > std::abs(pad)) StoreF(*memory, state + 8 + 4 * c, v);
+  };
+
+  if (on_foot) {
+    // The PC layout's rows, by the pad input this layout reads each concept from.
+    const double forward = RowHeld(*in, "keybind_lstick_up"), back = RowHeld(*in, "keybind_lstick_down");
+    const double steer = double(RowHeld(*in, "keybind_lstick_right")) - double(RowHeld(*in, "keybind_lstick_left"));
+    for (uint32_t c = 0; c < kConcepts; ++c) {
+      const uint8_t n = g.node[c];
+      if (n == kUndefined) continue;
+      const Node node = NodeOf(n);
+      if (c < 8) {
+        double v = 0;
+        if (node.family == kLeftY) v = forward - back;
+        else if (node.family == kLeftX) v = steer;
+        else if (node.family == kRightX || node.family == kRightY) continue;  // the mouse aims (bfbc2_mouse_look.cpp)
+        else v = buttons(c);
+        if (node.half) v = std::max(0.0, v * node.half);
+        analog(c, v);
+      } else {
+        press(c, buttons(c));
+      }
+    }
+    (void)memory->Store(state + 0x68, rex::be_u64(bits));
+    return;
+  }
+
+  std::array<bool, aActionCount> held{};
+  for (size_t a = 0; a < aActionCount; ++a) held[a] = Held(*in, a);
+  auto pressed = [&](size_t a) { return held[a] && !g.was_held[a]; };
+
+  // Seat keys: Change seat until the seat is the role asked for (at most six presses).
+  for (const auto& [action, want] : {std::pair{aSeatDriver, kDriver}, std::pair{aSeatPassenger, kPassenger},
+                                     std::pair{aSeatGunner, kGunner}}) {
+    if (pressed(action) && role != want) {
+      g.seek = want;
+      g.presses = 0;
+      g.wait = 0;
+    }
+  }
+  bool change_seat = false;
+  if (g.seek >= 0) {
+    if (g.pulse) {
+      g.pulse = false;  // released this tick: the game sees one press
+      g.wait = 12;      // about 0.4 s for the move
+    } else if (role == g.seek || g.presses >= 6) {
+      g.seek = -1;
+    } else if (g.wait > 0) {
+      --g.wait;
+    } else {
+      change_seat = g.pulse = true;
+      ++g.presses;
+    }
+  }
+
+  if (!soldier_aims) {
+    // The mouse's stick for what the seat reads from the right stick.
+    const auto motion = in->TakeMotion();
+    const double gain = 0.02 * bfbc2::ReadSetting<double>("bfbc2.bfbc2_vehicle_mouse_sensitivity", 1.0);
+    const double invert = bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_invert_y", false) ? -1.0 : 1.0;
+    const double spring = std::max(0.0, 1.0 - 10.0 * dt);
+    g.stick_x = std::clamp(g.stick_x * spring + motion.dx * gain, -1.0, 1.0);
+    g.stick_y = std::clamp(g.stick_y * spring - motion.dy * gain * invert, -1.0, 1.0);
+
+    const double forward = held[aForward], back = held[aBack];
+    const double steer = double(held[aRight]) - double(held[aLeft]);
+    // A helicopter's pilot: the pad rolls it with the left stick (yaw and pitch on the right, climb and descend on
+    // the triggers). On the PC the mouse is its cyclic, pitch and roll; W and S climb and descend, A and D yaw.
+    const bool flies = Reads(kRoll, kLeftX);
+    for (uint32_t c = 0; c < 8; ++c) {
+      if (g.node[c] == kUndefined) continue;
+      const Node node = NodeOf(g.node[c]);
+      double v = 0;
+      switch (c) {
+        case kThrottle: v = forward - (g.node[kBrake] != kUndefined ? 0.0 : back); break;
+        case kStrafe: v = steer; break;
+        case kBrake: v = back; break;
+        case kHandBrake: v = held[aHandBrake]; break;
+        case kFire: v = held[aFire]; break;
+        default:  // yaw, pitch, roll
+          if (flies) {
+            v = c == kRoll ? g.stick_x : c == kPitch ? g.stick_y : steer;
+            break;
+          }
+          v = node.family == kRightX ? g.stick_x
+            : node.family == kRightY ? g.stick_y
+            : node.family == kLeftY  ? forward - back
+                                     : steer;
+          break;
+      }
+      if (node.half) v = std::max(0.0, v * node.half);
+      analog(c, v);
+    }
+  }
+  // A seat where the soldier aims his own weapon: his keys are the on-foot ones (the keyboard pad is off here, so
+  // they are written as on foot), the mouse stays his aim's.
+  if (soldier_aims) {
+    for (uint32_t c = 8; c < kConcepts; ++c) {
+      if (g.node[c] != kUndefined) press(c, buttons(c));
+    }
+    if (g.node[kFire] != kUndefined && NodeOf(g.node[kFire]).family == kOther) analog(kFire, buttons(kFire));
+  } else {
+    press(kCountermeasure, held[aCountermeasure]);
+    press(kAltFire, held[aAltFire]);
+    press(kZoom, held[aZoom]);
+    press(kChangeVehicle, held[aExit]);
+    press(kReload, held[aReload]);
+    press(kToggleCamera, held[aCamera]);
+    press(kIngameMenu, held[aMenu]);
+    press(kScoreboard, held[aScoreboard]);
+    press(kSwitchWeapon, held[aSwitchWeapon]);
+    press(kOrder, held[aSpot]);
+    press(kSnapView, held[aLookBack]);
+    press(kChangeEntry, held[aNextSeat]);
+  }
+  press(kChangeEntry, change_seat);
+  (void)memory->Store(state + 0x68, rex::be_u64(bits));
+  g.was_held = held;
+}

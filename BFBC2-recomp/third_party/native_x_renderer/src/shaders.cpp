@@ -370,6 +370,8 @@ void ShaderCache::Translate(rg::SPIRVShaderTranslator& translator, const Job& jo
   bool vertex = shader.GetType() == rg::xenos::ShaderType::kVertex;
   auto finish = [&](uint32_t state) { job.host->state.store(state, std::memory_order_release); };
   bool translated = false;
+  // Pixel shaders: predicated blocks with texture fetches masked per pixel inside a whole quad (D264).
+  translator.SetQuadPredication(!vertex && GetSettings().quad_predication.Get());
   try {
     translated = translator.TranslateAnalyzedShader(*translation);
   } catch (const std::exception& e) {

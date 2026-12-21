@@ -180,6 +180,12 @@ class Settings final : public rex::SettingOwner {
               "A texture the GPU resolved into, locked by the game, is copied back into guest memory before the "
                     "lock returns, as the console's memory holds the resolve (D171): the CPU reads what the GPU drew "
                     "(Rock Band 2's faces and instrument finishes). Needs the game's TextureLock hook");
+  // shaders.cpp
+  REX_SETTING(bool, quad_predication, true,
+              "Pixel shaders: a predicated block with texture fetches runs for the whole 2x2 quad and keeps each "
+                    "pixel's results only where its predicate holds, as the console masks it (BF1943 Reborn's D264), so "
+                    "the quad's texture derivatives stay defined (BC2's far terrain layers flickering). Read when a "
+                    "shader is translated. false: a branch per pixel (as before)");
   // renderer.cpp
   REX_SETTING(bool, read_back_cpu_masks, true,
               "Battlefield: Bad Company 2: the 64 x 64 RGBA8 masks the game draws and resolves, then reads on the CPU "
@@ -474,6 +480,7 @@ inline constexpr struct {
     {"native_x_renderer_wait_offscreen_pipelines", "native_x_renderer.wait_offscreen_pipelines"},
     {"native_x_renderer_read_back_locks", "native_x_renderer.read_back_locks"},
     {"native_x_renderer_read_back_cpu_masks", "native_x_renderer.read_back_cpu_masks"},
+    {"native_x_renderer_quad_predication", "native_x_renderer.quad_predication"},
     {"native_x_renderer_queries_per_use", "native_x_renderer.queries_per_use"},
     {"native_x_renderer_query_wait_ms", "native_x_renderer.query_wait_ms"},
     {"native_x_renderer_query_submit", "native_x_renderer.query_submit"},

@@ -380,7 +380,85 @@ void RuntimeSettingsView::DrawKeybinds() {
     status_ = "All keys are back to the PC layout.";
   }
   if (change >= 0) SetKeys(static_cast<size_t>(change), new_keys);
-  DrawCapture(ImGui::GetIO());
+}
+
+// Vehicle keys (bfbc2_vehicle_input.cpp): their own set, so a key may do one thing on foot and another in a seat.
+void RuntimeSettingsView::DrawVehicleKeybinds() {
+  ImGui::TextDisabled("Used in every vehicle seat with mouse and keyboard on. The mouse turns turrets and flies "
+                      "helicopters; on foot the keys above apply.");
+  int change = -1;
+  std::vector<std::string> new_keys;
+  if (ImGui::BeginTable("##vehicle-keybind-table", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                                                          ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+    ImGui::TableSetupColumn("Keys", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+    ImGui::TableSetupColumn("##default", ImGuiTableColumnFlags_WidthStretch, 0.12f);
+    for (size_t i = 0; i < keybinds::kVehicleActions.size(); ++i) {
+      const auto& action = keybinds::kVehicleActions[i];
+      if (!IsLiveSetting(action.cvar)) continue;
+      const auto keys = keybinds::BoundKeys(action.cvar);
+      ImGui::PushID(static_cast<int>(1000 + i));
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(action.label);
+      ImGui::TableSetColumnIndex(1);
+      for (size_t k = 0; k <= keys.size() && k < 4; ++k) {
+        if (k) ImGui::SameLine();
+        ImGui::PushID(static_cast<int>(k));
+        const bool one_more = k == keys.size();
+        if (ImGui::Button(one_more ? "+" : keybinds::DisplayName(keys[k]).c_str())) {
+          capture_action_ = kVehicleCapture + static_cast<int>(i);
+          capture_slot_ = k;
+          capture_ready_ = capture_done_ = false;
+        }
+        if (!one_more && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+          change = static_cast<int>(i);
+          new_keys = keys;
+          new_keys.erase(new_keys.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("%s", one_more ? "Add a key" : "Click to change, right-click to remove");
+        }
+        ImGui::PopID();
+      }
+      ImGui::TableSetColumnIndex(2);
+      const auto standard = keybinds::ParseKeys(action.keys);
+      if (keys != standard && ImGui::Button("Default")) {
+        change = static_cast<int>(i);
+        new_keys = standard;
+      }
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  if (ImGui::Button("Reset vehicle keys")) {
+    for (const auto& action : keybinds::kVehicleActions) {
+      if (!Apply(action.cvar, action.keys)) return;
+    }
+    status_ = "Vehicle keys are back to the PC layout.";
+  }
+  if (change >= 0) SetVehicleKeys(static_cast<size_t>(change), new_keys);
+}
+
+// A vehicle action's keys. A key does one thing in a seat, so other vehicle actions lose it.
+void RuntimeSettingsView::SetVehicleKeys(size_t action, const std::vector<std::string>& keys) {
+  const auto& target = keybinds::kVehicleActions[action];
+  if (!Apply(target.cvar, keybinds::JoinKeys(keys))) return;
+  std::string message = std::string(target.label) + ": " + (keys.empty() ? "no key" : keybinds::JoinKeys(keys)) + ".";
+  for (size_t i = 0; i < keybinds::kVehicleActions.size(); ++i) {
+    if (i == action) continue;
+    const auto& other = keybinds::kVehicleActions[i];
+    auto rest = keybinds::BoundKeys(other.cvar);
+    const size_t before = rest.size();
+    std::erase_if(rest, [&keys](const std::string& key) {
+      return std::find(keys.begin(), keys.end(), key) != keys.end();
+    });
+    if (rest.size() == before) continue;
+    if (!Apply(other.cvar, keybinds::JoinKeys(rest))) return;
+    message += std::string(" Taken from \"") + other.label + "\".";
+  }
+  status_ = message;
 }
 
 void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
@@ -393,8 +471,9 @@ void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
                                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
     return;
   }
-  const size_t index = static_cast<size_t>(capture_action_);
-  const auto& action = keybinds::kActions[index];
+  const bool vehicle = capture_action_ >= kVehicleCapture;
+  const size_t index = static_cast<size_t>(vehicle ? capture_action_ - kVehicleCapture : capture_action_);
+  const auto& action = vehicle ? keybinds::kVehicleActions[index] : keybinds::kActions[index];
   // Escape is a sensible key for these two. For the others it means no change.
   const std::string_view cvar = action.cvar;
   const bool takes_escape = cvar == "keybind_start" || cvar == "keybind_b";
@@ -439,7 +518,8 @@ void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
     for (size_t i = keys.size(); i-- > 0;) {
       if (i != slot && keys[i] == key) keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(i));
     }
-    SetKeys(index, keys);
+    if (vehicle) SetVehicleKeys(index, keys);
+    else SetKeys(index, keys);
     capture_done_ = true;
   }
   ImGui::EndPopup();
@@ -1036,8 +1116,23 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
       DrawBool("hid_rumble_enabled", "Controller vibration");
 
       if (ImGui::CollapsingHeader("Mouse and keyboard bindings", ImGuiTreeNodeFlags_DefaultOpen)) {
+        DrawBool("bfbc2_native_keys", "Native keys on foot",
+                 "The keys press the game's own actions while you play (no pretend controller): exact movement, "
+                 "a key does only its own actions. Menus and the pause menu still take the keys as a controller.");
         DrawKeybinds();
       }
+      if (ImGui::CollapsingHeader("Vehicle mouse and keys", ImGuiTreeNodeFlags_DefaultOpen)) {
+        DrawBool("bfbc2_vehicle_mnk", "Keyboard and mouse drive vehicles",
+                 "W and S throttle and brake, the mouse turns turrets and flies helicopters, number keys pick a seat.");
+        if (IsLiveSetting("bfbc2_vehicle_mouse_sensitivity")) {
+          float sens = static_cast<float>(rex::cvar::Query<double>("bfbc2_vehicle_mouse_sensitivity"));
+          if (ImGui::SliderFloat("Vehicle mouse speed", &sens, 0.1f, 5.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+            Apply("bfbc2_vehicle_mouse_sensitivity", std::to_string(sens));
+        }
+        DrawBool("bfbc2_vehicle_invert_y", "Invert vehicle mouse Y");
+        DrawVehicleKeybinds();
+      }
+      DrawCapture(ImGui::GetIO());
       ImGui::EndTabItem();
     }
 

@@ -47,6 +47,32 @@ inline constexpr std::array<Action, 20> kActions = {{
 // "Mouse1", "Shift+W"), or empty when it is no key.
 std::string KeyName(std::string_view written);
 
+// The vehicle keys (bfbc2_vehicle_input.cpp writes them into the seat's own input; F1 > Controls > Vehicle
+// keys). In this order: the module's Action enum follows it.
+inline constexpr std::array<Action, 21> kVehicleActions = {{
+    {"bfbc2_vkey_forward", "Accelerate / climb", "W"},
+    {"bfbc2_vkey_back", "Brake, reverse / descend", "S"},
+    {"bfbc2_vkey_left", "Steer / turn left", "A"},
+    {"bfbc2_vkey_right", "Steer / turn right", "D"},
+    {"bfbc2_vkey_fire", "Fire", "LMB"},
+    {"bfbc2_vkey_zoom", "Zoom", "RMB"},
+    {"bfbc2_vkey_alt_fire", "Secondary weapon (AltFire)", "F"},
+    {"bfbc2_vkey_countermeasure", "Countermeasure / smoke", "X"},
+    {"bfbc2_vkey_handbrake", "Handbrake", "Space"},
+    {"bfbc2_vkey_exit", "Exit vehicle", "E"},
+    {"bfbc2_vkey_next_seat", "Next seat", ""},
+    {"bfbc2_vkey_seat_driver", "Seat: driver / pilot", "1"},
+    {"bfbc2_vkey_seat_passenger", "Seat: passenger", "2"},
+    {"bfbc2_vkey_seat_gunner", "Seat: gunner", "3"},
+    {"bfbc2_vkey_camera", "Camera view", "C"},
+    {"bfbc2_vkey_look_back", "Look back", "B"},
+    {"bfbc2_vkey_reload", "Reload", "R"},
+    {"bfbc2_vkey_switch_weapon", "Switch weapon", "T"},
+    {"bfbc2_vkey_scoreboard", "Scoreboard", "Tab"},
+    {"bfbc2_vkey_spot", "Spot / order", "Q"},
+    {"bfbc2_vkey_menu", "Pause menu", "Escape"},
+}};
+
 // The keys in a setting's text, by those names. What is no key is left out.
 std::vector<std::string> ParseKeys(std::string_view text);
 std::string JoinKeys(const std::vector<std::string>& keys);

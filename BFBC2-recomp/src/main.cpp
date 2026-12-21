@@ -64,6 +64,35 @@ REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_objects, true, "BFBC2",
 REXCVAR_DEFINE_DOUBLE(bfbc2_fov, 0.0, "BFBC2",
                       "Degrees added to the camera's field of view (0 the game's own; aiming and scopes keep their zoom)")
     .range(0.0, 30.0);
+REXCVAR_DEFINE_BOOL(bfbc2_native_keys, true, "BFBC2",
+                    "On foot the keys press the game's own actions, not a pretend controller (false: as a controller)");
+REXCVAR_DEFINE_BOOL(bfbc2_vehicle_mnk, true, "BFBC2",
+                    "Keyboard and mouse drive vehicles natively (W/S throttle, the mouse turns turrets and flies)");
+REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_mouse_sensitivity, 1.0, "BFBC2",
+                      "Mouse speed for vehicle turrets and helicopters")
+    .range(0.1, 5.0);
+REXCVAR_DEFINE_BOOL(bfbc2_vehicle_invert_y, false, "BFBC2", "Invert the mouse's vertical axis in vehicles");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_forward, "W", "BFBC2", "Vehicle key: Accelerate / climb");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_back, "S", "BFBC2", "Vehicle key: Brake, reverse / descend");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_left, "A", "BFBC2", "Vehicle key: Steer / turn left");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_right, "D", "BFBC2", "Vehicle key: Steer / turn right");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_fire, "LMB", "BFBC2", "Vehicle key: Fire");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_zoom, "RMB", "BFBC2", "Vehicle key: Zoom");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_alt_fire, "F", "BFBC2", "Vehicle key: Secondary weapon (AltFire)");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_countermeasure, "X", "BFBC2", "Vehicle key: Countermeasure / smoke");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_handbrake, "Space", "BFBC2", "Vehicle key: Handbrake");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_exit, "E", "BFBC2", "Vehicle key: Exit vehicle");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_next_seat, "", "BFBC2", "Vehicle key: Next seat");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_seat_driver, "1", "BFBC2", "Vehicle key: Seat: driver / pilot");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_seat_passenger, "2", "BFBC2", "Vehicle key: Seat: passenger");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_seat_gunner, "3", "BFBC2", "Vehicle key: Seat: gunner");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_camera, "C", "BFBC2", "Vehicle key: Camera view");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_look_back, "B", "BFBC2", "Vehicle key: Look back");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_reload, "R", "BFBC2", "Vehicle key: Reload");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_switch_weapon, "T", "BFBC2", "Vehicle key: Switch weapon");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_scoreboard, "Tab", "BFBC2", "Vehicle key: Scoreboard");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_spot, "Q", "BFBC2", "Vehicle key: Spot / order");
+REXCVAR_DEFINE_STRING(bfbc2_vkey_menu, "Escape", "BFBC2", "Vehicle key: Pause menu");
 REXCVAR_DEFINE_INT32(bfbc2_menu_fps, 30, "BFBC2",
                      "Additional main menu frame limit (0 follows gameplay)").range(0, 240);
 REXCVAR_DEFINE_STRING(
