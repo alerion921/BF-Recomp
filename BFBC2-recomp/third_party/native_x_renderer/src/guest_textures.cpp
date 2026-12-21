@@ -752,6 +752,32 @@ bool GuestTextures::LoadHostTextureDataFromResidentMemory(Texture& texture, bool
   };
   uint64_t base_hash = 0, mips_hash = 0;
   if (load_base) {
+    {
+      static std::mutex tload_mutex;
+      static std::unordered_set<uint64_t> tload_seen;
+      uint64_t sig = (uint64_t(key.base_page) << 16) | uint64_t(uint32_t(key.format));
+      bool log = false;
+      {
+        std::lock_guard lock(tload_mutex);
+        if (tload_seen.size() < 2000 && tload_seen.insert(sig).second) log = true;
+      }
+      if (log) {
+        uint32_t size = host_texture.GetGuestBaseSize();
+        uint32_t n = std::min(size, UINT32_C(8) << 20);
+        const uint8_t* p = static_cast<const uint8_t*>(internal::PhysicalPointer(key.base_page << 12));
+        uint8_t mn = 255, mx = 0;
+        uint64_t nz = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+          uint8_t v = p[i];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+          nz += v != 0;
+        }
+        REXLOG_INFO("[nxr-tload] base={:#x} fmt={} {}x{} tiled={} base_size={} bytes={} min={} max={} nz={}",
+                    key.base_page << 12, uint32_t(key.format), key.GetWidth(), key.GetHeight(), bool(key.tiled), size,
+                    n, mn, mx, nz);
+      }
+    }
     base_hash = hash(key.base_page, host_texture.GetGuestBaseSize());
     load_base = host_texture.base_hash != base_hash;
     // D176: each texture's hash once, the name of an image that replaces it (native_x_renderer_texture_log), and its
@@ -804,6 +830,10 @@ bool GuestTextures::LoadHostTextureDataFromResidentMemory(Texture& texture, bool
     ++stats_.unchanged;
     return true;
   }
+  // Pages a host resolve made valid hold no data in the mirror; if the game reused them (its write watch not armed
+  // after a release or reprotect), the mirror would still have the old bytes.
+  if (load_base) memory_.SyncResolveMarkedRange(key.base_page << 12, host_texture.GetGuestBaseSize());
+  if (load_mips) memory_.SyncResolveMarkedRange(key.mip_page << 12, host_texture.GetGuestMipsSize());
   if (!LoadFromMemory(host_texture, load_base, load_mips)) return false;
   if (load_base) host_texture.base_hash = base_hash;
   if (load_mips) host_texture.mips_hash = mips_hash;

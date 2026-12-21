@@ -103,6 +103,11 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   // D147: no resolved texture stands for [start, start + length) any more (invalidated or freed): its pages are
   // watched as any others, so that the game's own writes there can leave them unwatched (D97).
   void ResolveReleased(uint32_t start, uint32_t length);
+  // A host resolve marks its pages valid without writing anything into the mirror. If the game later reuses that
+  // memory as a texture and the pages' write watch was not armed (released or reprotected in between), the valid bit
+  // stays set and the SDK's request skips the upload: the load shader then reads the stale mirror. Copy the guest's
+  // bytes into the mirror before a texture load reads them.
+  void SyncResolveMarkedRange(uint32_t start, uint32_t length);
 
   // Around the texture cache's requests (GuestTextures::RequestTextures): the pages they upload stay watched (D97).
   void BeginTextureRequests() { ++texture_requests_; }
@@ -250,6 +255,8 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   uint8_t* copy_ = nullptr;
   std::vector<bool> copy_committed_;
   std::vector<bool> copy_valid_;
+  // Per page: marked valid by a host resolve, which writes nothing into the mirror (SyncResolveMarkedRange).
+  std::vector<uint8_t> resolve_marked_;
   uint64_t copy_committed_bytes_ = 0;
   bool compare_unwatched_ = false;
   // MapAhead's thread, and the flag that stops it early (the destructor).

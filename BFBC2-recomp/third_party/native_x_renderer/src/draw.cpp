@@ -43,6 +43,9 @@
 namespace native_x_renderer {
 
 using namespace Diligent;
+namespace renderer {
+void DebugDumpTexture(const char* tag, Diligent::ITexture* texture, bool save_file, uint32_t slice);
+}
 namespace reg = rex::xenos::reg;
 namespace draw_util = rg::draw_util;
 using Translator = rg::SPIRVShaderTranslator;
@@ -1242,6 +1245,38 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
                   pc(12, 2), pc(12, 3), pc(246, 0), pc(246, 1), pc(246, 2), pc(246, 3), pc(247, 0), pc(247, 1),
                   pc(247, 2), pc(247, 3), pc(249, 0), pc(249, 1), pc(249, 2), pc(249, 3), pc(250, 0), pc(250, 1),
                   pc(250, 2), pc(250, 3), pc(251, 0), pc(251, 1), pc(251, 2), pc(251, 3));
+      if (gameplay_terrain_logs == 1) {
+        uint32_t dm = used_texture_mask;
+        uint32_t didx;
+        while (rex::bit_scan_forward(dm, &didx)) {
+          dm &= ~(1u << didx);
+          auto f = regs.GetTextureFetch(didx);
+          ITextureView* tv = textures_->View(didx, f, rex::xenos::FetchOpDimension::k2D, false);
+          if (tv && tv->GetTexture()) {
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "t3_tf%u", didx);
+            renderer::DebugDumpTexture(tag, tv->GetTexture(), false, 0);
+          }
+        }
+      }
+    }
+    if (dbg_bucket == 8 && device_->frames_presented() >= 3720) {
+      static int terrain_tex_dump_count = 0;
+      if (terrain_tex_dump_count == 0) {
+        ++terrain_tex_dump_count;
+        uint32_t dm = used_texture_mask;
+        uint32_t didx;
+        while (rex::bit_scan_forward(dm, &didx)) {
+          dm &= ~(1u << didx);
+          auto f = regs.GetTextureFetch(didx);
+          ITextureView* tv = textures_->View(didx, f, rex::xenos::FetchOpDimension::k2D, false);
+          if (tv && tv->GetTexture()) {
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "t3b_tf%u", didx);
+            renderer::DebugDumpTexture(tag, tv->GetTexture(), false, 0);
+          }
+        }
+      }
     }
     static int dbg_n = 0;
     if (dbg_bucket == 19 && dbg_n < 6) {

@@ -138,6 +138,7 @@ bool GuestMemory::Initialize() {
   }
   copy_committed_.assign(kBufferSize / kCopyCommitSize, false);
   copy_valid_.assign(kBufferSize >> GetPageSizeLog2(), false);
+  resolve_marked_.assign(kBufferSize >> GetPageSizeLog2(), 0);
   compare_unwatched_ = copy_ && GetSettings().compare_unwatched.Get();
   int32_t threads = GetSettings().memory_check_threads.Get();
   if (threads < 0) threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 4 - 1, 0, 3);
@@ -337,6 +338,7 @@ void GuestMemory::UploadUnwatched(uint32_t page_first, uint32_t page_count) {
   CopyToMirror(start, length, copy_ + start);
   for (uint32_t page = page_first; page < page_first + page_count; ++page) {
     copy_valid_[page] = true;
+    resolve_marked_[page] = 0;
     // No hash of what the mirror holds now: once watched again, the page is copied at its first request.
     page_hashes_[page] = 0;
   }
@@ -413,6 +415,7 @@ void GuestMemory::ResolveWritten(uint32_t start, uint32_t length) {
       Watch(page);
       page_writes_[page].watching = Watching::kAlways;
       page_writes_[page].always_for |= kAlwaysForResolve;
+      resolve_marked_[page] = 1;
     }
   }
   MarkRangeValid(start, length, true);
@@ -431,6 +434,36 @@ void GuestMemory::ResolveReleased(uint32_t start, uint32_t length) {
       writes.in_a_row = 0;
       writes.validated_frame = 0;
     }
+  }
+}
+
+void GuestMemory::SyncResolveMarkedRange(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize) return;
+  length = std::min(length, kBufferSize - start);
+  const uint32_t page_shift = GetPageSizeLog2();
+  const uint32_t page_bytes = UINT32_C(1) << page_shift;
+  const uint32_t page_first = start >> page_shift;
+  const uint32_t page_last = (start + length - 1) >> page_shift;
+  std::vector<std::pair<uint32_t, uint32_t>> runs;
+  {
+    const auto lock = AcquireLock();
+    uint32_t run_first = 0, run_count = 0;
+    for (uint32_t page = page_first; page <= page_last; ++page) {
+      const bool sync = resolve_marked_[page] && IsRangeValid(lock, page << page_shift, page_bytes);
+      if (sync) {
+        if (!run_count) run_first = page;
+        ++run_count;
+      } else if (run_count) {
+        runs.emplace_back(run_first, run_count);
+        run_count = 0;
+      }
+    }
+    if (run_count) runs.emplace_back(run_first, run_count);
+  }
+  for (const auto& [first, count] : runs) {
+    REXLOG_INFO("[nxr-resolvesync] mirror {:#x}+{} ({} pages) copied from guest memory", first << page_shift,
+                count << page_shift, count);
+    Upload(first, count);
   }
 }
 
@@ -466,6 +499,7 @@ bool GuestMemory::WriteIfChanged(uint32_t address, const uint8_t* data, uint32_t
   for (uint32_t page = address >> page_shift; page <= (address + size - 1) >> page_shift; ++page) {
     page_hashes_[page] = 0;
     copy_valid_[page] = false;
+    resolve_marked_[page] = 0;
     checked_window_[page] = 0;
   }
   {
@@ -486,6 +520,7 @@ void GuestMemory::Upload(uint32_t page_first, uint32_t page_count) {
   for (uint32_t i = 0; i < page_count; ++i) {
     page_hashes_[page_first + i] = XXH3_64bits(snapshot_.data() + (size_t(i) << page_shift), page_size);
     copy_valid_[page_first + i] = false;  // the unwatched pages' copy no longer holds what the mirror does (D110)
+    resolve_marked_[page_first + i] = 0;
   }
   CopyToMirror(start, length, snapshot_.data());
   uploaded_bytes_ += length;
