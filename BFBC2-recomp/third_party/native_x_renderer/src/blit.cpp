@@ -447,6 +447,56 @@ RefCntAutoPtr<IShader> CreateShader(IRenderDevice* device, SHADER_TYPE type, con
   return shader;
 }
 
+// Ported from Battlefield 1943 Reborn (blit.cpp, D140).
+// D140: one guest texel a thread, from the middle of its host texels, into the guest memory mirror (a raw buffer of
+// 32-bit words) at the guest's address for it: linear rows, or the Xenos 2D tiling (the SDK's GetTiledOffset2D),
+// each word in the guest's endianness.
+const char kMirrorWriteShader[] = R"(#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2DArray XeMirrorSource;
+layout(std430, set = 0, binding = 1) buffer XeMirrorDest { uint xe_mirror[]; };
+layout(std140, set = 0, binding = 2) uniform XeMirrorConstants {
+  uvec4 a;  // address in words, width, height, pitch (texels)
+  uvec4 b;  // tiled, endian, words per texel, log2 of the bytes per texel
+  vec4 s;   // host texels per guest texel across and down, the slice
+};
+uint Swap(uint v, uint endian) {
+  if (endian == 1u) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+  if (endian == 2u) return (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
+  if (endian == 3u) return (v << 16) | (v >> 16);
+  return v;
+}
+int TiledOffset2D(int x, int y, uint pitch, int bpb_log2) {
+  int p = int((pitch + 31u) & ~31u);
+  int macro_ = ((x >> 5) + (y >> 5) * (p >> 5)) << (bpb_log2 + 7);
+  int micro = ((x & 7) + ((y & 0xE) << 2)) << bpb_log2;
+  int offset = macro_ + ((micro & ~0xF) << 1) + (micro & 0xF) + ((y & 1) << 4);
+  return ((offset & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset & 0x1C0) << 2) +
+         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset & 0x3F);
+}
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy;
+  if (p.x >= a.y || p.y >= a.z) return;
+  ivec3 h = ivec3(int((float(p.x) + 0.5) * s.x), int((float(p.y) + 0.5) * s.y), int(s.z));
+  vec4 v = texelFetch(XeMirrorSource, h, 0);
+  uint words = b.z;
+  uint offset = b.x != 0u ? uint(TiledOffset2D(int(p.x), int(p.y), a.w, int(b.w))) : (p.y * a.w + p.x) * words * 4u;
+  uint w = a.x + offset / 4u;
+  xe_mirror[w] = Swap(floatBitsToUint(v.x), b.y);
+  if (words > 1u) xe_mirror[w + 1u] = Swap(floatBitsToUint(v.y), b.y);
+  if (words > 2u) {
+    xe_mirror[w + 2u] = Swap(floatBitsToUint(v.z), b.y);
+    xe_mirror[w + 3u] = Swap(floatBitsToUint(v.w), b.y);
+  }
+}
+)";
+
+struct MirrorConstants {
+  uint32_t a[4];
+  uint32_t b[4];
+  float s[4];
+};
+
 }  // namespace
 
 bool Blitter::Initialize(IRenderDevice* device) {
@@ -657,6 +707,84 @@ void Blitter::Draw(IDeviceContext* context, Pipeline* pipeline, ITextureView* ta
   DrawAttribs draw;
   draw.NumVertices = 3;
   context->Draw(draw);
+}
+
+// Ported from Battlefield 1943 Reborn (blit.cpp, D140): GPU-only resolve data into the guest memory mirror.
+bool Blitter::WriteToMirror(IDeviceContext* context, ITextureView* source_array, IBuffer* mirror,
+                            IBufferView* mirror_uav, const MirrorWrite& write) {
+  uint32_t words = 0, bytes_log2 = 0;
+  switch (write.guest_format) {
+    case 36: words = 1, bytes_log2 = 2; break;  // k_32_FLOAT
+    case 37: words = 2, bytes_log2 = 3; break;  // k_32_32_FLOAT
+    case 38: words = 4, bytes_log2 = 4; break;  // k_32_32_32_32_FLOAT
+    default: return false;
+  }
+  if (!context || !source_array || !mirror || !mirror_uav || !write.width || !write.height) return false;
+  if (!mirror_tried_) {
+    mirror_tried_ = true;
+    RefCntAutoPtr<IShader> shader =
+        CreateShader(device_, SHADER_TYPE_COMPUTE, CompileGlsl(GlslStage::kCompute, kMirrorWriteShader, "mirror write"),
+                     "NativeXRenderer mirror write CS");
+    BufferDesc constants;
+    constants.Name = "NativeXRenderer mirror write constants";
+    constants.Size = sizeof(MirrorConstants);
+    constants.Usage = USAGE_DYNAMIC;
+    constants.BindFlags = BIND_UNIFORM_BUFFER;
+    constants.CPUAccessFlags = CPU_ACCESS_WRITE;
+    device_->CreateBuffer(constants, nullptr, &mirror_constants_);
+    if (shader && mirror_constants_) {
+      ComputePipelineStateCreateInfo info;
+      info.PSODesc.Name = "NativeXRenderer mirror write";
+      info.PSODesc.PipelineType = PIPELINE_TYPE_COMPUTE;
+      info.pCS = shader;
+      ShaderResourceVariableDesc variables[] = {
+          {SHADER_TYPE_COMPUTE, "XeMirrorSource", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC},
+          {SHADER_TYPE_COMPUTE, "XeMirrorDest", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC}};
+      SamplerDesc point;
+      point.MinFilter = point.MagFilter = point.MipFilter = FILTER_TYPE_POINT;
+      point.AddressU = point.AddressV = point.AddressW = TEXTURE_ADDRESS_CLAMP;
+      ImmutableSamplerDesc samplers[] = {{SHADER_TYPE_COMPUTE, "XeMirrorSource", point}};
+      info.PSODesc.ResourceLayout.DefaultVariableType = SHADER_RESOURCE_VARIABLE_TYPE_STATIC;
+      info.PSODesc.ResourceLayout.Variables = variables;
+      info.PSODesc.ResourceLayout.NumVariables = 2;
+      info.PSODesc.ResourceLayout.ImmutableSamplers = samplers;
+      info.PSODesc.ResourceLayout.NumImmutableSamplers = 1;
+      device_->CreateComputePipelineState(info, &mirror_.pso);
+      if (mirror_.pso) {
+        if (auto* variable = mirror_.pso->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "XeMirrorConstants"))
+          variable->Set(mirror_constants_);
+        mirror_.pso->CreateShaderResourceBinding(&mirror_.srb, true);
+      }
+    }
+    if (!mirror_.srb) REXLOG_ERROR("[native_x_renderer] mirror write (D140): the compute pass could not be made");
+  }
+  if (!mirror_.srb) return false;
+  {
+    void* data = nullptr;
+    context->MapBuffer(mirror_constants_, MAP_WRITE, MAP_FLAG_DISCARD, data);
+    if (!data) return false;
+    MirrorConstants c{};
+    c.a[0] = write.address >> 2, c.a[1] = write.width, c.a[2] = write.height, c.a[3] = write.pitch;
+    c.b[0] = write.tiled ? 1u : 0u, c.b[1] = write.endian, c.b[2] = words, c.b[3] = bytes_log2;
+    c.s[0] = write.scale_x, c.s[1] = write.scale_y, c.s[2] = float(write.slice);
+    std::memcpy(data, &c, sizeof(c));
+    context->UnmapBuffer(mirror_constants_, MAP_WRITE);
+  }
+  IShaderResourceVariable* source_var = mirror_.srb->GetVariableByName(SHADER_TYPE_COMPUTE, "XeMirrorSource");
+  IShaderResourceVariable* dest_var = mirror_.srb->GetVariableByName(SHADER_TYPE_COMPUTE, "XeMirrorDest");
+  if (!source_var || !dest_var) return false;
+  source_var->Set(source_array);
+  dest_var->Set(mirror_uav);
+  context->SetPipelineState(mirror_.pso);
+  context->CommitShaderResources(mirror_.srb, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+  DispatchComputeAttribs dispatch((write.width + 7) / 8, (write.height + 7) / 8, 1);
+  context->DispatchCompute(dispatch);
+  // Back to the state the draws read the mirror in (GuestMemory::PrepareForRead), so its bookkeeping stays true.
+  StateTransitionDesc barrier{mirror, RESOURCE_STATE_UNKNOWN,
+                              RESOURCE_STATE_SHADER_RESOURCE | RESOURCE_STATE_INDEX_BUFFER,
+                              STATE_TRANSITION_FLAG_UPDATE_STATE};
+  context->TransitionResourceStates(1, &barrier);
+  return true;
 }
 
 }  // namespace native_x_renderer

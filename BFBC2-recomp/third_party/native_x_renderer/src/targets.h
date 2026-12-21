@@ -204,6 +204,9 @@ struct ResolvedTexture {
   uint64_t last_resolve = 0;  // resolve counter, to find the newest at an address
   uint64_t last_used = 0;     // the frame it was last resolved to, sampled or presented (D52)
   uint64_t last_resolve_frame = 0;  // the frame of its last resolve, for the log
+  // A draw reads its memory as vertices (BF1943 Reborn's D140: particle data the GPU computes, then fetches per vertex):
+  // its resolves are read back into guest memory and the mirror, which vertex fetches read.
+  bool vertex_data = false;
   // The guest's data in the memory it covers, as of the resolve that started watching it (D74).
   uint64_t guest_hash = 0;
 
@@ -286,6 +289,9 @@ class ResolvedTextures {
   // (D70) or freed (D52) since, the draw reads the guest's memory, which no resolve wrote. Counted, and the first
   // such addresses logged: the diagnosis of a texture the game resolved once and still samples.
   void NoteGuestRead(uint32_t address);
+  // The k_32_32_32_32_FLOAT 2D texture, valid and resolved this frame or the last, whose guest memory overlaps
+  // [start, start + length) (a draw's vertex fetch range, D140); nullptr if none.
+  ResolvedTexture* VertexSource(uint32_t start, uint32_t length);
   uint32_t TakeGoneReads() {
     uint32_t reads = gone_reads_;
     gone_reads_ = 0;
@@ -317,6 +323,7 @@ class ResolvedTextures {
   void MirrorReadBack(const ResolvedTexture& texture);
   // Guest memory written by the renderer outside a resolve (the particles' light ring): copied into the mirror.
   void MirrorRange(uint32_t address, uint32_t bytes);
+  GuestMemory* memory() const { return memory_; }
   // After a frame: every 600 frames, the textures not used for `unused_frames` are freed if invalidated, or while
   // all the resolved textures take more than `keep_bytes`, the least recently used first (D96). Pointers to them
   // become invalid.
@@ -366,6 +373,9 @@ class ResolvedTextures {
   };
   std::map<uint32_t, Gone> gone_;
   uint32_t gone_reads_ = 0, logged_gone_reads_ = 0;
+  // VertexSource's candidates (the float 2D textures), rebuilt when the generation changes.
+  std::vector<ResolvedTexture*> vertex_index_;
+  uint64_t vertex_index_generation_ = 0;
   void NoteGone(const ResolvedTexture& texture, bool freed);
   // D147: the guest memory's pages from `address` that no other watched resolved texture covers are no longer
   // always watched for a resolve (GuestMemory::ResolveReleased).

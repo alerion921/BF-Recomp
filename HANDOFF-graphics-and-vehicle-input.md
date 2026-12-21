@@ -96,3 +96,69 @@ And send the `[nxr-partition]` and `[NativeInput] seat layout` lines from `Games
 - Missing player textures (need a screenshot).
 - Custom PC main menu, F1 settings screen, skip intro movies (paused).
 - Explosions not drawing (in progress earlier), self-hosted FESL server (pending).
+
+---
+## Update 21 Dec 2026, evening (Claude)
+Kristian's report: vehicle controls OK, colours OK, lighting OK. Still: some smoke flickers (not on every map), some
+moving dirt/fog/dust flickers, some ground flickers. New asks: HUD/fonts at the right size (text, bomb markers,
+flags, name tags of spotted players, arrows above heads, HUD scaling) and more FPS.
+
+### Found in the 16:06 log
+- **BC2 draws the world in three depth partitions**, reversed depth (from the new `[nxr-partition]` log):
+  near 1.0 to 0.0133152, middle 0.0133197 to 0.0046358, far 0.0046363 to 0.0. The ranges overlap slightly in depth;
+  whether the projections leave a gap in distance (BF1943's D263) is not known yet. The far world gets only 0.0046 of
+  the range. Two main 1280x720 depth targets exist at EDRAM base 720: guest format 1 (D24FS8, host D32F) and format 0
+  (D24S8, host D24 unorm). Which one the partitions use is not logged yet: worth checking for far z-fighting.
+- Ruled out for the ground: per-draw jitter (only with temporal AA/upscalers; SMAA is on); position invariance and
+  NoContraction are already in the SDK translator.
+- **FPS:** frame interval 6.18 ms average (about 162 FPS), 1 % low 137 FPS; GPU 3.95 ms; renderer CPU 4.09 ms on its
+  thread; the command processor waits 3.69 ms a frame at about 4.9 signals. So the game and renderer threads wait on
+  each other; the GPU is not the limit.
+
+### Changed (NXR, unbuilt, unverified)
+1. `renderer.cpp`: `NeedsImmediateReadBack` split. `CpuReadsResolve` (1x1 luminance, the 64x64 undergrowth masks)
+   is what the game's thread now waits for in `CaptureResolve` (`g_queue.WaitIdle()`). The 256x32 particle-light
+   buffer is still read back on the render thread, but the game no longer waits for it: only the GPU reads it, as
+   vertices (BF1943 D140/D530). This removes one full queue and GPU drain per frame. If smoke regresses, return
+   `NeedsImmediateReadBack(c)` from `CaptureResolve` again.
+2. **D140 for any float resolve read as vertices** (moving dust/fog/smoke on other maps): `targets.h/.cpp`
+   `ResolvedTexture::vertex_data` and `ResolvedTextures::VertexSource(start, length)`; `draw.cpp` marks a
+   k_32_32_32_32_FLOAT 2D resolve, valid and resolved this or last frame, whose memory a draw's vertex fetch
+   overlaps, and logs it once: `a draw (vs ...) reads the WxH float resolve at 0x... as vertices`; `renderer.cpp`
+   ExecuteResolve reads such resolves back (`ReadBackResolved`, then `MirrorReadBack`). The D530 ring copy stays
+   only for 256x32 (two systems with same-size buffers must never be merged).
+3. `draw.cpp`: the bounded `[nxr-partition]` log (16 lines a run).
+
+### Next for FPS (not done)
+- `ReadBackResolved` does `CopyTexture` + `WaitForIdle` + map on the render thread: a full GPU drain each time
+  (particle light every frame, luminance every frame, masks when cells change). BF1943 writes GPU-only data into the
+  mirror with a compute pass instead (`Blitter::WriteToMirror`, D140): no stall. Porting that for the particle light
+  and the D140 resolves would remove the remaining per-frame drain.
+- Find what the other ~4 command-processor waits per frame are (D142 signals) and whether any can be spared.
+- Renderer CPU 4.09 ms for about 1450 draws (2.8 us/draw): per-draw work; D146 specialization is on for every draw.
+
+### HUD and fonts (not started)
+Need a screenshot to know what is wrong. Likely relevant: with `bfbc2_fov` above 0, the game may project world
+markers (name tags, arrows, bomb and flag icons) with its own field of view while the view is widened, so they
+land in the wrong place; BF1943 handles this in `bf/src/fov.cpp` (HudMode::kPoint, "places the HUD draw where the
+widened 3D view shows that point"). Text size at 2x render scale: check how 2D HUD draws are scaled (NXR D43
+aspect box / scale).
+
+### Later the same evening (Claude, with the full BF1943 Reborn source at Desktop\Battlefield-1943-Reborn-main)
+All in NXR, unbuilt (no DiligentCore headers in Claude's environment, so not even syntax-checked):
+4. **D263 ported (ground seams at the depth partition bounds).** BC2's partition bounds are depth 0.0133 and 0.00464,
+   i.e. 7.5 m and 21.6 m with depth = 0.1/distance, the same as BF1943. `draw.cpp`: `PartitionOverlap` and
+   `TerrainDraw` (vertex shader's only texture is a 2D k_16/k_16_FLOAT/k_32_FLOAT one: the heightmap, as BC2's
+   A3DE0120414D58A8 reads tf22); applied to depth-writing, non-blended terrain draws, both to the viewport depth range
+   and to the NDC z scale/offset in `FillSystemConstants`. Setting `native_x_renderer.partition_overlap` (0.005; 0 off).
+   Log: `D263: terrain draws (vs ...) overlap their depth partitions` once per shader.
+5. **GPU mirror write (FPS).** `blit.h/.cpp`: `Blitter::WriteToMirror` and its compute shader copied verbatim from
+   BF1943's blit.cpp. `renderer.cpp` ExecuteResolve: resolves only the GPU reads (the 256x32 particle light, and
+   D140 vertex-data resolves) are written into the mirror by that compute pass, queued with `Record` in order with the
+   draws, instead of `ReadBackResolved` (CopyTexture + WaitForIdle + map). The D530 ring copy runs on the GPU too
+   (CopyTexture into the other buffers' textures + WriteToMirror at their addresses). Setting
+   `native_x_renderer.mirror_write_gpu` (true; false = the old read back). Log once: `D140: the 256x32 resolve at ...
+   written into the mirror on the GPU, no wait`. `ResolvedTextures::memory()` added.
+Remaining per-frame stall: the 1x1 luminance read back (the game's CPU reads it; the game thread waits, the GPU
+drains). BF1943's hotfix 0.4.8.11 has `Blitter::ReadBackStart/ReadBackDone/ReadBackTake` (async CPU read back) for
+its masks; using it for BC2's luminance and masks would mean the CPU reads a value a frame late. Not done.

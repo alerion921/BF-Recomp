@@ -191,6 +191,17 @@ class Settings final : public rex::SettingOwner {
               "A texture the GPU resolved into, locked by the game, is copied back into guest memory before the "
                     "lock returns, as the console's memory holds the resolve (D171): the CPU reads what the GPU drew "
                     "(Rock Band 2's faces and instrument finishes). Needs the game's TextureLock hook");
+  // renderer.cpp
+  REX_SETTING(bool, mirror_write_gpu, true,
+              "Resolves only the GPU reads back (BC2's particle light, other float data drawn as vertices) are written "
+                    "into the guest memory mirror by a compute pass in order with the draws (BF1943 Reborn's D140), "
+                    "instead of a read back that waits for the GPU to finish everything before it. false: read back");
+  // draw.cpp
+  REX_SETTING(f64, partition_overlap, 0.005,
+              "BF1943 Reborn's D263: Frostbite draws the world in depth partitions (in BC2 to 7.5 m, to 21.6 m, beyond), "
+                    "each clipped by its own projection; terrain crossing a bound left a line drawn by neither (the "
+                    "ground flickering at those distances). A terrain draw's depth range reaches this share of the "
+                    "bound's depth past each inner bound, its z scaled so the stored depth is unchanged. 0: off");
   // shaders.cpp
   REX_SETTING(bool, quad_predication, true,
               "Pixel shaders: a predicated block with texture fetches runs for the whole 2x2 quad and keeps each "
@@ -492,6 +503,8 @@ inline constexpr struct {
     {"native_x_renderer_read_back_locks", "native_x_renderer.read_back_locks"},
     {"native_x_renderer_read_back_cpu_masks", "native_x_renderer.read_back_cpu_masks"},
     {"native_x_renderer_quad_predication", "native_x_renderer.quad_predication"},
+    {"native_x_renderer_partition_overlap", "native_x_renderer.partition_overlap"},
+    {"native_x_renderer_mirror_write_gpu", "native_x_renderer.mirror_write_gpu"},
     {"native_x_renderer_queries_per_use", "native_x_renderer.queries_per_use"},
     {"native_x_renderer_query_wait_ms", "native_x_renderer.query_wait_ms"},
     {"native_x_renderer_query_submit", "native_x_renderer.query_submit"},

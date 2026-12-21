@@ -35,6 +35,7 @@
 #include "machine.h"
 #include "state.h"
 #include "targets.h"
+#include "guest_memory.h"
 
 #include <rex/xenos/texture.h>
 #include <rex/xenos/register.h>
@@ -1755,18 +1756,29 @@ bool IsCpuMaskResolve(const Command& c) {
          (c.fetch[2] & 0x1FFF) == 63 && ((c.fetch[2] >> 13) & 0x1FFF) == 63 && (c.fetch[2] >> 26) == 0;
 }
 
-// The final level of BC2's log-luminance reduction is 1x1 RGBA16F.
-// The separate 256x32 RGBA32F target is not the end of that chain.
-// A direct CPU read can bypass TextureLock. Both queues must finish first.
-bool NeedsImmediateReadBack(const Command& c) {
-  if (!g_profile || g_profile->title_id != 0x454108A8 || !c.has_texture ||
-      c.surfaces[0].depth || c.r[5] || c.r[6] ||
-      ((c.fetch[5] >> 9) & 3) != uint32_t(rg::xenos::DataDimension::k2DOrStacked)) return false;
-  const auto format = rg::xenos::TextureFormat(c.fetch[1] & 0x3F);
+// BC2's resolves that are read back as they run. A base level of a 2D target, not depth.
+bool BC2ReadBackCandidate(const Command& c) {
+  return g_profile && g_profile->title_id == 0x454108A8 && c.has_texture && !c.surfaces[0].depth && !c.r[5] &&
+         !c.r[6] && ((c.fetch[5] >> 9) & 3) == uint32_t(rg::xenos::DataDimension::k2DOrStacked);
+}
+
+// The ones the game's CPU reads, so the game's thread waits for them (CaptureResolve): the final level of the
+// log-luminance reduction (1x1 RGBA16F; a direct CPU read can bypass TextureLock, both queues must finish first) and
+// the undergrowth masks.
+bool CpuReadsResolve(const Command& c) {
+  if (!BC2ReadBackCandidate(c)) return false;
   if (IsCpuMaskResolve(c)) return GetSettings().read_back_cpu_masks.Get();
-  return (IsHalfFloatResolve(format) && c.fetch[2] == 0) ||
-         (format == rg::xenos::TextureFormat::k_32_32_32_32_FLOAT &&
-          (c.fetch[2] & 0x1FFF) == 255 && (c.fetch[2] >> 13) == 31);
+  return IsHalfFloatResolve(rg::xenos::TextureFormat(c.fetch[1] & 0x3F)) && c.fetch[2] == 0;
+}
+
+// Those, and the particles' light (256x32 RGBA32F, not part of the luminance chain): only the GPU reads it, as
+// vertices (BF1943 Reborn's D140), so it is read back on the render thread before the draws after it, and the game's
+// thread does not wait for it (as it did, a whole drain of the queue and the GPU every frame).
+bool NeedsImmediateReadBack(const Command& c) {
+  if (CpuReadsResolve(c)) return true;
+  if (!BC2ReadBackCandidate(c)) return false;
+  return rg::xenos::TextureFormat(c.fetch[1] & 0x3F) == rg::xenos::TextureFormat::k_32_32_32_32_FLOAT &&
+         (c.fetch[2] & 0x1FFF) == 255 && (c.fetch[2] >> 13) == 31;
 }
 
 // Preserve the exact floating-point bits, including negative log luminance.
@@ -2267,7 +2279,27 @@ void ExecuteResolve(const Command& c) {
     }
   }
   if (g_draw) g_draw->TargetsChanged();
-  const bool immediate = NeedsImmediateReadBack(c);
+  // BF1943 Reborn's D140: a float resolve that draws read as vertices (DrawPath marks it) gets its values into the
+  // guest memory mirror too, so the vertex fetch finds this resolve's values, not what the memory held before.
+  const bool vertex_data = target && target->vertex_data &&
+                           format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT);
+  // What only the GPU reads (the particles' light, vertex data) is written into the mirror by a compute pass queued in
+  // order with the draws (Blitter::WriteToMirror), with no wait; what the CPU reads is read back as before.
+  const bool gpu_only = !CpuReadsResolve(c) && (NeedsImmediateReadBack(c) || vertex_data);
+  GuestMemory* memory = g_resolved.memory();
+  Blitter::MirrorWrite write;
+  write.address = address;
+  write.width = width, write.height = height;
+  write.pitch = ((c.fetch[0] >> 22) & 0x1FF) << 5;
+  if (!write.pitch) write.pitch = width;
+  write.guest_format = format;
+  write.tiled = (c.fetch[0] >> 31) != 0;
+  write.endian = (fetch1 >> 6) & 3;
+  if (target) write.scale_x = target->scale.x, write.scale_y = target->scale.y;
+  const bool mirror_gpu = gpu_only && GetSettings().mirror_write_gpu.Get() && !source->depth && !cube && !volume &&
+                          slice == 0 && level == 0 && target && target->texture && target->ArrayView() && memory &&
+                          memory->buffer() && memory->uav();
+  const bool immediate = (NeedsImmediateReadBack(c) || vertex_data) && !mirror_gpu;
   const bool read_back = immediate && !source->depth && ReadBackResolved(target, c);
   if (immediate && !read_back) {
     static bool warned = false;
@@ -2278,45 +2310,82 @@ void ExecuteResolve(const Command& c) {
     }
   }
   g_resolved.Touch(target, ResolveGuestBytes(c.fetch[0], c.fetch[5], format, width, height, slices, cube, volume));
+  // BF1943 Reborn's D530: the particles' light, one chain over the game's buffers. The game resolves each frame's
+  // light into one of a few rotating buffers (256 x 32 floats, one texel per particle), and each frame's light pass
+  // steps every particle's value from the buffer it is about to write, written some frames before: separate chains of
+  // the same particles, the smoke a little lighter or darker by which buffer a frame read (a beat in its brightness).
+  // Each resolve is copied into the other buffers of the ring (the same size and format, resolved in the last 8
+  // frames), so that the next pass steps on from the newest. Only this size: two systems with same-size buffers each
+  // resolved every frame must not be merged.
+  std::vector<ResolvedTexture*> ring_others;
+  if ((mirror_gpu || read_back) && format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
+      width == 256 && height == 32 && target->guest_bytes) {
+    struct RingBuffer {
+      uint32_t address = 0;
+      uint64_t frame = 0;
+    };
+    static std::array<RingBuffer, 4> ring{};
+    const uint64_t frame = g_device->frames_presented();
+    RingBuffer* slot = nullptr;
+    for (RingBuffer& r : ring) {
+      if (r.address == address) slot = &r;
+    }
+    if (!slot) {
+      slot = &ring[0];
+      for (RingBuffer& r : ring) {
+        if (r.frame < slot->frame) slot = &r;
+      }
+      slot->address = address;
+    }
+    slot->frame = frame;
+    for (const RingBuffer& r : ring) {
+      if (!r.address || r.address == address || frame - r.frame > 8) continue;
+      ResolvedTexture* other = g_resolved.FindNewest(r.address);
+      if (other && other != target && other->texture && other->guest_bytes == target->guest_bytes) {
+        ring_others.push_back(other);
+      }
+    }
+  }
+  if (mirror_gpu) {
+    // Each other ring buffer's texture (held until the queued pass ran) and address.
+    std::vector<std::pair<RefCntAutoPtr<ITexture>, uint32_t>> others;
+    for (ResolvedTexture* other : ring_others) {
+      const TextureDesc& from = target->texture->GetDesc();
+      const TextureDesc& to = other->texture->GetDesc();
+      if (to.Width == from.Width && to.Height == from.Height && to.Format == from.Format) {
+        others.emplace_back(other->texture, other->address);
+      }
+    }
+    Record([write, view = target->ArrayView(), texture = target->texture, buffer = memory->buffer(),
+            uav = memory->uav(), others](IDeviceContext* context) {
+      g_blit.WriteToMirror(context, view, buffer, uav, write);
+      for (const auto& [other, other_address] : others) {
+        CopyTextureAttribs copy{texture, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, other,
+                                RESOURCE_STATE_TRANSITION_MODE_TRANSITION};
+        context->CopyTexture(copy);
+        Blitter::MirrorWrite also = write;
+        also.address = other_address;
+        g_blit.WriteToMirror(context, view, buffer, uav, also);
+      }
+    });
+    if (g_draw) g_draw->TargetsChanged();  // (the compute pass bound its own pipeline)
+    static bool said = false;
+    if (!said) {
+      said = true;
+      REXLOG_INFO("[native_x_renderer] D140: the {}x{} resolve at {:#x} written into the mirror on the GPU, no wait "
+                  "({} other ring buffers)", width, height, address, others.size());
+    }
+  }
   if (read_back) {
     g_resolved.ReadBackDone(*target);
     g_resolved.MirrorReadBack(*target);
-    // BF1943 Reborn's D530: the particles' light, one chain over the game's buffers. The game resolves each frame's
-    // light into one of a few rotating buffers (256 x 32 floats, one texel per particle), and each frame's light pass
-    // steps every particle's value from the buffer it is about to write, written some frames before: separate
-    // chains of the same particles, the smoke a little lighter or darker by which buffer a frame read (a beat in its
-    // brightness). Each resolve is copied into the other buffers of the ring (the same size and format, resolved in
-    // the last 8 frames), guest memory and mirror, so that the next pass steps on from the newest.
-    if (format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) && width == 256 && height == 32 &&
-        target->guest_bytes) {
-      struct RingBuffer {
-        uint32_t address = 0;
-        uint64_t frame = 0;
-      };
-      static std::array<RingBuffer, 4> ring{};
-      const uint64_t frame = g_device->frames_presented();
-      RingBuffer* slot = nullptr;
-      for (RingBuffer& r : ring) {
-        if (r.address == address) slot = &r;
-      }
-      if (!slot) {
-        slot = &ring[0];
-        for (RingBuffer& r : ring) {
-          if (r.frame < slot->frame) slot = &r;
-        }
-        slot->address = address;
-      }
-      slot->frame = frame;
-      const uint8_t* source = g_resolved.GuestData(address);
-      for (const RingBuffer& r : ring) {
-        if (!source || !r.address || r.address == address || frame - r.frame > 8) continue;
-        ResolvedTexture* other = g_resolved.FindNewest(r.address);
-        uint8_t* dest = g_resolved.GuestData(r.address);
-        if (!dest || !other || other->guest_bytes != target->guest_bytes) continue;
-        std::memcpy(dest, source, target->guest_bytes);
-        g_resolved.MirrorRange(r.address, target->guest_bytes);
-        g_resolved.ReadBackDone(*other);  // its memory as written here, not the CPU's
-      }
+    const uint8_t* source_bytes = g_resolved.GuestData(address);
+    for (ResolvedTexture* other : ring_others) {
+      uint8_t* dest = g_resolved.GuestData(other->address);
+      if (!source_bytes || !dest) continue;
+      std::memcpy(dest, source_bytes, target->guest_bytes);
+      g_resolved.MirrorRange(other->address, target->guest_bytes);
+      g_resolved.ReadBackDone(*other);  // its memory as written here, not the CPU's
     }
   }
   ++g_stats.resolves;
@@ -3294,7 +3363,7 @@ bool CaptureResolve(const uint8_t* base, const Arguments& a, const PacketScan& s
                    (!g_profile->scene_resolve_outer_caller || a.outer_lr == g_profile->scene_resolve_outer_caller);
   c.caller = a.lr;
   c.outer_caller = a.outer_lr;
-  return NeedsImmediateReadBack(c);
+  return CpuReadsResolve(c);  // the game's thread waits only for what its CPU reads
 }
 
 // BeginTiling(dev, flags, count, tileRects*, clearColor*, Z (f1), stencil): the size of the image the tiles

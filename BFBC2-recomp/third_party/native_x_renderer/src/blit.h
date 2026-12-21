@@ -109,6 +109,24 @@ class Blitter {
   void FillDepthStencil(Diligent::IDeviceContext* context, Diligent::ITextureView* target, const Rect& to,
                         bool write_depth, float depth, bool write_stencil, uint8_t stencil);
 
+  // Battlefield 1943 Reborn's D140: a resolved texture's texels written into the guest memory mirror at its guest
+  // address, as the guest's resolve writes them to memory: the guest's layout (linear rows, or the Xenos 2D tiling),
+  // its endianness, each guest texel taken from the middle of its host texels. A compute pass on the GPU, queued in
+  // order with the draws: for memory only the GPU reads (data the game computes and fetches as vertices), no wait.
+  // Formats whose components are whole 32-bit words: k_32_FLOAT, k_32_32_FLOAT, k_32_32_32_32_FLOAT; false for others.
+  struct MirrorWrite {
+    uint32_t address = 0;            // guest physical address, bytes
+    uint32_t width = 0, height = 0;  // guest texels
+    uint32_t pitch = 0;              // the fetch constant's row pitch, texels
+    uint32_t guest_format = 0;       // xenos::TextureFormat
+    bool tiled = false;
+    uint32_t endian = 0;             // xenos::Endian: 0 none, 1 8in16, 2 8in32, 3 16in32
+    float scale_x = 1.0f, scale_y = 1.0f;  // host texels per guest texel
+    uint32_t slice = 0;
+  };
+  bool WriteToMirror(Diligent::IDeviceContext* context, Diligent::ITextureView* source_array,
+                     Diligent::IBuffer* mirror, Diligent::IBufferView* mirror_uav, const MirrorWrite& write);
+
  private:
   struct Pipeline {
     Diligent::RefCntAutoPtr<Diligent::IPipelineState> pso;
@@ -124,6 +142,10 @@ class Blitter {
   std::map<Source, Diligent::RefCntAutoPtr<Diligent::IShader>> pixel_shaders_;
   std::map<std::tuple<Source, Diligent::TEXTURE_FORMAT, uint8_t>, Pipeline> pipelines_;
   Diligent::RefCntAutoPtr<Diligent::IBuffer> constants_;
+  // WriteToMirror's compute pass, made on first use.
+  bool mirror_tried_ = false;
+  Pipeline mirror_;
+  Diligent::RefCntAutoPtr<Diligent::IBuffer> mirror_constants_;
 };
 
 }  // namespace native_x_renderer

@@ -61,7 +61,41 @@ struct DrawContext {
   bool depth_write;
   RenderScale target_scale;  // the scale of the draw's own target: its pixel position reverts it (D128)
   bool textures_kept;        // the last draw's texture look-ups hold (D139): its swizzles, signs and scales too
+  bool terrain_overlap;      // D263: a depth-writing terrain draw, its partition widened (PartitionOverlap)
 };
+
+// BF1943 Reborn's D263, ported. Frostbite draws the world in depth partitions, each with its own projection, viewport
+// depth range and clipping; the stored depth is 0.1 / distance in all (BC2's bounds at depth 0.0133 and 0.00464: 7.5 m
+// and 21.6 m). Clipped twice with different matrices, ground that crosses a bound left a line of pixels drawn by
+// neither, which showed what was behind. A terrain draw's depth range is widened past each bound inside 0..1 and its
+// NDC z scaled to match, so a pixel's depth is as before and the partitions overlap by a sliver. z: the range's ends
+// (z_min, z_max as the guest gives them; reversed here), then the NDC z scale and offset; changed in place.
+void PartitionOverlap(float z[4], bool terrain) {
+  const float k = float(GetSettings().partition_overlap.Get());
+  const float d = z[1] - z[0];
+  if (!terrain || !(k > 0.0f) || std::abs(d) < 1e-9f) return;
+  const auto inner = [](float v) { return v > 0.0f && v < 1.0f; };
+  const float ea = inner(z[0]) ? k * z[0] / std::abs(d) : 0.0f, eb = inner(z[1]) ? k * z[1] / std::abs(d) : 0.0f;
+  if (ea == 0.0f && eb == 0.0f) return;
+  z[0] = std::clamp(z[0] - ea * d, 0.0f, 1.0f);
+  z[1] = std::clamp(z[1] + eb * d, 0.0f, 1.0f);
+  z[2] /= 1.0f + ea + eb;
+  z[3] = (z[3] + ea) / (1.0f + ea + eb);
+}
+
+// A terrain draw (D263): its vertex shader's only texture is a 2D single-channel float or 16-bit one (BC2's terrain
+// vertex shaders read the heightmap so, A3DE0120414D58A8 at tf22, as Battlefield 1943's do).
+bool TerrainDraw(const rg::RegisterFile& regs, const rg::Shader& vertex_shader) {
+  const auto& bindings = vertex_shader.GetTextureBindings();
+  if (bindings.empty()) return false;
+  for (const auto& b : bindings) {
+    if (b.fetch_constant != bindings[0].fetch_constant) return false;
+  }
+  const xenos::TextureFetch fetch = regs.GetTextureFetch(bindings[0].fetch_constant);
+  return fetch.type == xenos::FetchConstantType::kTexture && fetch.dimension == xenos::DataDimension::k2DOrStacked &&
+         (fetch.format == xenos::TextureFormat::k_16 || fetch.format == xenos::TextureFormat::k_16_FLOAT ||
+          fetch.format == xenos::TextureFormat::k_32_FLOAT);
+}
 
 bool DrawBlendsRt0(const rg::RegisterFile& regs) {
   if (!(regs.values[rg::XE_GPU_REG_RB_COLOR_MASK] & 0xF)) return false;
@@ -1082,6 +1116,21 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
       if (!first_vertex_address) first_vertex_address = fetch.address;
       if (request_vertices) memory_->RequestRange(fetch.address << 2, fetch.size << 2);
       memory_->CheckGeometryRange(fetch.address << 2, fetch.size << 2);
+      // D140: vertices the GPU computed into a resolve; from its next resolve on it is read back (renderer.cpp).
+      if (resolved_) {
+        if (ResolvedTexture* vertex_source = resolved_->VertexSource(fetch.address << 2, fetch.size << 2);
+            vertex_source && !vertex_source->vertex_data) {
+          vertex_source->vertex_data = true;
+          static uint32_t logged = 0;
+          if (logged < 32) {
+            ++logged;
+            REXLOG_INFO("[native_x_renderer] a draw (vs {:016X}) reads the {}x{} float resolve at {:#x} as vertices: "
+                        "read back from its next resolve on (D140)",
+                        vertex_shader->GetUcodeDataHash(), vertex_source->guest_width, vertex_source->guest_height,
+                        vertex_source->address);
+          }
+        }
+      }
     }
   }
   if (primitives.index_buffer_type == rg::PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {
@@ -1103,6 +1152,17 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   memory_->PrepareForRead();
 
   // Constants.
+  const bool terrain_overlap = state.depth_enable && state.depth_write && !DrawBlendsRt0(regs) &&
+                               TerrainDraw(regs, *vertex_shader);
+  if (terrain_overlap) {
+    static std::vector<uint64_t> told;  // each terrain vertex shader once (at most 16)
+    const uint64_t hash = vertex_shader->GetUcodeDataHash();
+    if (told.size() < 16 && std::find(told.begin(), told.end(), hash) == told.end()) {
+      told.push_back(hash);
+      REXLOG_INFO("[native_x_renderer] D263: terrain draws (vs {:016X}) overlap their depth partitions by {}",
+                  hash, GetSettings().partition_overlap.Get());
+    }
+  }
   DrawContext draw{&regs,
                    &primitives,
                    &viewport_info,
@@ -1111,7 +1171,8 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
                    alpha_to_coverage_blended,
                    state.depth_enable && state.depth_write,
                    sized->scale,
-                   textures_kept};
+                   textures_kept,
+                   terrain_overlap};
   FillSystemConstants(draw);
   // BC2's composite samples a single-channel noise texture at tf2. Only
   // the final MAD uses c4.rgb, to add (noise - 0.5) * c4 to the graded image.
@@ -1693,8 +1754,12 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   viewport.TopLeftY = offset_y + float(viewport_info.xy_offset[1]) * scale_y;
   viewport.Width = float(viewport_info.xy_extent[0]) * scale_x;
   viewport.Height = float(viewport_info.xy_extent[1]) * scale_y;
-  viewport.MinDepth = viewport_info.z_min;
-  viewport.MaxDepth = viewport_info.z_max;
+  {
+    float z[4] = {viewport_info.z_min, viewport_info.z_max, viewport_info.ndc_scale[2], viewport_info.ndc_offset[2]};
+    PartitionOverlap(z, terrain_overlap);  // D263
+    viewport.MinDepth = z[0];
+    viewport.MaxDepth = z[1];
+  }
   // The temporal antialiasing's jitter (D47): the main 3D view's image is shifted by a sub-pixel offset,
   // different every frame. The scissor stays. A view found from the draws (D119) starts at its first depth-writing
   // draw of that size with a perspective matrix; a paused view's second frame (D159) at its first that tests depth.
@@ -2139,6 +2204,12 @@ void DrawPath::FillSystemConstants(const DrawContext& draw) {
   for (uint32_t i = 0; i < 3; ++i) {
     c.ndc_scale[i] = viewport.ndc_scale[i];
     c.ndc_offset[i] = viewport.ndc_offset[i];
+  }
+  {
+    float z[4] = {viewport.z_min, viewport.z_max, c.ndc_scale[2], c.ndc_offset[2]};
+    PartitionOverlap(z, draw.terrain_overlap);  // D263: as the draw's viewport
+    c.ndc_scale[2] = z[2];
+    c.ndc_offset[2] = z[3];
   }
 
   if (draw_initiator.prim_type == xenos::PrimitiveType::kPointList) {

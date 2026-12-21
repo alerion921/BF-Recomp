@@ -675,6 +675,27 @@ void ResolvedTextures::NoteGone(const ResolvedTexture& texture, bool freed) {
           false};
 }
 
+ResolvedTexture* ResolvedTextures::VertexSource(uint32_t start, uint32_t length) {
+  if (!length) return nullptr;
+  if (vertex_index_generation_ != generation_) {
+    vertex_index_.clear();
+    for (auto& entry : textures_) {
+      ResolvedTexture& texture = entry.second;
+      if (texture.guest_format == uint32_t(xenos::TextureFormat::k_32_32_32_32_FLOAT) && !texture.cube &&
+          !texture.volume && texture.slices == 1) {
+        vertex_index_.push_back(&texture);
+      }
+    }
+    vertex_index_generation_ = generation_;
+  }
+  const uint64_t end = uint64_t(start) + length;
+  for (ResolvedTexture* texture : vertex_index_) {
+    if (texture->invalidated || !texture->guest_bytes || frame_ - texture->last_resolve_frame > 1) continue;
+    if (start < uint64_t(texture->address) + texture->guest_bytes && texture->address < end) return texture;
+  }
+  return nullptr;
+}
+
 void ResolvedTextures::NoteGuestRead(uint32_t address) {
   auto it = gone_.find(address);
   if (it == gone_.end()) return;
