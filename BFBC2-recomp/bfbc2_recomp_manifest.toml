@@ -23,7 +23,6 @@ out_directory_path = "generated/splash"
 includes = [
     "config/splash_functions.toml",
 ]
-
 # BEGIN launcher DLC module (written by BF Recomp Launcher's DLC support step)
 [[modules]]
 guest_path = "game:/game.xex#83201ac8"
