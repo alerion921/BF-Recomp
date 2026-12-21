@@ -102,6 +102,7 @@ struct PackageAlias {
 struct PackageOverlay {
   std::vector<uint8_t> compressed_metadata;
   std::vector<FbrbArchive> archives;
+  std::vector<uint32_t> padding_before;
   std::string cache_filename;
 };
 
@@ -459,13 +460,35 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
   overlay = {};
   std::vector<FbrbEntry> merged_entries;
   std::unordered_map<std::string, size_t> merged_entry_indices;
-  uint64_t payload_base = 0;
+  // The kit portraits in ondemand_awards are read directly from the file.
+  // Preserve the retail layout (raw data, 4 KiB-aligned header and entries).
+  // The last portrait/resource can end partway through a page, so each DLC
+  // needs its own padding. Keep the streamed audio and level layouts separate.
+  constexpr uint32_t page = 4096;
+  bool direct = true;
+  overlay.archives.reserve(group.targets.size());
   for (auto target = group.targets.rbegin(); target != group.targets.rend(); ++target) {
-    FbrbArchive archive;
+    auto& archive = overlay.archives.emplace_back();
     if (!ReadFbrbArchiveIndex(HostPackagePath(roots, *target), archive, error)) {
       return false;
     }
-    if (payload_base + archive.uncompressed_payload_size > std::numeric_limits<uint32_t>::max()) {
+    direct = direct && !archive.payload_compressed && archive.stored_payload_offset % page == 0 &&
+             !archive.entries.empty() &&
+             std::all_of(archive.entries.begin(), archive.entries.end(), [](const FbrbEntry& entry) {
+               return !entry.active || (entry.resource_type == "XenonTexture" && entry.payload_offset % page == 0);
+             });
+  }
+  uint64_t payload_base = 0;
+  for (const auto& archive : overlay.archives) {
+    if (direct && archive.stored_payload_size < archive.uncompressed_payload_size) {
+      error = "truncated on-demand texture payload: " + archive.path.string();
+      return false;
+    }
+    const uint32_t padding = direct ? uint32_t((page - payload_base % page) % page) : 0;
+    overlay.padding_before.push_back(padding);
+    payload_base += padding;
+    const uint64_t span = direct ? archive.stored_payload_size : archive.uncompressed_payload_size;
+    if (span > std::numeric_limits<uint32_t>::max() || payload_base + span > std::numeric_limits<uint32_t>::max()) {
       error = "package overlay payload exceeds 4 GiB: " + group.source.manifest_path;
       return false;
     }
@@ -489,8 +512,7 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
       }
     }
 
-    payload_base += archive.uncompressed_payload_size;
-    overlay.archives.push_back(std::move(archive));
+    payload_base += span;
   }
 
   std::vector<uint8_t> string_table;
@@ -567,7 +589,7 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
     AppendU32BigEndian(metadata, entry.alternate_size);
     AppendU32BigEndian(metadata, entry.resource_type_offset);
   }
-  metadata.push_back(1);
+  metadata.push_back(direct ? 0 : 1);
   AppendU32BigEndian(metadata, static_cast<uint32_t>(payload_base));
 
   std::string gzip_error;
@@ -577,6 +599,12 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
     return false;
   }
 
+  if (direct) {
+    auto& header = overlay.compressed_metadata;
+    header.resize(header.size() + (page - (8 + header.size()) % page) % page, 0);
+    REXLOG_INFO("[BC2 packages] {}: {} raw texture entries, aligned payload at {:#x}",
+                group.source.relative_path, encoded_entries.size(), 8 + header.size());
+  }
   uint64_t fingerprint = 14695981039346656037ULL;
   HashString(fingerprint, "bfbc2-package-overlay-v1");
   HashString(fingerprint, FoldAsciiCase(group.source.relative_path));
@@ -602,6 +630,7 @@ bool CacheMatches(const std::filesystem::path& path, const PackageOverlay& overl
   }
 
   uint64_t expected_size = 8 + overlay.compressed_metadata.size();
+  for (uint32_t padding : overlay.padding_before) expected_size += padding;
   for (const FbrbArchive& archive : overlay.archives) {
     if (archive.stored_payload_size > std::numeric_limits<uint64_t>::max() - expected_size) {
       error = "package overlay cache size overflows";
@@ -716,8 +745,10 @@ bool MaterializeOverlay(const std::filesystem::path& cache_directory, const Pack
   if (!output) {
     error = "cannot write package overlay metadata";
   }
-  for (const FbrbArchive& archive : overlay.archives) {
-    if (!error.empty() || !CopyStoredPayload(output, archive, error)) {
+  static constexpr std::array<char, 4096> zeros{};
+  for (size_t i = 0; i < overlay.archives.size(); ++i) {
+    if (overlay.padding_before[i]) output.write(zeros.data(), overlay.padding_before[i]);
+    if (!error.empty() || !CopyStoredPayload(output, overlay.archives[i], error)) {
       break;
     }
   }

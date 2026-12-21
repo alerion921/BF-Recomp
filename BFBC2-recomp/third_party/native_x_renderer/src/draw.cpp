@@ -365,7 +365,9 @@ bool DrawPath::Initialize(Device& device, rg::RegisterFile& registers, ResolvedT
   const std::string& alpha_to_coverage = GetSettings().alpha_to_coverage.Get();
   alpha_to_coverage_blend_.msaa = alpha_to_coverage != "dither";
   alpha_to_coverage_blend_.one = alpha_to_coverage == "blend";
+  alpha_to_coverage_blend_.foliage = alpha_to_coverage == "foliage";
   REXLOG_INFO("[native_x_renderer] alpha to coverage: {}",
+              alpha_to_coverage_blend_.foliage ? "D69 on MSAA and 1x scene cutouts, dither elsewhere" :
               alpha_to_coverage_blend_.one    ? "blended by alpha, depth where alpha >= 0.5 (D69)"
               : alpha_to_coverage_blend_.msaa ? "blended by alpha on surfaces with MSAA in the game (D69), the shader's "
                                                 "2x2 dither at 1x as on the console (D114)"
@@ -979,8 +981,22 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   // hair and Kameo's grass see-through). The translated shader dithers through its sample mask, which needs the
   // GPU's sample rate shading (D138): without it alpha to coverage is off on such a surface.
   bool guest_msaa = regs.Get<reg::RB_SURFACE_INFO>().msaa_samples != xenos::MSAASamples::k1X;
-  bool alpha_to_coverage_blended = (guest_msaa ? alpha_to_coverage_blend_.msaa : alpha_to_coverage_blend_.one) &&
-                                   pixel_shader && regs.Get<reg::RB_COLORCONTROL>().alpha_to_mask_enable;
+  // Reborn uses D69 at 1x too. Limit that change to BC2's depth-tested
+  // scene cutouts. Keep the console mask for shadow maps, MRTs and UI.
+  const bool coverage = pixel_shader && regs.Get<reg::RB_COLORCONTROL>().alpha_to_mask_enable;
+  const bool foliage = coverage && !guest_msaa && alpha_to_coverage_blend_.foliage &&
+                       state.depth_enable && render_target_count == 1 && !sized->shadow &&
+                       sized->guest_width == 1280 && sized->guest_height == 720 &&
+                       internal::Guest().title_id == 0x454108A8;
+  bool alpha_to_coverage_blended = coverage &&
+      (guest_msaa ? alpha_to_coverage_blend_.msaa : alpha_to_coverage_blend_.one || foliage);
+  if (foliage) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      REXLOG_INFO("[nxr-coverage] 1x scene coverage blended, ps {:016X}", pixel_shader->GetUcodeDataHash());
+    }
+  }
   if (alpha_to_coverage_blended) {
     for (uint32_t i = 0; i < render_target_count; ++i) {
       PipelineState::Target& target = state.targets[i];
@@ -1759,6 +1775,28 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
     PartitionOverlap(z, terrain_overlap);  // D263
     viewport.MinDepth = z[0];
     viewport.MaxDepth = z[1];
+  }
+  // Arica's panorama uses a finite dome and GEQUAL, with depth writes
+  // disabled. A dome fragment nearer than the far hills can cover them.
+  // Test just these panorama programs at clear depth. Keep the original
+  // projection, clipping, terrain partitions and any offscreen views.
+  if (pixel_shader && state.depth_enable && !state.depth_write &&
+      state.depth_func == Compare(xenos::CompareFunction::kGreaterEqual) &&
+      sized->guest_width == 1280 && sized->guest_height == 720 &&
+      viewport_info.xy_extent[0] == 1280 && viewport_info.xy_extent[1] == 720) {
+    const auto ps = pixel_shader->GetUcodeDataHash();
+    const auto vs = vertex_shader->GetUcodeDataHash();
+    if ((ps == 0xD04C1D2A66F9D0CBull || ps == 0xF6F19DC90F99F2F4ull) &&
+        (vs == 0x1B99A23647CD81A1ull || vs == 0x20FC5C564AE89D33ull) &&
+        GetSettings().panoramic_far_depth.Get()) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXLOG_INFO("[nxr-panorama] ps {:016X}, original depth {:.8f} to {:.8f}, testing at far depth",
+                    ps, viewport.MinDepth, viewport.MaxDepth);
+      }
+      viewport.MinDepth = viewport.MaxDepth = 0.0f;
+    }
   }
   // BC2 HUD survey (native_x_renderer.hud_log): the 2D layer is what the game draws into the output after its composite
   // (pixel shader 1944D8806C47E5B2). Each kind of draw there once (vertex and pixel shader, vertex count, inline data):

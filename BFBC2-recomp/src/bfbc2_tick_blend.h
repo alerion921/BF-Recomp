@@ -25,6 +25,8 @@ struct TickFrame {
   uint32_t frame = 0;  // counts client frames
   uint32_t tick = 0;   // counts the frames that simulated
   float alpha = 1;     // how much of the next tick has passed, 0 to 1
+  uint32_t simulated_ticks = 0;  // actual count, independent of camera interpolation resets
+  bool tick_effects = false;     // TU6 particle manager and emitter placement share a clock
   bool active = false;   // there are frames without a tick to fill in
   bool objects = false;  // the same for everything but the camera
 };

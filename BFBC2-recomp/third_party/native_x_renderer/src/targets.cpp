@@ -388,7 +388,7 @@ void ResolvedTextures::ApplyInvalidations() {
                     range_first, range_last, frame_ - texture.last_resolve_frame,
                     logged_kept_ == 32 ? " (not logged again)" : "");
       }
-      memory_->ResolveWritten(texture.address, texture.guest_bytes);
+      memory_->ResolveWritten(texture.address, texture.guest_bytes, /*rearm=*/true);
       texture.watched = true;
       continue;
     }

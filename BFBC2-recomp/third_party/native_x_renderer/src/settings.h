@@ -80,8 +80,9 @@ class Settings final : public rex::SettingOwner {
   REX_SETTING(i32, draw_log, 0,
               "Bring-up: log the first N draws NativeXRenderer processes (primitive, indices, shaders)");
   // draw.cpp
-  REX_SETTING(std::string, alpha_to_coverage, "auto",
-              "Alpha to coverage on targets without MSAA (D69, D114, D138): auto (blend on surfaces the game "
+  REX_SETTING(std::string, alpha_to_coverage, "foliage",
+              "Alpha to coverage (D69): foliage also blends single-target, depth-tested scene cutouts at 1x, "
+                      "auto (blend on surfaces the game "
                       "draws with MSAA, dither on those it draws at 1x), blend (the color blended by its alpha, depth "
                       "written where the alpha is at least 0.5: close to the game's MSAA) or dither (the shader's 2x2 "
                       "pattern, as on the console without MSAA; it needs the GPU's sample rate shading, without which "
@@ -214,6 +215,8 @@ class Settings final : public rex::SettingOwner {
                     "into the guest memory mirror by a compute pass in order with the draws (BF1943 Reborn's D140), "
                     "instead of a read back that waits for the GPU to finish everything before it. false: read back");
   // draw.cpp
+  REX_SETTING(bool, panoramic_far_depth, true,
+              "Keep BC2's panoramic background behind distant silhouettes in the main reversed-depth view.");
   REX_SETTING(f64, partition_overlap, 0.005,
               "BF1943 Reborn's D263: Frostbite draws the world in depth partitions (in BC2 to 7.5 m, to 21.6 m, beyond), "
                     "each clipped by its own projection; terrain crossing a bound left a line drawn by neither (the "
@@ -520,6 +523,7 @@ inline constexpr struct {
     {"native_x_renderer_read_back_locks", "native_x_renderer.read_back_locks"},
     {"native_x_renderer_read_back_cpu_masks", "native_x_renderer.read_back_cpu_masks"},
     {"native_x_renderer_quad_predication", "native_x_renderer.quad_predication"},
+    {"native_x_renderer_panoramic_far_depth", "native_x_renderer.panoramic_far_depth"},
     {"native_x_renderer_partition_overlap", "native_x_renderer.partition_overlap"},
     {"native_x_renderer_mirror_write_gpu", "native_x_renderer.mirror_write_gpu"},
     {"native_x_renderer_async_luminance", "native_x_renderer.async_luminance"},

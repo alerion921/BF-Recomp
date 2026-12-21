@@ -110,8 +110,15 @@ name = "Bfbc2EmitterFrames"
 registers = ["r11", "r10", "f13"]
 after_instruction = false
 
-# The particle manager's step (bl sub_82F73948): stepped only on frames a tick ran, with the time since its
-# last step, as BF1943 Reborn's bf_effects_tick (src/bfbc2_effects_tick.cpp). True skips the call.
+# Match-only call to sub_82BF6BA8. f1 is the simulation step, f2 the smoothed
+# frame time, r27 the tick count and r30 the zero-based index in this frame.
+[[midasm_hook]]
+address = 0x82C098A8
+name = "Bfbc2MatchPhysicsTime"
+registers = ["f1", "f2", "r27", "r30"]
+after_instruction = false
+
+# Step the particle manager with simulated time. True skips the call on fill frames.
 [[midasm_hook]]
 address = 0x82CE93D8
 name = "Bfbc2EffectsTick"

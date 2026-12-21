@@ -65,6 +65,7 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_psrestored_hooks.cpp)
     # Particles stepped with the ticks (BF1943 Reborn's bf_effects_tick): Title Update 6's addresses.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effects_tick.cpp)
+    target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)
 endif()
 
 # Only the gameplay modules contain the frame timing and soldier aim hooks.

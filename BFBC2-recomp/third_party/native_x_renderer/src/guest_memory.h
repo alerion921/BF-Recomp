@@ -99,7 +99,9 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   // global watches report a resolve destination only when its own memory changes. The mirror keeps its data
   // there: a draw reading that memory as vertices reads what was last uploaded.
   // Its pages stay watched while a resolved texture stands for them (D97, D147).
-  void ResolveWritten(uint32_t start, uint32_t length);
+  void ResolveWritten(uint32_t start, uint32_t length, bool rearm = false);
+  // A queued compute pass wrote the particle light directly to the vertex mirror.
+  void ParticleLightMirrored(uint32_t start, uint32_t length);
   // D147: no resolved texture stands for [start, start + length) any more (invalidated or freed): its pages are
   // watched as any others, so that the game's own writes there can leave them unwatched (D97).
   void ResolveReleased(uint32_t start, uint32_t length);
@@ -260,7 +262,9 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   uint8_t* copy_ = nullptr;
   std::vector<bool> copy_committed_;
   std::vector<bool> copy_valid_;
-  // Per page: marked valid by a host resolve, which writes nothing into the mirror (SyncResolveMarkedRange).
+  // Only host-only resolves need a guest upload on reuse. For GPU mirror writes
+  // the guest CPU copy is stale until the allocation is released or overwritten.
+  static constexpr uint8_t kHostOnly = 1, kParticleMirror = 2;
   std::vector<uint8_t> resolve_marked_;
   std::vector<uint32_t> geometry_checked_;
   uint32_t geometry_reports_ = 0;

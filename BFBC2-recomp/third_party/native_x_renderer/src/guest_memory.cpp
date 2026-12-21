@@ -408,7 +408,7 @@ void GuestMemory::Watch(uint32_t page) {
   copy_valid_[page] = false;  // the mirror's data there is copied by Upload from now on (D110)
 }
 
-void GuestMemory::ResolveWritten(uint32_t start, uint32_t length) {
+void GuestMemory::ResolveWritten(uint32_t start, uint32_t length, bool rearm) {
   if (length && start < kBufferSize) {
     const uint32_t page_shift = GetPageSizeLog2();
     uint32_t last = std::min(start + (length - 1), kBufferSize - 1);
@@ -416,10 +416,23 @@ void GuestMemory::ResolveWritten(uint32_t start, uint32_t length) {
       Watch(page);
       page_writes_[page].watching = Watching::kAlways;
       page_writes_[page].always_for |= kAlwaysForResolve;
-      resolve_marked_[page] = 1;
+      if (!rearm || resolve_marked_[page] != kParticleMirror) resolve_marked_[page] = kHostOnly;
     }
   }
   MarkRangeValid(start, length, true);
+}
+
+void GuestMemory::ParticleLightMirrored(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize || length > kBufferSize - start) return;
+  const uint32_t shift = GetPageSizeLog2();
+  const uint32_t first = start >> shift, end = (start + length) >> shift;
+  if ((first << shift) != start || (end << shift) != start + length) return;
+  for (uint32_t page = first; page < end; ++page) {
+    if (!(page_writes_[page].always_for & kAlwaysForResolve)) continue;
+    resolve_marked_[page] = kParticleMirror;
+    page_hashes_[page] = 0;
+    copy_valid_[page] = false;
+  }
 }
 
 void GuestMemory::ResolveReleased(uint32_t start, uint32_t length) {
@@ -428,6 +441,7 @@ void GuestMemory::ResolveReleased(uint32_t start, uint32_t length) {
   uint32_t last = std::min(start + (length - 1), kBufferSize - 1);
   for (uint32_t page = start >> page_shift; page <= last >> page_shift; ++page) {
     PageWrites& writes = page_writes_[page];
+    if (resolve_marked_[page] == kParticleMirror) resolve_marked_[page] = kHostOnly;
     writes.always_for &= uint8_t(~kAlwaysForResolve);
     // Texture data too: KeepUnwatched decides. Neither: watched as any page; its next validation is a plain one.
     if (writes.watching == Watching::kAlways && !writes.always_for) {
@@ -450,7 +464,7 @@ void GuestMemory::SyncResolveMarkedRange(uint32_t start, uint32_t length) {
     const auto lock = AcquireLock();
     uint32_t run_first = 0, run_count = 0;
     for (uint32_t page = page_first; page <= page_last; ++page) {
-      const bool sync = resolve_marked_[page] && IsRangeValid(lock, page << page_shift, page_bytes);
+      const bool sync = resolve_marked_[page] == kHostOnly && IsRangeValid(lock, page << page_shift, page_bytes);
       if (sync) {
         if (!run_count) run_first = page;
         ++run_count;
@@ -486,7 +500,8 @@ void GuestMemory::CheckGeometryRange(uint32_t start, uint32_t length) {
     run_count = 0;
   };
   for (uint32_t page = start >> shift; page <= last; ++page) {
-    const bool resolve = resolve_marked_[page] != 0;
+    if (resolve_marked_[page] == kParticleMirror) continue;
+    const bool resolve = resolve_marked_[page] == kHostOnly;
     const uint32_t now = frame_ + 1;
     const uint32_t previous = geometry_checked_[page];
     if (!resolve && previous && ((now + page) >> 7) == ((previous + page) >> 7)) continue;

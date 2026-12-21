@@ -458,7 +458,7 @@ void Bfbc2AttachedEffect(PPCRegister& transform, PPCRegister& attachment) {
   t_own_call = true;  // for the call that follows
   ++g_attach_calls;
   const auto f = bfbc2::CurrentTickFrame();
-  if (!f.objects) return;
+  if (!f.objects || f.tick_effects) return;
   auto* data = Writable(transform.u32, 64);
   if (!data) return;
   Matrix m;
@@ -477,7 +477,7 @@ void Bfbc2PlaceEffect(PPCRegister& effects, PPCRegister& number, PPCRegister& tr
   }
   ++g_place_calls;
   const auto f = bfbc2::CurrentTickFrame();
-  if (!f.objects || !number.u32) return;
+  if (!f.objects || f.tick_effects || !number.u32) return;
   auto* data = Writable(transform.u32, 64);
   if (!data) return;
   std::lock_guard lock(g_placed_mutex);
@@ -494,7 +494,9 @@ void Bfbc2MoveEffects(PPCRegister& world, PPCContext& ctx) {
   ++g_move_calls;
   const auto f = bfbc2::CurrentTickFrame();
   std::lock_guard lock(g_placed_mutex);
-  if (!f.objects) {
+  // Don't feed interpolated transforms back to a held manager. On the next
+  // simulation tick the game supplies the new authoritative placements.
+  if (!f.objects || f.tick_effects) {
     g_placed.clear();
     g_near.clear();
     return;

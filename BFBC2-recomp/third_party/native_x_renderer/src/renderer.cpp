@@ -2581,17 +2581,18 @@ void ExecuteResolve(const Command& c) {
   // light into one of a few rotating buffers (256 x 32 floats, one texel per particle), and each frame's light pass
   // steps every particle's value from the buffer it is about to write, written some frames before: separate chains of
   // the same particles, the smoke a little lighter or darker by which buffer a frame read (a beat in its brightness).
-  // Each resolve is copied into the other buffers of the ring (the same size and format, resolved in the last 8
-  // frames), so that the next pass steps on from the newest. Only this size: two systems with same-size buffers each
-  // resolved every frame must not be merged.
+  // At 300 FPS, a tick can be ten presents apart. Keep up to three ticks
+  // of history, but only for the same layout and the exact live resolves
+  // that previously participated. Never copy into a recycled allocation.
   std::vector<ResolvedTexture*> ring_others;
   if ((mirror_gpu || read_back) && format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
       width == 256 && height == 32 && target->guest_bytes) {
     struct RingBuffer {
-      uint32_t address = 0;
-      uint64_t frame = 0;
+      uint32_t address = 0, layout = 0;
+      uint64_t frame = 0, resolve = 0;
     };
     static std::array<RingBuffer, 4> ring{};
+    const uint32_t layout = write.pitch | (uint32_t(write.tiled) << 16) | (uint32_t(write.endian) << 17);
     const uint64_t frame = g_device->frames_presented();
     RingBuffer* slot = nullptr;
     for (RingBuffer& r : ring) {
@@ -2605,10 +2606,15 @@ void ExecuteResolve(const Command& c) {
       slot->address = address;
     }
     slot->frame = frame;
+    slot->layout = layout;
+    slot->resolve = target->last_resolve;
     for (const RingBuffer& r : ring) {
-      if (!r.address || r.address == address || frame - r.frame > 8) continue;
+      if (!r.address || r.address == address || frame - r.frame > 32 || r.layout != layout) continue;
       ResolvedTexture* other = g_resolved.FindNewest(r.address);
-      if (other && other != target && other->texture && other->guest_bytes == target->guest_bytes) {
+      if (other && other->last_resolve == r.resolve && other != target && other->texture &&
+          other->guest_bytes == target->guest_bytes &&
+          other->guest_format == format && other->guest_width == width && other->guest_height == height &&
+          !other->cube && !other->volume && other->slices == 1) {
         ring_others.push_back(other);
       }
     }
@@ -2638,6 +2644,20 @@ void ExecuteResolve(const Command& c) {
         g_blit.WriteToMirror(context, view, buffer, uav, also);
       }
     });
+    // The queued D140/D530 writes precede subsequent vertex fetches. Don't let
+    // CheckGeometryRange replace that light with the CPU's older bytes.
+    constexpr uint32_t light_bytes = 256u * 32u * 16u;
+    if (format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
+        width == 256 && height == 32 && write.pitch == width && target->guest_bytes >= light_bytes) {
+      memory->ParticleLightMirrored(address, light_bytes);
+      for (const auto& other : others) memory->ParticleLightMirrored(other.second, light_bytes);
+      static bool ring_logged = false;
+      if (!ring_logged && !others.empty()) {
+        ring_logged = true;
+        REXLOG_INFO("[nxr-particles] GPU light mirrored to {} buffers at frame {}", others.size() + 1,
+                    g_device->frames_presented());
+      }
+    }
     if (g_draw) g_draw->TargetsChanged();  // (the compute pass bound its own pipeline)
     static bool said = false;
     if (!said) {

@@ -295,3 +295,15 @@ slow. Log: 270-300 client frames, 30.0 simulation ticks a second.
   same frame; only while `active`, i.e. a match with fill-in frames): call sub_831FCBE8(r5,1), return job 0. On tick
   frames: the manager steps with the time accumulated since its last step. Max hold 0.25 s. Backups: $HOME/bak/fxtick/.
 - Still open: kit-selection screen's right ~40 % garbage (menu only); Arica's far high mountains see-through/untextured.
+
+### 20:30: kit-screen noise and Arica's see-through mountains: investigated, no fix yet (log 245, 19:44-19:59)
+Kit screen (Onslaught, screenshot 19:45:51): the noise is 4x4-guest-pixel blocks (DXT-like) with the terrain's
+shading still visible through it: the terrain's colour texture, not the scene target. Ruled out with the log:
+- skipped draws (D101/D28): 0 skipped in the windows around 19:45:51;
+- D171 lock read backs: none in the run; memexport: no warning;
+- the "reads guest memory a resolve had written" lines (0xf328000, 0xf340000): the next map's own textures at memory
+  the last map's 64x64 resolves used (invalidated at 19:50:37, the match's end): expected;
+- Kristian's SyncResolveMarkedRange covers the GPU mirror writes too (every resolve's Touch -> ResolveWritten marks
+  the pages).
+Mountains: D263 leaves zero-width depth ranges alone and only touches opaque depth-writing terrain draws.
+Next: when each first appeared (before ce5959b?), whether the noise is the same each time / stays.

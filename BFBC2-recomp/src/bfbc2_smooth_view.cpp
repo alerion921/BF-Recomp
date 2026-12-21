@@ -186,6 +186,10 @@ void Bfbc2ClientStep(PPCRegister& single_step, PPCRegister& ticks) {
   // Nothing to fill in with a tick in every frame, or almost.
   filling = match && ticks_per_frame < (filling ? 0.93 : 0.85);
   auto* memory = REX_GUEST_MEMORY();
+#if defined(BFBC2_TU6_EFFECTS)
+  f.simulated_ticks = match ? ticks.u32 : 0;
+  f.tick_effects = filling && memory && bfbc2::ReadSetting<bool>("bfbc2.bfbc2_effects_tick", true);
+#endif
   f.active = filling && memory && bfbc2::ReadSetting<bool>("bfbc2.bfbc2_smooth_match_camera", true);
   f.objects = f.active && bfbc2::ReadSetting<bool>("bfbc2.bfbc2_smooth_match_objects", true);
   if (ticked || !match) ++f.tick;
