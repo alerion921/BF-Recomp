@@ -61,6 +61,9 @@ REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_camera, true, "BFBC2",
                     "Move the view between the 30 simulation ticks a second of multiplayer and Onslaught");
 REXCVAR_DEFINE_BOOL(bfbc2_smooth_match_objects, true, "BFBC2",
                     "Move soldiers, bots, vehicles, weapons and effects between those ticks as well");
+REXCVAR_DEFINE_DOUBLE(bfbc2_fov, 0.0, "BFBC2",
+                      "Degrees added to the camera's field of view (0 the game's own; aiming and scopes keep their zoom)")
+    .range(0.0, 30.0);
 REXCVAR_DEFINE_INT32(bfbc2_menu_fps, 30, "BFBC2",
                      "Additional main menu frame limit (0 follows gameplay)").range(0, 240);
 REXCVAR_DEFINE_STRING(
@@ -242,7 +245,12 @@ rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
     (void)settings.SetText(rex::SettingLayer::kLock, "apu.driver", "none");
     return rex::AppSysRequirements{};
   }
-  if (native_x_renderer::Requested()) {
+  // Automatic ("any"), no choice at all, and the retired ReXGlue Vulkan choice all run NativeXRenderer.
+  // Direct3D 12 stays available as the SDK's fallback when it is chosen explicitly.
+  std::string driver = rex::cvar::GetFlagByName("gpu.driver");
+  std::erase(driver, '"');
+  if (native_x_renderer::Requested() || driver.empty() || driver == "any" || driver == "auto" ||
+      driver == "vulkan") {
     (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "native");
   }
 #endif

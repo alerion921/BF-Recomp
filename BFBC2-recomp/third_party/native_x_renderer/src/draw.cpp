@@ -1112,14 +1112,6 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   // the final MAD uses c4.rgb, to add (noise - 0.5) * c4 to the graded image.
   const bool bc2_composite = pixel_shader && pixel_shader->GetUcodeDataHash() == 0x1944D8806C47E5B2ull;
   const float grain = bc2_composite ? float(std::clamp(GetSettings().film_grain.Get(), 0.0, 1.0)) : 1.0f;
-  if (bc2_composite) {
-    static uint32_t samples = 0;
-    if (samples++ < 8 || (samples % 600) == 0) {
-      REXLOG_INFO("[native_x_renderer] BC2 composite film grain={} c3={} frame={}", grain,
-                  std::bit_cast<float>(regs[rg::XE_GPU_REG_SHADER_CONSTANT_256_X + 3 * 4]),
-                  device_->frames_presented());
-    }
-  }
   if (GetSettings().dump_resolves.Get()) {
     uint64_t fr = device_->frames_presented();
     uint32_t bucket = uint32_t(fr / 450);
@@ -1222,7 +1214,8 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   }
   // D146: the pipeline with the pixel shader specialized to those constants, once compiled.
   IPipelineState* pso = pipeline->pso;
-  if (vertex_shader && vertex_shader->GetUcodeDataHash() == 0xA3DE0120414D58A8ULL) {
+  if (GetSettings().dump_resolves.Get() && vertex_shader &&
+      vertex_shader->GetUcodeDataHash() == 0xA3DE0120414D58A8ULL) {
     uint32_t dbg_bucket = uint32_t(device_->frames_presented() / 450);
     static int gameplay_terrain_logs = 0;
     if (dbg_bucket == 8 && gameplay_terrain_logs < 8) {

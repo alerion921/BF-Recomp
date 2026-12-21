@@ -159,6 +159,22 @@ void ApplyDefaults() {
     REXLOG_INFO("[Keybinds] {} was '{}', which the input system does not take. Now '{}'", action.cvar, text, keys);
     rex::cvar::SetFlagByName(action.cvar, keys);
   }
+  ReleaseLookKeys();
+}
+
+void ReleaseLookKeys() {
+  constexpr const char* kLook[] = {"keybind_rstick_up", "keybind_rstick_down", "keybind_rstick_left",
+                                   "keybind_rstick_right"};
+  std::vector<std::string> taken;
+  for (const Action& action : kActions) {
+    for (std::string& key : BoundKeys(action.cvar)) taken.push_back(std::move(key));
+  }
+  for (const char* look : kLook) {
+    auto keys = BoundKeys(look);
+    const size_t before = keys.size();
+    std::erase_if(keys, [&taken](const std::string& key) { return std::ranges::find(taken, key) != taken.end(); });
+    if (keys.size() != before) rex::cvar::SetFlagByName(look, JoinKeys(keys));
+  }
 }
 
 }  // namespace bfbc2::keybinds

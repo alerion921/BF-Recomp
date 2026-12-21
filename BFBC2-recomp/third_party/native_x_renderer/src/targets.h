@@ -311,6 +311,10 @@ class ResolvedTextures {
   // protection change that leaves it so keeps the texture (D74).
   uint8_t* GuestData(uint32_t address) const;
   void ReadBackDone(ResolvedTexture& texture) { texture.guest_hash = HashGuest(texture); }
+  // After a read back into guest memory: the same bytes copied into the guest memory mirror. Touch marks a resolve's
+  // pages valid without writing the mirror, so a draw that reads them as vertices (BC2's particle light, the 256x32
+  // float buffers its smoke and dust are lit from) would read whatever the mirror held before: wrong, flickering light.
+  void MirrorReadBack(const ResolvedTexture& texture);
   // After a frame: every 600 frames, the textures not used for `unused_frames` are freed if invalidated, or while
   // all the resolved textures take more than `keep_bytes`, the least recently used first (D96). Pointers to them
   // become invalid.

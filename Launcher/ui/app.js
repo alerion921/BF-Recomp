@@ -483,12 +483,18 @@ const BC2_SECTIONS = {
     'Rendering & upscaling': [
       'render_scale', 'native_x_renderer_resolution_scale',
       'bfbc2_dx_dlss', 'bfbc2_dx_quality', 'bfbc2_dx_sharpness',
-      'bfbc2_vk_upscaler', 'bfbc2_vk_quality', 'bfbc2_vk_sharpness',
       'native_x_renderer_antialiasing', 'native_x_renderer_dlss_model', 'native_x_renderer_scene_scale',
-      'bfbc2_dx_dlssg', 'bfbc2_dx_adaptive_fg', 'bfbc2_vk_dlssg', 'native_x_renderer_frame_generation',
+      'bfbc2_dx_dlssg', 'bfbc2_dx_adaptive_fg', 'native_x_renderer_frame_generation',
     ],
-    'Image quality': ['native_x_renderer_shadow_lift', 'native_x_renderer_film_grain', 'native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa',
-      'filtering', 'native_x_renderer_ao', 'present_dither'],
+    'Image quality': ['native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa', 'filtering', 'present_dither'],
+  },
+  Picture: {
+    View: ['bfbc2_fov'],
+    Image: ['native_x_renderer_shadow_lift', 'native_x_renderer_film_grain', 'native_x_renderer_texture_lod_bias'],
+  },
+  Effects: {
+    Lighting: ['native_x_renderer_ao'],
+    Shadows: ['native_x_renderer_shadow_scale'],
   },
   Display: {
     'Window & monitor': ['window', 'monitor', 'resolution', 'aspect'],
@@ -500,9 +506,8 @@ const BC2_SECTIONS = {
   },
   Advanced: {
     Startup: ['skip_splash'],
-    'Pipeline cache & scheduling': ['bfbc2_dx_map_warmup', 'd3d12_submit_on_primary_buffer_end', 'vk_workers'],
-    'Memory & compatibility': ['texture_budget', 'bfbc2_vk_readback', 'msaa'],
-    'Textures & shadows': ['native_x_renderer_texture_lod_bias', 'native_x_renderer_shadow_scale'],
+    'Pipeline cache & scheduling': ['bfbc2_dx_map_warmup', 'd3d12_submit_on_primary_buffer_end'],
+    'Memory & compatibility': ['texture_budget', 'msaa'],
   },
   Controls: {
     'Mouse & keyboard': ['mouse', 'raw_aim', 'sensitivity', 'ads_sensitivity', 'invert_y'],
@@ -516,6 +521,7 @@ function bc2Slider(s, raw, disabled, save) {
   const scale = s.id === 'native_x_renderer_resolution_scale';
   const sharp = s.id === 'native_x_renderer_sharpness';
   const shadow = s.id === 'native_x_renderer_shadow_scale';
+  const fov = s.id === 'bfbc2_fov';
   // Reserve a single stop below the usable range for each automatic value.
   const min = scale ? 0.20 : sharp ? -sl.step : scene ? 0.125 : sl.min;
   let value = raw;
@@ -536,6 +542,7 @@ function bc2Slider(s, raw, disabled, save) {
     if (scene) text = Number((n * 100).toFixed(1)) + '%';
     if (scale || shadow) text = n === 0 ? 'Auto' : n + '×';
     if (sharp && n < 0) text = 'Auto';
+    if (fov) text = n === 0 ? 'Game' : '+' + n + '\u00b0';
     out.textContent = text;
     input.setAttribute('aria-valuetext', text);
   };
@@ -552,7 +559,7 @@ function bc2Choices(s, values, matches, disabled, save) {
   const custom = keys.length === 1 && current[0] != null ? 'Custom (' + current[0] + ')' : 'Custom';
   const details = keys.map((k, i) => k + ' = ' + (current[i] ?? 'unset')).join('\n');
   const renderer = s.id === 'backend';
-  const hints = { auto: 'Prefers Direct3D 12', d3d12: 'ReXGlue', vulkan: 'ReXGlue', native: 'Vulkan' };
+  const hints = { auto: 'NativeXRenderer', d3d12: 'ReXGlue fallback', native: 'Vulkan' };
   if (!renderer && (s.choices.length > 4 || s.choices.map((c) => c.label).join('').length > 32)) {
     const select = h('select', { disabled, 'aria-label': s.label, title: selected ? null : details,
       onchange: (e) => save(s.choices[Number(e.target.value)].set) });
@@ -595,14 +602,10 @@ function renderManifestSettings(g, data, body) {
   const raw = Object.assign({}, ...data.schema.map((s) => s.defaults),
     data.installed ? {} : data.fresh, data.values);
   const v = Object.fromEntries(Object.entries(raw).map(([k, x]) => [k, manifestScalar(x)]));
-  const native = v.native_x_renderer || v.gpu_backend === 'native';
-  // The native flag overrides the driver at startup. Automatic prefers DX12
-  // on Windows. Only resolve it for visibility, keeping Automatic selected.
-  if (native) {
-    v.gpu_backend = 'native';
-    v.native_x_renderer = true;
-  }
-  const driver = v.gpu_backend === 'auto' ? 'd3d12' : v.gpu_backend;
+  // Automatic is NativeXRenderer (the game turns "any" into it at startup), as is an old Vulkan choice.
+  const native = v.native_x_renderer || ['native', 'auto', 'vulkan', undefined].includes(v.gpu_backend);
+  if (native) v.native_x_renderer = true;
+  const driver = native ? 'native' : v.gpu_backend;
   const matches = (fields) => Object.entries(fields).every(([k, x]) => v[k] === manifestScalar(x));
   const method = String(v.native_x_renderer_antialiasing ?? '');
   const nvidia = method === 'dlaa' || method.startsWith('dlss_');

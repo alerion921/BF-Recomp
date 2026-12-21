@@ -335,7 +335,7 @@ bool SaveLauncherSettings(const std::filesystem::path& config_path,
   config.insert_or_assign("game_data_root", settings.game_data_root.string());
   config.insert_or_assign("gpu_backend", settings.gpu_backend);
   config.insert_or_assign("native_x_renderer",
-                          settings.gpu_backend == "native");
+                          settings.gpu_backend != "d3d12");
   config.insert_or_assign("resolution", settings.resolution);
   config.insert_or_assign("resolution_scale", settings.resolution_scale);
   config.insert_or_assign("draw_resolution_scale_x",

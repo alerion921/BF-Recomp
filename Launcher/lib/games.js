@@ -759,7 +759,7 @@ const bfbc2 = (() => {
     d3d12_submit_on_primary_buffer_end: 'gpu.d3d12.submit_on_primary_buffer_end',
     vulkan_pipeline_creation_threads: 'gpu.vulkan.pipeline_creation_threads',
     show_fps_counter: 'bfbc2.show_fps_counter', bfbc2_realtime_frames: 'bfbc2.bfbc2_realtime_frames',
-    skip_splash: 'bfbc2.skip_splash',
+    skip_splash: 'bfbc2.skip_splash', bfbc2_fov: 'bfbc2.bfbc2_fov',
     bfbc2_menu_fps: 'bfbc2.bfbc2_menu_fps', bfbc2_gpu_system: 'bfbc2.bfbc2_gpu_system',
     mnk_capture_mouse: 'bfbc2.mnk_capture_mouse', mnk_raw_aim: 'bfbc2.mnk_raw_aim',
     mnk_ads_sensitivity: 'bfbc2.mnk_ads_sensitivity', mnk_invert_y: 'bfbc2.mnk_invert_y',

@@ -318,6 +318,7 @@ void RuntimeSettingsView::SetKeys(size_t action, const std::vector<std::string>&
     if (!Apply(other.cvar, keybinds::JoinKeys(rest))) return;
     message += std::string(" Taken from \"") + other.label + "\"" + (rest.empty() ? ", which has no key now." : ".");
   }
+  keybinds::ReleaseLookKeys();
   status_ = message;
 }
 
@@ -375,6 +376,7 @@ void RuntimeSettingsView::DrawKeybinds() {
     for (const auto& action : keybinds::kActions) {
       if (!Apply(action.cvar, action.keys)) return;
     }
+    keybinds::ReleaseLookKeys();
     status_ = "All keys are back to the PC layout.";
   }
   if (change >= 0) SetKeys(static_cast<size_t>(change), new_keys);
@@ -692,19 +694,6 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         ImGui::TextDisabled("Most NativeXRenderer options take effect after restarting BC2.");
         ImGui::Separator();
 
-        constexpr auto kGrain = "native_x_renderer.film_grain";
-        float grain = static_cast<float>(rex::cvar::Query<double>(kGrain));
-        if (ImGui::SliderFloat("Film grain", &grain, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-          Apply(kGrain, std::to_string(grain));
-        }
-        ImGui::TextDisabled("Live. 0 = off, 1 = original.");
-        constexpr auto kShadowLift = "native_x_renderer.shadow_lift";
-        float lift = static_cast<float>(rex::cvar::Query<double>(kShadowLift));
-        if (ImGui::SliderFloat("Shadow brightness", &lift, 0.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-          Apply(kShadowLift, std::to_string(lift));
-        }
-        ImGui::TextDisabled("Live. 0 = original, 1 = corrected. Also affects the in-game HUD.");
-        ImGui::Separator();
         ImGui::TextUnformatted("Upscaling and antialiasing");
         constexpr std::array<const char*, 13> kNativeAaModes = {
             "off", "smaa", "fxaa", "dlaa", "dlss_quality", "dlss_balanced",
@@ -755,67 +744,6 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         if (ImGui::SliderFloat("3D scene scale (0 = full)", &scene_scale, 0.f, 1.f,
                                "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
           SaveNativeRestart("native_x_renderer.scene_scale", std::to_string(scene_scale));
-        }
-
-        ImGui::Separator();
-        ImGui::TextUnformatted("Ambient occlusion");
-        constexpr std::array<const char*, 5> kAoModes = {"off", "low", "medium", "high", "ultra"};
-        const std::string ao = rex::cvar::Query<std::string>("native_x_renderer.ao");
-        int ao_index = 0;
-        for (int i = 0; i < 5; ++i) {
-          if (ao == kAoModes[i]) ao_index = i;
-        }
-        if (ImGui::Combo("Ambient occlusion", &ao_index, "Off\0Low\0Medium\0High\0Ultra\0"))
-          SaveNativeRestart("native_x_renderer.ao", kAoModes[ao_index]);
-        if (ao_index > 0) {
-          float ao_radius =
-              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_radius"));
-          if (ImGui::SliderFloat("AO radius (world units)", &ao_radius, 0.f, 100.f,
-                                 "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
-            SaveNativeRestart("native_x_renderer.ao_radius", std::to_string(ao_radius));
-          }
-          float ao_strength =
-              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_strength"));
-          if (ImGui::SliderFloat("AO strength", &ao_strength, 0.f, 3.f, "%.2f",
-                                 ImGuiSliderFlags_AlwaysClamp)) {
-            SaveNativeRestart("native_x_renderer.ao_strength", std::to_string(ao_strength));
-          }
-          float ao_bright =
-              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_bright"));
-          if (ImGui::SliderFloat("AO fade-out luminance", &ao_bright, 0.f, 1.f, "%.2f",
-                                 ImGuiSliderFlags_AlwaysClamp)) {
-            SaveNativeRestart("native_x_renderer.ao_bright", std::to_string(ao_bright));
-          }
-          const std::string ao_resolution =
-              rex::cvar::Query<std::string>("native_x_renderer.ao_resolution");
-          int ao_res = ao_resolution == "half" ? 1 : 0;
-          if (ImGui::Combo("AO resolution", &ao_res, "Full\0Half\0"))
-            SaveNativeRestart("native_x_renderer.ao_resolution", ao_res == 1 ? "half" : "full");
-          int ao_denoise =
-              std::clamp(rex::cvar::Query<int32_t>("native_x_renderer.ao_denoise"), 0, 4);
-          if (ImGui::SliderInt("AO denoise passes", &ao_denoise, 0, 4, "%d"))
-            SaveNativeRestart("native_x_renderer.ao_denoise", std::to_string(ao_denoise));
-        }
-
-        ImGui::Separator();
-        ImGui::TextUnformatted("Textures and shadows");
-        float texture_lod =
-            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.texture_lod_bias"));
-        if (ImGui::SliderFloat("Texture LOD bias", &texture_lod, -2.f, 1.f, "%.2f",
-                               ImGuiSliderFlags_AlwaysClamp)) {
-          SaveNativeRestart("native_x_renderer.texture_lod_bias", std::to_string(texture_lod));
-        }
-        float upscaler_lod =
-            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.upscaler_lod_bias"));
-        if (ImGui::SliderFloat("Upscaler LOD bias", &upscaler_lod, -2.f, 1.f, "%.2f",
-                               ImGuiSliderFlags_AlwaysClamp)) {
-          SaveNativeRestart("native_x_renderer.upscaler_lod_bias", std::to_string(upscaler_lod));
-        }
-        float shadow_scale =
-            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.shadow_scale"));
-        if (ImGui::SliderFloat("Shadow map scale (0 = render scale)", &shadow_scale, 0.f, 4.f,
-                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-          SaveNativeRestart("native_x_renderer.shadow_scale", std::to_string(shadow_scale));
         }
 
         ImGui::Separator();
@@ -936,6 +864,106 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         ImGui::TextDisabled("The NVIDIA SDK was unavailable at build time.");
 #endif
       }
+      }
+      ImGui::EndTabItem();
+    }
+
+    if (embedded && ImGui::BeginTabItem("Picture")) {
+      // Field of view (src/bfbc2_fov.cpp): degrees added to the game's own, live.
+      constexpr auto kFov = "bfbc2_fov";
+      float fov = static_cast<float>(rex::cvar::Query<double>(kFov));
+      if (ImGui::SliderFloat("Field of view", &fov, 0.f, 30.f, fov < 0.5f ? "Game" : "+%.0f degrees",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+        Apply(kFov, std::to_string(std::round(fov)));
+      }
+      ImGui::TextDisabled("Live. Wider than the game's own view; aiming and scopes keep their zoom.");
+      const auto* picture_driver = REX_GRAPHICS();
+      if (picture_driver && picture_driver->GetDriverName() == "native") {
+        ImGui::Separator();
+        constexpr auto kGrain = "native_x_renderer.film_grain";
+        float grain = static_cast<float>(rex::cvar::Query<double>(kGrain));
+        if (ImGui::SliderFloat("Film grain", &grain, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          Apply(kGrain, std::to_string(grain));
+        }
+        ImGui::TextDisabled("Live. 0 = off, 1 = original.");
+        constexpr auto kShadowLift = "native_x_renderer.shadow_lift";
+        float lift = static_cast<float>(rex::cvar::Query<double>(kShadowLift));
+        if (ImGui::SliderFloat("Shadow brightness", &lift, 0.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          Apply(kShadowLift, std::to_string(lift));
+        }
+        ImGui::TextDisabled("Live. 0 = original, 1 = corrected. Also affects the in-game HUD.");
+        ImGui::Separator();
+        ImGui::TextUnformatted("Texture detail (restart)");
+        float texture_lod =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.texture_lod_bias"));
+        if (ImGui::SliderFloat("Texture LOD bias", &texture_lod, -2.f, 1.f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.texture_lod_bias", std::to_string(texture_lod));
+        }
+        float upscaler_lod =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.upscaler_lod_bias"));
+        if (ImGui::SliderFloat("Upscaler LOD bias", &upscaler_lod, -2.f, 1.f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.upscaler_lod_bias", std::to_string(upscaler_lod));
+        }
+      }
+      ImGui::EndTabItem();
+    }
+    if (embedded && ImGui::BeginTabItem("Effects")) {
+      const auto* effects_driver = REX_GRAPHICS();
+      if (effects_driver && effects_driver->GetDriverName() == "native") {
+        ImGui::TextDisabled("NativeXRenderer effects. These take effect after restarting BC2.");
+        ImGui::Separator();
+        ImGui::TextUnformatted("Ambient occlusion (restart)");
+        constexpr std::array<const char*, 5> kAoModes = {"off", "low", "medium", "high", "ultra"};
+        const std::string ao = rex::cvar::Query<std::string>("native_x_renderer.ao");
+        int ao_index = 0;
+        for (int i = 0; i < 5; ++i) {
+          if (ao == kAoModes[i]) ao_index = i;
+        }
+        if (ImGui::Combo("Ambient occlusion", &ao_index, "Off\0Low\0Medium\0High\0Ultra\0"))
+          SaveNativeRestart("native_x_renderer.ao", kAoModes[ao_index]);
+        if (ao_index > 0) {
+          float ao_radius =
+              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_radius"));
+          if (ImGui::SliderFloat("AO radius (world units)", &ao_radius, 0.f, 100.f,
+                                 "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
+            SaveNativeRestart("native_x_renderer.ao_radius", std::to_string(ao_radius));
+          }
+          float ao_strength =
+              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_strength"));
+          if (ImGui::SliderFloat("AO strength", &ao_strength, 0.f, 3.f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+            SaveNativeRestart("native_x_renderer.ao_strength", std::to_string(ao_strength));
+          }
+          float ao_bright =
+              static_cast<float>(rex::cvar::Query<double>("native_x_renderer.ao_bright"));
+          if (ImGui::SliderFloat("AO fade-out luminance", &ao_bright, 0.f, 1.f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+            SaveNativeRestart("native_x_renderer.ao_bright", std::to_string(ao_bright));
+          }
+          const std::string ao_resolution =
+              rex::cvar::Query<std::string>("native_x_renderer.ao_resolution");
+          int ao_res = ao_resolution == "half" ? 1 : 0;
+          if (ImGui::Combo("AO resolution", &ao_res, "Full\0Half\0"))
+            SaveNativeRestart("native_x_renderer.ao_resolution", ao_res == 1 ? "half" : "full");
+          int ao_denoise =
+              std::clamp(rex::cvar::Query<int32_t>("native_x_renderer.ao_denoise"), 0, 4);
+          if (ImGui::SliderInt("AO denoise passes", &ao_denoise, 0, 4, "%d"))
+            SaveNativeRestart("native_x_renderer.ao_denoise", std::to_string(ao_denoise));
+        }
+
+        ImGui::Separator();
+        ImGui::TextUnformatted("Shadows (restart)");
+        float shadow_scale =
+            static_cast<float>(rex::cvar::Query<double>("native_x_renderer.shadow_scale"));
+        if (ImGui::SliderFloat("Shadow map scale (0 = render scale)", &shadow_scale, 0.f, 4.f,
+                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+          SaveNativeRestart("native_x_renderer.shadow_scale", std::to_string(shadow_scale));
+        }
+
+      } else {
+        ImGui::TextDisabled("Effects need NativeXRenderer (Renderer: Automatic or NativeXRenderer).");
       }
       ImGui::EndTabItem();
     }

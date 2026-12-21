@@ -45,6 +45,14 @@ name = "Bfbc2WeaponView"
 registers = ["r3"]
 after_instruction = false
 
+# The camera's base field of view in degrees (f0), just before the offset is added and the sum handed
+# to the view as radians: the field-of-view setting adds to it (src/bfbc2_fov.cpp).
+[[midasm_hook]]
+address = 0x82DE4CFC
+name = "Bfbc2CameraFov"
+registers = ["f0"]
+after_instruction = false
+
 # Milliseconds (r4) by which an interface update advances the Flash movies.
 [[midasm_hook]]
 address = 0x8310DCB0

@@ -625,7 +625,7 @@ bool GuestTextures::TryLoadTextureDataFromResolveCache(Texture& texture, bool lo
   if (!load_base || !ResolvableFormat(uint32_t(texture.GetKey().format))) return false;
   ResolvedTexture* resolved = resolved_.FindNewest(texture.GetKey().base_page << 12);
   if (!resolved) return false;
-  {
+  if (GetSettings().dump_resolves.Get()) {
     static std::mutex log_mutex;
     static std::unordered_set<uint64_t> logged;
     TextureKey key = texture.GetKey();
@@ -719,7 +719,7 @@ bool GuestTextures::LoadHostTextureDataFromResidentMemory(Texture& texture, bool
   // data intact. What did not change is not loaded again.
   auto& host_texture = static_cast<HostTexture&>(texture);
   TextureKey key = host_texture.GetKey();
-  if (load_base && key.base_page == 0x0e740 && uint32_t(key.format) == 24) {
+  if (load_base && key.base_page == 0x0e740 && uint32_t(key.format) == 24 && GetSettings().dump_resolves.Get()) {
     static std::mutex diag_mutex;
     static int diag_n = 0;
     std::lock_guard lock(diag_mutex);
@@ -752,7 +752,7 @@ bool GuestTextures::LoadHostTextureDataFromResidentMemory(Texture& texture, bool
   };
   uint64_t base_hash = 0, mips_hash = 0;
   if (load_base) {
-    {
+    if (GetSettings().dump_resolves.Get()) {
       static std::mutex tload_mutex;
       static std::unordered_set<uint64_t> tload_seen;
       uint64_t sig = (uint64_t(key.base_page) << 16) | uint64_t(uint32_t(key.format));

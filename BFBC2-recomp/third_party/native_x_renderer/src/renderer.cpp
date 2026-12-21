@@ -1860,16 +1860,6 @@ bool ReadBackResolved(ResolvedTexture* target, const Command& c) {
     context->UnmapTextureSubresource(staging, 0, 0);
     written = true;
   });
-  if (written && half && width == 1 && height == 1) {
-    static uint32_t samples = 0;
-    if (samples++ < 8 || (samples % 600) == 0) {
-      uint32_t word;
-      std::memcpy(&word, guest + guest_offset(0, 0), sizeof(word));
-      word = rg::xenos::GPUSwap(word, endian);
-      REXLOG_INFO("[native_x_renderer] BC2 1x1 RGBA16F log luminance={} guest={:#x} offset={} endian={}",
-                  DebugHalfToFloat(uint16_t(word)), target->address, guest_offset(0, 0), int(endian));
-    }
-  }
   return written;
 }
 
@@ -2287,22 +2277,11 @@ void ExecuteResolve(const Command& c) {
       warned = true;
     }
   }
-  if (read_back && IsCpuMaskResolve(c)) {
-    // A line for the first 24 and every 500th: whether the masks hold anything, and from where the game resolves them.
-    static uint32_t masks = 0, holding = 0;
-    ++masks;
-    uint32_t set = 0;
-    if (const uint8_t* guest = g_resolved.GuestData(address)) {
-      for (uint32_t i = 0; i < 64 * 64 * 4; ++i) set += guest[i] != 0;
-    }
-    if (set) ++holding;
-    if (masks <= 24 || masks % 500 == 0) {
-      REXLOG_INFO("[native_x_renderer] CPU mask read back #{} ({} held anything): {:#x}, {} of 16384 bytes set, from "
-                  "{:#x} < {:#x}", masks, holding, address, set, c.caller, c.outer_caller);
-    }
-  }
   g_resolved.Touch(target, ResolveGuestBytes(c.fetch[0], c.fetch[5], format, width, height, slices, cube, volume));
-  if (read_back) g_resolved.ReadBackDone(*target);
+  if (read_back) {
+    g_resolved.ReadBackDone(*target);
+    g_resolved.MirrorReadBack(*target);
+  }
   ++g_stats.resolves;
 }
 
@@ -2362,7 +2341,10 @@ void ExecuteReadBack(const Command& c) {
   }
   if (texture->format == TEX_FORMAT_RGBA32_FLOAT ||
       (texture->format == TEX_FORMAT_RGBA16_FLOAT && width == 1 && height == 1)) {
-    if (ReadBackResolved(texture, c)) g_resolved.ReadBackDone(*texture);
+    if (ReadBackResolved(texture, c)) {
+      g_resolved.ReadBackDone(*texture);
+      g_resolved.MirrorReadBack(*texture);
+    }
     return;
   }
   if (texture->format != TEX_FORMAT_RGBA8_UNORM) {
@@ -2432,6 +2414,7 @@ void ExecuteReadBack(const Command& c) {
   });
   if (!written) return;
   g_resolved.ReadBackDone(*texture);
+  g_resolved.MirrorReadBack(*texture);
   if (g_draw) g_draw->TargetsChanged();
   if (g_read_backs_logged < 16) {
     ++g_read_backs_logged;

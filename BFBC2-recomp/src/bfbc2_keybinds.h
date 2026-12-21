@@ -58,6 +58,11 @@ std::string FirstKey(const char* cvar);
 // A key's name for people: "Enter", "Left mouse".
 std::string DisplayName(std::string_view key);
 
+// The input system also gives the right stick (looking about) keys of its own, the arrow keys, which
+// the PC layout uses for the d-pad's gadgets. A key that one of the actions above has does that action
+// alone: it is taken off the look keys. At startup and after each change of keys.
+void ReleaseLookKeys();
+
 // At the start: gives actions that the player did not change the PC layout, and
 // repairs settings with names that the input system would not take.
 void ApplyDefaults();

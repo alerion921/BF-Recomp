@@ -65,11 +65,10 @@ struct Choice {
   const char *value;
 };
 
-constexpr std::array<Choice, 4> kBackendChoices = {{
-    {L"Auto (prefer Direct3D 12)", "auto"},
-    {L"Direct3D 12", "d3d12"},
-    {L"Vulkan", "vulkan"},
+constexpr std::array<Choice, 3> kBackendChoices = {{
+    {L"Auto (NativeXRenderer)", "auto"},
     {L"NativeXRenderer (Vulkan)", "native"},
+    {L"Direct3D 12 (fallback)", "d3d12"},
 }};
 constexpr std::array<Choice, 4> kResolutionChoices = {{
     {L"1280 x 720", "720p"},
@@ -121,7 +120,7 @@ constexpr wchar_t kGamePathTooltip[] =
     L"requires Default.xex in this folder.";
 constexpr wchar_t kGraphicsApiTooltip[] =
     L"Selects the host graphics backend used to emulate the Xbox 360 GPU. "
-    L"Auto prefers Direct3D 12. Changing this requires restarting the game.";
+    L"Auto uses NativeXRenderer (Vulkan); Direct3D 12 is the fallback. Changing this requires restarting the game.";
 constexpr wchar_t kBaseResolutionTooltip[] =
     L"Sets the guest video mode and the initial game window/presentation "
     L"size.\n\nThis is independent of Internal render scale: it controls the "

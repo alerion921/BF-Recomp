@@ -691,4 +691,8 @@ void ResolvedTextures::NoteGuestRead(uint32_t address) {
               logged_gone_reads_ == 32 ? " (not logged again)" : "");
 }
 
+void ResolvedTextures::MirrorReadBack(const ResolvedTexture& texture) {
+  if (memory_ && texture.guest_bytes) memory_->SyncResolveMarkedRange(texture.address, texture.guest_bytes);
+}
+
 }  // namespace native_x_renderer

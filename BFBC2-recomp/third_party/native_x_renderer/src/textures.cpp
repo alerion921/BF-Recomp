@@ -3,6 +3,7 @@
 #include "textures.h"
 #include "sdk.h"
 #include "internal.h"
+#include "settings.h"
 
 #include "guest_textures.h"
 #include "targets.h"
@@ -128,7 +129,7 @@ ITextureView* Textures::View(uint32_t fetch_constant, const xenos::TextureFetch&
     ViewFound found;
     found.view =
         FindView(fetch, fetch_constant, dimension, is_signed, found.kind, found.guest_read, found.packed_address);
-    if (fetch_constant == 22 && fetch.format == xenos::TextureFormat::k_16) {
+    if (fetch_constant == 22 && fetch.format == xenos::TextureFormat::k_16 && GetSettings().dump_resolves.Get()) {
       static int dbg_n = 0;
       if (dbg_n < 8) {
         ++dbg_n;
@@ -187,7 +188,7 @@ ITextureView* Textures::FindView(const xenos::TextureFetch& fetch, uint32_t fetc
         return placeholder_packed_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
       }
       if (ITextureView* view = cube ? texture->CubeView() : texture->ArrayView()) {
-        {
+        if (GetSettings().dump_resolves.Get()) {
           static std::mutex log_mutex;
           static std::unordered_set<uint64_t> logged;
           uint32_t fetch_w = fetch.dimension == xenos::DataDimension::k1D ? fetch.size_1d.width + 1

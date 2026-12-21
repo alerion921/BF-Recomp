@@ -228,48 +228,9 @@
       ],
       "defaults": {"bfbc2_dx_adaptive_fg":"false"}
     },
-    {
-      "id": "bfbc2_vk_upscaler", "label": "Upscaling & anti-aliasing", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Choose a method to enable frame generation. DLAA and FSR 3 Native AA keep the input at full resolution.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_vk_upscaler":"\"off\""}},
-        {"label":"DLSS", "set":{"bfbc2_vk_upscaler":"\"dlss\""}},
-        {"label":"DLAA", "set":{"bfbc2_vk_upscaler":"\"dlaa\""}},
-        {"label":"FSR 3", "set":{"bfbc2_vk_upscaler":"\"fsr3\""}},
-        {"label":"FSR 3 Native AA", "set":{"bfbc2_vk_upscaler":"\"fsr3_native\""}}
-      ],
-      "defaults": {"bfbc2_vk_upscaler":"\"off\""}
-    },
-    {
-      "id": "bfbc2_vk_quality", "label": "Upscaling quality", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Quality renders at 67% per axis, Balanced at 59% and Performance at 50%, subject to render scale.",
-      "choices": [
-        {"label":"Quality", "set":{"bfbc2_vk_quality":"1"}},
-        {"label":"Balanced", "set":{"bfbc2_vk_quality":"2"}},
-        {"label":"Performance", "set":{"bfbc2_vk_quality":"3"}}
-      ],
-      "defaults": {"bfbc2_vk_quality":"1"}
-    },
-    {
-      "id": "bfbc2_vk_sharpness", "label": "Scene sharpness", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Sharpens the temporal result before the HUD is restored.",
-      "slider": {"key":"bfbc2_vk_sharpness", "min":0, "max":1, "step":0.05, "format":"%.2f"},
-      "defaults": {"bfbc2_vk_sharpness":"0.3"}
-    },
-    {
-      "id": "bfbc2_vk_dlssg", "label": "Frame generation", "group": "Upscaling",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "FSR 3 also works on supported NVIDIA cards. Check F2 in game to confirm activation.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}},
-        {"label":"DLSS 2×", "set":{"bfbc2_vk_dlssg":"true","bfbc2_vk_fsr3fg":"false"}},
-        {"label":"FSR 3 (2×)", "set":{"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"true"}}
-      ],
-      "defaults": {"bfbc2_vk_dlssg":"false","bfbc2_vk_fsr3fg":"false"}
-    },
+
+
+
     {
       "id": "native_x_renderer_antialiasing", "label": "Upscaling & anti-aliasing", "group": "Upscaling",
       "when": {"gpu_backend":"\"native\""},
@@ -321,7 +282,13 @@
         {"label":"FSR 1", "set":{"native_x_renderer_scaling":"\"fsr\""}},
         {"label":"NVIDIA Image Scaling", "set":{"native_x_renderer_scaling":"\"nis\""}}
       ],
-      "defaults": {"native_x_renderer_scaling":"\"bilinear\""}
+      "defaults": {"native_x_renderer_scaling":"\"nis\""}
+    },
+    {
+      "id": "bfbc2_fov", "label": "Field of view", "group": "Picture",
+      "help": "Widens the view by this many degrees. Aiming down sights and scopes keep their zoom. Live in F1 > Picture.",
+      "slider": {"key":"bfbc2_fov", "min":0, "max":30, "step":1, "format":"%.1f"},
+      "defaults": {"bfbc2_fov":"0.0"}
     },
     {
       "id": "native_x_renderer_film_grain", "label": "Film grain", "group": "Graphics",
@@ -349,7 +316,7 @@
       "when": {"gpu_backend":"\"native\""},
       "help": "Auto fits the screen or window. Below 1× also reduces HUD resolution.",
       "slider": {"key":"native_x_renderer_resolution_scale", "min":0, "max":2, "step":0.05, "format":"%.2f"},
-      "defaults": {"native_x_renderer_resolution_scale":"0.0"}
+      "defaults": {"native_x_renderer_resolution_scale":"2.0"}
     },
     {
       "id": "native_x_renderer_scene_scale", "label": "3D scene scale", "group": "Upscaling",
@@ -441,37 +408,15 @@
     },
     {
       "id": "backend", "label": "Renderer", "group": "Display",
-      "help": "Automatic prefers Direct3D 12 on Windows. Renderer changes take effect at the next launch.",
+      "help": "Automatic uses NativeXRenderer (Vulkan). Direct3D 12 is the SDK's fallback renderer. Renderer changes take effect at the next launch.",
       "choices": [
-        { "label": "Automatic", "set": { "gpu_backend": "\"auto\"", "native_x_renderer": "false" } },
-        { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"", "native_x_renderer": "false" } },
-        { "label": "Vulkan", "set": { "gpu_backend": "\"vulkan\"", "native_x_renderer": "false" } },
-        { "label": "NativeXRenderer", "set": { "gpu_backend": "\"native\"", "native_x_renderer": "true" } }
+        { "label": "Automatic", "set": { "gpu_backend": "\"auto\"", "native_x_renderer": "true" } },
+        { "label": "NativeXRenderer", "set": { "gpu_backend": "\"native\"", "native_x_renderer": "true" } },
+        { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"", "native_x_renderer": "false" } }
       ],
-      "defaults": { "gpu_backend": "\"auto\"", "native_x_renderer": "false" }
+      "defaults": { "gpu_backend": "\"auto\"", "native_x_renderer": "true" }
     },
-    {
-      "id": "bfbc2_vk_readback", "label": "Resolve readback", "group": "Performance",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "help": "Full waits for accurate results. Fast can cause lighting errors. A manual readback_resolve setting takes priority.",
-      "choices": [
-        {"label":"Full", "set":{"bfbc2_vk_readback":"\"full\""}},
-        {"label":"Fast", "set":{"bfbc2_vk_readback":"\"fast\""}}
-      ],
-      "defaults": {"bfbc2_vk_readback":"\"full\""}
-    },
-    {
-      "id": "vk_workers", "label": "Pipeline workers", "group": "Performance",
-      "help": "Controls how many threads reload the Vulkan pipeline cache at startup.",
-      "when": {"gpu_backend":"\"vulkan\""},
-      "choices": [
-        { "label": "Auto", "set": {"vulkan_pipeline_creation_threads":"-1"} },
-        { "label": "2", "set": {"vulkan_pipeline_creation_threads":"2"} },
-        { "label": "4", "set": {"vulkan_pipeline_creation_threads":"4"} },
-        { "label": "8", "set": {"vulkan_pipeline_creation_threads":"8"} }
-      ],
-      "defaults": {"vulkan_pipeline_creation_threads":"-1"}
-    },
+
     {
       "id": "texture_budget", "label": "Texture cache limits", "group": "Performance",
       "help": "Soft and hard limits for cached textures. Larger caches can reduce uploads but use more video memory.",

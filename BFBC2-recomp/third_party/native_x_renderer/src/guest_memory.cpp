@@ -461,8 +461,6 @@ void GuestMemory::SyncResolveMarkedRange(uint32_t start, uint32_t length) {
     if (run_count) runs.emplace_back(run_first, run_count);
   }
   for (const auto& [first, count] : runs) {
-    REXLOG_INFO("[nxr-resolvesync] mirror {:#x}+{} ({} pages) copied from guest memory", first << page_shift,
-                count << page_shift, count);
     Upload(first, count);
   }
 }
