@@ -361,6 +361,12 @@ std::string ThreadCpuUsageText(double wall_seconds) {
   return out;
 }
 
+static std::atomic<uint32_t> g_report_key{uint32_t(VK_F12) | 0x100};  // 0x100 Ctrl, 0x200 Shift, 0x400 Alt
+
+void SetHangReportKey(int key, bool ctrl, bool shift, bool alt) {
+  g_report_key = uint32_t(key & 0xFF) | (ctrl ? 0x100u : 0) | (shift ? 0x200u : 0) | (alt ? 0x400u : 0);
+}
+
 void StartHangReporter() {
   static std::once_flag once;
   std::call_once(once, [] {
@@ -368,13 +374,16 @@ void StartHangReporter() {
       bool was_down = false;
       for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F12) & 0x8000);
+        const uint32_t key = g_report_key;
+        const auto held = [](int code) { return (GetAsyncKeyState(code) & 0x8000) != 0; };
+        const bool down = (key & 0xFF) && held(int(key & 0xFF)) && (!(key & 0x100) || held(VK_CONTROL)) &&
+                          (!(key & 0x200) || held(VK_SHIFT)) && (!(key & 0x400) || held(VK_MENU));
         if (!down || was_down) {
           was_down = down;
           continue;
         }
         was_down = true;
-        REXLOG_WARN("[HangReport] Ctrl+F12: measuring each thread's CPU use for one second");
+        REXLOG_WARN("[HangReport] its key was pressed: measuring each thread's CPU use for one second");
         ThreadCpuUsageText(1.0);
         std::this_thread::sleep_for(std::chrono::seconds(1));
         const std::string cpu = ThreadCpuUsageText(1.0);

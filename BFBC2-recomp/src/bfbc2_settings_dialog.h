@@ -7,6 +7,7 @@
 
 #include <rex/ui/ui_system.h>
 #include <string_view>
+#include "bfbc2_fps_view.h"
 #include "bfbc2_online.h"
 #include "bfbc2_options_screen.h"
 #include "bfbc2_page_view.h"
@@ -79,6 +80,9 @@ class RuntimeSettingsDialog final : public rex::ui::DialogBase {
   }
   bool PageOpen() const { return view_.visible() || screen_.visible() || pc_.up(); }
   void DrawStart(ImGuiIO& io);
+  void ProgramKey(const char* action);  // of keybinds::kProgramActions
+  void DrawFrameRate(ImGuiIO& io);
+  FpsView::Facts FrameFacts(bool all);
   void DrawScreen(ImGuiIO& io);
   void CloseScreen();
   OnlineMode& online_;
@@ -88,6 +92,8 @@ class RuntimeSettingsDialog final : public rex::ui::DialogBase {
   PauseMenu pause_;
   PageView pages_;
   PcPages pc_{online_};
+  FpsView fps_;
+  double report_key_at_ = -10;
   // A menu has closed and the key that did it is still down: the game does not get it.
   void HoldClosingKey();
   bool was_open_ = false, closing_ = false;

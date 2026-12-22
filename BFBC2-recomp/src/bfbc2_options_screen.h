@@ -30,7 +30,7 @@ class OptionsScreen {
   void Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop);
 
  private:
-  enum class Kind { kHeader, kToggle, kChoice, kSlider, kKeys, kAction };
+  enum class Kind { kHeader, kToggle, kChoice, kSlider, kColor, kKeys, kAction };
   enum class Save { kLive, kRestart, kNative, kGame };
   struct Row {
     Kind kind = Kind::kHeader;
@@ -45,6 +45,7 @@ class OptionsScreen {
     size_t option = 0;                   // the game's option (UiBridge)
     int action = -1;                     // a key binding (keybinds::kActions)
     bool vehicle = false;                // of keybinds::kVehicleActions
+    bool program = false;                // of keybinds::kProgramActions
   };
 
   void Build();
@@ -60,6 +61,7 @@ class OptionsScreen {
               std::vector<std::string> names);
   void Slider(const char* key, const char* label, const char* hint, Save save, double low, double high, double step,
               const char* format, const char* low_name = nullptr);
+  void Colour(const char* key, const char* label, const char* hint);
   void GameToggle(size_t option, const char* label, const char* hint);
   void GameSlider(size_t option, const char* label, const char* hint);
   void GameChoice(size_t option, const char* label, const char* hint, std::vector<std::string> names);
@@ -72,6 +74,7 @@ class OptionsScreen {
   void Step(const Row& row, int direction);
   void Accept(const Row& row);
   void Reset(const Row& row);
+  void SetKeys(const Row& row, std::vector<std::string> keys);
   void Bind(const Row& row, size_t slot);
   void Unbind(const Row& row, size_t slot);
   void Move(int direction);

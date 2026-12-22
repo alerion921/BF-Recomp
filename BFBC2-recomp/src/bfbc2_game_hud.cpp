@@ -1,6 +1,10 @@
+#include "bfbc2_recomp_init.h"
+
 #include "bfbc2_game_hud.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -46,11 +50,66 @@ std::string WeaponName(Apt& apt, uint32_t game) {
   return name;
 }
 
+UiBridge* g_bridge = nullptr;
+
+uint32_t Word(const uint8_t* base, uint32_t at) {
+  const uint8_t* p = base + at;
+  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
+void SetWord(uint8_t* base, uint32_t at, uint32_t value) {
+  for (int i = 0; i < 4; ++i) base[at + uint32_t(i)] = uint8_t(value >> (24 - 8 * i));
+}
+
+// The size of the icons on the small map and in the world. The game's list of them (menu/minimap/icons_data, a
+// UIAnimatedTextureData: its Groups at +12) has each icon's Icon (+96), Width (+92) and Height (+100), whole pixels of
+// 1280 x 720, read again for every icon drawn. A level loads the list anew.
+void SizeIcons(uint8_t* base, uint32_t data) {
+  constexpr uint32_t kIcon = 96, kWidth = 92, kHeight = 100, kMost = 256;
+  struct Size {
+    uint32_t group, width, height;
+  };
+  static uint32_t of = 0, count = 0, first = 0;  // the list the sizes are of; its first icon's width as it was left
+  static float done = 1;
+  static std::array<Size, kMost> own;
+  const float size = g_bridge ? g_bridge->icon_size.load(std::memory_order_relaxed) : 1.f;
+  if (!data) return;
+  const uint32_t groups = Word(base, data + 28), n = Word(base, data + 24);
+  if (!groups || !n || n > kMost) return;
+  const uint32_t front = Word(base, groups);
+  const bool same = data == of && n == count && front == own[0].group && Word(base, front + kWidth) == first;
+  if (same && size == done) return;
+  if (!same) {
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t group = Word(base, groups + 4 * i);
+      own[i] = {group, group ? Word(base, group + kWidth) : 0, group ? Word(base, group + kHeight) : 0};
+    }
+    of = data;
+    count = n;
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto& [group, width, height] = own[i];
+    if (!group || !width || !height || width > 512 || height > 512) continue;
+    // Not the radars' waves, whose size is a distance on the map, and not the bars of health.
+    const uint32_t icon = Word(base, group + kIcon);
+    if (icon == 53 || icon == 80 || (icon >= 129 && icon <= 136)) continue;
+    SetWord(base, group + kWidth, uint32_t(std::lround(float(width) * size)));
+    SetWord(base, group + kHeight, uint32_t(std::lround(float(height) * size)));
+  }
+  first = Word(base, front + kWidth);
+  done = size;
+}
+
 }  // namespace
 
 void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   static bool hidden = false;  // the game's own parts are
   const bool on = bridge.hud_on.load();
+  g_bridge = &bridge;
+  // What the marks that conquest and rush share stand for (bfbc2_icons.cpp).
+  if (level) {
+    const uint32_t match = pages::Extern(apt);
+    bridge.conquest = !True(apt, match, "singleplayer") && apt.String(apt.Member(match, "gameModeID")) == "conquest";
+  }
   if (!level || (!on && !hidden) || !Playing(apt, root)) {
     bridge.hud_up = false;
     if (!level) hidden = false;  // the next level's movies are new
@@ -60,7 +119,7 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   const uint32_t ammo = apt.Member(shared, "ammoBar"), grenades = apt.Member(shared, "grenades"), squad = apt.Member(shared, "squad");
   const uint32_t game = pages::Extern(apt);
   const bool alone = True(apt, game, "singleplayer");
-  const bool conquest = !alone && apt.String(apt.Member(game, "gameModeID")) == "conquest";
+  const bool conquest = bridge.conquest;
   apt.Hide(ammo, on);
   apt.Hide(grenades, on);
   if (!alone) apt.Hide(squad, on);
@@ -125,3 +184,11 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
 }
 
 }  // namespace bfbc2::hud
+
+// Draws the marks of a match, once a frame. Its object's first word is the game's HUD, which holds the icon list
+// (menu/minimap/icons_data, loaded by sub_82D878C0) at +0x275A4, the list itself 4 bytes on.
+REX_EXTERN(__imp__sub_82D98BA0);
+REX_HOOK_RAW(sub_82D98BA0) {
+  if (const uint32_t hud = bfbc2::hud::Word(base, ctx.r3.u32)) bfbc2::hud::SizeIcons(base, bfbc2::hud::Word(base, hud + 0x275A4 + 4));
+  __imp__sub_82D98BA0(ctx, base);
+}

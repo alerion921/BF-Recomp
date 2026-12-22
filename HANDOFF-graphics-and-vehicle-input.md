@@ -413,3 +413,26 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
   Setting `bfbc2_hud` (true), in the options under Display. The map's picture is the game's. In Rush and Squad Deathmatch
   the head over the map is still the game's own. Squad kits: 0 assault, 1 engineer, 2 recon, 4 medic (weaponicon.swf).
 - Main menu: Vietnam is a heading of its own (the game only has it when it is installed); Game files opens its page.
+- Extras: `PcPages::DrawCredits` (BFBC2 Remastered by Alerion, BFBC2-Recomp by Tzeentchnet, Battlefield 1943 Reborn by TekRantGaming; the buttons open their GitHub pages).
+
+### Round 8 (Claude, 22 Dec, 12:34 to 15:05 messages; syntax-checked and previewed, unbuilt)
+- **Icons of the map and the world**: the game's atlas `menu/minimap/icons0` (three versions: disc, Update 3, Vietnam's
+  `icons_nam0`; known by the XXH3 of their data, `icons::Hash`) is drawn anew by `bfbc2_icon_atlas.cpp` (shapes as distance
+  functions, no picture of the game's), each icon at its own place (`bfbc2_icon_atlas.inl`, made from `icons_data.dbx`).
+  `bfbc2_icons.cpp` draws it on a worker whenever a colour or the mode changes and hands it to NXR
+  (`ReplaceTexture(hash, name, w, h, pixels)`, new; order blue, green, red, alpha: how the host holds an 8_8_8_8 texture).
+  Log when it is on the screen: `texture C9E04044605EACED: drawn with the match's icons`.
+- Conquest's enemy/own flag and Rush's bomb to attack/defend are the same two pictures in the atlas; which colours they get
+  follows `UiBridge::conquest` (gameModeID).
+- Colours: `bfbc2_color_*` (RRGGBB), options > Video > Match display; the HUD uses them too.
+- **Icon size** (`bfbc2_icon_size`): `SizeIcons` in `bfbc2_game_hud.cpp` changes Width (+92) and Height (+100) of the game's
+  UIAnimatedTextureGroup list (HUD object +0x275A4, list +4; count at list+24, pointers at list+28; Icon at +96) from a
+  hook on sub_82D98BA0, which draws the marks each frame. Not for the radar waves and health bars.
+- Kit page: class signs, the class' words (KIT_*_DESC) while the kit column is chosen.
+- **Patch notes** (`bfbc2_news.*`): the 5 latest commits over all branches from api.github.com (3 requests a start with two
+  branches; 60 an hour are allowed), beside the main menu.
+- **Frame rate** (`bfbc2_fps_view.*`): `show_fps_counter` + `bfbc2_fps_detail` (minimal, simple, advanced); Advanced shows as
+  Simple while a menu is open. Options > Video > Frame rate has everything about it.
+- **Program keys** (`keybinds::kProgramActions`, `bfbc2_key_*`): F1 options, Shift+F1 old window, F2 frame rate, F9 matches,
+  F8 profiler for 20 s (`profiler::Now`), Ctrl+F12 hang report; all in options > Controls. No fixed F key is left.
+- Every setting of the launcher (recomplauncher.json) was compared with the options screen: all are there.

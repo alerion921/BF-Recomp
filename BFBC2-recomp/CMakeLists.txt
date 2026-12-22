@@ -129,16 +129,20 @@ set_source_files_properties(src/bfbc2_gzip.cpp PROPERTIES INCLUDE_DIRECTORIES "$
 set(BFBC2_RECOMP_SOURCES
     src/bfbc2_bink.cpp
     src/bfbc2_form.cpp
+    src/bfbc2_fps_view.cpp
     src/bfbc2_frontend_settings.cpp
     src/bfbc2_game_font.cpp
     src/bfbc2_game_images.cpp
     src/bfbc2_game_text.cpp
     src/bfbc2_host.cpp
     src/bfbc2_hud_view.cpp
+    src/bfbc2_icon_atlas.cpp
+    src/bfbc2_icons.cpp
     src/bfbc2_install.cpp
     src/bfbc2_keybinds.cpp
     src/bfbc2_live_settings.cpp
     src/bfbc2_net_list.cpp
+    src/bfbc2_news.cpp
     src/bfbc2_online.cpp
     src/bfbc2_menu_stage.cpp
     src/bfbc2_options_screen.cpp

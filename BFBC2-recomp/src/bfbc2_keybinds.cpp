@@ -8,6 +8,13 @@
 #include <rex/input_keys.h>
 #include <rex/logging.h>
 
+REXCVAR_DEFINE_STRING(bfbc2_key_options, "F1", "BFBC2", "Key: the options");
+REXCVAR_DEFINE_STRING(bfbc2_key_all_settings, "Shift+F1", "BFBC2", "Key: the window with every setting");
+REXCVAR_DEFINE_STRING(bfbc2_key_fps, "F2", "BFBC2", "Key: the frame rate on the screen on or off");
+REXCVAR_DEFINE_STRING(bfbc2_key_fps_detail, "", "BFBC2", "Key: the frame rate with less or more beside it");
+REXCVAR_DEFINE_STRING(bfbc2_key_matches, "F9", "BFBC2", "Key: host or join a match");
+REXCVAR_DEFINE_STRING(bfbc2_key_profile, "F8", "BFBC2", "Key: measure for 20 seconds where the time of a frame goes, into the log");
+REXCVAR_DEFINE_STRING(bfbc2_key_report, "Ctrl+F12", "BFBC2", "Key: write what every thread does into the log, after a freeze");
 REXCVAR_DEFINE_BOOL(bfbc2_pc_layout_v2, false, "BFBC2", "PC binding migration completed");
 
 namespace bfbc2::keybinds {
@@ -121,6 +128,24 @@ std::string JoinKeys(const std::vector<std::string>& keys) {
     text += key;
   }
   return text;
+}
+
+const char* ProgramAction(const std::string& key, bool ctrl, bool shift, bool alt) {
+  if (key.empty()) return nullptr;
+  const char* alone = nullptr;
+  for (const Action& action : kProgramActions) {
+    for (const std::string& bound : BoundKeys(action.cvar)) {
+      const size_t plus = bound.size() > 1 ? bound.rfind('+') : std::string::npos;
+      const std::string held = plus == std::string::npos ? std::string() : bound.substr(0, plus + 1);
+      if ((held.empty() ? bound : bound.substr(plus + 1)) != key) continue;
+      if (held.empty()) alone = action.cvar;
+      if ((held.find("Ctrl+") != std::string::npos) == ctrl && (held.find("Shift+") != std::string::npos) == shift &&
+          (held.find("Alt+") != std::string::npos) == alt) {
+        return action.cvar;
+      }
+    }
+  }
+  return alone;
 }
 
 std::vector<std::string> BoundKeys(const char* cvar) { return ParseKeys(rex::cvar::GetFlagByName(cvar)); }

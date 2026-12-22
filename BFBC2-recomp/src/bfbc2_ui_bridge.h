@@ -185,6 +185,8 @@ struct UiBridge {
   Hud hud{};
   std::atomic<bool> hud_up{false};          // it is on the screen now
   std::atomic<bool> hud_on{false};          // the setting (bfbc2_hud): the game's own parts are hidden
+  std::atomic<bool> conquest{false};        // the match is about flags (else bombs, or the campaign's objectives)
+  std::atomic<float> icon_size{1};          // of the icons on the small map and in the world (bfbc2_icon_size)
 
   // Where the pointer is on the stage while the game's menus have it.
   std::atomic<float> pointer_x{-1}, pointer_y{-1};

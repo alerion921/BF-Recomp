@@ -83,6 +83,8 @@ void Words(const Stage& s, float x, float y, float w, float h, const std::string
 float KeyCap(const Stage& s, float x, float y, const std::string& key, bool lit = false);
 float KeyWidth(const Stage& s, const std::string& key);
 void Arrow(const Stage& s, float x, float y, bool right, ImU32 color);
+// A kit's sign around its middle, 12 units high at size 1: 0 assault, 1 engineer, 2 recon, 4 medic, below 0 a cross for dead.
+void KitSign(const Stage& s, float x, float y, int kit, ImU32 color, float size = 1);
 // A line to type into, with its name above it. hint: shown while it is empty.
 void Field(const Stage& s, float x, float y, float w, const std::string& name, const std::string& text, bool here, bool over,
            const std::string& hint = {});
@@ -95,6 +97,8 @@ struct Prompt {
   std::string key, text;
 };
 int Prompts(const Stage& s, float right, const std::vector<Prompt>& prompts, float mx, float my, std::vector<ImVec4>* areas = nullptr);
+// The boxes at the right side of the main menu, all of one width.
+inline constexpr float kSide = 480;
 // The box at the bottom right with what the chosen entry does. After the prompts: it keeps clear of them.
 void Hint(const Stage& s, const std::string& title, const std::string& text);
 // The dark sheet over the left half in a level: the rest and the game's map stay in sight.

@@ -43,7 +43,10 @@ std::string ThreadCpuUsageText(double wall_seconds);
 // Current cumulative kernel + user CPU time for every queryable host thread.
 std::vector<HostThreadCpuSample> QueryHostThreadCpuSamples();
 
-// Starts a thread that writes a hang report when Ctrl+F12 is pressed: the CPU use of each thread
+// The key of the hang report: a Windows key code and what is held with it. Ctrl+F12 until this is called.
+void SetHangReportKey(int key, bool ctrl, bool shift, bool alt);
+
+// Starts a thread that writes a hang report when that key is pressed: the CPU use of each thread
 // over one second, then every thread's stack, with frames in recompiled code named by their guest
 // function (sub_XXXXXXXX). It goes to the log and to bfbc2_hang_report.txt beside it.
 void StartHangReporter();

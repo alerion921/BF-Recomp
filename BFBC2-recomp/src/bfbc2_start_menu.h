@@ -11,6 +11,8 @@
 
 #include <imgui.h>
 
+#include "bfbc2_news.h"
+
 namespace bfbc2 {
 
 // The game's own menu backgrounds (Output/xenon/movies/introtransitions, Bink) as a picture for ImGui: a loop for each
@@ -46,7 +48,7 @@ class MenuBackdrop {
 // loads is carried out when it is ready.
 class StartMenu {
  public:
-  enum class Choice { kNone, kOptions, kServers, kHost, kFriends, kProfile, kFiles, kQuit };
+  enum class Choice { kNone, kOptions, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits };
 
   // from_start: also while the game loads (the intro is skipped, nothing of it would be covered).
   void Start(const std::filesystem::path& game_root, bool from_start);
@@ -91,6 +93,7 @@ class StartMenu {
   void DrawShaders(const struct Stage& s);
 
   MenuBackdrop backdrop_;
+  News news_;
   std::vector<Heading> headings_;
   bool visible_ = false, loading_ = false, ready_ = false, from_game_ = false, local_ = false;
   bool moved_ = false, fresh_ = true;

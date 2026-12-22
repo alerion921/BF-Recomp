@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 #include <algorithm>
@@ -157,6 +158,7 @@ void PcPages::Open(Page page) {
       break;
     case Page::kFiles: (void)install::Overview(true); break;
     case Page::kQuit: form_.Reset("no"); break;
+    case Page::kCredits: form_.Reset("own"); break;
     default: break;
   }
 }
@@ -392,7 +394,7 @@ void PcPages::Draw(ImGuiIO& io, MenuBackdrop* backdrop, bool interactive) {
   }
   s.list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(12, 12, 12, 255));
   if (backdrop) {
-    backdrop->Show(page_ == Page::kProfile || page_ == Page::kFiles ? "op" : "mp");
+    backdrop->Show(page_ == Page::kCredits ? "extras" : page_ == Page::kProfile || page_ == Page::kFiles ? "op" : "mp");
     backdrop->Draw(s.list, io.DisplaySize, 1);
   }
   s.list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(8, 8, 8, backdrop ? 208 : 0));
@@ -403,9 +405,10 @@ void PcPages::Draw(ImGuiIO& io, MenuBackdrop* backdrop, bool interactive) {
     case Page::kFriends: DrawFriends(c); break;
     case Page::kProfile: DrawProfile(c); break;
     case Page::kFiles: DrawFiles(c); break;
+    case Page::kCredits: DrawCredits(c); break;
     default: break;
   }
-  constexpr const char* kPlaces[] = {"", "servers", "host", "friends", "profile", "files", ""};
+  constexpr const char* kPlaces[] = {"", "servers", "host", "friends", "profile", "files", "", "credits"};
   look::Hint(s, "", MenuHint(std::string(kPlaces[size_t(page_)]) + "/" + form_.pointed()));
   if (!note_.empty() && (ImGui::GetTime() - note_at_ < 9 || !join_address_.empty() || !join_server_.empty())) {
     c.Fit(kLeft + 420, 84, kFull - 420, note_, 18, note_bad_ ? c.red : c.note, 'r');
@@ -939,6 +942,48 @@ void PcPages::DrawFriends(const Shown& c) {
 }
 
 // ---- The profile
+
+void PcPages::DrawCredits(const Shown& c) {
+  look::Title(c.s, "EXTRAS", "BFBC2 REMASTERED", kRight);
+  struct Credit {
+    const char *id, *name, *by, *about, *link;
+  };
+  // Fixed addresses: nothing that is read from anywhere is opened.
+  constexpr Credit kCredits[] = {
+      {"own", "BFBC2 Remastered", "Alerion", "This version of Battlefield: Bad Company 2 for the PC.", "https://github.com/alerion921/BF-Recomp"},
+      {"base", "BFBC2-Recomp", "Tzeentchnet", "The base that this project started from, and a lot of information about the game.",
+       "https://github.com/Tzeentchnet/BFBC2-Recomp"},
+      {"reborn", "Battlefield 1943 Reborn", "TekRantGaming",
+       "A base for the renderer and the fixes, and a lot of information: the two games share an engine.",
+       "https://github.com/TekRantGaming/Battlefield-1943-Reborn"},
+  };
+  float y = 130;
+  for (const Credit& credit : kCredits) {
+    const bool own = &credit == &kCredits[0];
+    const float h = own ? 170.f : 136.f;
+    c.s.Box(kLeft, y, kFull, h, c.s.Color(0, 0, 0, 120));
+    c.s.Box(kLeft, y, own ? 6.f : 3.f, h, c.orange);
+    c.Fit(kLeft + 28, y + 16, 600, Upper(credit.name), own ? 34.f : 25.f, c.white);
+    const float line = y + (own ? 62 : 50);
+    c.Fit(kLeft + 28, line, 600, own ? std::string("Made by ") + credit.by : std::string("By ") + credit.by, own ? 22.f : 18.f, c.orange);
+    c.s.WriteWrapped(kLeft + 28, line + (own ? 34 : 28), 620, credit.about, 17, c.white);
+    constexpr float w = 470;
+    const float x = kRight - w - 24, by = y + h * 0.5f - 21;
+    if (form_.Button(credit.id, x, by, w, std::string(credit.link).substr(8), false, 'c', 42)) {
+#ifdef _WIN32
+      const std::string link = credit.link;
+      if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", std::wstring(link.begin(), link.end()).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+#endif
+      {
+        Note("The page could not be opened. Its address is on the button.", true);
+      }
+    }
+    y += h + 12;
+  }
+  c.s.WriteWrapped(kLeft, y + 2, 660, "The game itself is by DICE and Electronic Arts. Its own credits are under Extras as well.", 15, c.grey);
+  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "OPEN ITS PAGE"}, {ImGuiKey_Escape, "ESC", "BACK"}});
+  if (key == 1) Back();
+}
 
 void PcPages::DrawProfile(const Shown& c) {
   look::Title(c.s, "BAD COMPANY 2", "MY PROFILE", 520);

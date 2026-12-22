@@ -83,6 +83,20 @@ inline constexpr std::array<Action, 28> kVehicleActions = {{
     {"bfbc2_vkey_uav_down", "UAV descend", "F", kUav},
 }};
 
+// The program's own keys, everywhere. Held keys can go with them ("Shift+F1").
+inline constexpr std::array<Action, 7> kProgramActions = {{
+    {"bfbc2_key_options", "Options", "F1"},
+    {"bfbc2_key_all_settings", "Window with every setting", "Shift+F1"},
+    {"bfbc2_key_fps", "Frame rate on or off", "F2"},
+    {"bfbc2_key_fps_detail", "Frame rate: how much of it", ""},
+    {"bfbc2_key_matches", "Host or join a match", "F9"},
+    {"bfbc2_key_profile", "Measure the performance", "F8"},
+    {"bfbc2_key_report", "Report after a freeze", "Ctrl+F12"},
+}};
+// The one of them (its setting) that this key does with these held, or null. Without one for the held keys (Shift and
+// Ctrl are sprint and crouch) it is the one for the key alone.
+const char* ProgramAction(const std::string& key, bool ctrl, bool shift, bool alt);
+
 // The keys in a setting's text, by those names. What is no key is left out.
 std::vector<std::string> ParseKeys(std::string_view text);
 std::string JoinKeys(const std::vector<std::string>& keys);

@@ -195,6 +195,7 @@ bool MenuBackdrop::Draw(ImDrawList* list, ImVec2 size, float alpha) {
 
 void StartMenu::Start(const std::filesystem::path& game_root, bool from_start) {
   backdrop_.Start(game_root);
+  news_.Start();
   loading_ = visible_ = from_start;
   started_ = Seconds();
   Build(false, false);
@@ -252,6 +253,13 @@ void StartMenu::Build(bool from_game, bool hosting) {
     heading.choice = choice;
     headings_.push_back(std::move(heading));
   };
+  // Who made this version, before the game's own credits.
+  auto extras = std::ranges::find(headings_, "MAINMENU_EXTRAS", &Heading::key);
+  if (extras == headings_.end()) {
+    own("MAINMENU_EXTRAS", "extras", Choice::kNone);
+    extras = headings_.end() - 1;
+  }
+  extras->entries.insert(extras->entries.begin(), {"PC_CREDITS", "pc-credits", {}, 0, 0, Choice::kCredits});
   own("MENU_PROFILE", "op", Choice::kProfile);
   own("MENU_GAME_FILES", "op", Choice::kFiles);  // the ISO, DLC and updates are chosen on that page
   own("MAINMENU_SETTINGS", "op", Choice::kOptions);
@@ -388,7 +396,7 @@ void StartMenu::DrawShaders(const Stage& s) {
   const bool ready = compiled_ && now - compile_end_ < 6.0;
   if (!compiling_ && !ready) return;
   const look::Ink ink = look::InkOf(s);
-  constexpr float x = 640, y = 448, w = look::kRight - x, h = 168, pad = 20;
+  constexpr float w = look::kSide, x = look::kRight - w, y = 448, h = 168, pad = 20;
   s.Box(x, y, w, h, s.Color(10, 10, 10, 224));
   s.Box(x, y, w, 3, ink.orange);
   s.Write(x + pad, y + 16, compiling_ ? "COMPILING SHADERS" : "SHADERS ARE READY", 25, ink.orange);
@@ -567,6 +575,9 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
     choice = Accept();
     if (go_entry < 0) entry_ = -1;  // a heading opens; its entries are chosen with the pointer
   }
+  // Beside it what is new, over the shaders' notice while there is one.
+  const bool notice = compiling_ || (compiled_ && Seconds() - compile_end_ < 6.0);
+  news_.Draw(s, look::kRight - look::kSide, look::kTop, look::kSide, notice ? 436.f : 622.f, mx, my, click && go_heading < 0);
   DrawShaders(s);
 
   // What the game does meanwhile.

@@ -135,6 +135,7 @@ constexpr std::pair<std::string_view, const char*> kNames[] = {
     {"MP_LOADING_GAME_MODE_TDM", "Squad deathmatch"},
     {"MP_LOADING_GAME_MODE_CQ", "Conquest"},
     {"MENU_EXTRAS_CREDITS", "Credits"},
+    {"PC_CREDITS", "BFBC2 Remastered credits"},
     {"MENU_EXTRAS_CREDITS_VIETNAM", "Vietnam credits"},
 };
 
@@ -186,6 +187,7 @@ constexpr HintText kHints[] = {
     {"MENU_COOP_LEADERBOARDS", "The best times of all the squads in Onslaught."},
     // Extras
     {"MENU_EXTRAS_CREDITS", "Who made Battlefield: Bad Company 2."},
+    {"PC_CREDITS", "Who made this version, and the projects it was built on. With links to their pages."},
     {"MENU_EXTRAS_CREDITS_VIETNAM", "Who made the Vietnam expansion."},
     // Files
     // In a match or a mission
@@ -234,6 +236,9 @@ constexpr HintText kHints[] = {
     {"profile/stats", "The game's own pages with your score, awards and dog tags."},
     {"profile/unlocks", "Every weapon, gadget and kit, and what the next one takes."},
     {"profile/friends", "Who of your friends plays, and where."},
+    {"credits/own", "Opens our page on GitHub in your browser."},
+    {"credits/base", "Opens the project's page on GitHub in your browser."},
+    {"credits/reborn", "Opens the project's page on GitHub in your browser."},
     {"files/parts", "What each file is for, and where it is, stands at the right."},
     {"files/iso", "Choose your disc image of the game. It is unpacked here, and your ISO stays as it is."},
     {"files/dlc", "Choose one or more files: packages, archives or the title update."},
@@ -377,6 +382,37 @@ float KeyCap(const Stage& s, float x, float y, const std::string& key, bool lit)
   return w;
 }
 
+void KitSign(const Stage& s, float x, float y, int kit, ImU32 color, float size) {
+  ImDrawList* list = s.list;
+  const auto at = [&](float dx, float dy) { return s.At(x + dx * size, y + dy * size); };
+  const auto box = [&](float dx, float dy, float w, float h) { s.Box(x + dx * size, y + dy * size, w * size, h * size, color); };
+  const float unit = s.scale * size, line = 1.6f * unit;
+  if (kit < 0) {
+    list->AddLine(at(-3.5f, -3.5f), at(3.5f, 3.5f), color, line);
+    list->AddLine(at(-3.5f, 3.5f), at(3.5f, -3.5f), color, line);
+  } else if (kit == 4) {  // medic: a cross
+    box(-1.6f, -5, 3.2f, 10);
+    box(-5, -1.6f, 3.4f, 3.2f);
+    box(1.6f, -1.6f, 3.4f, 3.2f);
+  } else if (kit == 2) {  // recon: a sight
+    list->AddCircle(at(0, 0), 3.8f * unit, color, 0, line);
+    list->AddLine(at(-6, 0), at(-2, 0), color, line);
+    list->AddLine(at(2, 0), at(6, 0), color, line);
+    list->AddLine(at(0, -6), at(0, -2), color, line);
+    list->AddLine(at(0, 2), at(0, 6), color, line);
+  } else if (kit == 1) {  // engineer: a spanner
+    list->AddLine(at(-4, 4), at(2, -2), color, 2.4f * unit);
+    list->PathArcTo(at(2.6f, -2.6f), 3 * unit, -0.1f, 4.8f);
+    list->PathStroke(color, 0, 2 * unit);
+  } else {  // assault: a bolt
+    const ImVec2 upper[] = {at(2, -6.4f), at(0.3f, -1), at(0.6f, 1), at(-3.6f, 1)}, lower[] = {at(-2, 6.4f), at(-0.3f, 1), at(-0.6f, -1), at(3.6f, -1)};
+    list->AddTriangleFilled(upper[0], upper[1], upper[3], color);
+    list->AddTriangleFilled(upper[1], upper[2], upper[3], color);
+    list->AddTriangleFilled(lower[0], lower[1], lower[3], color);
+    list->AddTriangleFilled(lower[1], lower[2], lower[3], color);
+  }
+}
+
 void Arrow(const Stage& s, float x, float y, bool right, ImU32 color) {
   const float d = right ? 5.0f : -5.0f;
   s.list->AddTriangleFilled(s.At(x + d, y), s.At(x - d, y - 6), s.At(x - d, y + 6), color);
@@ -423,7 +459,7 @@ void Tick(const Stage& s, float x, float y, bool on, bool here) {
 static float g_prompts_end = kLeft;
 
 void Hint(const Stage& s, const std::string& title, const std::string& text) {
-  const float start = std::max(kRight - 480.0f, std::exchange(g_prompts_end, kLeft) + 10), w = kRight - start;
+  const float start = std::max(kRight - kSide, std::exchange(g_prompts_end, kLeft) + 10), w = kRight - start;
   if (text.empty() || w < 220) return;
   const Ink ink = InkOf(s);
   constexpr float y = kPromptY - 8, h = 70, pad = 14;

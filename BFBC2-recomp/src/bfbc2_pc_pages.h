@@ -25,7 +25,7 @@ class OnlineMode;
 
 class PcPages {
  public:
-  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit };
+  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits };
 
   explicit PcPages(OnlineMode& online) : online_(online) {}
   void Open(Page page);
@@ -66,6 +66,8 @@ class PcPages {
   void DrawFriends(const Shown& c);
   void DrawProfile(const Shown& c);
   void DrawFiles(const Shown& c);
+  // Who made this version, and whose work it stands on.
+  void DrawCredits(const Shown& c);
   void DrawQuit(ImGuiIO& io, const Shown& c);
   void Note(std::string text, bool bad = false);
   void Back();

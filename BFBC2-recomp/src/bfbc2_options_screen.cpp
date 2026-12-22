@@ -90,6 +90,36 @@ constexpr Twin kTwins[] = {{"gpu.resolution_scale_x", "gpu.resolution_scale_y", 
 
 void Sound(UiSound sound) { GetUiBridge().sound = sound; }
 
+// The colours of the match's marks: a bar with white at its left end, then every hue. 0..1 along it, and back.
+constexpr const char* kMarkColors[] = {"bfbc2_color_friendly", "bfbc2_color_squad", "bfbc2_color_enemy", "bfbc2_color_flag_own",
+                                       "bfbc2_color_flag_enemy", "bfbc2_color_flag_free", "bfbc2_color_bomb_attack", "bfbc2_color_bomb_defend"};
+constexpr float kWhitePart = 0.08f;
+
+ImVec4 ColorAt(float part) {
+  ImVec4 c(0.95f, 0.95f, 0.93f, 1);
+  if (part > kWhitePart) ImGui::ColorConvertHSVtoRGB(std::min((part - kWhitePart) / (1 - kWhitePart), 0.999f), 0.70f, 0.97f, c.x, c.y, c.z);
+  return c;
+}
+
+ImVec4 ColorOf(const std::string& text) {
+  const unsigned long value = std::strtoul(text.c_str() + (text.starts_with('#') ? 1 : 0), nullptr, 16);
+  return ImVec4(float(value >> 16 & 255) / 255, float(value >> 8 & 255) / 255, float(value & 255) / 255, 1);
+}
+
+float PartOf(const std::string& text) {
+  const ImVec4 c = ColorOf(text);
+  float hue = 0, much = 0, light = 0;
+  ImGui::ColorConvertRGBtoHSV(c.x, c.y, c.z, hue, much, light);
+  return much < 0.12f ? kWhitePart * 0.5f : kWhitePart + hue * (1 - kWhitePart);
+}
+
+std::string ColorText(float part) {
+  const ImVec4 c = ColorAt(part);
+  char text[8];
+  std::snprintf(text, sizeof(text), "%02X%02X%02X", int(c.x * 255 + 0.5f), int(c.y * 255 + 0.5f), int(c.z * 255 + 0.5f));
+  return text;
+}
+
 }  // namespace
 
 // ---- What is on the pages
@@ -139,6 +169,16 @@ void OptionsScreen::Slider(const char* key, const char* label, const char* hint,
   row.step = step;
   row.format = format;
   row.low_name = low_name;
+  rows_.push_back(std::move(row));
+}
+
+void OptionsScreen::Colour(const char* key, const char* label, const char* hint) {
+  if (!IsLiveSetting(key)) return;
+  Row row;
+  row.kind = Kind::kColor;
+  row.key = key;
+  row.label = label;
+  row.hint = hint;
   rows_.push_back(std::move(row));
 }
 
@@ -235,6 +275,25 @@ void OptionsScreen::BuildControls() {
   }
   Action("reset_vehicle", "Reset the vehicle keys", "Gives every vehicle, helicopter and UAV action its standard key again.");
 
+  Header("Keys of the program");
+  for (size_t i = 0; i < keybinds::kProgramActions.size(); ++i) {
+    const keybinds::Action& action = keybinds::kProgramActions[i];
+    if (!IsLiveSetting(action.cvar)) continue;
+    Row row;
+    row.kind = Kind::kKeys;
+    row.key = action.cvar;
+    row.label = action.label;
+    row.hint = std::string_view(action.cvar) == "bfbc2_key_profile"
+                   ? "Watches for 20 seconds where the time of each frame goes and writes it into the log."
+               : std::string_view(action.cvar) == "bfbc2_key_report"
+                   ? "Writes what every part of the program does into the log, for a game that hangs."
+                   : "Works everywhere, with Ctrl, Shift or Alt too. Enter or click to change it.";
+    row.action = int(i);
+    row.program = true;
+    rows_.push_back(std::move(row));
+  }
+  Action("reset_program", "Reset the program's keys", "Gives all of these their standard key again.");
+
   Header("Controller");
   GameSlider(kOptSensitivity, "Controller sensitivity", "The game's own setting for the sticks.");
   GameToggle(kOptInvertSoldier, "Invert look", "Pushing the stick forward looks down.");
@@ -260,7 +319,6 @@ void OptionsScreen::BuildGameplay() {
     Toggle("bfbc2_smooth_match_objects", "Smooth players and vehicles",
            "Shows soldiers, vehicles, weapons and effects between the 30 steps too.");
   }
-  Toggle("bfbc2_realtime_frames", "Unlocked frame rate", "Off: the console's timing of 30 frames a second.");
   Header("Start and online");
   Toggle("skip_splash", "Skip the intro", "The main menu comes at once and the game loads behind it.", Save::kNative);
   Toggle("psrestored", "PS Restored", "Signs in to their servers for online games. Off: only matches of your own and of other players here.",
@@ -295,6 +353,13 @@ void OptionsScreen::BuildVideo() {
   } else {
     Toggle("native_x_renderer.fill_screen", "Fill wide displays", "Off: black bars beside the game's 16:9 picture.", Save::kNative);
   }
+  Header("Frame rate");
+  Toggle("bfbc2_realtime_frames", "Unlocked frame rate", "Off: the console's timing of 30 frames a second.");
+  Choice("gpu.frame_limit", "Limit in a match", "The highest frame rate during play.", Save::kLive,
+         {"0", "30", "60", "90", "120", "144", "165", "240", "300"},
+         {"None", "30", "60", "90", "120", "144", "165", "240", "300"});
+  Choice("bfbc2_menu_fps", "Limit in the menus", "The main menu's own limit. The lower of the two applies.", Save::kLive,
+         {"30", "60", "0"}, {"30", "60", "As in a match"});
   Toggle("gpu.vsync", "Vertical sync", "Waits for the display. No tearing, at the cost of some delay.");
   if (NativeRenderer()) {
     Choice("native_x_renderer.present_mode", "Presentation", "How finished frames reach the display.", Save::kLive,
@@ -304,13 +369,29 @@ void OptionsScreen::BuildVideo() {
              Save::kNative, {"vsync", "mailbox", "immediate"}, {"V-Sync", "Mailbox", "Immediate"});
     }
   }
-  Choice("gpu.frame_limit", "Frame rate limit", "The highest frame rate during play.", Save::kLive,
-         {"0", "30", "60", "90", "120", "144", "165", "240", "300"},
-         {"None", "30", "60", "90", "120", "144", "165", "240", "300"});
-  Choice("bfbc2_menu_fps", "Frame rate in menus", "The main menu's own limit. The lower of the two applies.", Save::kLive,
-         {"30", "60", "0"}, {"30", "60", "As in play"});
-  Toggle("bfbc2_hud", "New look in the match", "Ammunition, squad and map in the style of these menus. Off: as the game draws them.");
-  Toggle("show_fps_counter", "Show frame rate", "Also with F2.");
+  const std::string fps_key = keybinds::FirstKey("bfbc2_key_fps");
+  const std::string fps_hint = fps_key.empty() ? std::string("At the top right. It can have a key, under Controls.")
+                                               : "At the top right. Also with " + keybinds::DisplayName(fps_key) + ", which can be changed under Controls.";
+  Toggle("show_fps_counter", "Show the frame rate", fps_hint.c_str());
+  if (rex::cvar::Query<bool>("show_fps_counter")) {
+    Choice("bfbc2_fps_detail", "How much of it", "Minimal: the number. Simple: also the frame's time, the slowest frames and the limit. Advanced: everything.",
+           Save::kLive, {"minimal", "simple", "advanced"}, {"Minimal", "Simple", "Advanced"});
+  }
+  Header("Match display");
+  Toggle("bfbc2_hud", "New look in the match", "Ammunition, squad, map and icons in the style of these menus. Off: as the game draws them.");
+  Slider("bfbc2_icon_size", "Icon size", "Flags, bombs, players and vehicles, on the map and in the world. 1.00 is the game's own.", Save::kLive,
+         0.6, 2, 0.05, "%.2f");
+  if (NativeRenderer() && rex::cvar::Query<bool>("bfbc2_hud")) {
+    Colour("bfbc2_color_friendly", "Your team", "Players and vehicles of your team.");
+    Colour("bfbc2_color_squad", "Your squad", "The players of your squad, their classes and vehicles.");
+    Colour("bfbc2_color_enemy", "Spotted enemies", "Enemies and their vehicles, grenades and targets.");
+    Colour("bfbc2_color_flag_own", "Your flags", "Flags that your team has.");
+    Colour("bfbc2_color_flag_enemy", "Enemy flags", "Flags that the enemy has.");
+    Colour("bfbc2_color_flag_free", "Free flags", "Flags that nobody has.");
+    Colour("bfbc2_color_bomb_attack", "Bombs to attack", "Crates to destroy in rush, and the campaign's objectives.");
+    Colour("bfbc2_color_bomb_defend", "Bombs to defend", "Crates to defend in rush.");
+    Action("reset_colors", "Reset the colours", "Gives all of these their standard colour again.");
+  }
   Header("Picture");
   GameSlider(kOptBrightness, "Brightness", "The game's own brightness.");
   GameSlider(kOptContrast, "Contrast", "The game's own contrast.");
@@ -543,6 +624,10 @@ void OptionsScreen::Step(const Row& row, int direction) {
       Set(row, Format("%.4f", next));
       break;
     }
+    case Kind::kColor:
+      Sound(kSoundChange);
+      Set(row, ColorText(std::clamp(PartOf(Value(row)) + float(direction) * 0.02f, 0.f, 1.f)));
+      break;
     default: break;
   }
 }
@@ -560,6 +645,16 @@ void OptionsScreen::Accept(const Row& row) {
       return;
     }
     Sound(kSoundSelect);
+    if (row.key == "reset_program") {
+      for (const keybinds::Action& action : keybinds::kProgramActions) store_.Apply(action.cvar, action.keys);
+      return;
+    }
+    if (row.key == "reset_colors") {
+      for (const char* key : kMarkColors) {
+        if (const auto* setting = rex::cvar::Find(key)) store_.Apply(key, setting->GetDefaultText());
+      }
+      return;
+    }
     store_.ResetKeys(row.key == "reset_vehicle");
   }
 }
@@ -569,12 +664,31 @@ void OptionsScreen::Reset(const Row& row) {
   Sound(kSoundChange);
   if (row.kind == Kind::kKeys) {
     const keybinds::Action& action =
-        row.vehicle ? keybinds::kVehicleActions[size_t(row.action)] : keybinds::kActions[size_t(row.action)];
-    const auto keys = keybinds::ParseKeys(action.keys);
-    row.vehicle ? store_.SetVehicleKeys(size_t(row.action), keys) : store_.SetKeys(size_t(row.action), keys);
+        row.program   ? keybinds::kProgramActions[size_t(row.action)]
+        : row.vehicle ? keybinds::kVehicleActions[size_t(row.action)]
+                      : keybinds::kActions[size_t(row.action)];
+    SetKeys(row, keybinds::ParseKeys(action.keys));
     return;
   }
   if (const auto* setting = rex::cvar::Find(row.key)) Set(row, setting->GetDefaultText());
+}
+
+void OptionsScreen::SetKeys(const Row& row, std::vector<std::string> keys) {
+  if (!row.program) {
+    row.vehicle ? store_.SetVehicleKeys(size_t(row.action), keys) : store_.SetKeys(size_t(row.action), keys);
+    return;
+  }
+  // A key does one of these things: the others lose it.
+  if (!store_.Apply(row.key, keybinds::JoinKeys(keys))) return;
+  std::string message = row.label + ": " + (keys.empty() ? "no key" : keybinds::JoinKeys(keys)) + ".";
+  for (const keybinds::Action& other : keybinds::kProgramActions) {
+    if (row.key == other.cvar) continue;
+    auto rest = keybinds::BoundKeys(other.cvar);
+    if (!std::erase_if(rest, [&](const std::string& key) { return std::ranges::find(keys, key) != keys.end(); })) continue;
+    if (!store_.Apply(other.cvar, keybinds::JoinKeys(rest))) return;
+    message += std::string(" Taken from \"") + other.label + "\".";
+  }
+  store_.SetStatus(message);
 }
 
 void OptionsScreen::Bind(const Row& row, size_t slot) {
@@ -589,7 +703,7 @@ void OptionsScreen::Unbind(const Row& row, size_t slot) {
   if (slot >= keys.size()) return;
   keys.erase(keys.begin() + std::ptrdiff_t(slot));
   Sound(kSoundChange);
-  row.vehicle ? store_.SetVehicleKeys(size_t(row.action), keys) : store_.SetKeys(size_t(row.action), keys);
+  SetKeys(row, std::move(keys));
 }
 
 // ---- Drawing, in stage units
@@ -687,6 +801,45 @@ void OptionsScreen::DrawRow(const Row& row, float y, bool selected, ImGuiIO& io,
                                                                         : Format(row.format, value);
     shown = Upper(shown);
     Write(kRight - 20 - Width(shown, kText), text_y, shown, kText, ink);
+    return;
+  }
+  if (row.kind == Kind::kColor) {
+    const float x = kValueX, w = 360, middle = y + (kRowHeight - 2) * 0.5f;
+    if (over && pressed && mouse_x_ >= x - 10 && mouse_x_ <= x + w + 10) drag_ = index;
+    if (drag_ == index) {
+      if (interactive && io.MouseDown[0]) {
+        const std::string next = ColorText(std::clamp((mouse_x_ - x) / w, 0.f, 1.f));
+        if (next != Value(row)) Set(row, next);
+      } else {
+        drag_ = -1;
+        Sound(kSoundChange);
+      }
+    }
+    const std::string value = Value(row);
+    const auto ink_of = [this](ImVec4 c) {
+      return Color(int(c.x * 255 + 0.5f), int(c.y * 255 + 0.5f), int(c.z * 255 + 0.5f));
+    };
+    Box(x - 1, middle - 6, w + 2, 12, Color(10, 10, 10, 200));
+    Box(x, middle - 5, w * kWhitePart, 10, ink_of(ColorAt(0)));
+    constexpr int kSteps = 48;
+    for (int i = 0; i < kSteps; ++i) {
+      const float from = kWhitePart + (1 - kWhitePart) * float(i) / kSteps, to = kWhitePart + (1 - kWhitePart) * float(i + 1) / kSteps;
+      const ImU32 a = ink_of(ColorAt(from + 0.0001f)), b = ink_of(ColorAt(to));
+      list_->AddRectFilledMultiColor(At(x + w * from, middle - 5), At(x + w * to, middle + 5), a, b, b, a);
+    }
+    const float at = x + w * PartOf(value);
+    Box(at - 4, middle - 10, 8, 20, Color(10, 10, 10));
+    Box(at - 2.5f, middle - 8.5f, 5, 17, Color(255, 255, 255));
+    // The mark itself.
+    const float cx = kRight - 36;
+    const ImU32 color = ink_of(ColorOf(value));
+    list_->AddCircleFilled(At(cx, middle), 11.5f * scale_, Color(10, 10, 10, 220));
+    if (row.key.find("_flag_") != std::string::npos || row.key.find("_bomb_") != std::string::npos) {
+      list_->AddQuad(At(cx, middle - 7), At(cx + 7, middle), At(cx, middle + 7), At(cx - 7, middle), color, 2.4f * scale_);
+    } else {
+      list_->AddTriangleFilled(At(cx, middle - 7), At(cx, middle + 2.6f), At(cx - 5.5f, middle + 5.5f), color);
+      list_->AddTriangleFilled(At(cx, middle - 7), At(cx + 5.5f, middle + 5.5f), At(cx, middle + 2.6f), color);
+    }
     return;
   }
   if (row.kind == Kind::kKeys) {
@@ -800,6 +953,7 @@ void OptionsScreen::Capture(ImGuiIO& io) {
   }
   const bool takes_escape = row.key == "keybind_start" || row.key == "keybind_b" || row.key == "bfbc2_vkey_menu";
   std::string key = PressedKeyName(false);
+  if (row.program && (key == "Control" || key == "Shift" || key == "Alt")) return;  // held with the one that follows
   if (key.empty() && io.MouseClicked[0]) key = "LMB";
   if (key.empty() && io.MouseClicked[1]) key = "RMB";
   if (key.empty() && io.MouseClicked[2]) key = "MMB";
@@ -807,9 +961,32 @@ void OptionsScreen::Capture(ImGuiIO& io) {
   if (key.empty() && io.MouseWheel != 0.0f) key = io.MouseWheel > 0.0f ? "WheelUp" : "WheelDown";
   if (key.empty()) return;
   capture_done_ = true;
-  if (key == "F1" || (key == "Escape" && !takes_escape)) return;
-  if (key == "F2" || key == "F4" || key == "F9") {
-    store_.SetStatus(key + " already belongs to the recomp. Choose another key.");
+  if ((key == "F1" && takes_escape) || (key == "Escape" && !takes_escape)) return;
+  if (row.program) {
+    if (key.size() > 2 && (key == "LMB" || key == "RMB" || key == "MMB" || key.starts_with("Mouse") || key.starts_with("Wheel"))) {
+      store_.SetStatus("Choose a key of the keyboard for this.");
+      return;
+    }
+    const auto taken = [&](const auto& actions) -> const char* {
+      for (const keybinds::Action& action : actions) {
+        const auto bound = keybinds::BoundKeys(action.cvar);
+        if (std::ranges::find(bound, key) != bound.end()) return action.label;
+      }
+      return nullptr;
+    };
+    const char* other = taken(keybinds::kActions);
+    if (!other) other = taken(keybinds::kVehicleActions);
+    if (other && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) {
+      store_.SetStatus(keybinds::DisplayName(key) + " is \"" + other + "\" in the game. Choose another key.");
+      return;
+    }
+    if (io.KeyAlt) key = "Alt+" + key;
+    if (io.KeyShift) key = "Shift+" + key;
+    if (io.KeyCtrl) key = "Ctrl+" + key;
+  } else if (const char* action = keybinds::ProgramAction(key, false, false, false)) {
+    for (const keybinds::Action& other : keybinds::kProgramActions) {
+      if (other.cvar == std::string_view(action)) store_.SetStatus(key + " is \"" + other.label + "\" of the program. Change that key first.");
+    }
     return;
   }
   auto keys = keybinds::BoundKeys(row.key.c_str());
@@ -820,7 +997,7 @@ void OptionsScreen::Capture(ImGuiIO& io) {
     if (i != slot && keys[i] == key) keys.erase(keys.begin() + std::ptrdiff_t(i));
   }
   Sound(kSoundSelect);
-  row.vehicle ? store_.SetVehicleKeys(size_t(row.action), keys) : store_.SetKeys(size_t(row.action), keys);
+  SetKeys(row, std::move(keys));
 }
 
 void OptionsScreen::Input(ImGuiIO& io) {

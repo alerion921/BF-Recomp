@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
@@ -11,15 +12,18 @@
 #include <imgui.h>
 #include <rex/app/app.h>
 #include <rex/cvar.h>
+#include <rex/input_keys.h>
 #include <rex/ui/ui_system.h>
 #include <rex/gpu/graphics_system.h>
 #include <utility>
 
+#include "bfbc2_host_diagnostics.h"
 #include "bfbc2_hud_view.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_live_settings.h"
 #include "bfbc2_pc_text.h"
 #include "bfbc2_pc_ui.h"
+#include "bfbc2_profiler.h"
 #include "bfbc2_ui_bridge.h"
 #if BFBC2_HAS_REGPU
 #include "bfbc2_regpu_menu.h"
@@ -33,7 +37,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
+
+REXCVAR_DEFINE_STRING(bfbc2_fps_detail, "simple", "BFBC2",
+                      "What stands beside the frame rate on the screen (show_fps_counter): minimal, simple or advanced");
 
 namespace bfbc2 {
 namespace {
@@ -220,6 +228,7 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
     case StartMenu::Choice::kFriends: pc_.Open(Page::kFriends); break;
     case StartMenu::Choice::kProfile: pc_.Open(Page::kProfile); break;
     case StartMenu::Choice::kFiles: pc_.Open(Page::kFiles); break;
+    case StartMenu::Choice::kCredits: pc_.Open(Page::kCredits); break;
     case StartMenu::Choice::kQuit: pc_.Open(Page::kQuit); break;
     default: break;
   }
@@ -233,69 +242,146 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
   pages_.DrawDialog(io);
 }
 
+void RuntimeSettingsDialog::ProgramKey(const char* action) {
+  const std::string_view what = action ? action : "";
+  if (what == "bfbc2_key_options") {
+    Toggle();
+  } else if (what == "bfbc2_key_all_settings") {
+    // The old window with every setting, among them the ones for the other renderers.
+    if (PageOpen()) Hide();
+    else view_.Show();
+  } else if (what == "bfbc2_key_fps") {
+    view_.Apply("show_fps_counter", rex::cvar::Query<bool>("show_fps_counter") ? "false" : "true");
+  } else if (what == "bfbc2_key_fps_detail") {
+    const std::string now = REXCVAR_GET(bfbc2_fps_detail);
+    view_.Apply("bfbc2_fps_detail", now == "minimal" ? "simple" : now == "simple" ? "advanced" : "minimal");
+    if (!rex::cvar::Query<bool>("show_fps_counter")) view_.Apply("show_fps_counter", "true");
+  } else if (what == "bfbc2_key_matches") {
+    online_.Trigger();
+  } else if (what == "bfbc2_key_profile") {
+    const auto* gpu = REX_GRAPHICS();
+    const auto stats = gpu ? gpu->GetFrameStats() : rex::gpu::FrameStats{};
+    char where[96];
+    std::snprintf(where, sizeof(where), "%s, %.0f FPS, %.2f ms a frame",
+                  rex::cvar::Query<int32_t>("client_phase") == 2 ? "in a level" : "in the menu", stats.fps, stats.frame_time_ms);
+    profiler::Now(20, where);
+  }
+}
+
+// What stands beside the frame rate.
+FpsView::Facts RuntimeSettingsDialog::FrameFacts(bool all) {
+  FpsView::Facts facts;
+  const auto* gpu = REX_GRAPHICS();
+  const auto stats = gpu->GetFrameStats();
+  facts.fps = stats.fps;
+  facts.frame_ms = stats.frame_time_ms;
+  facts.frames = stats.frame_count;
+  facts.shown = rex::cvar::Query<double>("presented_fps");
+  const int phase = rex::cvar::Query<int32_t>("client_phase"), menu = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
+  facts.limit = std::strtod(rex::cvar::GetFlagByName("gpu.frame_limit").c_str(), nullptr);
+  if (phase != 2 && menu > 0 && (facts.limit <= 0 || menu < facts.limit)) facts.limit = menu;
+  if (!all) return facts;
+  const auto add = [&](const char* name, std::string value) { facts.rows.emplace_back(name, Upper(std::move(value))); };
+  const auto text = [](const char* name) { return rex::cvar::Query<std::string>(name); };
+  const bool native = gpu->GetDriverName() == "native";
+  add("WHERE", phase == 0 ? "Start" : phase == 1 ? "Menu" : GetUiBridge().conquest ? "Conquest" : "Match");
+  add("RENDERER", ActiveRendererName());
+  const ImVec2 size = ImGui::GetIO().DisplaySize;
+  add("DISPLAY", std::to_string(int(size.x)) + " x " + std::to_string(int(size.y)));
+  if (native) {
+    const double scale = rex::cvar::Query<double>("native_x_renderer.resolution_scale");
+    char number[16];
+    std::snprintf(number, sizeof(number), "%.2f", scale);
+    add("RENDER SCALE", scale > 0 ? number : "Auto");
+    const std::string aa = text("native_x_renderer.antialiasing");
+    std::string smooth = aa == "off" ? "Off" : aa;
+    std::ranges::replace(smooth, '_', ' ');
+    add("ANTIALIASING", smooth);
+    add("FRAME GENERATION", rex::cvar::Query<bool>("native_x_renderer.frame_generation") ? "FSR 3.1" : "Off");
+    const std::string scaling = text("native_x_renderer.scaling");
+    add("SCALING", scaling == "fsr" ? "FSR 1" : scaling);
+    const std::string present = text("native_x_renderer.present_mode");
+    add("PRESENTATION", !present.empty() ? present : rex::cvar::Query<bool>("gpu.vsync") ? "V-Sync" : "Default");
+  } else {
+    constexpr const char* kUpscalers[] = {"Off", "DLSS", "DLAA", "FSR 3", "FSR 3 native AA"};
+    constexpr const char* kGenerators[] = {"Off", "NVIDIA 2x", "FSR 3"};
+    add("UPSCALER", kUpscalers[std::clamp(rex::cvar::Query<int32_t>("active_upscaler"), 0, 4)]);
+    add("FRAME GENERATION", kGenerators[std::clamp(rex::cvar::Query<int32_t>("active_generator"), 0, 2)]);
+    add("V-SYNC", rex::cvar::Query<bool>("gpu.vsync") ? "On" : "Off");
+  }
+#ifdef _WIN32
+  // The program's part of all processor cores since the last time, and its memory.
+  static uint64_t last_used = 0, last_wall = 0;
+  static double part = 0;
+  FILETIME made{}, ended{}, kernel{}, user{}, wall{};
+  const auto of = [](const FILETIME& t) { return uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; };
+  GetSystemTimeAsFileTime(&wall);
+  if (GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user) && of(wall) - last_wall > 9000000) {
+    const uint64_t used = of(kernel) + of(user);
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    if (last_wall) part = double(used - last_used) / double(of(wall) - last_wall) / std::max<double>(1, system.dwNumberOfProcessors);
+    last_used = used;
+    last_wall = of(wall);
+  }
+  add("PROCESSOR", std::to_string(int(part * 100 + 0.5)) + "%");
+  PROCESS_MEMORY_COUNTERS memory{};
+  memory.cb = sizeof(memory);
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory))) {
+    char gigabytes[16];
+    std::snprintf(gigabytes, sizeof(gigabytes), "%.1f GB", double(memory.WorkingSetSize) / (1024.0 * 1024 * 1024));
+    add("MEMORY", gigabytes);
+  }
+  static const std::string card = [] {
+    DISPLAY_DEVICEA device{};
+    device.cb = sizeof(device);
+    for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &device, 0); ++i) {
+      if (device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) return std::string(device.DeviceString);
+    }
+    return std::string();
+  }();
+  if (!card.empty()) add("GRAPHICS CARD", card);
+#endif
+  return facts;
+}
+
+void RuntimeSettingsDialog::DrawFrameRate(ImGuiIO& io) {
+  if (const double now = ImGui::GetTime(); now - report_key_at_ > 1) {
+    // The report's key is watched on a thread of its own, which goes on when this one hangs.
+    report_key_at_ = now;
+    const auto chord = rex::ParseKeyChord(keybinds::FirstKey("bfbc2_key_report"));
+    const auto held = [&](rex::KeyModifiers m) { return chord && (uint32_t(chord->modifiers) & uint32_t(m)) != 0; };
+    SetHangReportKey(chord ? int(chord->key) : 0, held(rex::KeyModifiers::kCtrl), held(rex::KeyModifiers::kShift), held(rex::KeyModifiers::kAlt));
+  }
+  if (const double left = profiler::Left(); left > 0 && io.DisplaySize.x >= 64 && io.DisplaySize.y >= 64) {
+    const Stage s = StageOf(ImGui::GetForegroundDrawList(), io.DisplaySize, 1);
+    const look::Ink ink = look::InkOf(s);
+    const std::string words = "MEASURING THE PERFORMANCE   " + std::to_string(int(std::ceil(left))) + " S";
+    const float w = s.Width(words, 15) + 28;
+    s.Box(640 - w * 0.5f, 10, w, 30, s.Color(10, 10, 10, 214));
+    s.Box(640 - w * 0.5f, 10, w, 2, ink.orange);
+    s.Write(640 - w * 0.5f + 14, 16, words, 15, ink.white);
+  }
+  auto* gpu = REX_GRAPHICS();
+  if (!gpu || !rex::cvar::Query<bool>("show_fps_counter")) return;
+  const std::string& wanted = REXCVAR_GET(bfbc2_fps_detail);
+  FpsView::Detail detail = wanted == "minimal"    ? FpsView::Detail::kMinimal
+                           : wanted == "advanced" ? FpsView::Detail::kAdvanced
+                                                  : FpsView::Detail::kSimple;
+  // All of it would stand on the menus' own rows.
+  if (detail == FpsView::Detail::kAdvanced && MenusOpen()) detail = FpsView::Detail::kSimple;
+  if (fps_.Due()) fps_.Set(FrameFacts(detail == FpsView::Detail::kAdvanced));
+  fps_.Draw(io, detail, gpu->GetFrameStats().frame_count);
+}
+
 bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
   const bool keys_free = !view_.capturing() && !screen_.capturing();
-  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F1, false)) {
-    // Shift+F1: the old window with every setting, among them the ones for the other renderers.
-    if (io.KeyShift && !PageOpen()) view_.Show();
-    else Toggle();
+  if (const std::string key = keys_free ? PressedKeyName(false) : std::string(); !key.empty()) {
+    // In the menus only the F keys: the others are for them, and for what is typed there.
+    const bool own = key.size() > 1 && key[0] == 'F' && key[1] >= '1' && key[1] <= '9';
+    if (own || !MenusOpen()) ProgramKey(keybinds::ProgramAction(key, io.KeyCtrl, io.KeyShift, io.KeyAlt));
   }
-  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F9, false)) online_.Trigger();
-  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
-    rex::cvar::SetFlagByName("show_fps_counter",
-        rex::cvar::Query<bool>("show_fps_counter") ? "false" : "true");
-  }
-  if (auto* gpu = REX_GRAPHICS(); gpu && rex::cvar::Query<bool>("show_fps_counter")) {
-    const auto stats = gpu->GetFrameStats();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.f, 10.f), ImGuiCond_Always, ImVec2(1, 0));
-    ImGui::SetNextWindowBgAlpha(.72f);
-    if (ImGui::Begin("##bc2-fps", nullptr, ImGuiWindowFlags_NoDecoration |
-        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoInputs)) {
-      const int phase = rex::cvar::Query<int32_t>("client_phase");
-      const int menu = rex::cvar::Query<int32_t>("bfbc2_menu_fps");
-      double cap = gpu->GetSettings().frame_limit.Get();
-      if (phase != 2 && menu > 0 && (cap <= 0 || menu < cap)) cap = menu;
-      const char* stage = phase == 0 ? "Startup" : phase == 1 ? "Menu" : "Game";
-      if (cap > 0) ImGui::Text("%s cap %.0f FPS", stage, cap);
-      else ImGui::Text("%s uncapped", stage);
-      const bool native = gpu->GetDriverName() == "native";
-      ImGui::Text("Renderer  %s", ActiveRendererName().c_str());
-      if (stats.fps > 1 && stats.frame_time_ms > 0) {
-        ImGui::Text("Rendered FPS %.1f", stats.fps);
-        const double output = rex::cvar::Query<double>("presented_fps");
-        if (output > 0) ImGui::Text("Presented FPS %.1f", output);
-        else ImGui::TextDisabled("Presented FPS --");
-        if (native) {
-          const std::string aa = rex::cvar::Query<std::string>("native_x_renderer.antialiasing");
-          const char* upscaler = "Off";
-          if (aa == "smaa") upscaler = "SMAA";
-          else if (aa == "fxaa") upscaler = "FXAA";
-          else if (aa == "dlaa") upscaler = "DLAA";
-          else if (aa.rfind("dlss", 0) == 0) upscaler = "DLSS";
-          else if (aa == "fsr_native") upscaler = "FSR 3.1 Native AA";
-          else if (aa.rfind("fsr", 0) == 0) upscaler = "FSR 3.1";
-          ImGui::Text("Antialiasing  %s", upscaler);
-          const bool frame_generation = rex::cvar::Query<bool>("native_x_renderer.frame_generation");
-          ImGui::Text("Frame gen  %s", frame_generation ? "FSR 3.1 (NXR)" : "Off");
-          const std::string scaling = rex::cvar::Query<std::string>("native_x_renderer.scaling");
-          const char* scaling_label = scaling == "fsr" ? "FSR 1" : scaling == "nis" ? "NIS" : "Bilinear";
-          ImGui::Text("Scaling  %s", scaling_label);
-        } else {
-          const char* upscalers[] = {"Off", "DLSS", "DLAA", "FSR 3", "FSR 3 Native AA"};
-          const char* generators[] = {"Off", "NVIDIA 2x", "FSR 3"};
-          const int up = std::clamp(rex::cvar::Query<int32_t>("active_upscaler"), 0, 4);
-          const int fg = std::clamp(rex::cvar::Query<int32_t>("active_generator"), 0, 2);
-          ImGui::Text("Upscaler  %s", upscalers[up]);
-          ImGui::Text("Frame gen  %s", generators[fg]);
-        }
-        ImGui::Text("%.2f ms", stats.frame_time_ms);
-      } else {
-        ImGui::TextUnformatted("Waiting for game frames");
-      }
-    }
-    ImGui::End();
-  }
+  DrawFrameRate(io);
   DrawHud(io, MenusOpen() || pages_.page_up());
   DrawStart(io);
   if (view_.visible()) view_.Draw(io, true);

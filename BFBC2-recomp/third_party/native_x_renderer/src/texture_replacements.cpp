@@ -140,6 +140,20 @@ class Choices {
     ++version_;
   }
 
+  // A picture the game made: it is there already. The one it takes the place of is forgotten.
+  void Show(uint64_t hash, TextureReplacements::Decoded picture) {
+    auto decoded = std::make_shared<const TextureReplacements::Decoded>(std::move(picture));
+    std::lock_guard lock(mutex_);
+    const Wanted wanted{std::filesystem::u8path(std::format("{} #{}", decoded->file, ++made_)), 1.0f};
+    if (auto old = made_for_.find(hash); old != made_for_.end()) {
+      std::erase_if(cache_, [&](const auto& c) { return c.first == old->second; });
+    }
+    made_for_[hash] = wanted;
+    requested_[hash] = wanted;
+    cache_.emplace_back(wanted, std::move(decoded));
+    ++version_;
+  }
+
   void Preload(const std::filesystem::path& image, float brightness) {
     if (image.empty()) return;
     std::lock_guard lock(mutex_);
@@ -215,6 +229,8 @@ class Choices {
   std::deque<Wanted> queue_;
   std::vector<std::pair<Wanted, std::shared_ptr<const TextureReplacements::Decoded>>> cache_;
   std::unordered_map<uint64_t, Wanted> requested_;
+  std::unordered_map<uint64_t, Wanted> made_for_;  // Show's
+  uint64_t made_ = 0;
   std::atomic<uint64_t> version_{0};
 };
 
@@ -227,6 +243,23 @@ Choices& TheChoices() {
 
 void ReplaceTexture(uint64_t hash, const std::filesystem::path& image, float brightness) {
   TheChoices().Replace(hash, image, brightness);
+}
+
+void ReplaceTexture(uint64_t hash, const std::string& name, uint32_t width, uint32_t height, std::vector<uint8_t> pixels) {
+  if (!width || !height || pixels.size() != size_t(width) * height * 4) return;
+  TextureReplacements::Decoded decoded;
+  decoded.file = name;
+  decoded.width = width;
+  decoded.height = height;
+  decoded.levels.push_back(std::move(pixels));
+  uint32_t lw = width, lh = height;
+  while (lw > 1 || lh > 1) {
+    uint32_t nw, nh;
+    decoded.levels.push_back(HalfLevel(decoded.levels.back(), lw, lh, nw, nh));
+    lw = nw;
+    lh = nh;
+  }
+  TheChoices().Show(hash, std::move(decoded));
 }
 
 void PreloadTextureImage(const std::filesystem::path& image, float brightness) {
@@ -413,7 +446,13 @@ void TextureReplacements::AddGrey(uint64_t hash, std::string name, uint32_t widt
 
 ITextureView* TextureReplacements::Find(uint64_t hash) {
   auto chosen = chosen_.find(hash);
-  if (chosen != chosen_.end()) return chosen->second.view;
+  if (chosen != chosen_.end()) {
+    if (!chosen->second.used) {
+      chosen->second.used = true;
+      REXLOG_INFO("[native_x_renderer] texture {:016X}: drawn with {}", hash, chosen->second.file);
+    }
+    return chosen->second.view;
+  }
   if (replacements_.empty()) return nullptr;
   auto it = replacements_.find(hash);
   if (it == replacements_.end()) return nullptr;

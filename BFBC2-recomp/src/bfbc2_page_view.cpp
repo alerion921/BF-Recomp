@@ -301,7 +301,10 @@ void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, cons
       const std::string& picture = Field(row.cells, 1);
       const int light = off ? 60 : 255;
       if (picture.empty()) {
-        c.Fit(x + 12, y + h * 0.5f - 12 - 2 * near, w - 20, name, 17 + 4 * near, ink);
+        const std::string& kit = Field(row.cells, 2);
+        const float in = kit.empty() ? 12.f : 32.f + 8 * near;
+        if (!kit.empty()) look::KitSign(s, x + 17 + 3 * near, y + h * 0.5f, Int(kit), ink, 1.25f + 0.5f * near);
+        c.Fit(x + in, y + h * 0.5f - 12 - 2 * near, w - in - 6, name, 17 + 4 * near, ink);
       } else if (near > 0.5f) {
         c.Picture(picture, x + 6, y + 6, w - 12, h - 32, light);
         c.Fit(x + 5, y + h - 23, w - 10, name, 15, ink, 'c');

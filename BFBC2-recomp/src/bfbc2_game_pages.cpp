@@ -846,6 +846,7 @@ struct Builder {
     if (!crate) out.Line({"figure", apt.String(Game("kitImage$" + Text(apt, Chosen(apt.At(slots, 0)), 0)))});
     nav.focus = int(apt.Number(owner, "curSlot", 0));
     std::string chosen;
+    const bool vietnam = apt.String(Game("mod")) == "VIETNAM";
     for (int c = 0; c < columns; ++c) {
       const uint32_t slot = apt.At(slots, c), data = apt.Member(slot, "_data");
       const int selected = int(apt.Number(slot, "_cur_sel", 0));
@@ -869,11 +870,27 @@ struct Builder {
         std::string name = crate ? Text(apt, row, 2) : c ? WeaponName(id) : Text(apt, row, 0);
         if (name.empty()) name = id;
         if (c == nav.focus && i == selected) chosen = id;
-        out.Row(i, std::string(i == selected ? "s" : "") + (off ? "d" : ""), {name, crate || c ? WeaponPicture(id) : std::string()});
+        const std::string flags = std::string(i == selected ? "s" : "") + (off ? "d" : "");
+        if (crate || c) {
+          out.Row(i, flags, {name, WeaponPicture(id)});
+        } else {
+          // The kits, each as two of the four, in Vietnam as one; the sign's number is a squad row's.
+          constexpr int kSigns[] = {0, 1, 4, 2};
+          const int kit = int(Value(apt, row, 1)), sign = std::clamp(vietnam ? kit : kit / 2, 0, 3);
+          out.Row(i, flags, {name, "", std::to_string(kSigns[sign])});
+        }
       }
     }
-    if (chosen.empty() && !crate && columns > 1) chosen = Text(apt, Chosen(apt.At(slots, 1)), 4);
-    if (!chosen.empty()) {
+    if (!crate && nav.focus == 0) {
+      // The kit itself, with the game's own words for its class.
+      constexpr const char* kWords[] = {"@KIT_ASSAULT_DESC", "@KIT_ENGINEER_DESC", "@KIT_MEDIC_DESC", "@KIT_RECON_DESC"};
+      if (const uint32_t row = Chosen(apt.At(slots, 0))) {
+        const int kit = int(Value(apt, row, 1));
+        out.Line({"below"});
+        out.Panel(Text(apt, row, 0));
+        out.Line({"text", kWords[std::clamp(vietnam ? kit : kit / 2, 0, 3)]});
+      }
+    } else if (!chosen.empty()) {
       out.Line({"below"});
       Weapon(chosen);
     }
@@ -1082,8 +1099,8 @@ struct Builder {
       }
       if (name == "MENU_IGM_SQUAD") return Squad();
       if (name == "VERTICAL_COLLECTABLES") return Collectables();
-      if (place.level_page == "spawn" || apt.Defined(apt.Member(owner, "splist"))) return Spawn();
-      if (Slots() || SquadFirst()) return true;
+      // The game's page "spawn" is the kit's columns, "newspawn" the places to deploy at.
+      if (Spawn() || Slots() || SquadFirst()) return true;
       if (name == "VERTICAL_GAME") return Plain("@MAINMENU_SP", "@PC_MISSION");
       if (name == "MENU_IGM_GAME") return Plain(Mode(), "@PC_GAME");
       return false;

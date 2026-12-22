@@ -1,0 +1,146 @@
+// The new icons on the small map and in the world (bfbc2_icon_atlas.cpp) put in the place of the game's atlases, which
+// NativeXRenderer knows by their data, and the colours of them all.
+#include "bfbc2_icons.h"
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+
+#include <rex/cvar.h>
+
+#include "bfbc2_ui_bridge.h"
+
+#if defined(_WIN32) && defined(BFBC2_HAS_NATIVE_X_RENDERER)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <native_x_renderer/native_x_renderer.h>
+#endif
+
+REXCVAR_DEFINE_STRING(bfbc2_color_friendly, "60BEFF", "BFBC2", "Colour of your team's players and vehicles (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_squad, "96D678", "BFBC2", "Colour of your squad (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_enemy, "EC543A", "BFBC2", "Colour of spotted enemies, their vehicles and grenades (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_flag_own, "60BEFF", "BFBC2", "Colour of your team's flags (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_flag_enemy, "EC543A", "BFBC2", "Colour of the enemy's flags (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_flag_free, "E2E2DE", "BFBC2", "Colour of flags that nobody has (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_bomb_attack, "F0961E", "BFBC2", "Colour of the bombs and objectives to attack (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_bomb_defend, "60BEFF", "BFBC2", "Colour of the bombs and objectives to defend (RRGGBB)");
+REXCVAR_DEFINE_DOUBLE(bfbc2_icon_size, 1.0, "BFBC2", "Size of the icons on the small map and in the world; 1 is the game's own");
+
+namespace bfbc2::icons {
+namespace {
+
+Rgb Parse(const std::string& text, Rgb fallback) {
+  const size_t at = text.starts_with('#') ? 1 : 0;
+  if (text.size() != at + 6) return fallback;
+  char* end = nullptr;
+  const unsigned long value = std::strtoul(text.c_str() + at, &end, 16);
+  if (*end) return fallback;
+  return {uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)};
+}
+
+}  // namespace
+
+Palette Colors() {
+  Palette p;
+  p.friendly = Parse(REXCVAR_GET(bfbc2_color_friendly), p.friendly);
+  p.squad = Parse(REXCVAR_GET(bfbc2_color_squad), p.squad);
+  p.enemy = Parse(REXCVAR_GET(bfbc2_color_enemy), p.enemy);
+  p.flag_own = Parse(REXCVAR_GET(bfbc2_color_flag_own), p.flag_own);
+  p.flag_enemy = Parse(REXCVAR_GET(bfbc2_color_flag_enemy), p.flag_enemy);
+  p.flag_free = Parse(REXCVAR_GET(bfbc2_color_flag_free), p.flag_free);
+  p.bomb_attack = Parse(REXCVAR_GET(bfbc2_color_bomb_attack), p.bomb_attack);
+  p.bomb_defend = Parse(REXCVAR_GET(bfbc2_color_bomb_defend), p.bomb_defend);
+  return p;
+}
+
+#if defined(_WIN32) && defined(BFBC2_HAS_NATIVE_X_RENDERER)
+
+namespace {
+
+struct Look {
+  Palette palette;
+  bool on = false, conquest = false;
+  bool operator==(const Look&) const = default;
+};
+
+// Twice the game's size at 1080 and 1440 lines, three times at 2160: about a pixel of the screen each.
+int Scale() {
+  const int lines = GetSystemMetrics(SM_CYSCREEN);
+  return std::clamp(((lines > 0 ? lines : 1440) + 719) / 720, 2, 4);
+}
+
+struct Worker {
+  std::mutex mutex;
+  std::condition_variable wake;
+  std::optional<Look> next;
+
+  void Run() {
+    const int scale = Scale();
+    for (;;) {
+      Look look;
+      {
+        std::unique_lock lock(mutex);
+        wake.wait(lock, [this] { return next.has_value(); });
+        look = *next;
+        next.reset();
+      }
+      for (const Atlas atlas : {Atlas::kUpdate3, Atlas::kDisc, Atlas::kVietnam}) {
+        if (!look.on) {
+          native_x_renderer::ReplaceTexture(Hash(atlas), std::filesystem::path(), 1.0f);
+          continue;
+        }
+        Picture picture = Draw(atlas, scale, look.palette, look.conquest);
+        native_x_renderer::ReplaceTexture(Hash(atlas), std::string("the match's icons"), picture.width, picture.height,
+                                          std::move(picture.pixels));
+      }
+    }
+  }
+};
+
+}  // namespace
+
+void Update(bool on, bool conquest) {
+  static double last = 0;
+  UiBridge& bridge = GetUiBridge();
+  bridge.icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.5, 2.5));
+  static Look shown;  // at the start: the game's own
+  // The settings are texts: read ten times a second.
+  const double now = double(GetTickCount64());
+  if (now - last < 100 && on == shown.on && (on && conquest) == shown.conquest) return;
+  last = now;
+  const Look look{on ? Colors() : Palette{}, on, on && conquest};
+  if (look == shown) return;
+  shown = look;
+  static Worker* const worker = [] {
+    auto* made = new Worker;  // for as long as the program runs
+    std::thread([made] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      made->Run();
+    }).detach();
+    return made;
+  }();
+  {
+    std::lock_guard lock(worker->mutex);
+    worker->next = look;
+  }
+  worker->wake.notify_one();
+}
+
+#else
+
+void Update(bool, bool) { GetUiBridge().icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.5, 2.5)); }
+
+#endif
+
+}  // namespace bfbc2::icons

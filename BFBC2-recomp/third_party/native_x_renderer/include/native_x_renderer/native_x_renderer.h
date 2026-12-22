@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include <rex/result.h>
@@ -383,6 +384,10 @@ inline constexpr float kAutoBrightness = -1.0f;
 inline constexpr float kAutoLuminance = 0.20f;
 inline constexpr float kAutoLeast = 0.35f;
 void ReplaceTexture(uint64_t hash, const std::filesystem::path& image, float brightness);
+// The same with a picture made by the game (its icons in the player's colours): `pixels` are width * height * 4 bytes, top
+// row first, in the order the renderer holds the replaced texture's (a guest 8_8_8_8 one: blue, green, red, alpha). It
+// takes the place of what was asked for this hash before; mips are made on the calling thread.
+void ReplaceTexture(uint64_t hash, const std::string& name, uint32_t width, uint32_t height, std::vector<uint8_t> pixels);
 // Battlefield 1943 Reborn's D200, ported: sharper copies of a game's 8 bit textures (a game whose text is drawn from
 // glyph atlases made for 720p: at a higher resolution each letter is a 720p glyph stretched). After each load of the
 // base level of a tiled guest k_8 2D texture with a single mip, `fn` gets its size and its guest data (as the game

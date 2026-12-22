@@ -11,6 +11,7 @@
 #if defined(_WIN32)
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +91,10 @@ uint64_t CpuTime(HANDLE h) {
   if (!GetThreadTimes(h, &c, &e, &k, &u)) return 0;
   return (uint64_t(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (uint64_t(u.dwHighDateTime) << 32 | u.dwLowDateTime);
 }
+
+std::atomic<double> g_until{0};  // when the run that is on ends, by the steady clock; 0: none
+
+double Clock() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 void Run(double start, double seconds) {
   std::this_thread::sleep_for(std::chrono::duration<double>(start));
@@ -231,12 +236,29 @@ void Start() {
   std::thread([start, seconds] { Run(start, seconds); }).detach();
 }
 
+void Now(double seconds, const std::string& what) {
+  double none = 0;
+  if (!g_until.compare_exchange_strong(none, Clock() + seconds + 1)) return;
+  REXLOG_INFO("BC2 profile: started by its key: {}", what);
+  std::thread([seconds] {
+    Run(0, seconds);
+    g_until = 0;
+  }).detach();
+}
+
+double Left() {
+  const double until = g_until.load();
+  return until > 0 ? std::max(0.1, until - Clock()) : 0;
+}
+
 }  // namespace bfbc2::profiler
 
 #else
 
 namespace bfbc2::profiler {
 void Start() {}
+void Now(double, const std::string&) {}
+double Left() { return 0; }
 }  // namespace bfbc2::profiler
 
 #endif
