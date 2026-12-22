@@ -7,6 +7,8 @@
 
 #include <imgui.h>
 
+#include "bfbc2_form.h"
+
 namespace bfbc2 {
 
 class MenuBackdrop;
@@ -16,6 +18,8 @@ class MenuBackdrop;
 class PageView {
  public:
   bool page_up() const { return !page_.lines.empty(); }
+  // A form of the game's is up, with text to type.
+  bool form_up() const { return dialog_up() && dialog_.lines.front().front() == "form"; }
   bool dialog_up() const { return !dialog_.lines.empty() && !quiet_; }
   // Once a frame, before the menus are drawn: takes over what the game's thread wrote. covered: the start menu is over
   // the game's screen; then the game's word that it loads or saves needs no box of its own.
@@ -63,6 +67,8 @@ class PageView {
   void DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bool page, bool frontend);
   void DrawCredits(const Canvas& c, const std::vector<const Line*>& credits, float dt);
   void DrawLoading(const Canvas& c, const Line& wait);
+  // A form with text to type, or the licence with its long one: it has the keyboard itself.
+  void DrawForm(ImGuiIO& io, const Canvas& c);
   void Publish();
 
   Doc page_, dialog_;
@@ -80,6 +86,10 @@ class PageView {
   double known_ = -100, updated_ = -100;
   uint32_t updates_ = 0;
   float fade_ = 0, dialog_fade_ = 0, dialog_mx_ = -1, dialog_my_ = -1;
+  Form form_;
+  std::vector<std::string> form_text_;  // as it is typed, by the form's fields
+  std::string form_name_;
+  float form_scroll_ = 0, form_height_ = 0;
   struct Hit {
     float x, y, w, h;
     uint32_t action;

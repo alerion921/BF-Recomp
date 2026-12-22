@@ -337,7 +337,7 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
   what can be clicked (`UiBridge::hits`); `bfbc2_game_ui.cpp` (ClickPage, StepClick, StepTab) carries clicks out.
 - The game's page works on behind: in the main menu it is covered by the menu video, in a level hidden with
   setMenuFade. Between two pages the video stays (1.5 s), so the old look does not flash. Dialogs are drawn over ours.
-- Still the game's own: the licence, the account and code forms (they have text input).
+- The licence and the account form are ours as well since 22 Dec (forms, see below).
   A page that is not known is shown as the game has it and named in the log once ("[GameUI] the page '...'").
 - The cvars bfbc2_start_menu and bfbc2_menu_mouse are gone: the PC menus are always on.
 
@@ -357,3 +357,44 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
   `pipeline_list.cpp`) and compiles them while the start menu shows the progress (`StartMenu::UpdateShaders`,
   `DrawShaders`). The list was made from one player's cache (3356 shaders, 3502 pipelines); shaders not in it still
   compile while playing. To see the step again, rename `userdata/cache/native_x_renderer`.
+
+### Own pages, hosting, files without the launcher (22 Dec; syntax-checked and previewed, NOT yet built or run)
+- `bfbc2_form.*`: rows, buttons, choices, text fields and tables on the stage, with keyboard and mouse. Every new page
+  uses it. A text field sets PlatformImeData.WantTextInput: the SDK's window gives characters only then.
+- `bfbc2_pc_pages.*`: servers, host game, friends, my profile, game files, the quit question. They open from the start
+  menu; `RuntimeSettingsDialog::DrawStart` connects them. The old ImGui "Private Game" window is gone.
+- Servers: the PS Restored tab shows the plugin's own list from guest memory (D = 0x93015144, `ReadServers` in
+  `bfbc2_game_ui.cpp`); its browser has to be open behind (entry id "psr-browse"). A join sets the plugin's first row
+  to that server and presses A once. The players' tab is the master server's list plus the LAN beacon (UDP 19432).
+- PS Restored's list only has its own servers: no way was found to put a hosted match on it.
+- Hosting: `bfbc2_host.*` (plan, start and stop of the server process), `bfbc2_server.cpp` in GameDlc (game side),
+  `OnlineMode::HostMatch / JoinServer / StartServices` in `bfbc2_online.cpp`.
+  In the background = this exe with `--bfbc2.server=true`, null GPU, no window; folder Games/bfbc2/server
+  (plan.txt, status.txt, userdata); it ends by the event Local\\bfbc2-recomp-server-stop.
+  sub_82C035E8 r4=1 = dedicated; sub_82D8B3D0 params+44 = 1 (local backend); sub_82C4C3D8 = next map;
+  sub_82E35010 / sub_82E35148 = tickets. The simulation stays at 30 steps a second; Server.OutgoingFrequency is offered.
+  Time of day is sun/fog/clouds/sky of the PC program, sent in the beacon ("sky=dusk"), not a game setting.
+- PS Restored's live data: POST https://psrestored.online/api/rpc/bfbc2/live with {} (what the site's own page asks):
+  every server with map, round, time, tickets and players (score, kills, deaths), and the ranks of who is online.
+  `LiveFeed` in `bfbc2_net_list.*` asks at most every 10 s, only while the servers or friends page is open; without it
+  the site's page is read (same data inside), then the plugin's list alone. Platforms there: psn, rpcn, xbl.
+- Ping: the time of a TCP connection to the plugin's service address (31.58.58.141:80), the same for all servers.
+- Friends: Games/bfbc2/friends.txt; records and ranks from psrestored.online/bfbc2/players/<platform>/<name>, once a run.
+  Rank pictures are the game's own: /awards/images/ranks/r001 to r050.
+- Icon: src/bfbc2.ico (from BFBC2.png) through src/bfbc2.rc.in; SDL takes the program's first icon for the window.
+- Files: `bfbc2_install.*` (ISO, folders, packages, archives, plugin). Checked by the section digests that CMake reads
+  from generated/*/bfbc2_recomp_init.cpp. Without default.xex/game.xex the page comes before the game
+  (`ChooseFiles` in main.cpp, `pregame.cpp` in NativeXRenderer) and the program restarts afterwards.
+- Name: Games/bfbc2/player.txt (name, and the launcher's name at that time). The profile ID stays.
+- Start without the launcher: `SettleInstallation` in main.cpp sets the launcher's folders, name, ID and sign-in.
+- Options: settings with * are used after a restart; `bfbc2_renderer` chooses the renderer. Use full setting names
+  (ui.fullscreen), each old name logs a line.
+- Collectables freeze: a weapon's data was asked for each tile at each poll; now cached (`WeaponLook`).
+
+## Round 6 (22 Dec 2026, 11:44)
+- Freeze at the start menu ("Preparing graphics", 74 %): FOUND with the hang report of log 258, see the end of this list. What was seen first: Everything stops within 1.2 s after "[GameUI] the game's menu has the keyboard and mouse". Ruled out: menu drawing (replayed at 1440p), stale objects, module mismatch, socket close locks, abort. Next step: `bfbc2_hang_report.txt` beside the log (Ctrl+F12, or by itself after 6 s without an interface update in the menu: StartHangWatch).
+- `look::Hint` + `MenuHint` (bfbc2_menu_stage.cpp): the box at the bottom right with what the entry under the pointer does, else the chosen one, on all PC menus. New entries need a line in kHints.
+- Host page: "Round starts with" and the start button had the same id; fixed.
+- GitHub zip: asked for, on hold until everything works.
+- The freeze was a deadlock in the SDK: InputSystem::GetState holds its mutex while SDL3InputDriver::State::Pump waited for the UI thread (RunOnUIThread); the UI thread waited for the same mutex in ReleaseUIBlock (SyncOverlayBlock, when a question of the game's takes the keys from our menu). Pump now posts and does not wait: patches/rexglue-v015-input-pump-no-wait.patch (in rexglue-sdk.json; the local SDK has it, its stamp is updated). It also saves the game's thread a wait for the UI thread at each controller read.
+- Mouse in the sub menus (12:04): ImGui's WantCaptureMouse was set by our page window over the whole screen, so the SDK kept moves, clicks and the wheel from the input system that bfbc2_game_ui.cpp reads. BeginScreen(..., mouse) has NoMouseInputs now for the game's pages and for our menus under a question. bridge.mouse_x/y: the pointer until it moves on a page that just opened.

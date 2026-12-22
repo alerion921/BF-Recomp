@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -45,21 +46,32 @@ class MenuBackdrop {
 // loads is carried out when it is ready.
 class StartMenu {
  public:
-  enum class Choice { kNone, kOptions, kLocalMatch, kQuit };
+  enum class Choice { kNone, kOptions, kServers, kHost, kFriends, kProfile, kFiles, kDisc, kUpdates, kQuit };
 
   // from_start: also while the game loads (the intro is skipped, nothing of it would be covered).
   void Start(const std::filesystem::path& game_root, bool from_start);
   bool visible() const { return visible_; }
   // The game's pictures behind other pages over this menu.
   MenuBackdrop& backdrop() { return backdrop_; }
-  // Once a frame. interactive: nothing of ours is over it. dialog: a question of the game's is. local_match: there are
-  // maps for one.
-  Choice Draw(ImGuiIO& io, bool interactive, bool dialog, bool local_match);
+  // The game's main menu is up and nothing of the game's is over it.
+  bool ready() const { return ready_; }
+  // Chooses the game's entry with this in its id, as if it was clicked; false when there is none.
+  bool ChooseEntry(std::string_view id);
+  bool HasEntry(std::string_view id) const;
+  // The files that are missing, for the row that leads to their page (PcPages::FilesMissing).
+  void SetFiles(int missing) { files_missing_ = missing; }
+  // A page over the whole screen is up: the menu goes on behind it, and is not drawn.
+  void SetBehind(bool behind) { behind_ = behind; }
+  // Once a frame. interactive: nothing of ours is over it. dialog: a question of the game's is. hosting: there are maps
+  // for a match of one's own.
+  Choice Draw(ImGuiIO& io, bool interactive, bool dialog, bool hosting);
 
  private:
   struct Entry {
     std::string name, id;  // name: the game's text key
+    std::string heading;   // the game's own, which may be another one than here (Vietnam's are under multiplayer)
     int column = 0, row = 0;
+    Choice choice = Choice::kNone;  // a page of ours
   };
   struct Heading {
     std::string key;  // the game's text key
@@ -68,8 +80,9 @@ class StartMenu {
     std::vector<Entry> entries;
   };
 
-  void Update(bool local_match, bool dialog);
-  void Build(bool from_game, bool local_match);
+  void Update(bool hosting, bool dialog);
+  void Build(bool from_game, bool hosting);
+  std::string EntryText(const Entry& entry) const;
   Choice Accept();
   void Move(int direction);
   void Back();
@@ -85,7 +98,9 @@ class StartMenu {
   std::string wait_heading_, wait_id_, wait_name_;  // chosen before the game was ready
   double started_ = 0, sent_ = 0, updated_ = 0, first_update_ = 0, menu_since_ = 0;
   uint32_t updates_ = 0;
-  float shown_progress_ = 0, fade_ = 0;
+  float shown_progress_ = 0, fade_ = 0, scroll_ = 0;
+  int files_missing_ = 0;
+  bool behind_ = false;
   bool compiling_ = false, compiled_ = false, play_anyway_ = false;
   uint32_t shaders_done_ = 0, shaders_total_ = 0;
   double compile_start_ = 0, compile_end_ = -100;

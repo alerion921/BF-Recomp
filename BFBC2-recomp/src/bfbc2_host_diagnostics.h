@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -46,5 +47,9 @@ std::vector<HostThreadCpuSample> QueryHostThreadCpuSamples();
 // over one second, then every thread's stack, with frames in recompiled code named by their guest
 // function (sub_XXXXXXXX). It goes to the log and to bfbc2_hang_report.txt beside it.
 void StartHangReporter();
+
+// Watches for a freeze: beat is asked once a second, and when it has given the same number (not 0) for 6 s, each
+// thread's CPU use and stack are written once to bfbc2_hang_report.txt beside the log. Does nothing else.
+void StartHangWatch(std::function<uint32_t()> beat);
 
 }  // namespace bfbc2

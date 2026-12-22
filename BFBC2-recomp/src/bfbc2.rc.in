@@ -1,0 +1,2 @@
+// The program's icon, which Windows, the taskbar and the window take.
+1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/src/bfbc2.ico"

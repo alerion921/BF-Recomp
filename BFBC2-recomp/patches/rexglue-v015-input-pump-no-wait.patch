@@ -1,0 +1,21 @@
+--- a/src/hid/sdl3/sdl3_input_driver.cpp
++++ b/src/hid/sdl3/sdl3_input_driver.cpp
+@@ -402,7 +402,17 @@
+   if (!running || !events_up) {
+     return;
+   }
+-  std::ignore = context->RunOnUIThread([] { SDL_PumpEvents(); });
++  // Never waits for the UI thread: the callers hold the input system's lock, and the UI thread takes that lock itself
++  // (ReleaseUIBlock), so both would wait for each other for good. The UI thread's loop pumps the events by itself; this
++  // only wakes it. One pump at a time is enough.
++  static std::atomic<bool> posted{false};
++  if (posted.exchange(true)) {
++    return;
++  }
++  context->PostToUIThread([] {
++    posted = false;
++    SDL_PumpEvents();
++  });
+ }
+ 
+ SDL3InputDriver::SDL3InputDriver() : SettingOwner("hid.sdl") {}

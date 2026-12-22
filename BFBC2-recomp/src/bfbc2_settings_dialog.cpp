@@ -144,11 +144,15 @@ std::string PressedKeyName(bool down) {
 const char* ExtraMouseButton() { return ExtraMouseButtonDown(); }
 
 RuntimeSettingsDialog::RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online)
-    : online_(online), view_(std::move(config_path)) {}
+    : online_(online), view_(std::move(config_path)) {
+  pc_.has_entry = [this](const char* id) { return start_.HasEntry(id); };
+}
 
-void RuntimeSettingsDialog::Show() { screen_.Open(0, GetUiBridge().page.load() != 0); }
+void RuntimeSettingsDialog::Show() {
+  if (pc_.up()) return;
+  screen_.Open(0, GetUiBridge().page.load() != 0);
+}
 void RuntimeSettingsDialog::Hide() {
-  private_mode_ = nullptr;
   view_.Hide();
   CloseScreen();
 }
@@ -175,13 +179,15 @@ void RuntimeSettingsDialog::DrawScreen(ImGuiIO& io) {
   // In the main menu the page stands on the game's picture, in a level on a dark sheet.
   MenuBackdrop* backdrop =
       start_.visible() || rex::cvar::Query<int32_t>("client_phase") == 1 ? &start_.backdrop() : nullptr;
+  const bool dialog = pages_.dialog_up();  // a question of the game's over it is answered first
   if (shown) {
-    screen_.Draw(io, true, backdrop);
+    screen_.Draw(io, !dialog, backdrop);
     if (!screen_.visible()) CloseScreen();
   } else if (page && page_done_ && ImGui::GetTime() < leaving_until_) {
     screen_.Draw(io, false, backdrop);
   }
-  bridge.screen_open = PageOpen();
+  // Not for the pages that work with the game's menu behind them: what they choose there is still carried out.
+  bridge.screen_open = (screen_.visible() && !dialog) || view_.visible();
   if (visible() || !bridge.hover.load() || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return;
   const float scale = std::min(io.DisplaySize.x / 1280.0f, io.DisplaySize.y / 720.0f);
   const ImVec2 from((io.DisplaySize.x - 1280.0f * scale) * 0.5f + bridge.hover_x * scale,
@@ -194,17 +200,37 @@ void RuntimeSettingsDialog::DrawScreen(ImGuiIO& io) {
 void RuntimeSettingsDialog::Toggle() { PageOpen() ? Hide() : Show(); }
 
 void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
+  using Page = PcPages::Page;
+  if (io.DisplaySize.x >= 64 && io.DisplaySize.y >= 64) {
+    const Stage s = StageOf(nullptr, io.DisplaySize, 1);
+    const bool known = ImGui::IsMousePosValid(&io.MousePos);
+    GetUiBridge().mouse_x = known ? (io.MousePos.x - s.left) / s.scale : -1;
+    GetUiBridge().mouse_y = known ? (io.MousePos.y - s.top) / s.scale : -1;
+  }
   pages_.Update(start_.visible());
   const bool dialog = pages_.dialog_up();
+  pc_.Update(start_.ready() && !dialog);
+  start_.SetFiles(PcPages::FilesMissing());
+  start_.SetBehind(pc_.up() && !pc_.question());
   switch (start_.Draw(io, !PageOpen(), dialog, !online_.private_levels().empty())) {
     case StartMenu::Choice::kOptions: screen_.Open(0, false); break;
-    case StartMenu::Choice::kLocalMatch: online_.Trigger(); break;
-    case StartMenu::Choice::kQuit: rex::app::RequestShutdown(0); break;
+    case StartMenu::Choice::kServers: pc_.OpenMatches(); break;
+    case StartMenu::Choice::kHost: pc_.Open(Page::kHost); break;
+    case StartMenu::Choice::kFriends: pc_.Open(Page::kFriends); break;
+    case StartMenu::Choice::kProfile: pc_.Open(Page::kProfile); break;
+    case StartMenu::Choice::kFiles: pc_.Open(Page::kFiles); break;
+    case StartMenu::Choice::kDisc: pc_.Browse(install::Pick::kDisc); break;
+    case StartMenu::Choice::kUpdates: pc_.Browse(install::Pick::kFiles); break;
+    case StartMenu::Choice::kQuit: pc_.Open(Page::kQuit); break;
     default: break;
   }
+  // A page of ours that needs one of the game's.
+  if (const std::string entry = pc_.TakeEntry(); !entry.empty() && !dialog) (void)start_.ChooseEntry(entry);
   if (pause_.Draw(io, !PageOpen(), dialog) == PauseMenu::Choice::kOptions) screen_.Open(0, false);
-  GetUiBridge().covered = (start_.visible() || pause_.visible()) && !dialog;
-  pages_.DrawPage(io, start_.backdrop(), start_.visible() || pause_.visible(), rex::cvar::Query<int32_t>("client_phase") != 2);
+  GetUiBridge().covered = (start_.visible() || pause_.visible() || pc_.up()) && !dialog;
+  const bool in_level = rex::cvar::Query<int32_t>("client_phase") == 2;
+  pages_.DrawPage(io, start_.backdrop(), start_.visible() || pause_.visible() || (pc_.up() && !pc_.question()), !in_level);
+  pc_.Draw(io, in_level ? nullptr : &start_.backdrop(), !screen_.visible() && !view_.visible() && !dialog);
   pages_.DrawDialog(io);
 }
 
@@ -272,8 +298,7 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
     ImGui::End();
   }
   DrawStart(io);
-  if (private_mode_) DrawPrivate(io);
-  else if (view_.visible()) view_.Draw(io, true);
+  if (view_.visible()) view_.Draw(io, true);
   DrawScreen(io);
   HoldClosingKey();
   return true;
@@ -305,78 +330,19 @@ void RuntimeSettingsDialog::HoldClosingKey() {
   closing_ = held && now - closing_since_ < 2.0;
 }
 
-void RuntimeSettingsDialog::ShowPrivate(OnlineMode& online, PrivatePage page) {
-  if (private_mode_ && page == PrivatePage::kPicker) {
-    Hide();
-    return;
-  }
+void RuntimeSettingsDialog::ShowPrivate(PrivatePage page) {
   view_.Hide();
   CloseScreen();
-  private_mode_ = &online;
-  private_page_ = page;
-  direct_ = false;
-  const auto& levels = online.private_levels();
-  if (page == PrivatePage::kTeam || page == PrivatePage::kCoop) {
-    for (size_t i = 0; i < levels.size(); ++i) {
-      if (levels[i].id.starts_with("ONS_") == (page == PrivatePage::kCoop)) {
-        level_ = static_cast<int>(i);
-        break;
-      }
-    }
+  switch (page) {
+    case PrivatePage::kPicker:
+      if (pc_.up()) pc_.Close();
+      else if (start_.visible()) pc_.Open(PcPages::Page::kHost);
+      break;
+    case PrivatePage::kCoop:
+    case PrivatePage::kTeam: pc_.OpenOnslaught(); break;
+    case PrivatePage::kOnlineChoice: pc_.OpenMatches(); break;
+    case PrivatePage::kError: pc_.HostFailed(); break;
   }
-}
-
-void RuntimeSettingsDialog::DrawPrivate(ImGuiIO& io) {
-  const float unit = ImGui::GetFontSize();
-  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
-                          ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-  ImGui::SetNextWindowSize(ImVec2(std::min(38.f * unit, io.DisplaySize.x), 0));
-  bool open = !ImGui::IsKeyPressed(ImGuiKey_Escape, false);
-  if (ImGui::Begin("Private Game##bfbc2", &open, ImGuiWindowFlags_NoCollapse |
-                   ImGuiWindowFlags_AlwaysAutoResize)) {
-    const auto& levels = private_mode_->private_levels();
-    const bool ready = private_mode_->PrivateReady() && !levels.empty();
-    ImGui::TextWrapped("Start without Xbox Live. This match stays off the LAN and master lists.");
-    if (!ready) {
-      ImGui::TextWrapped("Return to the main menu to start a private game.");
-    } else {
-      if (private_page_ == PrivatePage::kError) {
-        ImGui::TextWrapped("Could not start a local match. Check the [Online] log entries.");
-      }
-      level_ = std::clamp(level_, 0, static_cast<int>(levels.size()) - 1);
-      ImGui::Spacing();
-      ImGui::SetNextItemWidth(-1.f);
-      if (ImGui::BeginCombo("##private-level", levels[level_].label.c_str(),
-                            ImGuiComboFlags_HeightLarge)) {
-        for (int i = 0; i < static_cast<int>(levels.size()); ++i) {
-          ImGui::PushID(i);
-          if (ImGui::Selectable(levels[i].label.c_str(), i == level_)) level_ = i;
-          if (i == level_) ImGui::SetItemDefaultFocus();
-          ImGui::PopID();
-        }
-        ImGui::EndCombo();
-      }
-      ImGui::Spacing();
-      const int port = private_mode_->DirectPort();
-      if (port) ImGui::Checkbox("Allow direct IP connections", &direct_);
-      if (port && direct_) {
-        ImGui::TextWrapped("No password. Anyone who can reach UDP port %d can join.", port);
-      } else {
-        ImGui::TextDisabled("Only this PC can join.");
-      }
-      ImGui::Spacing();
-      if (ImGui::Button("Start private game") &&
-          private_mode_->QueuePrivate(level_, port && direct_)) open = false;
-      if (private_page_ == PrivatePage::kOnlineChoice) {
-        ImGui::SameLine();
-        if (ImGui::Button("Continue online") && private_mode_->QueuePrivate(-1)) open = false;
-      }
-      ImGui::SameLine();
-    }
-    if (ImGui::Button("Cancel")) open = false;
-  }
-  ImGui::End();
-  if (!open) Hide();
 }
 
 RuntimeSettingsView::RuntimeSettingsView(std::filesystem::path config_path)
@@ -628,7 +594,7 @@ void RuntimeSettingsView::SaveRestart(std::string_view name, std::string_view va
     rex::cvar::SetFlagByName(name, old);
     status_ = "Could not save " + std::string(name);
   } else {
-    status_ = "Saved. Restart BC2 to apply graphics changes.";
+    status_ = "Saved. It is used after a restart.";
   }
 }
 
@@ -656,7 +622,7 @@ void RuntimeSettingsView::SaveNativeRestart(std::string_view name,
     }
     return;
   }
-  status_ = "Saved. Restart BC2 to apply NativeXRenderer changes.";
+  status_ = "Saved. It is used after a restart.";
 }
 
 #if BFBC2_HAS_REGPU

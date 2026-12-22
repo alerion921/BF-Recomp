@@ -24,19 +24,24 @@
 #endif
 
 #include "bfbc2_online.h"
+#include "bfbc2_host.h"
 #include "bfbc2_package_manifest.h"
+#include "bfbc2_ui_bridge.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -135,6 +140,7 @@ constexpr uint32_t kPlayersName = kTitleUpdate6 ? 0x82A1CFD0 : 0x82A1CEF8;
 constexpr uint32_t kServerPortName = kTitleUpdate6 ? 0x82A06F40 : 0x82A06E60;
 constexpr uint32_t kBoolType = kTitleUpdate6 ? 0x83D13614 : 0x83D03614;
 constexpr uint32_t kIntType = kTitleUpdate6 ? 0x83D13664 : 0x83D03664;
+constexpr uint32_t kFloatType = kTitleUpdate6 ? 0x83D136A4 : 0x83D036A4;
 
 struct Hook {
   uint32_t address;
@@ -163,7 +169,7 @@ Hook g_socket_receive{kSocketReceive, &SocketReceiveHook};
 enum class Mode { kNone, kHost, kJoin };
 
 struct PrivateRequest {
-  int level = -2;  // Idle. -1 resumes the original online request.
+  int level = -2;  // Idle. -1 resumes the original online request, -3 joins State::join_address.
   int port = 0;    // Local only unless explicitly selected for this match.
 };
 
@@ -178,6 +184,16 @@ struct State {
   std::atomic<bool> hosting{false};
   std::atomic<bool> in_frontend{false};
   std::atomic<PrivateRequest> private_request{};
+  std::mutex request_lock;      // the two below, written before private_request
+  host::Plan plan;              // of a match hosted from the page; no maps: a plain private one
+  std::string join_address;
+  bool join_onslaught = false;
+  // The rules set for a match in the running game, and what they were.
+  struct Rule {
+    uint32_t address, old;
+    bool byte;
+  };
+  std::vector<Rule> rules;
   std::atomic<int> direct_port{0};
   bool port_changed = false;
   uint32_t previous_port = 0;
@@ -331,7 +347,9 @@ bool Host(PPCContext& ctx, uint8_t* base, const std::string& level, bool local) 
   if (local) return true;  // No LAN beacon or master announcement.
   Announce("hosting " + level);
   if (auto* owner = g.owner.load()) {
-    owner->StartServices();
+    const host::Plan plan = host::PlanFromSettings();
+    host::Publish(plan);
+    owner->StartServices(plan);
   }
   return true;
 }
@@ -403,11 +421,70 @@ bool PrivateSettings(PPCContext& ctx, uint8_t* base, bool restore, bool coop = f
   return true;
 }
 
+// The host page's rules, in the game's own settings; a dedicated server has them in its settings file.
+void SetRules(PPCContext& ctx, uint8_t* base, const host::Plan& plan) {
+  auto* lookup = Guest(kFindSetting);
+  const uint32_t manager = LoadWord(kSettings);
+  if (!lookup || manager < 4 || !Committed(manager - 4, 100)) return;
+  const auto set = [&](const char* name, uint32_t type, uint32_t value) {
+    static std::map<std::string, uint32_t> names;  // the guest's copies stay
+    uint32_t& text = names[name];
+    if (!text) text = GuestString(name);
+    const uint32_t at = text ? CallGuest(ctx, base, lookup, manager, text, type) : 0;
+    const bool byte = type == kBoolType;
+    if (!Committed(at, byte ? 1 : 4) || (!byte && (at & 3)) || (byte && REX_LOAD_U8(at) > 1)) {
+      REXLOG_WARN("[Online] the game does not have the setting {} now", name);
+      return;
+    }
+    g.rules.push_back({at, byte ? uint32_t(REX_LOAD_U8(at)) : uint32_t(REX_LOAD_U32(at)), byte});
+    if (byte) REX_STORE_U8(at, uint8_t(value));
+    else REX_STORE_U32(at, value);
+  };
+  const auto rule = [&](const char* name, host::Rule r) {
+    if (r != host::Rule::kGame) set(name, kBoolType, r == host::Rule::kOn);
+  };
+  set("Network.MaxClientCount", kIntType, uint32_t(plan.players));
+  set("Game.MaxPlayerCount", kIntType, uint32_t(plan.players));
+  set("Server.PlayerCountNeededForMultiplayer", kIntType, uint32_t(plan.start));
+  if (plan.rate) set("Server.OutgoingFrequency", kFloatType, std::bit_cast<uint32_t>(float(plan.rate)));
+  rule("Server.IsDestructionEnabled", plan.destruction);
+  rule("Server.IsSpotWhenZoomedEnabled", plan.spotting);
+  rule("Server.UnrestrictedUnlocks", plan.unlocks);
+  if (plan.kicks) set("Game.TeamKillCountForKick", kIntType, uint32_t(plan.kicks));
+}
+
+void EndHosting(uint8_t* base) {
+  for (size_t i = g.rules.size(); i-- > 0;) {
+    const auto& r = g.rules[i];
+    if (!Committed(r.address, r.byte ? 1 : 4)) continue;
+    if (r.byte) REX_STORE_U8(r.address, uint8_t(r.old));
+    else REX_STORE_U32(r.address, r.old);
+  }
+  g.rules.clear();
+  GetUiBridge().hosting.on = false;
+  if (auto* owner = g.owner.load(); owner && g.mode == Mode::kNone) owner->StopServices();
+}
+
 void RunPrivateRequest(PPCContext& ctx, uint8_t* base) {
   if (g.private_request.load().level == -2) return;
   const auto request = g.private_request.exchange(PrivateRequest{});
   auto* owner = g.owner.load();
   if (request.level == -2 || !owner || !owner->PrivateReady() || !GameDataMatches()) return;
+  if (request.level == -3) {
+    bool onslaught = false;
+    {
+      std::lock_guard lock(g.request_lock);
+      g.address = g.join_address;
+      onslaught = g.join_onslaught;
+    }
+    if (g.private_active || !PrivateSettings(ctx, base, false, onslaught)) {
+      REXLOG_ERROR("[Online] could not set the game up to join {}", g.address);
+      return;
+    }
+    g.in_frontend = false;
+    Join(ctx, base);
+    return;
+  }
   const uint32_t self = g.menu_this.load();
   const uint32_t table = LoadWord(self);
   if (table != kMenuVtable) {
@@ -429,8 +506,19 @@ void RunPrivateRequest(PPCContext& ctx, uint8_t* base) {
     owner->ShowPrivate(PrivatePage::kError);
     return;
   }
+  host::Plan plan;
+  {
+    std::lock_guard lock(g.request_lock);
+    plan = std::exchange(g.plan, {});
+  }
+  if (!plan.maps.empty()) {
+    SetRules(ctx, base, plan);
+    host::Publish(plan);
+    if (plan.where != host::Where::kThisPc) owner->StartServices(plan);
+  }
   g.in_frontend = false;
   if (!Host(ctx, base, level, true)) {
+    EndHosting(base);
     PrivateSettings(ctx, base, true);
     g.in_frontend = true;
     owner->ShowPrivate(PrivatePage::kError);
@@ -443,8 +531,9 @@ bool PrivateMenu(PPCContext& ctx, uint8_t* base, OnlineMode& owner,
   const bool campaign = action == "newSP" || action == "startSingleplayer" ||
                         action == "startSavedSingleplayer" || action == "continueSP";
   const bool main = entering && (arg == "main" || arg == "main_nam" || arg == "river-main");
-  if (g.private_active && (main || campaign) && !PrivateSettings(ctx, base, true)) {
-    REXLOG_ERROR("[Online] could not restore server settings on return to menu");
+  if (g.private_active && (main || campaign)) {
+    EndHosting(base);
+    if (!PrivateSettings(ctx, base, true)) REXLOG_ERROR("[Online] could not restore server settings on return to menu");
   }
   if (main || (entering && (arg == "coop-create" || arg == "mp-teammatch"))) {
     g.in_frontend = !g.private_active;
@@ -815,18 +904,10 @@ std::string HostMap() {
   return ValidMap(map) ? map : std::string();
 }
 
-std::string CleanName(std::string name) {
-  name.erase(std::remove_if(name.begin(), name.end(),
-                            [](unsigned char c) { return c < 0x20 || c == '|' || c == '"'; }),
-             name.end());
-  if (name.size() > 48) {
-    name.resize(48);
-  }
-  return name.empty() ? std::string("BC2 Server") : name;
-}
+}  // namespace
 
 #ifdef _WIN32
-bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
+static bool Http(const std::string& url, const std::string* json, std::string& body, int timeout_ms, size_t most) {
   body.clear();
   std::wstring wide(url.begin(), url.end());
   URL_COMPONENTS parts{};
@@ -851,14 +932,15 @@ bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
   WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
   HINTERNET connection = WinHttpConnect(session, host, parts.nPort, 0);
   HINTERNET request =
-      connection ? WinHttpOpenRequest(connection, L"GET", target.c_str(), nullptr,
+      connection ? WinHttpOpenRequest(connection, json ? L"POST" : L"GET", target.c_str(), nullptr,
                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                       parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE
                                                                              : 0)
                  : nullptr;
   if (request &&
-      WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0,
-                         0, 0) &&
+      WinHttpSendRequest(request, json ? L"Content-Type: application/json" : WINHTTP_NO_ADDITIONAL_HEADERS, json ? DWORD(-1) : 0,
+                         json ? const_cast<char*>(json->data()) : WINHTTP_NO_REQUEST_DATA, json ? DWORD(json->size()) : 0,
+                         json ? DWORD(json->size()) : 0, 0) &&
       WinHttpReceiveResponse(request, nullptr)) {
     DWORD status = 0, size = sizeof(status);
     WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -870,7 +952,7 @@ bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
         break;
       }
       body.append(chunk.data(), read);
-      if (body.size() > (1u << 16)) {
+      if (body.size() > most) {
         break;
       }
     }
@@ -881,9 +963,14 @@ bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
   WinHttpCloseHandle(session);
   return ok;
 }
+bool HttpGet(const std::string& url, std::string& body, int timeout_ms, size_t most) { return Http(url, nullptr, body, timeout_ms, most); }
+bool HttpPost(const std::string& url, const std::string& json, std::string& body, int timeout_ms, size_t most) {
+  return Http(url, &json, body, timeout_ms, most);
+}
+#else
+bool HttpGet(const std::string&, std::string&, int, size_t) { return false; }
+bool HttpPost(const std::string&, const std::string&, std::string&, int, size_t) { return false; }
 #endif
-
-}  // namespace
 
 void SetOnlineGraphicsPending(bool pending) {
   g.graphics_pending.store(pending);
@@ -896,6 +983,12 @@ std::vector<std::string> OnlineSettingsDirectives() {
   std::vector<std::string> out = {"Client.LoadingTimeout 90.0",
                                   "Client.LoadedTimeout 90.0",
                                   "Server.LoadingTimeout 90.0"};
+  if (host::ServerMode()) {
+    // The server steps 30 times a second by itself; more frames than that only cost.
+    for (std::string& line : host::Directives(host::ServerPlan())) out.push_back(std::move(line));
+    out.push_back("Game.MaxFps 30.0");
+    return out;
+  }
   const std::string map = HostMap();
   const std::string join = JoinAddress();
   if (map.empty() && join.empty()) {
@@ -976,6 +1069,14 @@ bool RegisterPsRestored(rex::filesystem::IFileSystem& file_system, const std::fi
 
 void OnlineMode::Start(rex::kernel::TitleRuntime* runtime, const EffectivePackageView& packages,
                        std::function<void(PrivatePage)> show_private) {
+  if (host::ServerMode()) {
+    // The game's side is bfbc2_server.cpp; the lists hear of it from here.
+    stop_ = false;
+    host::Publish(host::ServerPlan());
+    host::WatchForStop();
+    StartServices(host::ServerPlan());
+    return;
+  }
   g.trace = REXCVAR_GET(online_trace);
   g.map = HostMap();
   g.address = JoinAddress();
@@ -1069,6 +1170,27 @@ int OnlineMode::DirectPort() const {
              ? REXCVAR_GET(online_port) : 0;
 }
 
+bool OnlineMode::HostMatch(const host::Plan& plan) {
+  if (!PrivateReady() || plan.maps.empty()) return false;
+  const auto level = std::ranges::find(levels_, plan.maps.front(), &PrivateLevel::id);
+  if (level == levels_.end()) return false;
+  const bool direct = plan.where != host::Where::kThisPc;
+  if (direct && !g_socket.original.load()) return false;
+  std::lock_guard lock(g.request_lock);
+  g.plan = plan;
+  PrivateRequest idle;
+  return g.private_request.compare_exchange_strong(idle, PrivateRequest{int(level - levels_.begin()), direct ? plan.port : 0});
+}
+
+bool OnlineMode::JoinServer(const std::string& address, const std::string& map) {
+  if (!PrivateReady() || !ValidAddress(address)) return false;
+  std::lock_guard lock(g.request_lock);
+  g.join_address = address;
+  g.join_onslaught = map.starts_with("ONS_");
+  PrivateRequest idle;
+  return g.private_request.compare_exchange_strong(idle, PrivateRequest{-3, 0});
+}
+
 bool OnlineMode::QueuePrivate(int level, bool direct) {
   if (!PrivateReady() || level < -1 || level >= static_cast<int>(levels_.size())) return false;
   const int port = direct ? DirectPort() : 0;
@@ -1089,18 +1211,27 @@ void OnlineMode::Trigger() {
   g.trigger = true;
 }
 
-void OnlineMode::StartServices() {
+void OnlineMode::StartServices(const host::Plan& plan) {
 #ifdef _WIN32
+  // The ones of the match before have ended, or end now.
   if (services_.exchange(true)) {
-    return;
+    services_stop_ = true;
+    for (std::thread* thread : {&beacon_, &master_}) {
+      if (thread->joinable()) thread->join();
+    }
   }
-  const std::string name = CleanName(REXCVAR_GET(online_server_name));
-  const std::string map = g.map;
-  const int port = REXCVAR_GET(online_port);
-  const int max = REXCVAR_GET(online_max_players);
-  const int beacon_port = REXCVAR_GET(online_beacon_port);
+  services_stop_ = false;
+  const int port = plan.port, max = plan.players;
+  // The map that is played and how many play it, as the server has them now.
+  const auto map_now = [first = plan.maps.empty() ? std::string() : plan.maps.front()] {
+    const auto& hosting = GetUiBridge().hosting;
+    return hosting.on.load() && hosting.map < hosting.map_count ? std::string(hosting.maps[hosting.map]) : first;
+  };
+  // Whoever hosts from the game plays too, and its own traffic counts then.
+  const auto players_now = [max] { return std::clamp(GetUiBridge().players_seen.load(), host::ServerMode() ? 0 : 1, max); };
 
-  beacon_ = std::thread([this, name, map, port, max, beacon_port] {
+  beacon_ = std::thread([this, name = host::CleanServerName(plan.name), sky = plan.sky, port, max, beacon_port = plan.beacon,
+                         map_now, players_now] {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
       return;
@@ -1121,9 +1252,7 @@ void OnlineMode::StartServices() {
       return;
     }
     REXLOG_INFO("[Online] beacon: answering on UDP port {}", beacon_port);
-    const std::string reply = "BBC2!" + name + "|" + map + "|" + std::to_string(port) + "|1|" +
-                              std::to_string(max);
-    while (!stop_) {
+    while (!stop_ && !services_stop_) {
       fd_set readable{};
       FD_ZERO(&readable);
       FD_SET(sock, &readable);
@@ -1137,6 +1266,9 @@ void OnlineMode::StartServices() {
       const int got = recvfrom(sock, buffer, sizeof(buffer), 0,
                                reinterpret_cast<sockaddr*>(&from), &from_size);
       if (got >= 5 && std::memcmp(buffer, "BBC2?", 5) == 0) {
+        std::string reply = "BBC2!" + name + "|" + map_now() + "|" + std::to_string(port) + "|" +
+                            std::to_string(players_now()) + "|" + std::to_string(max);
+        if (sky != "map") reply += "|sky=" + sky;
         sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,
                reinterpret_cast<sockaddr*>(&from), from_size);
       }
@@ -1145,24 +1277,20 @@ void OnlineMode::StartServices() {
     WSACleanup();
   });
 
-  std::string master = REXCVAR_GET(online_master);
-  while (!master.empty() && std::isspace(static_cast<unsigned char>(master.back()))) {
-    master.pop_back();
-  }
+  const std::string master = plan.where == host::Where::kInternet ? host::MasterUrl() : std::string();
   if (master.empty()) {
     Announce("master server: not published (only this network can see this game)");
     return;
   }
-  master_ = std::thread([this, master, map, port, max] {
-    const std::string game = "?a=announce&game=bfbc2&port=" + std::to_string(port) +
-                             "&max=" + std::to_string(max) + "&mode=" + ModeName(map) + "&v=pc";
+  master_ = std::thread([this, master, port, max, map_now] {
     bool listed = false, first = true;
     auto next = Clock::now() + std::chrono::seconds(5);
-    while (!stop_) {
+    while (!stop_ && !services_stop_) {
       if (Clock::now() >= next) {
         next = Clock::now() + std::chrono::seconds(30);
         std::string body;
-        const bool ok = HttpGet(master + game, body);
+        const bool ok = HttpGet(master + "?a=announce&game=bfbc2&port=" + std::to_string(port) + "&max=" + std::to_string(max) +
+                                    "&mode=" + ModeName(map_now()) + "&v=pc", body);
         const bool now_listed = ok && body.find("\"listed\":true") != std::string::npos;
         if (first || now_listed != listed || !ok) {
           const std::string reply =
@@ -1180,6 +1308,8 @@ void OnlineMode::StartServices() {
     HttpGet(master + "?a=remove&game=bfbc2&port=" + std::to_string(port), body, 3000);
     Announce("master server: this game is off the list");
   });
+#else
+  (void)plan;
 #endif
 }
 

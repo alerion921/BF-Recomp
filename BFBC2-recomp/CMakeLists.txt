@@ -68,6 +68,8 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)
     # The game's menus with the keyboard and mouse, and what the PC menus read of them.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp)
+    # The game's own server for hosted matches, and as a program of its own (--bfbc2.server=true).
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_server.cpp)
 endif()
 
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
@@ -126,17 +128,22 @@ set_source_files_properties(src/bfbc2_gzip.cpp PROPERTIES INCLUDE_DIRECTORIES "$
 # separate port. None are used by the normal guest renderer.
 set(BFBC2_RECOMP_SOURCES
     src/bfbc2_bink.cpp
+    src/bfbc2_form.cpp
     src/bfbc2_frontend_settings.cpp
     src/bfbc2_game_font.cpp
     src/bfbc2_game_images.cpp
     src/bfbc2_game_text.cpp
+    src/bfbc2_host.cpp
+    src/bfbc2_install.cpp
     src/bfbc2_keybinds.cpp
     src/bfbc2_live_settings.cpp
+    src/bfbc2_net_list.cpp
     src/bfbc2_online.cpp
     src/bfbc2_menu_stage.cpp
     src/bfbc2_options_screen.cpp
     src/bfbc2_page_view.cpp
     src/bfbc2_package_manifest.cpp
+    src/bfbc2_pc_pages.cpp
     src/bfbc2_pc_text.cpp
     src/bfbc2_pc_ui.cpp
     src/bfbc2_regpu_settings.cpp
@@ -159,6 +166,33 @@ endif()
 
 rexglue_setup_target(bfbc2_recomp)
 target_link_libraries(bfbc2_recomp PRIVATE bfbc2_formats)
+if(WIN32)
+    # The icon (made from BFBC2.png). SDL gives the window the program's first icon.
+    configure_file(src/bfbc2.rc.in "${CMAKE_CURRENT_BINARY_DIR}/bfbc2.rc" @ONLY)
+    target_sources(bfbc2_recomp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/bfbc2.rc")
+endif()
+
+# The game's files' page (bfbc2_install.cpp) tells by these whether a player's programs are the ones that this build was
+# made from: the section digests that the translated code has with it.
+foreach(_bc2_program IN ITEMS default game splash gamedlc psrestored)
+    set(_bc2_init "${CMAKE_CURRENT_SOURCE_DIR}/generated/${_bc2_program}/bfbc2_recomp_init.cpp")
+    if(NOT EXISTS "${_bc2_init}")
+        continue()
+    endif()
+    file(STRINGS "${_bc2_init}" _bc2_digest REGEX "section_digest = " LIMIT_COUNT 1)
+    string(REGEX MATCHALL "0x[0-9A-Fa-f][0-9A-Fa-f]" _bc2_digest "${_bc2_digest}")
+    list(JOIN _bc2_digest "" _bc2_digest)
+    string(REPLACE "0x" "" _bc2_digest "${_bc2_digest}")
+    string(TOUPPER "${_bc2_digest}" _bc2_digest)
+    string(TOUPPER "${_bc2_program}" _bc2_name)
+    if(_bc2_name STREQUAL "GAMEDLC")
+        set(_bc2_name "DLC")
+    elseif(_bc2_name STREQUAL "PSRESTORED")
+        set(_bc2_name "PLUGIN")
+    endif()
+    set_property(SOURCE src/bfbc2_install.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        "BFBC2_DIGEST_${_bc2_name}=\"${_bc2_digest}\"")
+endforeach()
 if(TARGET native_x_renderer)
     target_sources(bfbc2_recomp PRIVATE src/native_x_renderer_bfbc2.cpp)
     set_source_files_properties(src/native_x_renderer_bfbc2.cpp PROPERTIES OBJECT_DEPENDS
@@ -238,7 +272,7 @@ add_custom_target(bfbc2_recomplauncher_manifest ALL
     VERBATIM
 )
 if(WIN32)
-    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt dbghelp gdi32 user32 winmm)
+    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt dbghelp gdi32 user32 winmm ole32 shell32 uuid)
 endif()
 
 if(BFBC2_ENABLE_REGPU)

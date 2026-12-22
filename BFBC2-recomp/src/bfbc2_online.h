@@ -21,7 +21,15 @@ class IFileSystem;
 
 namespace bfbc2 {
 
+namespace host {
+struct Plan;
+}
 struct EffectivePackageView;
+
+// A page from the web, on the calling thread. most: the longest body in bytes.
+bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000, size_t most = 1u << 16);
+// The same with a JSON question; json: what is asked.
+bool HttpPost(const std::string& url, const std::string& json, std::string& body, int timeout_ms = 8000, size_t most = 1u << 20);
 
 struct PrivateLevel {
   std::string id;
@@ -53,20 +61,26 @@ class OnlineMode {
   const std::vector<PrivateLevel>& private_levels() const { return levels_; }
   bool PrivateReady() const;
   int DirectPort() const;
+  // A match hosted in the game itself, with its rules (the first map is started); false while the menu is not ready.
+  bool HostMatch(const host::Plan& plan);
+  // Joins ip:port or name:port; map: its level folder when it is known (Onslaught needs to know).
+  bool JoinServer(const std::string& address, const std::string& map);
   // A negative selection continues the original main menu's online request.
   bool QueuePrivate(int level, bool direct = false);
   void ShowPrivate(PrivatePage page);
   // F9 opens the picker or immediately runs a pending launcher request.
   void Trigger();
   // Hosting started: the server-list beacon and the master server announcements.
-  void StartServices();
+  void StartServices(const host::Plan& plan);
+  // It is over; the threads end by themselves.
+  void StopServices() { services_stop_ = true; }
   void Shutdown();
 
  private:
   std::vector<PrivateLevel> levels_;
   std::function<void(PrivatePage)> show_private_;
   std::atomic<bool> stop_{false};
-  std::atomic<bool> services_{false};
+  std::atomic<bool> services_{false}, services_stop_{false};
   std::thread install_;
   std::thread beacon_;
   std::thread master_;

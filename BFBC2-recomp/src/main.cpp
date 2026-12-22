@@ -30,6 +30,7 @@
 #include <rex/kernel/title_paths.h>
 #include <rex/filesystem/file_system.h>
 #include <rex/filesystem/mount.h>
+#include <rex/ui/ui_system.h>
 
 #include "generated/default/bfbc2_recomp_init.h"
 
@@ -41,6 +42,8 @@
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
 #include "bfbc2_game_text.h"
+#include "bfbc2_host.h"
+#include "bfbc2_install.h"
 #include "bfbc2_online.h"
 #include "bfbc2_package_manifest.h"
 #include "bfbc2_pc_text.h"
@@ -139,6 +142,9 @@ REXCVAR_DEFINE_BOOL(user_live_signed_in, false, "BFBC2/Online", "Emulate a local
 REXCVAR_DEFINE_BOOL(mnk_capture_mouse, true, "BFBC2/Input", "Capture mouse during gameplay");
 REXCVAR_DEFINE_BOOL(show_fps_counter, false, "BFBC2/Graphics", "Show rendered and presented FPS and active graphics effects");
 REXCVAR_DEFINE_STRING(user_profile_name, "", "BFBC2/Online", "Launcher player name");
+REXCVAR_DEFINE_STRING(user_profile_given, "", "BFBC2/Online", "The name that the launcher gave, when another one was chosen in the game");
+REXCVAR_DEFINE_STRING(bfbc2_renderer, "", "BFBC2/Graphics", "native, d3d12, or empty for the one that gpu.driver names")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 0.65, "BFBC2/Input", "Aim-down-sights multiplier")
     .range(0.0, 5.0);
 REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "BFBC2/Input", "Invert mouse pitch");
@@ -338,7 +344,82 @@ REX_HOOK_RAW(sub_82010940) {
               skip == IntroSkip::kDlc ? "DLC" : "disc");
 }
 
+namespace {
+
+rex::SettingLayer LayerOf(const char* name) {
+  const auto* setting = rex::cvar::Find(name);
+  return setting ? setting->GetLayer() : rex::SettingLayer::kDefault;
+}
+
+void Lock(const char* name, const std::string& value) {
+  if (auto result = REX_SETTINGS().SetText(rex::SettingLayer::kLock, name, value); !result) {
+    REXLOG_WARN("{} could not be set: {}", name, result.error().GetDescription());
+  }
+}
+
+std::string Utf8(const std::filesystem::path& path) {
+  const auto text = path.u8string();
+  return {text.begin(), text.end()};
+}
+
+// Where the files are and who plays, once the config file and the command line are read. The launcher gives all of it;
+// without the launcher the same folders are used, beside the program.
+void SettleInstallation() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  namespace install = bfbc2::install;
+  install::Layout layout = install::DefaultLayout();
+  const bool launcher = LayerOf("app.user_root") == rex::SettingLayer::kCommandLine;
+  if (LayerOf("app.user_root") > rex::SettingLayer::kTitle) layout.user = REX_PATHS().user_root.Get();
+  std::error_code error;
+  const std::string given_root = rex::cvar::GetFlagByName("title.game_root");
+  const std::filesystem::path given(std::u8string(given_root.begin(), given_root.end()));
+  if (!given.empty() && std::filesystem::is_regular_file(given / "default.xex", error)) {
+    layout.files = given;
+  } else {
+    // Named, but not there (any more).
+    Lock("title.game_root", Utf8(layout.files));
+  }
+  install::SetLayout(layout);
+  if (bfbc2::host::ServerMode()) return;
+
+  const std::string name = REXCVAR_GET(user_profile_name);
+  rex::cvar::SetFlagByName("user_profile_given", name);
+  if (const std::string chosen = install::ChosenName(name); !chosen.empty() && chosen != name) {
+    Lock("bfbc2.user_profile_name", chosen);
+  }
+  if (launcher) return;
+  // What the launcher starts the game with.
+  if (LayerOf("gpu.xenos.async_shader_compilation") <= rex::SettingLayer::kTitle) {
+    (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "gpu.xenos.async_shader_compilation", "false");
+  }
+  install::PrepareUserData();
+  if (REXCVAR_GET(user_profile_name).empty()) {
+    std::string player;
+#ifdef _WIN32
+    char account[64] = {};
+    const DWORD length = GetEnvironmentVariableA("USERNAME", account, sizeof(account));
+    if (length && length < sizeof(account)) player = install::CleanPlayerName(account);
+#endif
+    Lock("bfbc2.user_profile_name", player.empty() ? "Player" : player);
+  }
+  if (REXCVAR_GET(user_profile_xuid).empty()) {
+    Lock("bfbc2.user_profile_xuid", install::ProfileIdFor(REXCVAR_GET(user_profile_name)));
+  }
+  if (LayerOf("bfbc2.user_live_signed_in") == rex::SettingLayer::kDefault) Lock("bfbc2.user_live_signed_in", "true");
+}
+
+}  // namespace
+
 rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
+  SettleInstallation();
+  if (bfbc2::host::ServerMode()) {
+    // The host page's server: the null graphics driver, no window (its command line has the drivers' names).
+    rex::AppSysRequirements needs;
+    needs.graphics_family = rex::GraphicsFamily::kXenos;
+    return needs;
+  }
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
   if (native_x_renderer::ToolModeRequested()) {
     auto& settings = REX_SETTINGS();
@@ -352,7 +433,15 @@ rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
   // Direct3D 12 stays available as the SDK's fallback when it is chosen explicitly.
   std::string driver = rex::cvar::GetFlagByName("gpu.driver");
   std::erase(driver, '"');
-  if (native_x_renderer::Requested() || driver.empty() || driver == "any" || driver == "auto" ||
+  // The renderer that was chosen in the game's own options.
+  if (const std::string chosen = REXCVAR_GET(bfbc2_renderer); chosen == "d3d12" || chosen == "native") {
+    driver = chosen;
+    if (chosen == "d3d12") {
+      (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "d3d12");
+      return rex::app::TitleApp::GetRequirements();
+    }
+  }
+  if (driver == "native" || native_x_renderer::Requested() || driver.empty() || driver == "any" || driver == "auto" ||
       driver == "vulkan") {
     (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "native");
   }
@@ -376,6 +465,12 @@ rex::Result<void> Bfbc2RecompApp::OnConfigure(rex::SettingsRegistry& settings) {
   // The SDK 0.15 title memory cap (480 MiB) is below what Battlefield's single-player levels
   // allocate while loading; unlimited matches the older runtime that ran them.
   REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "runtime.title_memory_mb", "0"));
+  // The launcher's folders, for a start without it: Games\bfbc2\files and userdata beside the program's folder.
+  const auto layout = bfbc2::install::DefaultLayout();
+  (void)REX_PATHS();  // registers them
+  if (auto set = settings.SetText(rex::SettingLayer::kTitle, "app.user_root", Utf8(layout.user)); !set) {
+    REXLOG_WARN("the user data's folder could not be set: {}", set.error().GetDescription());
+  }
   settings.AddAlias("vsync", "gpu.vsync");
   settings.AddAlias("anisotropic_override", "gpu.anisotropic_override");
   settings.AddAlias("audio_mute", "apu.mute");
@@ -449,7 +544,9 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
     return rex::Err(rex::ErrorCategory::kRuntime, std::move(message));
   };
   const std::string direct = REXCVAR_GET(direct_campaign_settings_level);
-  const bool normal = REXCVAR_GET(normal_frontend_settings);
+  // The menus' settings file, as the launcher asks for it; one of the tests' brings its own.
+  const bool normal = REXCVAR_GET(normal_frontend_settings) ||
+                      (REXCVAR_GET(gameplay_test_settings_root).empty() && direct.empty());
   const auto level = REXCVAR_GET(campaign_level);
   if (int(!REXCVAR_GET(gameplay_test_settings_root).empty()) + normal + !direct.empty() > 1)
     return fail("Only one BFBC2 settings overlay may be used");
@@ -488,21 +585,29 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   bfbc2::RegisterPsRestored(files, game_root, paths.user_root.Get(), package_view_);
   if (!bfbc2::pc_text::Install(files, game_root, error))
     REXLOG_WARN("PC prompt text overlay unavailable: {}", error);
-  bfbc2::sharp_text::Install(game_root);  // sharper copies of the game's glyph atlases (bfbc2_sharp_text)
-  bfbc2::game_font::Install(game_root);   // the game's lettering and texts for the PC menus
-  const auto text_archives = MenuTextArchives(game_root, package_view_);
-  bfbc2::game_text::Install(text_archives);
-  {
-    // The same folders have the pictures of the menus and the levels' shaders.
-    std::vector<std::filesystem::path> pictures, folders;
-    for (const auto& archive : text_archives) {
-      folders.push_back(archive.parent_path());
-      pictures.push_back(archive.parent_path() / "async" / "ondemand_awards-00.fbrb");
+  if (!bfbc2::host::ServerMode()) {
+    bfbc2::sharp_text::Install(game_root);  // sharper copies of the game's glyph atlases (bfbc2_sharp_text)
+    bfbc2::game_font::Install(game_root);   // the game's lettering and texts for the PC menus
+    const auto text_archives = MenuTextArchives(game_root, package_view_);
+    bfbc2::game_text::Install(text_archives);
+    {
+      // The same folders have the pictures of the menus and the levels' shaders.
+      std::vector<std::filesystem::path> pictures, folders;
+      for (const auto& archive : text_archives) {
+        folders.push_back(archive.parent_path());
+        pictures.push_back(archive.parent_path() / "async" / "ondemand_awards-00.fbrb");
+      }
+      bfbc2::game_images::Install(std::move(pictures));
+      bfbc2::SetShaderArchiveRoots(std::move(folders));
     }
-    bfbc2::game_images::Install(std::move(pictures));
-    bfbc2::SetShaderArchiveRoots(std::move(folders));
+    bfbc2::profiler::Start();                // the sampling profiler, if bfbc2_profile asks for it
+#ifdef _WIN32
+    // In the menu only: a level that loads stands still by itself.
+    bfbc2::StartHangWatch([] {
+      return rex::cvar::Query<int32_t>("client_phase") == 1 ? bfbc2::GetUiBridge().updates.load(std::memory_order_relaxed) : 0u;
+    });
+#endif
   }
-  bfbc2::profiler::Start();                // the sampling profiler, if bfbc2_profile asks for it
 
   pending_intro_skip = IntroSkip::kOff;
   if (REXCVAR_GET(skip_splash)) {
@@ -521,9 +626,9 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
     // With the intro skipped the menu is there from the first picture on, while the game loads behind it.
     dialog_->StartMenuAt(game_root, pending_intro_skip.load() != IntroSkip::kOff);
     dialog_guard_ = ui->AddDialog(*dialog_);
-    show_private = [ui, weak = std::weak_ptr(dialog_), this](bfbc2::PrivatePage page) {
-      ui->PostTask([weak, this, page] {
-        if (auto dialog = weak.lock()) dialog->ShowPrivate(online_, page);
+    show_private = [ui, weak = std::weak_ptr(dialog_)](bfbc2::PrivatePage page) {
+      ui->PostTask([weak, page] {
+        if (auto dialog = weak.lock()) dialog->ShowPrivate(page);
       });
     };
   }
@@ -539,4 +644,64 @@ void Bfbc2RecompApp::OnTitleUnload(rex::kernel::TitleRuntime&) {
   package_view_ = {};
 }
 
-REX_TITLE_APP(Bfbc2RecompApp)
+// ---- Before the game: its files' page, when they are not there
+
+namespace {
+
+class FilesPage final : public rex::ui::DialogBase {
+ public:
+  explicit FilesPage(bfbc2::OnlineMode& online) : pages_(online) { pages_.OnlyFiles(); }
+  bool Draw(ImGuiIO& io) override {
+    pages_.Draw(io, nullptr, true);
+    return true;
+  }
+  bool WantsExclusiveInput() const override { return true; }
+
+ private:
+  bfbc2::PcPages pages_;
+};
+
+}  // namespace
+
+bool Bfbc2RecompApp::FilesMissing() const {
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+  if (native_x_renderer::ToolModeRequested()) return false;
+#endif
+  if (bfbc2::host::ServerMode() || rex::app::IsShutdownRequested()) return false;
+  // Another version of them is the SDK's to refuse: it says which one it needs.
+  const auto& files = bfbc2::install::GetLayout().files;
+  std::error_code error;
+  return !std::filesystem::is_regular_file(files / "default.xex", error) ||
+         !std::filesystem::is_regular_file(files / "game.xex", error);
+}
+
+void Bfbc2RecompApp::ChooseFiles() {
+#ifdef BFBC2_HAS_NATIVE_X_RENDERER
+  auto* ui = FindUI();
+  if (!ui || ui->IsHeadless()) return;
+  REXLOG_INFO("The game's files are not in '{}': the page to choose them opens", Utf8(bfbc2::install::GetLayout().files));
+  // With the SDK's own renderer its presenter draws the page.
+  const bool native = rex::cvar::GetFlagByName("gpu.driver") == "native";
+  auto window = ui->GetNativeWindow();
+  if (native && (!window || !native_x_renderer::StartPreGamePresenter(window->window))) return;
+  FilesPage page(online_);
+  {
+    // Until the page starts the program anew with the files, or it is closed.
+    const auto shown = ui->AddDialog(page);
+    while (RunFrame()) native_x_renderer::PresentPreGameFrame();
+  }
+  bfbc2::install::Cancel();
+  native_x_renderer::StopPreGamePresenter();
+  if (!rex::app::IsShutdownRequested()) rex::app::RequestShutdown(0);  // else the restart that was asked for
+#endif
+}
+
+static int GameMain(Bfbc2RecompApp& app, const rex::CLIArgList& args) {
+  if (app.Init(args)) {
+    if (app.FilesMissing()) app.ChooseFiles();
+    if (app.LaunchTitle()) app.Run();
+  }
+  return app.Shutdown();
+}
+
+REX_TITLE_APP_MAIN(Bfbc2RecompApp, GameMain)

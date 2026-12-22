@@ -17,7 +17,8 @@
     "rexglue-v015-wsa-event-select.patch",
     "rexglue-v015-keyboard-pad-feed.patch",
     "rexglue-v015-quad-predication.patch",
-    "rexglue-v015-bc2-native-color-range.patch"
+    "rexglue-v015-bc2-native-color-range.patch",
+    "rexglue-v015-input-pump-no-wait.patch"
   ],
   "imgui": {
     "repo": "https://github.com/ocornut/imgui.git",

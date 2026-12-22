@@ -37,6 +37,7 @@ struct Nav {
   uint32_t grid = 0;  // the object with gridData and moveCursor
   int tab = -1, tabs = 0;
   bool every_frame = false;  // it moves by itself
+  std::string players;       // the names on the scoreboard, \n after each
   int settle = 0;            // ms that the page's selection moves before it takes a button
 };
 struct Place {

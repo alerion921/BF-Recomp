@@ -351,6 +351,8 @@ struct State {
   std::array<Clock::time_point, kKeyCount> repeat{};
   bool left = false, right = false;
   float x = -1, y = -1;
+  float raw_x = -1, raw_y = -1;  // the input system's last word on the pointer
+  bool moved = false;            // it moved since the game's menu has it
   // A row or heading that was clicked: the selection is stepped there.
   bool going = false, enter = false;
   int pressed = 0;
@@ -376,7 +378,8 @@ struct State {
   int tab = -1;  // the tab to go to
   Clock::time_point tab_since{}, tab_step{};
   Clock::time_point built{};  // the page's sheet
-  std::string page_text, dialog_text;
+  std::string page_text, dialog_text, players;
+  uint32_t typed = 0;  // what was taken of the form's text
   std::string level_page;  // as the last poll found them (pages::Place)
   bool browser = false;
   uint32_t version = 0;
@@ -725,7 +728,7 @@ void Activate(bool on) {
 void PausePoll(Apt& apt, bfbc2::UiBridge& bridge, uint32_t root, uint32_t common, bool start, bool up, bool any,
                Clock::time_point now) {
   if (!start) g.given_up = false;
-  if ((start && !g.given_up) || (any && !g.page_text.empty())) g.known_at = now;
+  if ((start && !g.given_up) || (any && (!g.page_text.empty() || g.browser))) g.known_at = now;
   // Between two pages it stays hidden for a moment.
   const bool cover = any && now - g.known_at < milliseconds(1200) && !(start && g.given_up);
   if (cover) {
@@ -805,6 +808,36 @@ void DialogKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t code) {
   }
 }
 
+// A form with text to type is filled in by the program's own page (bfbc2_page_view.cpp), which has the keyboard then.
+bool FormUp() { return g.dialog_text.starts_with("form"); }
+
+void StepForm(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge) {
+  if (const uint32_t version = bridge.typed_version.load(std::memory_order_acquire); version != g.typed) {
+    while (bridge.typed_lock.test_and_set(std::memory_order_acquire)) {}
+    const bfbc2::UiBridge::Typed typed = bridge.typed;
+    bridge.typed_lock.clear(std::memory_order_release);
+    g.typed = version;
+    uint32_t dice = apt.Variable("dice");
+    if (!apt.Defined(dice)) dice = apt.Member(apt.Variable("_global"), "dice");
+    const uint32_t stack = apt.Path(dice, {"Dialog", "dialogClip", "_dlg_screen"});
+    const uint32_t dialog = apt.Path(apt.At(stack, apt.Length(stack) - 1), {"dlg"});
+    if (dialog && typed.field < 2) {
+      // As the system's keyboard gives its text back.
+      apt.InvokeOn(dialog, "userInputResponse", {apt.Make(typed.field ? "password" : "email"), apt.Make(typed.text)});
+    } else if (dialog) {
+      // A tick: to its row, then left (no) or right (yes).
+      for (int i = 0; i < 4; ++i) {
+        const int at = int(apt.Number(dialog, "currentMenuPos", typed.field));
+        if (at == typed.field) break;
+        apt.InvokeOn(dialog, at < typed.field ? "dpaddown" : "dpadup", {});
+      }
+      apt.InvokeOn(dialog, typed.text[0] == '1' ? "dpadright" : "dpadleft", {});
+    }
+    g.polled = {};
+  }
+  if (const int press = bridge.form_press.exchange(0)) apt.Press(ui, uint32_t(press));
+}
+
 // A page that is not one of ours, once for each: the game's own is shown.
 void NotKnown(Apt& apt, const bfbc2::pages::Place& place, bool up, Clock::time_point now) {
   if (!g.page_text.empty() || !up) g.unknown_since = now;
@@ -815,7 +848,65 @@ void NotKnown(Apt& apt, const bfbc2::pages::Place& place, bool up, Clock::time_p
   else name += apt.String(place.menu);
   if (told.size() > 30 || std::ranges::find(told, name) != told.end()) return;
   told.push_back(name);
+  // What it has, to tell it by.
+  const uint32_t owner = apt.Member(place.common, "dpadVObj");
+  for (const char* part : {"page", "mainmenu", "mmTexts", "levelList", "menu_sp", "menu_main", "menu_game", "spmenu", "gamemenu",
+                           "gameMenu", "cmenu", "extraMenu", "devmenu", "detailmenu", "splist", "friendlist", "gridData", "slots",
+                           "gameList", "_entries", "_data"}) {
+    if (apt.Defined(owner) && apt.Defined(apt.Member(owner, part))) name += std::string(" ") + part;
+  }
   REXLOG_WARN("[GameUI] the page '{}' is not one of the PC ones: the game's own is shown", name);
+}
+
+// ---- PS Restored's servers, from its plugin's own list (build 3.0: this build has its code, so the places are fixed).
+// The plugin asks the servers' service for them and keeps up to 100; its own page shows four at a time.
+constexpr uint32_t kPsr = 0x93015144;
+constexpr uint32_t kPsrSignedIn = kPsr + 4, kPsrTold = kPsr + 0x0C, kPsrAll = kPsr + 0x10, kPsrGot = kPsr + 0x14,
+                   kPsrCount = kPsr + 0x18, kPsrFirst = kPsr + 0x1C, kPsrWait = kPsr + 0x20, kPsrAsk = kPsr + 0x28,
+                   kPsrChanged = kPsr + 0x2C, kPsrState = kPsr + 0x30, kPsrList = kPsr + 0x44, kPsrSize = 0x58;
+
+void ReadServers(Apt& apt, bfbc2::UiBridge& bridge) {
+  const auto text = [&](uint32_t at, char* to, size_t room) {
+    size_t n = 0;
+    for (; n + 1 < room; ++n) {
+      const uint32_t word = apt.Word((at + uint32_t(n)) & ~3u);
+      const char c = char(word >> (24 - 8 * ((at + uint32_t(n)) & 3)));
+      if (!c) break;
+      to[n] = c;
+    }
+    to[n] = 0;
+  };
+  static std::array<bfbc2::UiBridge::Server, bfbc2::UiBridge::kMaxServers> now;
+  const int count = std::min<int>(int(apt.Word(kPsrCount)), bfbc2::UiBridge::kMaxServers);
+  for (int i = 0; i < count; ++i) {
+    const uint32_t at = kPsrList + uint32_t(i) * kPsrSize;
+    auto& s = now[size_t(i)];
+    s = {};
+    text(at + 0x08, s.name, 34);
+    text(at + 0x2A, s.map, 20);
+    text(at + 0x3E, s.mode, 18);
+    s.players = uint16_t(apt.Word(at + 0x50));
+    s.most = uint16_t(apt.Word(at + 0x54));
+    s.id = apt.Word(at);
+  }
+  const uint32_t state = apt.Word(kPsrState);
+  bridge.server_state = apt.Word(kPsrSignedIn) == 0 ? -1 : int(std::min(state, 2u));
+  while (bridge.servers_lock.test_and_set(std::memory_order_acquire)) {}
+  const bool same = bridge.server_count == count && !std::memcmp(bridge.servers.data(), now.data(), size_t(count) * sizeof(now[0]));
+  if (!same) {
+    std::copy_n(now.begin(), count, bridge.servers.begin());
+    bridge.server_count = count;
+  }
+  bridge.servers_lock.clear(std::memory_order_release);
+  if (!same) bridge.servers_version.fetch_add(1);
+}
+
+// What the plugin's own "refresh" row does.
+void AskServers(Apt& apt) {
+  for (uint32_t at : {kPsrTold, kPsrWait, kPsrFirst, kPsrGot, kPsrCount, kPsrState}) apt.Put(at, 0);
+  apt.Put(kPsrAll, 0xFFFFFFFF);
+  apt.Put(kPsrAsk, 1);
+  apt.Put(kPsrChanged, 1);
 }
 
 // Toward the row that was clicked, then its button.
@@ -936,7 +1027,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   // In a level the in-game menu is seen soon enough to be hidden before it has faded in.
   const bool in_level = bfbc2::ReadSetting<int32_t>("bfbc2.client_phase", 0) == 2;
   const bool poll = g.covered || now - g.polled >= milliseconds(in_level ? 12 : 50);
-  const bool work = bridge->pause_back.load() || bridge->pause_choose.load() || bridge->sound.load() || bridge->leave.load() || g.frames_to_leave || screen != g.screen_was_open ||
+  const bool work = bridge->form_press.load() || bridge->typed_version.load() != g.typed || bridge->browse_join.load() || bridge->browse_back.load() || bridge->browse_refresh.load() || g.browser || bridge->pause_back.load() || bridge->pause_choose.load() || bridge->sound.load() || bridge->leave.load() || g.frames_to_leave || screen != g.screen_was_open ||
                     std::ranges::any_of(bridge->options, [](const auto& o) { return o.changed.load(); });
   if (!poll && !work && !g.active) return;
 
@@ -1004,6 +1095,8 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     else if (!bridge->main_menu.load() && ReadEntries(apt, *bridge, main)) bridge->main_menu = 1;
     g.level_page = place.level_page;
     g.browser = place.browser;
+    bridge->browser_up = place.browser;
+    if (place.browser) ReadServers(apt, *bridge);
     // The question on top and the page under it, for the PC ones.
     bool raw = false;
     if (std::string question = dialog ? bfbc2::pages::Dialog(apt, raw) : std::string(); question != g.dialog_text) {
@@ -1017,9 +1110,18 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     if (now - g.built >= milliseconds(100)) {
       g.built = now;
       std::string text;
-      if (in_level ? !place.level_page.empty() && !start && !options_page : up && !main_up && !options_page) {
+      if (place.browser) {
+        // The program's own page is there (bfbc2_server_page.cpp).
+      } else if (in_level ? !place.level_page.empty() && !start && !options_page : up && !main_up && !options_page) {
         bfbc2::pages::Nav nav;
         text = bfbc2::pages::Build(apt, place, nav);
+        if (!nav.players.empty() && nav.players != g.players) {
+          g.players = nav.players;
+          while (bridge->match_lock.test_and_set(std::memory_order_acquire)) {}
+          CopyText(bridge->match_players, sizeof(bridge->match_players), g.players);
+          bridge->match_lock.clear(std::memory_order_release);
+          bridge->match_version.fetch_add(1);
+        }
         if (nav.every_frame) g.built = now - milliseconds(84);  // its text moves 30 times a second
         if (text.empty() && !raw) NotKnown(apt, place, up, now);
       }
@@ -1055,6 +1157,27 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     g.step_at = now;
     g.used = now;
   }
+  if (g.browser) {
+    if (bridge->browse_refresh.exchange(false)) AskServers(apt);
+    if (bridge->browse_back.exchange(false)) apt.Press(ui, kB);
+    if (const int join = bridge->browse_join.exchange(0); join > 0 && join <= int(apt.Word(kPsrCount))) {
+      // Its page from this server on: the server is the first of the four, under the row that leads back.
+      apt.Put(kPsrFirst, uint32_t(join - 1));
+      g.click = {true, 0, 1, uint32_t(kA), now, now, {}};
+    }
+    if (g.click.on) {
+      place.menu = apt.Member(common, "currentMenu");
+      place.level_page = g.level_page;
+      place.browser = true;
+      place.in_level = in_level;
+      StepClick(apt, ui, place, now);
+    }
+  } else {
+    bridge->browse_join = 0;
+    bridge->browse_back = bridge->browse_refresh = false;
+  }
+  if (FormUp()) StepForm(apt, ui, *bridge);
+  else bridge->form_press = 0, g.typed = bridge->typed_version.load();
   const int row = bridge->pause_choose.exchange(0);
   if ((bridge->pause_back.exchange(false) || row == 1) && g.covered) {
     // Back to the game: the page's own way out, and the page is gone in the same step.
@@ -1080,9 +1203,10 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   // Ours are drawn over the game's page: then a click means what is drawn.
   const bool ours = bridge->page_sheet.version.load() || bridge->dialog_sheet.version.load();
   if (!g.active || screen || covered) {
-    g.click.on = false;
+    if (!g.browser) g.click.on = false;  // the join of a server goes on
     g.tab = -1;
     bridge->pointer_x = bridge->pointer_y = -1;
+    g.moved = false;
     if (screen || covered) {
       Hover(*bridge, nullptr);
       g.seed = true;
@@ -1100,10 +1224,18 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   // The pointer on the stage: 16:9 in the middle of the window.
   const rex::PointerState pointer = in->GetPointer();
   bool over = false;
-  if (pointer.has_position && pointer.window_width > 16 && pointer.window_height > 16) {
-    const float s = std::min(pointer.window_width / 1280.0f, pointer.window_height / 720.0f);
-    const float x = (pointer.x - (pointer.window_width - 1280.0f * s) * 0.5f) / s;
-    const float y = (pointer.y - (pointer.window_height - 720.0f * s) * 0.5f) / s;
+  if (pointer.has_position && (pointer.x != g.raw_x || pointer.y != g.raw_y)) {
+    g.raw_x = pointer.x;
+    g.raw_y = pointer.y;
+    g.moved = true;
+  }
+  // Until it moves here it is where the program's own menus saw it last: the page may have opened under it.
+  const float mouse_x = bridge->mouse_x.load(), mouse_y = bridge->mouse_y.load();
+  const bool from_menus = !g.moved && mouse_x >= 0 && mouse_y >= 0;
+  if (from_menus || (pointer.has_position && pointer.window_width > 16 && pointer.window_height > 16)) {
+    const float s = std::max(0.01f, std::min(pointer.window_width / 1280.0f, pointer.window_height / 720.0f));
+    const float x = from_menus ? mouse_x : (pointer.x - (pointer.window_width - 1280.0f * s) * 0.5f) / s;
+    const float y = from_menus ? mouse_y : (pointer.y - (pointer.window_height - 720.0f * s) * 0.5f) / s;
     over = x >= 0 && y >= 0 && x < 1280 && y < 720;
     g.x = x;
     g.y = y;
@@ -1147,7 +1279,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       press = true;
       g.repeat[i] = now + milliseconds(110);
     }
-    if (!press) continue;
+    if (!press || FormUp()) continue;
     g.used = now;
     g.going = g.click.on = false;
     g.built = {};
@@ -1166,21 +1298,21 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     apt.Press(ui, code);
   }
   g.held = held;
-  if (wheel && !bridge->dialog_sheet.version.load()) {
+  if (wheel && !FormUp() && !bridge->dialog_sheet.version.load()) {
     g.used = now;
     g.going = false;
     g.click.on = false;
     g.built = {};
     for (int i = 0; i < std::abs(wheel); ++i) apt.Press(ui, wheel > 0 ? kUp : kDown);
   }
-  if (back) {
+  if (back && !FormUp()) {
     g.used = now;
     g.going = g.click.on = false;
     g.built = {};
     if (bridge->dialog_sheet.version.load()) DialogKey(apt, ui, *bridge, kB);
     else apt.Press(ui, kB);
   }
-  if (clicked) {
+  if (clicked && !FormUp()) {
     g.used = now;
     place.menu = apt.Member(common, "currentMenu");
     place.level_page = g.level_page;

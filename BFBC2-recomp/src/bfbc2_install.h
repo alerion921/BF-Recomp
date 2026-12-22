@@ -1,0 +1,75 @@
+#pragma once
+
+// The game's files without the launcher: what is there, what is missing, and putting it in place from a disc image,
+// an extracted folder, Xbox 360 packages or archives of those. The folders are the launcher's (Games\bfbc2: files,
+// dlc, title-update, userdata), so both work on the same installation.
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace bfbc2::install {
+
+struct Layout {
+  std::filesystem::path root;     // Games\bfbc2: the folder over the program's "app", else the program's own
+  std::filesystem::path files;    // the disc's files
+  std::filesystem::path dlc;      // unpacked packs, and title updates beside them
+  std::filesystem::path updates;
+  std::filesystem::path user;     // the user data the game runs with
+};
+Layout DefaultLayout();
+void SetLayout(Layout layout);
+const Layout& GetLayout();
+
+// The disc's three programs are there and are the ones this build was made from.
+bool GameInstalled(const std::filesystem::path& files);
+
+struct Part {
+  enum Id { kGame, kUpdate3, kTitleUpdate, kPlugin, kUpdate2, kUpdate1, kVip, kParts } id;
+  enum State { kMissing, kWrong, kInstalled, kIncluded } state = kMissing;
+  bool required = false;       // to play at all (the disc), or online (the rest of them)
+  const char* name;
+  const char* about;           // what it brings
+  const char* source;          // what to look for
+  std::string detail;          // what is wrong, or where it is
+};
+// Read again when something was installed. Cheap enough for the UI thread.
+const std::vector<Part>& Overview(bool refresh = false);
+bool ReadyOnline();
+
+enum class Pick { kDisc, kFiles, kFolder };
+// The system's own dialog on a thread of its own; what is chosen is installed.
+void Browse(Pick pick, void* window);
+bool Install(std::vector<std::filesystem::path> sources);
+void Cancel();
+
+struct Progress {
+  bool running = false, picking = false;
+  bool finished = false, failed = false;
+  bool restart = false;     // something the running game has not loaded was installed
+  bool game = false;        // the disc's files were installed
+  double part = -1;         // 0 to 1, or -1: not known
+  std::string text;         // what it does now
+  std::string result;       // how it ended
+  uint32_t version = 0;     // counted at each end
+};
+Progress GetProgress();
+
+// The licences and links that the launcher makes before each start.
+void PrepareUserData();
+
+// A dedicated server's own user data: the same content by links, without the saves and the online plugin.
+bool PrepareServerData(const std::filesystem::path& user);
+
+// The disc has the campaign's saves under a profile id; this is the one to play with: the newest save's, else one made
+// from the name (as the launcher makes it).
+std::string ProfileIdFor(const std::string& name);
+std::string CleanPlayerName(std::string_view name);
+
+// The name that was chosen in the game (player.txt beside the user data). It counts until the launcher gives another
+// one than it gave then.
+std::string ChosenName(const std::string& given);
+bool ChooseName(const std::string& name, const std::string& given);
+
+}  // namespace bfbc2::install

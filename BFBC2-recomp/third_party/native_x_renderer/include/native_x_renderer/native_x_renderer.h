@@ -411,4 +411,10 @@ ShaderWork GetShaderWork();
 // All the processor for that work while nothing is played (a menu that shows its progress); off: a little at a time.
 void SetShaderRush(bool on);
 
+// The program's own pages before the game (it has no game files yet), on the UI thread: a device of their own on the
+// window, one frame a call. The program starts itself anew afterwards. native_window: the Win32 window.
+bool StartPreGamePresenter(void* native_window);
+void PresentPreGameFrame();
+void StopPreGamePresenter();
+
 }  // namespace native_x_renderer

@@ -20,6 +20,9 @@ std::string MenuText(std::string_view key);
 // A field of a page's sheet (bfbc2_game_pages.h): a key, or words; \x1f starts what goes into it.
 std::string FieldText(std::string_view field);
 std::string Upper(std::string text);
+// What an entry of a menu does, in a sentence or two: by its text key, or by the names of our own pages' controls
+// ("host/port"). Empty when there is nothing to say.
+std::string MenuHint(std::string_view key);
 
 // Drawing in stage units, 1280 x 720 as the game's movies.
 struct Stage {
@@ -80,18 +83,33 @@ void Words(const Stage& s, float x, float y, float w, float h, const std::string
 float KeyCap(const Stage& s, float x, float y, const std::string& key, bool lit = false);
 float KeyWidth(const Stage& s, const std::string& key);
 void Arrow(const Stage& s, float x, float y, bool right, ImU32 color);
+// A line to type into, with its name above it. hint: shown while it is empty.
+void Field(const Stage& s, float x, float y, float w, const std::string& name, const std::string& text, bool here, bool over,
+           const std::string& hint = {});
+// A bar that fills, or runs when part is below 0.
+void Progress(const Stage& s, float x, float y, float w, float part);
+// A tick box's square.
+void Tick(const Stage& s, float x, float y, bool on, bool here);
 // What the keys do, along the bottom. Each has its place in areas, for the pointer; returns the one it is over, or -1.
 struct Prompt {
   std::string key, text;
 };
 int Prompts(const Stage& s, float right, const std::vector<Prompt>& prompts, float mx, float my, std::vector<ImVec4>* areas = nullptr);
+// The box at the bottom right with what the chosen entry does. After the prompts: it keeps clear of them.
+void Hint(const Stage& s, const std::string& title, const std::string& text);
 // The dark sheet over the left half in a level: the rest and the game's map stay in sight.
 void HalfSheet(const Stage& s, const ImVec2& size);
 
 }  // namespace look
 
-// A window over the whole screen that the menus draw on; End() follows in any case.
-bool BeginScreen(const char* name, const ImVec2& size);
+// What is typed goes to the end of text: letters, Backspace, Ctrl+Backspace, Ctrl+V. most: its longest, in bytes.
+// allowed: which characters, all of them without it. True when it changed.
+bool TypeInto(ImGuiIO& io, std::string& text, size_t most, bool (*allowed)(char) = nullptr);
+
+// A window over the whole screen that the menus draw on; End() follows in any case. mouse: it takes the mouse for
+// itself. Without it the mouse goes on to the game's side: the game's pages and questions are clicked there
+// (bfbc2_game_ui.cpp), and a window of ours under the pointer would keep every move, click and turn of the wheel.
+bool BeginScreen(const char* name, const ImVec2& size, bool mouse = true);
 bool Pressed(std::initializer_list<ImGuiKey> keys, bool repeat);
 
 }  // namespace bfbc2

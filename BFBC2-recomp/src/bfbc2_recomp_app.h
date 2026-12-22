@@ -17,6 +17,10 @@ class Bfbc2RecompApp final : public rex::app::TitleApp {
   rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override;
   void OnTitleUnload(rex::kernel::TitleRuntime& title) override;
 
+  // The game's own programs are not there: a page to choose the disc image comes instead of the game.
+  bool FilesMissing() const;
+  void ChooseFiles();
+
  private:
   bfbc2::EffectivePackageView package_view_;
   bfbc2::OnlineMode online_;

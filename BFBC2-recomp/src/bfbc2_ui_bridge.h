@@ -114,8 +114,55 @@ struct UiBridge {
   std::atomic_flag hits_lock = ATOMIC_FLAG_INIT;
   std::array<Hit, kMaxHits> hits{};
   int hit_count = 0;
+  // The servers of PS Restored as its plugin has them, while its browser is up (bfbc2_server_page.cpp shows them).
+  struct Server {
+    char name[36], map[24], mode[20];
+    uint16_t players, most;
+    uint32_t id;
+  };
+  static constexpr int kMaxServers = 100;
+  // Held for a copy only.
+  std::atomic_flag servers_lock = ATOMIC_FLAG_INIT;
+  std::array<Server, kMaxServers> servers{};
+  int server_count = 0;
+  std::atomic<int> server_state{-1};      // -1 not signed in, 0 asking, 1 there, 2 no answer
+  std::atomic<uint32_t> servers_version{0};
+  std::atomic<bool> browser_up{false};    // the plugin's browser is open in the game's menu behind ours
+  std::atomic<int> browse_join{0};        // join one of servers: its place + 1
+  std::atomic<bool> browse_refresh{false}, browse_back{false};
+
+  // Hosting (bfbc2_server.cpp in the game module): what the game's own server does with a match. The maps are played in
+  // turn, folder names as MP_001; empty: the game's way.
+  struct Hosting {
+    std::atomic<bool> on{false};
+    char maps[32][24]{};
+    int map_count = 0, map = 0;             // the one that is played
+    std::atomic<int> port{0};               // the server's own UDP port
+    std::atomic<int> tickets{100};          // of the level's own, in percent
+    std::atomic<int> round{0};              // counted at each change of the map
+  };
+  Hosting hosting;
+  std::atomic<int> players_seen{0};         // addresses that sent the server something in the last seconds
+
+  // The names on the scoreboard of the match (for the friends page), \n between them.
+  std::atomic_flag match_lock = ATOMIC_FLAG_INIT;
+  char match_players[2048]{};
+  std::atomic<uint32_t> match_version{0};
+
+  // A form of the game's with text to type: the licence, an account's, a code (bfbc2_page_view.cpp).
+  struct Typed {
+    int field;
+    char text[128];
+  };
+  std::atomic_flag typed_lock = ATOMIC_FLAG_INIT;
+  Typed typed{};
+  std::atomic<uint32_t> typed_version{0};
+  std::atomic<int> form_press{0};           // a button of it, by its code
+
   // Where the pointer is on the stage while the game's menus have it.
   std::atomic<float> pointer_x{-1}, pointer_y{-1};
+  // Where the program's own menus see it, on the same stage: known before it moves on a page that just opened.
+  std::atomic<float> mouse_x{-1}, mouse_y{-1};
   // Counted at each update of the game's interface.
   std::atomic<uint32_t> updates{0};
   // What the pointer is over in the game's menu, in stage units (1280 x 720).

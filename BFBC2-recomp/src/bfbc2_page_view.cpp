@@ -488,7 +488,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   UiBridge& bridge = GetUiBridge();
   if (io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return;
   game_font::Update(*io.Fonts);
-  if (!BeginScreen("##bfbc2-page", io.DisplaySize)) {
+  if (!BeginScreen("##bfbc2-page", io.DisplaySize, false)) {
     ImGui::End();
     return;
   }
@@ -643,7 +643,24 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     c.Fit(kLeft, ny, right - kLeft, FieldText(Field(*note, 1)), 17, c.note);
     ny -= 24;
   }
-  if (!hint.empty()) c.Fit(kLeft, 620, right - kLeft, hint, 16, c.grey);
+  // What the row under the pointer is, or else the chosen one, by the game's own words when it has some.
+  std::string about = Field(*title, 2);
+  bool pointed = false;
+  for (const List& l : lists) {
+    if (!l.focus) continue;
+    for (const Row& row : l.rows) {
+      if (Has(row.flags, 's') && !row.cells.empty() && (!hint.empty() || !MenuHint(row.cells[0]).empty())) about = row.cells[0];
+    }
+  }
+  for (const List& l : lists) {
+    for (const Row& row : l.rows) {
+      const uint32_t action = MakeAction(UiAction::kRow, uint32_t(l.id), uint32_t(row.index));
+      const auto hit = std::ranges::find(hits_, action, &Hit::action);
+      if (hit == hits_.end() || !c.Over(hit->x, hit->y, hit->w, hit->h) || row.cells.empty() || Has(row.flags, 's')) continue;
+      if (const std::string words = MenuHint(row.cells[0]); !words.empty()) about = row.cells[0], hint = words, pointed = true;
+    }
+  }
+  if (hint.empty() && !pointed) hint = MenuHint(about);
   if (wait) DrawLoading(c, *wait);
 
   // What the keys do here; each can be clicked.
@@ -654,12 +671,105 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   for (size_t i = 0; i < areas.size(); ++i) {
     c.Take(areas[i].x, areas[i].y, areas[i].z, areas[i].w, MakeAction(UiAction::kPrompt, 0, uint32_t(Int(Field(*prompts[i], 1)))));
   }
+  if (!cover) look::Hint(s, FieldText(about), hint);
   ImGui::End();
+}
+
+void PageView::DrawForm(ImGuiIO& io, const Canvas& c) {
+  UiBridge& bridge = GetUiBridge();
+  const Stage& s = c.s;
+  const Line& head = dialog_.lines.front();
+  const Line* text = nullptr;
+  std::vector<const Line*> fields, checks, buttons;
+  for (const Line& line : dialog_.lines) {
+    if (line[0] == "text") text = &line;
+    if (line[0] == "field") fields.push_back(&line);
+    if (line[0] == "check") checks.push_back(&line);
+    if (line[0] == "button") buttons.push_back(&line);
+  }
+  const auto send = [&](int field, const std::string& value) {
+    while (bridge.typed_lock.test_and_set(std::memory_order_acquire)) {}
+    bridge.typed.field = field;
+    std::snprintf(bridge.typed.text, sizeof(bridge.typed.text), "%s", value.c_str());
+    bridge.typed_lock.clear(std::memory_order_release);
+    bridge.typed_version.fetch_add(1, std::memory_order_release);
+  };
+  const std::string name = Field(head, 1) + std::to_string(fields.size());
+  if (name != form_name_) {
+    form_name_ = name;
+    form_scroll_ = 0;
+    form_text_.clear();
+    for (const Line* line : fields) form_text_.push_back(Field(*line, 3));
+    form_.Reset(fields.empty() ? "button0" : "field0");
+  }
+  form_text_.resize(fields.size());
+  form_.Begin(s, io, true);
+  const bool licence = fields.empty();
+  const float w = licence ? 860.f : 620.f, h = licence ? 560.f : 170 + float(fields.size()) * 70 + float(checks.size()) * 38 + (text ? 60 : 0);
+  const float x = 640 - w * 0.5f, y0 = 360 - h * 0.5f, in = x + 28, iw = w - 56;
+  s.list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(0, 0, 0, 170));
+  s.Box(x, y0, w, h, IM_COL32(14, 14, 14, 255));
+  s.Box(x, y0, w, 3, c.orange);
+  std::string title = Upper(FieldText(Field(head, 1)));
+  if (title.empty()) title = licence ? "LICENCE" : "ACCOUNT";
+  c.Fit(in, y0 + 20, iw, title, 28, c.orange);
+  float y = y0 + 64;
+  if (licence) {
+    // The long text, with the wheel, the arrows and the pages' keys.
+    const float room = h - 64 - 74;
+    const std::string words = text ? FieldText(Field(*text, 1)) : std::string();
+    if (Pressed({ImGuiKey_UpArrow, ImGuiKey_W}, true)) form_scroll_ -= 40;
+    if (Pressed({ImGuiKey_DownArrow, ImGuiKey_S}, true)) form_scroll_ += 40;
+    if (Pressed({ImGuiKey_PageUp}, true)) form_scroll_ -= room - 40;
+    if (Pressed({ImGuiKey_PageDown}, true)) form_scroll_ += room - 40;
+    if (Pressed({ImGuiKey_Home}, false)) form_scroll_ = 0;
+    if (Pressed({ImGuiKey_End}, false)) form_scroll_ = form_height_;
+    form_scroll_ = std::clamp(form_scroll_ - form_.wheel() * 80, 0.0f, std::max(0.0f, form_height_ - room));
+    s.Box(in - 10, y - 6, iw + 20, room + 6, s.Color(255, 255, 255, 12));
+    s.list->PushClipRect(s.At(in, y), s.At(in + iw, y + room), true);
+    form_height_ = s.WriteWrapped(in, y - form_scroll_, iw - 14, words.empty() ? "The game has not read its licence yet." : words, 16, c.white) + 12;
+    s.list->PopClipRect();
+    if (form_height_ > room) {
+      const float bar = std::max(24.0f, room * room / form_height_);
+      s.Box(in + iw + 2, y, 3, room, s.Color(255, 255, 255, 30));
+      s.Box(in + iw + 2, y + (room - bar) * form_scroll_ / (form_height_ - room), 3, bar, c.orange);
+    }
+  } else if (text) {
+    y += s.WriteWrapped(in, y, iw, FieldText(Field(*text, 1)), 17, c.white) + 14;
+  }
+  bool next = false;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const Line& line = *fields[i];
+    const std::string id = "field" + std::to_string(i);
+    bool done = false;
+    if (next) form_.Choose(id), next = false;
+    if (form_.Text(id, in, y, iw, FieldText(Field(line, 2)), form_text_[i], 100, {}, nullptr, Field(line, 4) == "1", &done)) {
+      send(Int(Field(line, 1)), form_text_[i]);
+    }
+    if (done) next = true;  // Enter goes on
+    y += 70;
+  }
+  if (next) form_.Choose("button0");
+  for (size_t i = 0; i < checks.size(); ++i) {
+    bool on = Field(*checks[i], 3) == "1";
+    if (form_.Tick("check" + std::to_string(i), in, y, iw, FieldText(Field(*checks[i], 2)), on)) send(Int(Field(*checks[i], 1)), on ? "1" : "0");
+    y += 38;
+  }
+  const float bw = std::min(260.0f, (iw - 10 * float(buttons.size())) / float(std::max<size_t>(1, buttons.size())));
+  int press = 0;
+  for (size_t i = 0; i < buttons.size(); ++i) {
+    const int code = Int(Field(*buttons[i], 1));
+    if (form_.Button("button" + std::to_string(i), in + float(i) * (bw + 10), y0 + h - 60, bw, FieldText(Field(*buttons[i], 2)), false, 'c', 38)) press = code;
+    if (code == int(apt::kB) && form_.back()) press = code;
+  }
+  if (press) bridge.form_press = press;
+  form_.End();
 }
 
 void PageView::DrawDialog(ImGuiIO& io) {
   if (!dialog_up() || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) {
     dialog_fade_ = 0;
+    form_name_.clear();
     if (quiet_) hits_.clear();
     Publish();
     return;
@@ -668,35 +778,67 @@ void PageView::DrawDialog(ImGuiIO& io) {
   UiBridge& bridge = GetUiBridge();
   game_font::Update(*io.Fonts);
   dialog_fade_ = std::min(1.0f, dialog_fade_ + io.DeltaTime * 10);
+  const Line& head = dialog_.lines.front();
+  if (head[0] == "form") {
+    // A window of its own, over the others.
+    if (BeginScreen("##bfbc2-form", io.DisplaySize)) {
+      ImGui::SetWindowFocus();
+      const Canvas c(StageOf(ImGui::GetForegroundDrawList(), io.DisplaySize, dialog_fade_), -1, -1, &hits_);
+      DrawForm(io, c);
+    }
+    ImGui::End();
+    Publish();
+    return;
+  }
   ImDrawList* list = ImGui::GetForegroundDrawList();
   const Canvas c(StageOf(list, io.DisplaySize, dialog_fade_), bridge.pointer_x.load(), bridge.pointer_y.load(), &hits_);
   const Stage& s = c.s;
-  const Line& head = dialog_.lines.front();
   const std::string title = Upper(FieldText(Field(head, 1))), text = FieldText(Field(head, 2));
   const bool busy = Field(head, 3) == "1";
-  constexpr float kX = 300, kW = 680;
-  ImFont* font = Stage::Font(false);
-  const float text_height =
-      text.empty() ? 0 : font->CalcTextSizeA(19 * s.scale, FLT_MAX, kW * s.scale, text.c_str(), text.c_str() + text.size()).y / s.scale;
-  // A band over the whole width; it covers the game's own box in the middle.
-  const float height = std::clamp(text_height + 170, 300.0f, 640.0f), y0 = 360 - height * 0.5f;
-  list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(0, 0, 0, 120));
-  list->AddRectFilled(ImVec2(0, s.At(0, y0).y), ImVec2(io.DisplaySize.x, s.At(0, y0 + height).y), IM_COL32(14, 14, 14, 255));
-  list->AddRectFilled(ImVec2(0, s.At(0, y0).y), ImVec2(io.DisplaySize.x, s.At(0, y0 + 3).y), c.orange);
-  list->AddRectFilled(ImVec2(0, s.At(0, y0 + height - 1).y), ImVec2(io.DisplaySize.x, s.At(0, y0 + height).y), s.Color(255, 255, 255, 50));
-  const float block = (title.empty() ? 0.f : 46.f) + text_height + 58;
-  float y = y0 + std::max(24.0f, (height - block) * 0.5f);
-  if (!title.empty()) {
-    c.Fit(kX, y, kW, title, 30, c.orange);
-    y += 46;
+  std::string picture;
+  float buttons = 0;
+  int count = 0;
+  for (const Line& line : dialog_.lines) {
+    if (line[0] == "image") picture = Field(line, 1);
+    if (line[0] != "button") continue;
+    buttons += std::max(150.0f, s.Width(Upper(FieldText(Field(line, 2))), look::kText) + 44) + 10;
+    ++count;
   }
-  if (!text.empty()) y += s.WriteWrapped(kX, y, kW, text, 19, c.white) + 24;
+  // As large as what it says; a word that the game loads or saves is a small box.
+  ImFont* font = Stage::Font(false);
+  const auto size_of = [&](const std::string& words, float size, float wrap) {
+    const ImVec2 v = font->CalcTextSizeA(size * s.scale, FLT_MAX, wrap * s.scale, words.c_str(), words.c_str() + words.size());
+    return ImVec2(v.x / s.scale, v.y / s.scale);
+  };
+  const float size = busy && !count ? 18.f : 19.f;
+  const float widest = text.size() > 420 ? 760.f : 560.f;
+  const ImVec2 words = text.empty() ? ImVec2(0, 0) : size_of(text, size, widest);
+  const float title_w = title.empty() ? 0 : s.Width(title, 26);
+  const float inner = std::clamp(std::max({words.x + 4, title_w, buttons - 10, picture.empty() ? 0.f : 340.f, count ? 340.f : 220.f}), 220.0f, widest + 60);
+  const bool shown = !picture.empty() && game_images::Find(picture, true);
+  const float text_height = text.empty() ? 0 : size_of(text, size, inner).y;
+  const float pad = count ? 28.f : 22.f;
+  const float height = pad * 2 + (title.empty() ? 0 : 42) + (shown ? 164 : 0) + text_height + (busy ? 26 : 0) + (count ? look::kPlate + 26 : 0);
+  const float w = inner + 2 * pad, x0 = 640 - w * 0.5f, y0 = 360 - height * 0.5f, kX = x0 + pad, kW = inner;
+  list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(0, 0, 0, count ? 130 : 70));
+  s.Box(x0, y0, w, height, IM_COL32(16, 16, 16, 255));
+  s.Box(x0, y0, w, 3, c.orange);
+  float y = y0 + pad;
+  if (!title.empty()) {
+    c.Fit(kX, y - 2, kW, title, 26, c.orange);
+    y += 42;
+  }
+  if (shown) {
+    c.Picture(picture, kX, y, kW, 150, 255, true);
+    y += 164;
+  }
+  if (!text.empty()) y += s.WriteWrapped(kX, y, kW + 4, text, size, c.white);
   if (busy) {
     // Something the game waits for.
-    const float t = float(std::fmod(ImGui::GetTime() * 0.7, 1.0)), from = std::max(0.0f, t * 1.3f - 0.3f), to = std::min(1.0f, t * 1.3f);
-    s.Box(kX, y, kW, 5, s.Color(255, 255, 255, 45));
-    s.Box(kX + kW * from, y, kW * (to - from), 5, c.orange);
+    look::Progress(s, kX, y + 14, kW, -1);
+    y += 26;
   }
+  y += 24;
   // The arrows go through the buttons (bfbc2_game_ui.cpp); the pointer chooses the one it moves onto.
   const bool moved = c.mx != dialog_mx_ || c.my != dialog_my_;
   dialog_mx_ = c.mx;
@@ -707,7 +849,7 @@ void PageView::DrawDialog(ImGuiIO& io) {
     if (line[0] != "button") continue;
     const uint32_t code = uint32_t(Int(Field(line, 1)));
     const std::string name = Upper(FieldText(Field(line, 2)));
-    const float w = std::max(170.0f, s.Width(name, look::kText) + 44), h = look::kPlate + 4;
+    const float w = std::max(150.0f, s.Width(name, look::kText) + 44), h = look::kPlate + 2;
     const bool over = c.Over(x, y, w, h);
     if (over && moved) bridge.dialog_focus = index;
     const bool here = bridge.dialog_focus.load() == index;

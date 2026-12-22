@@ -170,6 +170,7 @@ add_library(native_x_renderer SHARED
     src/settings.cpp
     src/hotkeys.cpp
     src/driver.cpp
+    src/pregame.cpp
 )
 add_library(native_x_renderer::native_x_renderer ALIAS native_x_renderer)
 # Shared: the game's executable and its recompiled gameplay DLLs compile the hooks, which must share the

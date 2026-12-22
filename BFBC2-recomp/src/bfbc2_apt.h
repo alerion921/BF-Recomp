@@ -59,12 +59,25 @@ class Apt {
   Apt(const Apt&) = delete;
   Apt& operator=(const Apt&) = delete;
 
+  // The script engine's values come from a pool of a fixed size: what a loop asks for is given back at once.
+  size_t Mark() const { return kept_.size(); }
+  void Release(size_t mark) {
+    while (kept_.size() > mark) {
+      Virtual(kept_.back(), 4);
+      kept_.pop_back();
+    }
+  }
+
   uint32_t root() const { return root_; }
 
   uint32_t Word(uint32_t a) const {
     if (a < 0x10000) return 0;
     const auto v = memory_->Load<rex::be_u32>(a);
     return v ? static_cast<uint32_t>(*v) : 0;
+  }
+  bool Put(uint32_t a, uint32_t v) {
+    const rex::be_u32 value = v;
+    return bool(memory_->Store(a, value));
   }
   int TypeOf(uint32_t v) const { return v ? int(Word(v + 4) & 0x7F) : -1; }
   bool Defined(uint32_t v) const { return v && ((Word(v + 4) >> 27) & 1) != 0; }
@@ -112,6 +125,19 @@ class Apt {
     std::string text;
     for (uint32_t i = 0; i < 900; ++i) {
       const char c = char(base_[out + i]);
+      if (!c) break;
+      text += c;
+    }
+    return text;
+  }
+  // A long one, read where it is: String copies it into our small room.
+  std::string LongString(uint32_t value, size_t most) {
+    if (!Defined(value) || TypeOf(value) != kTypeString) return String(value);
+    const uint32_t from = Word(value + 8);
+    std::string text;
+    if (!from) return text;
+    for (uint32_t at = from + 8; text.size() < most; ++at) {
+      const char c = char(Word(at & ~3u) >> (24 - 8 * (at & 3)));
       if (!c) break;
       text += c;
     }
@@ -191,7 +217,9 @@ class Apt {
   }
   // A text made for a script's argument.
   uint32_t Make(std::string_view text) {
-    return installed_ && Text(scratch_ + 0x200, text) ? Keep(Call(sub_833F5600, {scratch_ + 0x200})) : 0;
+    if (!installed_ || (!text.empty() && !Text(scratch_ + 0x200, text))) return 0;
+    if (text.empty()) Byte(scratch_ + 0x200, 0);
+    return Keep(Call(sub_833F5600, {scratch_ + 0x200}));
   }
 
   // A button's event, down then up, as the pad's listener posts it.
@@ -240,10 +268,6 @@ class Apt {
     }
     function(call, base_);
     return call.r3.u32;
-  }
-  bool Put(uint32_t a, uint32_t v) {
-    const rex::be_u32 value = v;
-    return bool(memory_->Store(a, value));
   }
   void Byte(uint32_t a, uint8_t v) { base_[a] = v; }
   // Room for 239 characters at scratch + 16, for 1023 at scratch + 0x200.

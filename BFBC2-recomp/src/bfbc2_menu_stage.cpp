@@ -4,6 +4,8 @@
 #include <utility>
 #include <vector>
 
+#include <imgui_internal.h>
+
 #include "bfbc2_game_text.h"
 
 namespace bfbc2 {
@@ -98,7 +100,15 @@ constexpr std::pair<std::string_view, const char*> kNames[] = {
     {"PC_ROUND_OVER", "End of round"},
     {"PC_ROUND_SCORE", "This round"},
     {"PC_SERVER_BROWSER", "Server browser"},
-    {"MENU_LOCAL_MATCH", "Local match"},
+    {"MENU_HOST_GAME", "Host game"},
+    {"MENU_FRIENDS_LIST", "Friends"},
+    {"MENU_PROFILE", "My profile"},
+    {"MENU_GAME_FILES", "Game files"},
+    {"PC_FILES_OVERVIEW", "What is installed"},
+    {"PC_FILES_UPDATES", "Install DLC and updates"},
+    {"PC_FILES_DISC", "Choose the game's ISO"},
+    {"BUTTON_EULA_ACCEPT", "Accept"},
+    {"BUTTON_EDIT", "Edit"},
     // The console's save messages: the game has them under other keys.
     {"TCR_LOAD_WARNING", "Loading your player data..."},
     {"TCR_SAVE_WARNING", "Saving your player data..."},
@@ -128,7 +138,122 @@ constexpr std::pair<std::string_view, const char*> kNames[] = {
     {"MENU_EXTRAS_CREDITS_VIETNAM", "Vietnam credits"},
 };
 
+// ---- What the entries do
+
+struct HintText {
+  const char *key, *text;
+};
+constexpr HintText kHints[] = {
+    // The start menu's headings
+    {"MAINMENU_SP", "The campaign: go on, start over, choose a mission or look at what you have found."},
+    {"MAINMENU_MP", "Play against others: the servers, quick play, a match of your own, your friends and your soldier."},
+    {"MAINMENU_COOP", "Onslaught: up to four players together against the computer's soldiers."},
+    {"MAINMENU_NAM", "The Vietnam expansion: its own maps, weapons and vehicles."},
+    {"MAINMENU_EXTRAS", "The credits and other extras of the game."},
+    {"MAINMENU_SETTINGS", "Graphics, sound, mouse and keyboard, vehicles and everything the launcher can set."},
+    {"MAINMENU_QUIT", "Close the game. You are asked first."},
+    {"MENU_PROFILE", "Your name, rank and record. The player name is changed here."},
+    {"MENU_GAME_FILES", "What is installed and what is missing. The game's ISO, DLC and updates are installed from here."},
+    // Campaign
+    {"MENU_SP_RESUME_GAME", "Go on with the campaign from your last checkpoint."},
+    {"MENU_SP_NEW_GAME", "Start the campaign from the first mission. You choose how hard it is."},
+    {"MENU_SP_MY_CAMPAIGN", "Play any mission that you have reached, with what you have found in it."},
+    {"MENU_MY_CAMPAIGN", "Play any mission that you have reached, with what you have found in it."},
+    {"MENU_SP_COLLECTIBLES", "The weapons and M-COM stations that you have found, mission by mission."},
+    {"VERTICAL_COLLECTABLES", "The weapons and M-COM stations that you have found, mission by mission."},
+    // Multiplayer
+    {"PC_SERVER_BROWSER", "All the servers of PS Restored with map, mode, players and ping, and the matches that players host."},
+    {"MENU_MP_PLAY_NOW", "Choose a mode, and the game finds a server with room for you."},
+    {"MENU_PLAY_NOW", "Choose a mode, and the game finds a server with room for you."},
+    {"MENU_HOST_GAME", "Host a match of your own: maps, players, rules and time of day. Alone, for your network or for the internet."},
+    {"MENU_FRIENDS_LIST", "Who of your friends plays, and where. Join them, or add players that you met."},
+    {"MENU_MP_PLAY_WITH_FRIEND", "The game's own lobby, to get a squad together before a match."},
+    {"MENU_PLAY_WITH_FRIENDS", "The game's own lobby, to get a squad together before a match."},
+    {"MENU_PRIVATE_TEAM_MATCH", "A private match between two teams that you set up."},
+    {"MENU_MP_WNG", "Every weapon, gadget and kit: what you have, and how many points the next one takes."},
+    {"MENU_WEAPONS_AND_GADGETS", "Every weapon, gadget and kit: what you have, and how many points the next one takes."},
+    {"MENU_MP_STATS", "Your record: score, kills, weapons, vehicles, awards and dog tags."},
+    {"MENU_YOUR_STATS", "Your record: score, kills, time played and what you use most."},
+    {"MENU_VEHICLE_STATS", "How you do with each vehicle."},
+    {"MENU_AWARDS", "The pins, insignias and stars that you have won, and what the others take."},
+    {"MENU_DOGTAGS", "The dog tags that you took from others with the knife."},
+    {"MENU_MP_LEADERBOARDS", "Where you stand among all the players."},
+    {"MENU_LEADERBOARDS", "Where you stand among all the players."},
+    // Onslaught
+    {"MENU_COOP_FIND", "Join other players in an Onslaught match."},
+    {"MENU_COOP_PRIVATE", "Onslaught with only those that you invite."},
+    {"MENU_COOP_PUBLIC", "Open an Onslaught match that everybody can join."},
+    {"MENU_COOP_LEADERBOARDS", "The best times of all the squads in Onslaught."},
+    // Extras
+    {"MENU_EXTRAS_CREDITS", "Who made Battlefield: Bad Company 2."},
+    {"MENU_EXTRAS_CREDITS_VIETNAM", "Who made the Vietnam expansion."},
+    // Files
+    {"PC_FILES_OVERVIEW", "Each file that the game needs: whether it is there, and what to look for when it is not."},
+    {"PC_FILES_UPDATES", "Choose the DLC and update files on your PC. Archives and packages work as they are."},
+    {"PC_FILES_DISC", "Choose your disc image of the game. It is unpacked here, and your ISO stays as it is."},
+    // In a match or a mission
+    {"MENU_TITLE_RESUME", "Back to the game."},
+    {"MENU_TITLE_RESTART_CHECKPOINT", "Play on from the last checkpoint. What you did since then is lost."},
+    {"MENU_TITLE_RESTART_MISSION", "Play this mission from its start."},
+    {"MENU_TITLE_COLLECTABLES", "The weapons and M-COM stations of this mission that you have found."},
+    {"MENU_TITLE_OPTIONS", "Graphics, sound, mouse and keyboard. Most changes show at once."},
+    {"MENU_TITLE_MAIN_QUIT", "Leave the mission. The campaign goes on from the last checkpoint."},
+    {"MENU_TITLE_SQUAD", "See the squads, change yours or start a new one."},
+    {"MENU_TITLE_SCOREBOARD", "Both teams with their score, kills and deaths."},
+    {"MENU_TITLE_SUICIDE", "Your soldier dies, and you deploy again somewhere else."},
+    {"MENU_TITLE_QUIT_TO_MAIN_MENU", "Leave this server and go back to the main menu."},
+    // Our own pages
+    {"servers/tab0", "The servers of PS Restored, with who plays on them now."},
+    {"servers/tab1", "Matches that players host with this program, on the internet and in your network."},
+    {"servers/servers", "Enter or a double click joins the server. At the right: the round, the teams and its players."},
+    {"servers/matches", "Enter or a double click joins the match."},
+    {"host/name", "The name that others see in the list."},
+    {"host/port", "The UDP port of your server. For players from the internet it has to be open in your router."},
+    {"host/where_runs", "In this game: you play in it, and it ends with you. In the background: a program of its own without a picture, that goes on when you leave."},
+    {"host/where", "The internet's list needs two UDP ports open in your router: the game's port and 19432. PS Restored's list has only its own servers."},
+    {"host/players", "How many can play at the same time."},
+    {"host/first", "The round starts when this many players are there."},
+    {"host/tickets", "Of the map's own number of tickets. More is a longer round."},
+    {"host/rate", "How often each player hears from the server. The game itself always steps 30 times a second."},
+    {"host/sky", "The light and weather for everybody who joins with this program. Others see the map's own."},
+    {"host/destruction", "Whether buildings and cover can be destroyed."},
+    {"host/unlocks", "Everybody has all the weapons and gadgets from the start."},
+    {"host/spotting", "Whether enemies can be spotted while aiming through a scope."},
+    {"host/kicks", "Whoever kills this many of the own team has to leave."},
+    {"host/maps", "Enter puts a map on the list or takes it off. They are played in the order in which you chose them."},
+    {"host/kind", "Show only the maps of one mode."},
+    {"host/start", "Starts it with the maps and rules on this page. They are kept for the next time."},
+    {"host/join_own", "Play on the server that runs on this PC."},
+    {"host/stop", "Ends the server. Whoever plays on it is disconnected."},
+    {"friends/friends", "Enter goes to the server where this friend plays."},
+    {"friends/new", "Type a name as it is on PS Restored, then Enter."},
+    {"friends/add", "Puts the name on your list."},
+    {"friends/met", "Enter puts this player on your list."},
+    {"friends/join", "Goes to the server where this friend plays, or was seen last."},
+    {"friends/lobby", "The game's own page to get a squad together before a match."},
+    {"profile/name", "The name that others see. Up to 15 letters, numbers, spaces, - and _."},
+    {"profile/save", "Keeps the name. It is used from the next start on."},
+    {"profile/restart", "Closes the game and starts it again."},
+    {"profile/stats", "The game's own pages with your score, awards and dog tags."},
+    {"profile/unlocks", "Every weapon, gadget and kit, and what the next one takes."},
+    {"profile/friends", "Who of your friends plays, and where."},
+    {"files/parts", "What each file is for, and where it is, stands at the right."},
+    {"files/iso", "Choose your disc image of the game. It is unpacked here, and your ISO stays as it is."},
+    {"files/dlc", "Choose one or more files: packages, archives or the title update."},
+    {"files/folder", "Everything in the folder that the game can use is found and installed."},
+    {"files/cancel", "Stops the installation. What is finished stays."},
+    {"files/restart", "What was installed is used after a restart."},
+};
+
 }  // namespace
+
+std::string MenuHint(std::string_view key) {
+  if (key.starts_with('@')) key.remove_prefix(1);
+  for (const auto& [name, text] : kHints) {
+    if (key == name) return text;
+  }
+  return {};
+}
 
 std::string MenuText(std::string_view key) {
   if (std::string text = game_text::Find(key); !text.empty()) return text;
@@ -212,8 +337,9 @@ void Plate(const Stage& s, float x, float y, float w, float h, bool here, bool f
     s.Box(x, y, w, h, InkOf(s).orange);
     return;
   }
-  s.Box(x, y, w, h, s.Color(255, 255, 255, over ? 46 : 18));
-  if (here) s.Box(x, y, 4, h, InkOf(s).orange);
+  s.Box(x, y, w, h, s.Color(255, 255, 255, over ? 40 : 18));
+  if (over) s.Box(x, y, w, h, s.Color(236, 140, 22, 84));
+  if (here || over) s.Box(x, y, 4, h, InkOf(s).orange);
 }
 
 ImU32 On(const Stage& s, bool here, bool focus, bool off) {
@@ -259,6 +385,61 @@ void Arrow(const Stage& s, float x, float y, bool right, ImU32 color) {
   s.list->AddTriangleFilled(s.At(x + d, y), s.At(x - d, y - 6), s.At(x - d, y + 6), color);
 }
 
+void Field(const Stage& s, float x, float y, float w, const std::string& name, const std::string& text, bool here, bool over,
+           const std::string& hint) {
+  const Ink ink = InkOf(s);
+  if (!name.empty()) Fit(s, x, y, w, Upper(name), 15, here ? ink.orange : ink.grey);
+  y += name.empty() ? 0 : 22;
+  s.Box(x, y, w, 36, s.Color(0, 0, 0, 150));
+  s.Box(x, y, w, 36, s.Color(255, 255, 255, over ? 34 : 14));
+  s.Box(x, y + 34, w, 2, here || over ? ink.orange : s.Color(255, 255, 255, 70));
+  if (text.empty() && !here) {
+    Words(s, x + 12, y, w - 24, 34, hint, ink.faint);
+    return;
+  }
+  // The end stays in sight.
+  std::string shown = text;
+  while (!shown.empty() && s.Width(shown, kText) > w - 30) shown.erase(0, 1);
+  s.Write(x + 12, y + 7, shown, kText, ink.white);
+  if (here && std::fmod(ImGui::GetTime(), 1.0) < 0.55) s.Box(x + 14 + s.Width(shown, kText), y + 7, 2, 20, ink.white);
+}
+
+void Progress(const Stage& s, float x, float y, float w, float part) {
+  s.Box(x, y, w, 7, s.Color(255, 255, 255, 50));
+  float from = 0, to = std::clamp(part, 0.0f, 1.0f);
+  if (part < 0) {
+    const float t = float(std::fmod(ImGui::GetTime() * 0.7, 1.0));
+    from = std::max(0.0f, t * 1.3f - 0.3f);
+    to = std::min(1.0f, t * 1.3f);
+  }
+  s.Box(x + w * from, y, w * (to - from), 7, InkOf(s).orange);
+}
+
+void Tick(const Stage& s, float x, float y, bool on, bool here) {
+  const Ink ink = InkOf(s);
+  s.Box(x, y, 18, 18, here ? ink.dark : s.Color(255, 255, 255, 60));
+  s.Box(x + 2, y + 2, 14, 14, s.Color(20, 20, 20));
+  if (on) s.Box(x + 4, y + 4, 10, 10, ink.orange);
+}
+
+// Where the prompts of this frame end.
+static float g_prompts_end = kLeft;
+
+void Hint(const Stage& s, const std::string& title, const std::string& text) {
+  const float start = std::max(kRight - 480.0f, std::exchange(g_prompts_end, kLeft) + 10), w = kRight - start;
+  if (text.empty() || w < 220) return;
+  const Ink ink = InkOf(s);
+  constexpr float y = kPromptY - 8, h = 70, pad = 14;
+  s.Box(start, y, w, h, s.Color(10, 10, 10, 224));
+  s.Box(start, y, 4, h, ink.orange);
+  Fit(s, start + pad + 4, y + 7, w - 2 * pad, Upper(title), 14, ink.orange);
+  // Two lines; smaller when it is more.
+  ImFont* font = Stage::Font(false);
+  float size = 15.5f;
+  while (size > 11 && font->CalcTextSizeA(size * s.scale, FLT_MAX, (w - 2 * pad) * s.scale, text.c_str()).y / s.scale > h - (title.empty() ? 16 : 29)) size -= 1.5f;
+  s.WriteWrapped(start + pad + 4, y + (title.empty() ? 14 : 26), w - 2 * pad, text, size, ink.white);
+}
+
 int Prompts(const Stage& s, float right, const std::vector<Prompt>& prompts, float mx, float my, std::vector<ImVec4>* areas) {
   const Ink ink = InkOf(s);
   int over = -1;
@@ -274,6 +455,7 @@ int Prompts(const Stage& s, float right, const std::vector<Prompt>& prompts, flo
     KeyCap(s, x, kPromptY + 1, p.key, here);
     s.Write(x + cap + gap, kPromptY + 2, p.text, 17, here ? ink.note : ink.white);
     if (areas) areas->push_back(area);
+    g_prompts_end = area.x + area.z;
     x += w + 22;
   }
   return over;
@@ -289,8 +471,30 @@ void HalfSheet(const Stage& s, const ImVec2& size) {
 
 }  // namespace look
 
+bool TypeInto(ImGuiIO& io, std::string& text, size_t most, bool (*allowed)(char)) {
+  bool changed = false;
+  // The window gives characters only while somebody asks for them.
+  ImGui::GetCurrentContext()->PlatformImeData.WantTextInput = true;
+  const auto add = [&](unsigned c) {
+    if (c < 32 || c > 126 || text.size() >= most || (allowed && !allowed(char(c)))) return;
+    text += char(c);
+    changed = true;
+  };
+  const bool control = io.KeyCtrl && !io.KeyAlt;  // AltGr is both
+  if (!control) for (int i = 0; i < io.InputQueueCharacters.Size; ++i) add(unsigned(io.InputQueueCharacters[i]));
+  if (control && ImGui::IsKeyPressed(ImGuiKey_V, false)) {
+    if (const char* paste = ImGui::GetClipboardText()) for (; *paste; ++paste) add(static_cast<unsigned char>(*paste));
+  }
+  if (!text.empty() && (ImGui::IsKeyPressed(ImGuiKey_Backspace, true) || ImGui::IsKeyPressed(ImGuiKey_Delete, true))) {
+    if (control) text.clear();
+    else text.pop_back();
+    changed = true;
+  }
+  return changed;
+}
+
 // A window over the whole screen that the menus draw on.
-bool BeginScreen(const char* name, const ImVec2& size) {
+bool BeginScreen(const char* name, const ImVec2& size, bool mouse) {
   ImGui::SetNextWindowPos(ImVec2(0, 0));
   ImGui::SetNextWindowSize(size);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -298,7 +502,8 @@ bool BeginScreen(const char* name, const ImVec2& size) {
   const bool open = ImGui::Begin(name, nullptr,
                                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav |
-                                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+                                     ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                     (mouse ? 0 : ImGuiWindowFlags_NoMouseInputs));
   ImGui::PopStyleVar(2);
   return open;
 }

@@ -10,6 +10,7 @@
 #include "bfbc2_online.h"
 #include "bfbc2_options_screen.h"
 #include "bfbc2_page_view.h"
+#include "bfbc2_pc_pages.h"
 #include "bfbc2_start_menu.h"
 
 namespace bfbc2 {
@@ -64,29 +65,26 @@ class RuntimeSettingsDialog final : public rex::ui::DialogBase {
   void Toggle();
   void Show();
   void Hide();
-  void ShowPrivate(OnlineMode& online, PrivatePage page);
+  // What the game's own menus or F9 ask for without PS Restored: hosting, or the players' matches.
+  void ShowPrivate(PrivatePage page);
   bool visible() const { return MenusOpen() || closing_; }
   bool Draw(ImGuiIO& io) override;
   bool WantsExclusiveInput() const override { return visible(); }
   bool NeedsContinuousPaint() const override { return true; }
  private:
   // A question of the game's is answered on its side, also over these menus.
-  bool MenusOpen() const { return PageOpen() || ((start_.visible() || pause_.visible()) && !pages_.dialog_up()); }
-  bool PageOpen() const { return private_mode_ || view_.visible() || screen_.visible(); }
-  void DrawPrivate(ImGuiIO& io);
+  bool MenusOpen() const { return PageOpen() || pages_.form_up() || ((start_.visible() || pause_.visible()) && !pages_.dialog_up()); }
+  bool PageOpen() const { return view_.visible() || screen_.visible() || pc_.up(); }
   void DrawStart(ImGuiIO& io);
   void DrawScreen(ImGuiIO& io);
   void CloseScreen();
   OnlineMode& online_;
-  OnlineMode* private_mode_ = nullptr;
-  PrivatePage private_page_ = PrivatePage::kPicker;
-  int level_ = 0;
-  bool direct_ = false;
   RuntimeSettingsView view_;
   OptionsScreen screen_{view_};
   StartMenu start_;
   PauseMenu pause_;
   PageView pages_;
+  PcPages pc_{online_};
   // A menu has closed and the key that did it is still down: the game does not get it.
   void HoldClosingKey();
   bool was_open_ = false, closing_ = false;

@@ -100,6 +100,7 @@ class OptionsScreen {
   size_t slot_ = 0;
   bool capture_ready_ = false, capture_done_ = false;
   unsigned options_read_ = 0;
+  bool restart_ = false;     // something was changed that waits for one
   // The stage (1280 x 720) on the screen, and the pointer on it.
   float left_ = 0, top_ = 0, scale_ = 1, mouse_x_ = -1, mouse_y_ = -1;
   ImDrawList* list_ = nullptr;

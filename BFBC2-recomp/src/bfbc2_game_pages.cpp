@@ -1,6 +1,7 @@
 #include "bfbc2_game_pages.h"
 
 #include <cstdio>
+#include <map>
 #include <utility>
 
 namespace bfbc2::pages {
@@ -175,16 +176,32 @@ struct Builder {
     if (apt.Length(data) > 0) return data;
     return Game("weaponData$" + id);
   }
-  std::string WeaponName(const std::string& id) {
+  // A weapon's name and picture. Asking the game for one makes a whole list of values each time, so they are kept, and
+  // a page with many of them gets a few at each look (all the collectables at every look ran the engine out of values:
+  // the game stopped).
+  const std::pair<std::string, std::string>& WeaponLook(const std::string& id) {
+    static const std::pair<std::string, std::string> kNone;
+    static std::map<std::string, std::pair<std::string, std::string>> known;
+    if (id.empty()) return kNone;
+    if (const auto it = known.find(id); it != known.end()) return it->second;
+    if (looked_up_ >= 3) return kNone;
+    ++looked_up_;
+    const size_t mark = apt.Mark();
     const uint32_t data = WeaponData(id);
-    const std::string name = Text(apt, data, 10);
-    return name.empty() ? Text(apt, data, 0) : name;
+    std::string name = Text(apt, data, 10), picture = Text(apt, data, 3);
+    if (name.empty()) name = Text(apt, data, 0);
+    apt.Release(mark);
+    if (name.empty() && picture.empty()) return kNone;
+    return known.emplace(id, std::pair(std::move(name), std::move(picture))).first->second;
   }
-  std::string WeaponPicture(const std::string& id) { return Text(apt, WeaponData(id), 3); }
+  int looked_up_ = 0;
+  std::string WeaponName(const std::string& id) { return WeaponLook(id).first; }
+  std::string WeaponPicture(const std::string& id) { return WeaponLook(id).second; }
   void Weapon(const std::string& id, bool text = true, float weight = 1, int words = 12) {
     const uint32_t data = WeaponData(id);
     if (apt.Length(data) < 8) return;
-    out.Panel(WeaponName(id), weight);
+    const std::string own = Text(apt, data, 10);
+    out.Panel(own.empty() ? Text(apt, data, 0) : own, weight);
     out.Image(Text(apt, data, 3), 96);
     const double damage = Value(apt, data, 7), accuracy = Value(apt, data, 4), rate = Value(apt, data, 5);
     if (damage > 0 || accuracy > 0 || rate > 0) {
@@ -758,6 +775,7 @@ struct Builder {
       if (Value(apt, row, 7) == 1) flags += 'm';
       else if (Value(apt, row, 6) == 1) flags += 'q';
       const std::string at = std::to_string(i + 1);
+      if (Value(apt, row, 7) != 1) nav.players += Text(apt, row, 0) + '\n';
       if (deaths) out.Row(i, flags, {at, Text(apt, row, 0), Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
       else out.Row(i, flags, {at, Text(apt, row, 0), Text(apt, row, 2)});
     }
@@ -770,6 +788,7 @@ struct Builder {
     for (int i = 0; i < apt.Length(scores); ++i) {
       const uint32_t row = apt.At(scores, i);
       const bool me = Value(apt, row, 6) == 1 || Value(apt, row, 7) == 1;
+      if (Value(apt, row, 6) != 1) nav.players += Text(apt, row, 0) + '\n';
       out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x", {std::to_string(i + 1), Text(apt, row, 0), Text(apt, row, 1)});
     }
   }
@@ -1076,6 +1095,10 @@ struct Builder {
     if (name == "MENU_YOUR_STATS") return MyStats(), true;
     if (name == "MENU_LEADERBOARDS") return Leaderboards();
     if (name == "VERTICAL_CREDITS" || name == "VERTICAL_GAMEOVER" || name == "MENU_EXTRAS_CREDITS_VIETNAM") return Credits();
+    // Without a name it is told by what it has: the campaign's missions, else a plain menu of its own.
+    if (name.empty() && apt.Defined(owner)) {
+      return Campaign() || Plain(section.empty() ? "@VERTICAL_SINGLEPLAYER" : section, "@MENU_SP_MY_CAMPAIGN");
+    }
     return false;
   }
 };
@@ -1131,21 +1154,55 @@ std::string Dialog(Apt& apt, bool& raw) {
   if (count < 1) return {};
   const uint32_t dialog = apt.Path(apt.At(stack, count - 1), {"dlg"});
   if (!dialog) return {};
-  // Forms and the licence with its own scrolling text.
   const double kind = apt.Number(dialog, "dialogType", -1);
-  for (const char* name : {"EULA", "CREATE_ACCOUNT", "CONFIRM_ACCOUNT", "VIPCODE"}) {
-    if (apt.Number(type, name, -2) == kind) raw = true;
-  }
-  if (raw) return {};
+  const auto is = [&](const char* name) { return apt.Number(type, name, -2) == kind; };
   Sheet out;
+  const uint32_t clip = apt.Member(dialog, "instanceClip");
+  if (is("EULA")) {
+    std::string words = apt.LongString(apt.Member(Extern(apt), "eula"), 60000);
+    out.Line({"form", apt.String(apt.Member(dialog, "dialogCaption"))});
+    out.Line({"text", words});
+    out.Line({"button", std::to_string(apt::kA), "BUTTON_EULA_ACCEPT"});
+    out.Line({"button", std::to_string(apt::kB), "BUTTON_CANCEL"});
+    return out.Take();
+  }
+  if (is("CREATE_ACCOUNT")) {
+    out.Line({"form", apt.String(apt.Member(dialog, "dialogCaption"))});
+    if (const std::string words = apt.String(apt.Member(dialog, "dialogText")); !words.empty()) out.Line({"text", words});
+    const auto label = [&](const char* row, const char* else_) {
+      const std::string words = apt.Caption(apt.Member(clip, row));
+      return words.empty() ? std::string(else_) : words;
+    };
+    out.Line({"field", "0", label("menu_0", "Email"), apt.String(apt.Member(dialog, "email")), "0"});
+    out.Line({"field", "1", label("menu_1", "Password"), apt.String(apt.Member(dialog, "password")), "1"});
+    const uint32_t ticks = apt.Member(dialog, "checkboxValues");
+    out.Line({"check", "2", label("menu_2", "Send me news from EA"), apt.Number(apt.At(ticks, 0), 0) != 0 ? "1" : "0"});
+    out.Line({"check", "3", label("menu_3", "Share my details with EA's partners"), apt.Number(apt.At(ticks, 1), 0) != 0 ? "1" : "0"});
+    const std::string yes = apt.String(apt.Member(dialog, "leftButtonText")), no = apt.String(apt.Member(dialog, "rightButtonText"));
+    out.Line({"button", std::to_string(apt::kA), yes.empty() ? "BUTTON_OK" : yes});
+    if (!no.empty()) out.Line({"button", std::to_string(apt::kB), no});
+    return out.Take();
+  }
   std::string title = apt.String(apt.Member(dialog, "dialogCaption")), text = apt.String(apt.Member(dialog, "dialogText"));
+  if (is("CONFIRM_ACCOUNT")) {
+    if (const std::string mail = apt.String(apt.Member(dialog, "email")); !mail.empty()) text += "\n" + mail;
+  }
   if (const std::string weapon = apt.String(apt.Member(dialog, "weaponName")); !weapon.empty()) {
     if (title.empty()) title = weapon;
-    if (text.empty()) text = apt.String(apt.Member(dialog, "weaponDesc"));
+    else text = weapon + "\x1e" + text;
+    const std::string about = apt.String(apt.Member(dialog, "weaponDesc"));
+    if (text.empty()) text = about;
   }
   if (text.empty()) text = apt.String(apt.Member(dialog, "imageDescText"));
   const bool asks = apt.Number(dialog, "hasInputButtons", 0) != 0;
   out.Line({"dialog", title, text, asks ? "0" : "1"});
+  // What was won, unlocked or found.
+  for (const char* name : {"imageId", "retailImageId"}) {
+    if (const std::string picture = apt.String(apt.Member(dialog, name)); !picture.empty()) {
+      out.Image(picture, 150);
+      break;
+    }
+  }
   if (asks) {
     const uint32_t buttons = apt.Member(dialog, "btns");
     for (int i = 0; i < apt.Length(buttons); ++i) {

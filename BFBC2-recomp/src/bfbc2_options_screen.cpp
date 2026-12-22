@@ -10,8 +10,10 @@
 #include <initializer_list>
 #include <string_view>
 
+#include <rex/app/app.h>
 #include <rex/cvar.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/settings_registry.h>
 
 #include "bfbc2_game_font.h"
 #include "bfbc2_keybinds.h"
@@ -38,11 +40,23 @@ extern "C" __declspec(dllexport) bfbc2::UiBridge* Bfbc2UiBridge() { return &bfbc
 namespace bfbc2 {
 namespace {
 
+// The list on the internet: the known one, none, or the player's own from the launcher.
+std::vector<std::string> MasterValues() {
+  std::vector<std::string> values = {"", "off"};
+  if (std::string own = rex::cvar::GetFlagByName("online_master"); !own.empty() && own != "off") values.push_back(std::move(own));
+  return values;
+}
+std::vector<std::string> MasterNames() {
+  std::vector<std::string> names = {"The usual one", "None"};
+  if (MasterValues().size() > 2) names.push_back("Your own");
+  return names;
+}
+
 // The page, in stage units (1280 x 720, as the game's movies).
 constexpr float kLeft = look::kLeft, kRight = look::kRight, kTabsY = look::kTop - 6, kRowsY = look::kTop + 42,
                 kRowHeight = look::kRow, kValueX = 700;
 constexpr int kRowsShown = 13;
-constexpr float kRowsEnd = kRowsY + kRowsShown * kRowHeight, kHintY = kRowsEnd + 6;
+constexpr float kRowsEnd = kRowsY + kRowsShown * kRowHeight;
 constexpr float kText = look::kText, kSmall = 14;
 constexpr std::array<const char*, 6> kTabs = {"CONTROLS", "GAMEPLAY", "SOUND", "VIDEO", "GRAPHICS", "EFFECTS"};
 
@@ -58,6 +72,21 @@ bool NativeRenderer() {
 }
 
 bool Exists(const std::string& name) { return rex::cvar::Find(name) != nullptr; }
+
+bool Direct3D12() {
+  const auto* graphics = REX_GRAPHICS();
+  return graphics && graphics->GetDriverName() == "d3d12";
+}
+
+bool InMatch() { return rex::cvar::Query<int32_t>("client_phase") == 2; }
+
+// Two settings that are one choice here: the second gets its value with the first.
+struct Twin {
+  std::string_view key, twin;
+  int times;
+};
+constexpr Twin kTwins[] = {{"gpu.resolution_scale_x", "gpu.resolution_scale_y", 1},
+                           {"gpu.xenos.texture_cache_memory_limit_soft", "gpu.xenos.texture_cache_memory_limit_hard", 2}};
 
 void Sound(UiSound sound) { GetUiBridge().sound = sound; }
 
@@ -172,6 +201,8 @@ void OptionsScreen::BuildControls() {
          0.1, 5.0, 0.05, "%.2f");
   Toggle("bfbc2_vehicle_invert_y", "Invert mouse in vehicles", "Moving the mouse forward looks or flies down.");
   Toggle("mnk_capture_mouse", "Keep the mouse in the game", "The pointer stays in the window during play.");
+  Toggle("bfbc2_native_keys", "Own keys on foot", "The keys press the game's own actions. Off: they press a pretended controller's buttons.");
+  Toggle("bfbc2_vehicle_mnk", "Own keys in vehicles", "W and S are the throttle, the mouse turns turrets and flies. Off: as a controller.");
   Toggle("mnk_raw_aim", "Direct mouse aim", "The mouse turns the soldier itself. Off: it moves a pretended controller stick.");
 
   const auto keys = [this](size_t index, bool vehicle) {
@@ -230,6 +261,12 @@ void OptionsScreen::BuildGameplay() {
            "Shows soldiers, vehicles, weapons and effects between the 30 steps too.");
   }
   Toggle("bfbc2_realtime_frames", "Unlocked frame rate", "Off: the console's timing of 30 frames a second.");
+  Header("Start and online");
+  Toggle("skip_splash", "Skip the intro", "The main menu comes at once and the game loads behind it.", Save::kNative);
+  Toggle("psrestored", "PS Restored", "Signs in to their servers for online games. Off: only matches of your own and of other players here.",
+         Save::kNative);
+  Choice("online_master", "List for hosted matches", "Where matches that players host are listed. The launcher can set an address of your own.",
+         Save::kNative, MasterValues(), MasterNames());
 }
 
 void OptionsScreen::BuildSound() {
@@ -237,7 +274,7 @@ void OptionsScreen::BuildSound() {
   GameSlider(kOptVolume, "Effects", "Weapons, vehicles and the world.");
   GameSlider(kOptMusicVolume, "Music", "The music's volume.");
   GameSlider(kOptDialogueVolume, "Dialogue", "The voices' volume.");
-  Toggle("audio_mute", "Mute", "No sound at all.");
+  Toggle("apu.mute", "Mute", "No sound at all.");
   Header("Sound");
   GameChoice(kOptSoundSystem, "Sound system", "What the game mixes its sound for. War tapes is the loud, compressed mix.",
              {"Small", "Medium", "Large", "Headphones", "War tapes"});
@@ -247,11 +284,25 @@ void OptionsScreen::BuildSound() {
 
 void OptionsScreen::BuildVideo() {
   Header("Display");
-  Toggle("fullscreen", "Fullscreen", "Off: the game runs in a window.");
-  Toggle("vsync", "Vertical sync", "Waits for the display. No tearing, at the cost of some delay.");
+  Choice("ui.fullscreen", "Window mode", "Fullscreen without a border, or a window.", Save::kLive, {"true", "false"}, {"Fullscreen", "Window"});
+  Choice("ui.monitor", "Monitor", "The display the game opens on.", Save::kNative, {"0", "1", "2", "3", "4"},
+         {"Automatic", "Monitor 1", "Monitor 2", "Monitor 3", "Monitor 4"});
+  Choice("ui.resolution", "Output resolution", "The video mode and the window's size. The render scale is under Graphics.", Save::kNative,
+         {"720p", "1080p", "1440p", "4k"}, {"720p", "1080p", "1440p", "4K"});
+  if (!NativeRenderer()) {
+    Choice("gpu.xenos.present_letterbox", "Aspect ratio", "Keep: black bars on wider or taller displays.", Save::kLive, {"true", "false"},
+           {"Keep 16:9", "Stretch"});
+  } else {
+    Toggle("native_x_renderer.fill_screen", "Fill wide displays", "Off: black bars beside the game's 16:9 picture.", Save::kNative);
+  }
+  Toggle("gpu.vsync", "Vertical sync", "Waits for the display. No tearing, at the cost of some delay.");
   if (NativeRenderer()) {
     Choice("native_x_renderer.present_mode", "Presentation", "How finished frames reach the display.", Save::kLive,
            {"", "vsync", "mailbox", "immediate"}, {"Default", "V-Sync", "Mailbox", "Immediate"});
+    if (!rex::cvar::Query<bool>("ui.fullscreen")) {
+      Choice("native_x_renderer.window_present_mode", "Presentation in a window", "For a window that covers only a part of the display.",
+             Save::kNative, {"vsync", "mailbox", "immediate"}, {"V-Sync", "Mailbox", "Immediate"});
+    }
   }
   Choice("gpu.frame_limit", "Frame rate limit", "The highest frame rate during play.", Save::kLive,
          {"0", "30", "60", "90", "120", "144", "165", "240", "300"},
@@ -276,6 +327,35 @@ void OptionsScreen::BuildVideo() {
 }
 
 void OptionsScreen::BuildGraphics() {
+  Header("Renderer");
+  Choice("bfbc2_renderer", "Renderer", "NativeXRenderer (Vulkan) is the fast one. Direct3D 12 is the fallback for cards that have trouble with it.",
+         Save::kNative, {"", "native", "d3d12"}, {"Automatic", "NativeXRenderer", "Direct3D 12"});
+  if (!NativeRenderer()) {
+    Choice("gpu.resolution_scale_x", "Render scale", "Times the console's 1280 x 720. More detail, more video memory.", Save::kNative,
+           {"1", "2", "3"}, {"1x", "2x", "3x"});
+    Choice("gpu.xenos.swap_post_effect", "Edge smoothing", "FXAA smooths the finished picture and the texts on it.", Save::kNative,
+           {"none", "fxaa", "fxaa_extreme"}, {"Off", "FXAA", "FXAA extreme"});
+    Toggle("gpu.xenos.present_dither", "Dithering", "Fine noise against bands in the sky.", Save::kNative);
+    Toggle("gpu.xenos.native_2x_msaa", "Hardware 2x MSAA", "Off only when the picture has faults.", Save::kNative);
+    Choice("gpu.xenos.texture_cache_memory_limit_soft", "Texture memory", "Larger: fewer textures are loaded again.", Save::kNative,
+           {"384", "1024", "2048", "4096"}, {"384 / 768 MB", "1 / 2 GB", "2 / 4 GB", "4 / 8 GB"});
+  }
+  if (Direct3D12()) {
+    Header("DLSS");
+    Toggle("bfbc2_dx_dlss", "NVIDIA DLSS", "Draws fewer pixels and makes the rest.", Save::kNative);
+    if (rex::cvar::Query<bool>("bfbc2_dx_dlss")) {
+      Choice("bfbc2_dx_quality", "Quality", "Of DLSS.", Save::kNative, {"1", "2", "3"}, {"Quality", "Balanced", "Performance"});
+      Slider("bfbc2_dx_sharpness", "Sharpness", "Of DLSS.", Save::kNative, 0, 1, 0.05, "%.2f");
+      Toggle("bfbc2_dx_dlssg", "Frame generation", "DLSS makes a frame between every two.", Save::kNative);
+      if (rex::cvar::Query<bool>("bfbc2_dx_dlssg")) {
+        Toggle("bfbc2_dx_adaptive_fg", "Real frames first", "None are made while the game itself is fast enough.", Save::kNative);
+      }
+    }
+    Header("Direct3D 12");
+    Choice("bfbc2_dx_map_warmup", "Prepare for maps", "More at the start, fewer pauses in a match.", Save::kNative, {"0", "384", "1024"},
+           {"Off", "Standard", "More"});
+    Toggle("gpu.d3d12.submit_on_primary_buffer_end", "Send work early", "Off: in larger pieces, which costs less of the processor.", Save::kNative);
+  }
   if (NativeRenderer()) {
     Header("Antialiasing and scaling");
     Choice("native_x_renderer.antialiasing", "Antialiasing", "Smooth edges. DLSS and FSR also raise the frame rate.",
@@ -300,7 +380,7 @@ void OptionsScreen::BuildGraphics() {
            Save::kNative, 0, 1, 0.05, "%.2f", "Full");
     Header("Textures");
   }
-  Choice("anisotropic_override", "Texture filtering", "Sharper ground and walls at a distance.", Save::kLive,
+  Choice("gpu.anisotropic_override", "Texture filtering", "Sharper ground and walls at a distance.", Save::kLive,
          {"-1", "0", "1", "2", "3", "4", "5"}, {"Game", "Off", "1x", "2x", "4x", "8x", "16x"});
   if (NativeRenderer()) {
     Slider("native_x_renderer.texture_lod_bias", "Texture detail", "Lower is sharper, 0 is the game's own.", Save::kNative,
@@ -360,6 +440,14 @@ void OptionsScreen::Build() {
     case 4: BuildGraphics(); break;
     default: BuildEffects(); break;
   }
+  // What a restart is needed for, here to do it.
+  if (tab_ >= 3 || tab_ == 1) {
+    if (!REX_SETTINGS().GetRestartPending().empty() || restart_) {
+      Header("Restart");
+      Action("restart", InMatch() ? "Restart when the match is over" : "Restart the game now",
+             InMatch() ? "Changes marked with a star wait for it. Leave the match first." : "The changes marked with a star are used then.");
+    }
+  }
   // A header over nothing.
   for (size_t i = rows_.size(); i-- > 0;) {
     if (rows_[i].kind == Kind::kHeader && (i + 1 == rows_.size() || rows_[i + 1].kind == Kind::kHeader)) {
@@ -402,8 +490,15 @@ void OptionsScreen::Set(const Row& row, const std::string& value) {
   const std::string key = row.key;  // the rows may be built again below
   switch (row.save) {
     case Save::kLive: store_.Apply(key, value); break;
-    case Save::kRestart: store_.SaveRestart(key, value); break;
-    case Save::kNative: store_.SaveNativeRestart(key, value); break;
+    case Save::kRestart: store_.SaveRestart(key, value), restart_ = true; break;
+    case Save::kNative: {
+      store_.SaveNativeRestart(key, value);
+      restart_ = true;
+      for (const Twin& twin : kTwins) {
+        if (twin.key == key) store_.SaveNativeRestart(twin.twin, std::to_string(std::atoi(value.c_str()) * twin.times));
+      }
+      break;
+    }
     case Save::kGame: {
       auto& options = GetUiBridge().options;
       const double number = std::strtod(value.c_str(), nullptr);
@@ -457,6 +552,12 @@ void OptionsScreen::Accept(const Row& row) {
   } else if (row.kind == Kind::kKeys) {
     Bind(row, 0);
   } else if (row.kind == Kind::kAction) {
+    if (row.key == "restart") {
+      if (InMatch()) return;
+      Sound(kSoundSelect);
+      rex::app::RequestRestart();
+      return;
+    }
     Sound(kSoundSelect);
     store_.ResetKeys(row.key == "reset_vehicle");
   }
@@ -537,7 +638,8 @@ void OptionsScreen::DrawRow(const Row& row, float y, bool selected, ImGuiIO& io,
   look::Plate(stage, kLeft, y, kRight - kLeft, look::kPlate, selected, true, over);
   const ImU32 ink = look::On(stage, selected, true, false);
   const ImU32 weak = selected ? Color(34, 26, 20, 170) : Color(150, 150, 146);
-  look::Words(stage, kLeft + 14, y, kValueX - kLeft - 30, look::kPlate, Upper(row.label), ink);
+  const bool later = row.save == Save::kNative || row.save == Save::kRestart;
+  look::Words(stage, kLeft + 14, y, kValueX - kLeft - 30, look::kPlate, Upper(row.label) + (later ? " *" : ""), ink);
 
   const auto arrow = [&](float x, bool to_right, bool lit) {
     const float half = 6, middle = y + (kRowHeight - 2) * 0.5f;
@@ -776,7 +878,8 @@ void OptionsScreen::Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop) 
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
   const bool open = ImGui::Begin("##bfbc2-options", nullptr,
                                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav);
+                                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav |
+                                     (interactive ? 0 : ImGuiWindowFlags_NoMouseInputs));
   ImGui::PopStyleVar(2);
   if (!open) {
     ImGui::End();
@@ -843,18 +946,17 @@ void OptionsScreen::Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop) 
     Box(kRight + 10, kRowsY + (height - thumb) * scroll_shown_ / most, 4, thumb, Color(236, 140, 22));
   }
 
-  // What the row does, or what became of a change.
-  if (!rows_.empty()) {
-    const Row& row = rows_[size_t(selected_)];
-    std::string hint = store_.status().empty() ? row.hint : store_.status();
-    if (store_.status().empty() && (row.save == Save::kNative || row.save == Save::kRestart)) hint += " Takes effect after a restart.";
-    Write(kLeft + 14, kHintY, hint, kText - 1, Color(200, 200, 196));
-  }
-
   // The prompts, which can be clicked too.
   const bool hears = interactive && capture_ < 0;
   const int on = look::Prompts(OnStage(), kRight, {{"ESC", "BACK"}, {"ENTER", "CHANGE"}, {"R", "STANDARD"}}, hears ? mouse_x_ : -1,
                                hears ? mouse_y_ : -1);
+  // What the row does, or what became of a change.
+  if (!rows_.empty()) {
+    const Row& row = rows_[size_t(selected_)];
+    std::string hint = store_.status().empty() ? row.hint : store_.status();
+    if (store_.status().empty() && (row.save == Save::kNative || row.save == Save::kRestart)) hint += InMatch() ? " Saved now, used after a restart." : " Used after a restart.";
+    look::Hint(OnStage(), row.label, hint);
+  }
   const bool back = on == 0 && pressed, change = on == 1 && pressed, standard = on == 2 && pressed;
   DrawCapture();
 

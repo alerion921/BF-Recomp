@@ -200,13 +200,20 @@ void StartMenu::Start(const std::filesystem::path& game_root, bool from_start) {
   Build(false, false);
 }
 
-void StartMenu::Build(bool from_game, bool local_match) {
+void StartMenu::Build(bool from_game, bool hosting) {
   const std::string key = headings_.empty() ? std::string() : headings_[size_t(heading_)].key;
-  const std::string id = headings_.empty() || entry_ < 0 ? std::string() : headings_[size_t(heading_)].entries[size_t(entry_)].id;
+  const Entry before = headings_.empty() || entry_ < 0 ? Entry{} : headings_[size_t(heading_)].entries[size_t(entry_)];
   headings_.clear();
-  const auto add = [this](std::string_view heading, std::string_view name, std::string_view entry_id, int column, int row) {
+  std::vector<Entry> vietnam;
+  const auto add = [&](std::string_view heading, std::string_view name, std::string_view entry_id, int column, int row) {
     // The options are our own page and the Xbox's store is closed.
     if (heading == "MAINMENU_SETTINGS" || heading == "MAINMENU_STORE" || heading == "MAINMENU_QUIT" || heading == "DEV") return;
+    Entry entry{std::string(name), std::string(entry_id), std::string(heading), column, row};
+    // Vietnam is more of multiplayer: its entries stand beside the same ones there.
+    if (heading == "MAINMENU_NAM") {
+      if (entry_id != "mp-custom" && entry_id.find("psr") == entry_id.npos) vietnam.push_back(std::move(entry));
+      return;
+    }
     auto it = std::ranges::find(headings_, heading, &Heading::key);
     if (it == headings_.end()) {
       Heading made;
@@ -215,7 +222,8 @@ void StartMenu::Build(bool from_game, bool local_match) {
       headings_.push_back(std::move(made));
       it = headings_.end() - 1;
     }
-    it->entries.push_back({std::string(name), std::string(entry_id), column, row});
+    // The friends' page has the way to the game's lobby.
+    if (entry_id != "mp-custom") it->entries.push_back(std::move(entry));
   };
   if (from_game) {
     const UiBridge& bridge = GetUiBridge();
@@ -226,20 +234,34 @@ void StartMenu::Build(bool from_game, bool local_match) {
   } else {
     for (const Known& k : kKnown) add(k.heading, k.name, k.id, 0, 0);
   }
-  if (local_match) {
-    if (const auto it = std::ranges::find(headings_, "MAINMENU_MP", &Heading::key); it != headings_.end()) {
-      it->entries.push_back({"MENU_LOCAL_MATCH", "local", 0, 0});
+  if (const auto it = std::ranges::find(headings_, "MAINMENU_MP", &Heading::key); it != headings_.end()) {
+    auto& list = it->entries;
+    for (Entry& entry : vietnam) {
+      const auto twin = std::ranges::find(list, entry.id, &Entry::id);
+      list.insert(twin == list.end() ? list.end() : twin + 1, std::move(entry));
     }
+    // The servers first, then quick play; after them our own pages.
+    const auto browser = std::ranges::find_if(list, [](const Entry& e) { return e.id.find("psr") != std::string::npos; });
+    if (browser != list.end()) std::rotate(list.begin(), browser, browser + 1);
+    else if (hosting) list.insert(list.begin(), {"PC_SERVER_BROWSER", "pc-servers", {}, 0, 0, Choice::kServers});
+    auto after = std::ranges::find_if(list, [](const Entry& e) { return e.id == "mp-unlocks"; });
+    after = list.insert(after, {"MENU_FRIENDS_LIST", "pc-friends", {}, 0, 0, Choice::kFriends});
+    if (hosting) list.insert(after, {"MENU_HOST_GAME", "pc-host", {}, 0, 0, Choice::kHost});
   }
-  Heading options;
-  options.key = "MAINMENU_SETTINGS";
-  options.part = "op";
-  options.choice = Choice::kOptions;
-  headings_.push_back(std::move(options));
-  Heading quit;
-  quit.key = "MAINMENU_QUIT";
-  quit.choice = Choice::kQuit;
-  headings_.push_back(std::move(quit));
+  const auto own = [this](const char* name, const char* part, Choice choice) {
+    Heading heading;
+    heading.key = name;
+    heading.part = part;
+    heading.choice = choice;
+    headings_.push_back(std::move(heading));
+  };
+  own("MENU_PROFILE", "op", Choice::kProfile);
+  own("MENU_GAME_FILES", "op", Choice::kNone);
+  headings_.back().entries = {{"PC_FILES_OVERVIEW", "pc-files", {}, 0, 0, Choice::kFiles},
+                              {"PC_FILES_UPDATES", "pc-updates", {}, 0, 0, Choice::kUpdates},
+                              {"PC_FILES_DISC", "pc-disc", {}, 0, 0, Choice::kDisc}};
+  own("MAINMENU_SETTINGS", "op", Choice::kOptions);
+  own("MAINMENU_QUIT", "main", Choice::kQuit);
   // The same place as before.
   heading_ = 0;
   entry_ = -1;
@@ -247,15 +269,48 @@ void StartMenu::Build(bool from_game, bool local_match) {
     if (headings_[h].key != key) continue;
     heading_ = int(h);
     for (size_t e = 0; e < headings_[h].entries.size(); ++e) {
-      if (!id.empty() && headings_[h].entries[e].id == id) entry_ = int(e);
+      const Entry& entry = headings_[h].entries[e];
+      if (!before.id.empty() && entry.id == before.id && entry.heading == before.heading) entry_ = int(e);
     }
   }
   from_game_ = from_game;
-  local_ = local_match;
+  local_ = hosting;
+}
+
+bool StartMenu::HasEntry(std::string_view id) const {
+  const UiBridge& bridge = GetUiBridge();
+  if (!ready_) return false;
+  for (int i = 0; i < bridge.entry_count.load(); ++i) {
+    if (std::string_view(bridge.entries[size_t(i)].id).find(id) != std::string_view::npos) return true;
+  }
+  return false;
+}
+
+bool StartMenu::ChooseEntry(std::string_view id) {
+  UiBridge& bridge = GetUiBridge();
+  if (!ready_ || !wait_id_.empty()) return false;
+  for (int i = 0; i < bridge.entry_count.load(); ++i) {
+    const auto& e = bridge.entries[size_t(i)];
+    if (std::string_view(e.id).find(id) == std::string_view::npos) continue;
+    wait_heading_ = e.heading;
+    wait_id_ = e.id;
+    wait_name_ = e.name;
+    bridge.choose = (e.column + 1) << 8 | e.row;
+    sent_ = Seconds();
+    return true;
+  }
+  return false;
+}
+
+std::string StartMenu::EntryText(const Entry& entry) const {
+  if (entry.id.find("psr") != std::string::npos) return Upper(MenuText("PC_SERVER_BROWSER"));
+  std::string text = Upper(MenuText(entry.name));
+  if (entry.heading == "MAINMENU_NAM" && text.find("VIETNAM") == std::string::npos) text += " - VIETNAM";
+  return text;
 }
 
 // Where the game is.
-void StartMenu::Update(bool local_match, bool dialog) {
+void StartMenu::Update(bool hosting, bool dialog) {
   UiBridge& bridge = GetUiBridge();
   const double now = Seconds();
   if (const uint32_t updates = bridge.updates.load(); updates != updates_) {
@@ -267,12 +322,12 @@ void StartMenu::Update(bool local_match, bool dialog) {
   const bool in_level = rex::cvar::Query<int32_t>("client_phase") == 2;
   const bool ready = running && !in_level && bridge.main_menu.load() == 1;
   if (ready && !ready_) {
-    Build(true, local_match);
+    Build(true, hosting);
     fresh_ = !loading_;
     if (loading_) REXLOG_INFO("[StartMenu] the game's main menu is ready {:.1f} s after the start", now - started_);
     loading_ = false;
-  } else if (local_match != local_) {
-    Build(from_game_, local_match);
+  } else if (hosting != local_) {
+    Build(from_game_, hosting);
   }
   ready_ = ready;
   if (loading_) {
@@ -296,9 +351,8 @@ void StartMenu::Update(bool local_match, bool dialog) {
   }
   if (ready_ && !dialog && !wait_id_.empty() && !sent_ && (!compiling_ || play_anyway_)) {
     for (const Heading& h : headings_) {
-      if (h.key != wait_heading_) continue;
       for (const Entry& e : h.entries) {
-        if (e.id != wait_id_) continue;
+        if (e.id != wait_id_ || e.heading != wait_heading_) continue;
         bridge.choose = (e.column + 1) << 8 | e.row;
         sent_ = now;
       }
@@ -404,26 +458,26 @@ StartMenu::Choice StartMenu::Accept() {
     return Choice::kNone;
   }
   const Entry& e = h.entries[size_t(entry_)];
+  if (e.choice != Choice::kNone) return e.choice;
   // The same entry once more, while it waits for the shaders: now, then.
-  if (compiling_ && wait_id_ == e.id && wait_heading_ == h.key) play_anyway_ = true;
-  if (e.id == "local") return Choice::kLocalMatch;
-  wait_heading_ = h.key;
+  if (compiling_ && wait_id_ == e.id && wait_heading_ == e.heading) play_anyway_ = true;
+  wait_heading_ = e.heading;
   wait_id_ = e.id;
   wait_name_ = e.name;
   sent_ = 0;
   return Choice::kNone;
 }
 
-StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bool local_match) {
+StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bool hosting) {
   if (headings_.empty()) return Choice::kNone;
   UpdateShaders();
-  Update(local_match, dialog);
+  Update(hosting, dialog);
   interactive = interactive && !dialog;
-  if (!visible_ || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return Choice::kNone;
+  if (!visible_ || behind_ || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return Choice::kNone;
   game_font::Update(*io.Fonts);
   fade_ = std::min(1.0f, fade_ + io.DeltaTime * 4);
 
-  if (!BeginScreen("##bfbc2-start", io.DisplaySize)) {
+  if (!BeginScreen("##bfbc2-start", io.DisplaySize, !dialog)) {
     ImGui::End();
     return Choice::kNone;
   }
@@ -464,35 +518,57 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
   // The headings, and under the chosen one its entries: rows as on every page.
   const bool click = ours && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
   const bool moving = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
-  float y = look::kTop;
-  int go_heading = -1, go_entry = -1;
+  // More rows than there is room for: lower ones, and beyond that the chosen one is kept in sight.
+  constexpr float kEnd = 632;
+  const int rows = int(headings_.size() + headings_[size_t(heading_)].entries.size()), at = heading_ + 1 + entry_;
+  const float room = kEnd - look::kTop, row = std::clamp(room / float(rows), 25.0f, look::kRow), plate = row - 2;
+  const float all = float(rows) * row, here_y = float(at) * row;
+  const float least = std::max(0.0f, here_y - room + 2 * row), most_y = std::max(0.0f, here_y - row);
+  const float wanted = std::clamp(std::clamp(scroll_, std::min(least, most_y), most_y), 0.0f, std::max(0.0f, all - room));
+  scroll_ += (wanted - scroll_) * std::min(1.0f, io.DeltaTime * 14);
+  if (std::abs(wanted - scroll_) < 0.5f) scroll_ = wanted;
+  float y = look::kTop - scroll_;
+  if (all > room + 1) s.list->PushClipRect(s.At(0, look::kTop - 1), s.At(1280, kEnd), true);
+  const bool inside = my >= look::kTop && my < kEnd;
+  int go_heading = -1, go_entry = -1, over_heading = -1, over_entry = -1;  // over: under the pointer
   constexpr float kIn = 22;
   for (int h = 0; h < int(headings_.size()); ++h) {
     const Heading& heading = headings_[size_t(h)];
     const bool chosen = h == heading_, bar = chosen && entry_ < 0;
-    const bool over = mx >= look::kLeft && mx < look::kLeft + look::kMenu && my >= y && my < y + look::kPlate;
-    look::Plate(s, look::kLeft, y, look::kMenu, look::kPlate, bar || chosen, bar, over);
-    look::Words(s, look::kLeft + 14, y, look::kMenu - 28, look::kPlate, Upper(MenuText(heading.key)),
+    const bool over = inside && mx >= look::kLeft && mx < look::kLeft + look::kMenu && my >= y && my < y + plate;
+    look::Plate(s, look::kLeft, y, look::kMenu, plate, bar || chosen, bar, over);
+    look::Words(s, look::kLeft + 14, y, look::kMenu - 28, plate, Upper(MenuText(heading.key)),
                 chosen && !bar ? ink.orange : look::On(s, bar, true, false));
+    if (heading.key == "MENU_GAME_FILES") {
+      // Whether everything that is needed is there.
+      const bool good = files_missing_ == 0;
+      const std::string state = good ? "INSTALLED" : files_missing_ < 0 ? "GAME MISSING" : std::to_string(files_missing_) + " MISSING";
+      const float w = s.Width(state, 15);
+      look::Words(s, look::kLeft + look::kMenu - 14 - w - 1, y, w + 2, plate, state, bar ? ink.dark : good ? ink.grey : ink.note, 'r', 15);
+      s.Box(look::kLeft + look::kMenu - 28 - w, y + plate * 0.5f - 4, 8, 8, good ? s.Color(130, 210, 100) : ink.red);
+    }
+    if (over) over_heading = h;
     if (over && click) go_heading = h;
-    y += look::kRow;
+    y += row;
     if (!chosen) continue;
     for (int e = 0; e < int(heading.entries.size()); ++e) {
       const Entry& entry = heading.entries[size_t(e)];
       const float x = look::kLeft + kIn, w = look::kMenu - kIn;
-      const bool on = mx >= x && mx < x + w && my >= y && my < y + look::kPlate;
+      const bool on = inside && mx >= x && mx < x + w && my >= y && my < y + plate;
+      if (on) over_heading = h, over_entry = e;
       if (on && moving && entry_ != e) {
         entry_ = e;
         moved_ = true;
       }
       const bool here = entry_ == e;
-      const bool starts = waiting && entry.id == wait_id_ && heading.key == wait_heading_;
-      look::Plate(s, x, y, w, look::kPlate, here, true, on);
-      look::Words(s, x + 14, y, w - 28, look::kPlate, Upper(MenuText(entry.name)), starts && !here ? ink.note : look::On(s, here, true, false));
+      const bool starts = waiting && entry.id == wait_id_ && entry.heading == wait_heading_;
+      look::Plate(s, x, y, w, plate, here, true, on);
+      look::Words(s, x + 14, y, w - 28, plate, EntryText(entry), starts && !here ? ink.note : look::On(s, here, true, false));
       if (on && click) go_heading = h, go_entry = e;
-      y += look::kRow;
+      y += row;
     }
   }
+  if (all > room + 1) s.list->PopClipRect();
   if (go_heading >= 0) {
     heading_ = go_heading;
     entry_ = go_entry;
@@ -531,6 +607,21 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
     if (click && go_heading < 0 && on == 0) choice = Accept();
     if (click && go_heading < 0 && on == 1) Back();
   }
+  {
+    // What the entry under the pointer is, or else the chosen one.
+    const bool pointed = over_heading >= 0 && go_heading < 0;
+    const Heading& heading = headings_[size_t(pointed ? over_heading : heading_)];
+    const int at_entry = pointed ? over_entry : entry_;
+    if (at_entry < 0) {
+      look::Hint(s, MenuText(heading.key), MenuHint(heading.key));
+    } else {
+      const Entry& entry = heading.entries[size_t(at_entry)];
+      std::string hint = MenuHint(entry.id.find("psr") != std::string::npos ? "PC_SERVER_BROWSER" : entry.name);
+      if (hint.empty()) hint = MenuHint(heading.key);
+      else if (entry.heading == "MAINMENU_NAM") hint = "In Vietnam: " + hint;
+      look::Hint(s, EntryText(entry), hint);
+    }
+  }
   ImGui::End();
   return choice;
 }
@@ -559,7 +650,7 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
   if (pause.count < 1) return Choice::kNone;
   game_font::Update(*io.Fonts);
   fade_ = std::min(1.0f, fade_ + io.DeltaTime * 8);
-  if (!BeginScreen("##bfbc2-pause", io.DisplaySize)) {
+  if (!BeginScreen("##bfbc2-pause", io.DisplaySize, !dialog)) {
     ImGui::End();
     return Choice::kNone;
   }
@@ -621,13 +712,16 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
     look::Words(s, kLeft + 14, y, kWidth - 28, look::kPlate, Upper(MenuText(pause.rows[i].text)), look::On(s, here, true, off));
     y += look::kRow;
   }
-  if (const std::string hint = game_text::Find(pause.rows[row_].hint); !hint.empty()) {
-    y += s.WriteWrapped(kLeft, y + 6, kWidth, hint, 16, ink.grey) + 6;
-  }
   y += 16;
   std::vector<look::Prompt> prompts = {{"ENTER", "SELECT"}};
   if (free_row(0)) prompts.push_back({"ESC", "BACK TO THE GAME"});
   const int on = look::Prompts(s, look::kRight, prompts, mx, my);
+  {
+    const auto& row = pause.rows[row_];
+    std::string hint = MenuHint(row.text);
+    if (hint.empty()) hint = game_text::Find(row.hint);
+    look::Hint(s, MenuText(row.text), hint);
+  }
   if (click && on == 0) accept = true;
   if (click && on == 1) {
     bridge.pause_back = back_ = true;
