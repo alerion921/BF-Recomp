@@ -53,6 +53,7 @@
 #include "bfbc2_recomp_app.h"
 #include "bfbc2_regpu_settings.h"
 #include "bfbc2_shader_archives.h"
+#include "bfbc2_standard_settings.h"
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
 #include <native_x_renderer/native_x_renderer.h>
 #include "native_x_renderer_bfbc2.h"
@@ -151,8 +152,6 @@ REXCVAR_DEFINE_BOOL(mnk_capture_mouse, true, "BFBC2/Input", "Capture mouse durin
 REXCVAR_DEFINE_BOOL(show_fps_counter, false, "BFBC2/Graphics", "Show rendered and presented FPS and active graphics effects");
 REXCVAR_DEFINE_STRING(user_profile_name, "", "BFBC2/Online", "Launcher player name");
 REXCVAR_DEFINE_STRING(user_profile_given, "", "BFBC2/Online", "The name that the launcher gave, when another one was chosen in the game");
-REXCVAR_DEFINE_STRING(bfbc2_renderer, "", "BFBC2/Graphics", "native, d3d12, or empty for the one that gpu.driver names")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 0.65, "BFBC2/Input", "Aim-down-sights multiplier")
     .range(0.0, 5.0);
 REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "BFBC2/Input", "Invert mouse pitch");
@@ -391,6 +390,7 @@ void SettleInstallation() {
   }
   install::SetLayout(layout);
   if (bfbc2::host::ServerMode()) return;
+  bfbc2::standard::Apply();
 
   const std::string name = REXCVAR_GET(user_profile_name);
   rex::cvar::SetFlagByName("user_profile_given", name);
@@ -437,22 +437,10 @@ rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
     (void)settings.SetText(rex::SettingLayer::kLock, "apu.driver", "none");
     return rex::AppSysRequirements{};
   }
-  // Automatic ("any"), no choice at all, and the retired ReXGlue Vulkan choice all run NativeXRenderer.
-  // Direct3D 12 stays available as the SDK's fallback when it is chosen explicitly.
+  // NativeXRenderer is the only renderer, whatever an older settings file names. "null" is for runs without a picture.
   std::string driver = rex::cvar::GetFlagByName("gpu.driver");
   std::erase(driver, '"');
-  // The renderer that was chosen in the game's own options.
-  if (const std::string chosen = REXCVAR_GET(bfbc2_renderer); chosen == "d3d12" || chosen == "native") {
-    driver = chosen;
-    if (chosen == "d3d12") {
-      (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "d3d12");
-      return rex::app::TitleApp::GetRequirements();
-    }
-  }
-  if (driver == "native" || native_x_renderer::Requested() || driver.empty() || driver == "any" || driver == "auto" ||
-      driver == "vulkan") {
-    (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "native");
-  }
+  if (driver != "null") (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "native");
 #endif
   return rex::app::TitleApp::GetRequirements();
 }

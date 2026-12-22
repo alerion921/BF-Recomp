@@ -145,10 +145,10 @@ if(BFBC2_GRAPHICS_PACK)
         "${_bfbc2_ffx_kit}/signedbin/amd_fidelityfx_framegeneration_dx12.dll"
         "${_bfbc2_ffx_kit}/signedbin/amd_fidelityfx_loader_dx12.dll"
         "${_bfbc2_ffx_kit}/signedbin/amd_fidelityfx_upscaler_dx12.dll")
-    # Reuse BF1943's SHA-256 verified NVIDIA SDK and release runtime.
+    # The SHA-256 verified NVIDIA SDK and release runtime.
     set(REGPU_DLSS_DIR "${CMAKE_BINARY_DIR}/_deps/bc2-ngx")
     execute_process(COMMAND "${Python3_EXECUTABLE}" -I
-        "${CMAKE_SOURCE_DIR}/../bf1943-recomp/tools/fetch_dlss.py" --to "${REGPU_DLSS_DIR}"
+        "${CMAKE_SOURCE_DIR}/tools/fetch_dlss.py" --to "${REGPU_DLSS_DIR}"
         RESULT_VARIABLE _ngx_result)
     if(_ngx_result EQUAL 0)
         set(REGPU_DLSS ON)

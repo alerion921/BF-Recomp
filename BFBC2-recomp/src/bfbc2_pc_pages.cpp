@@ -1057,7 +1057,7 @@ void PcPages::DrawFiles(const Shown& c) {
   c.s.Box(kLeft, 126, 4, 40, all ? c.s.Color(130, 210, 100) : c.red);
   look::Words(c.s, kLeft + 18, 126, w - 30, 40,
               all           ? "Everything is installed: the campaign, multiplayer, Onslaught, Vietnam and the online servers."
-              : missing < 0 ? "The game's own files are missing. Choose your disc image (ISO) or a folder with its files."
+              : missing < 0 ? "The game's own files are missing. Choose your European Limited Edition disc (ISO)."
               : missing == 1 ? "One file is missing for multiplayer and the online servers."
                              : std::to_string(missing) + " files are missing for multiplayer and the online servers.",
               all ? c.white : c.note, 'l', 17);

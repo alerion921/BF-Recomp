@@ -301,10 +301,8 @@ handle('cancel', () => { if (job) job.cancel(); return true; });
 handle('play', (id) => play(id));
 // A single launch with fixed overrides. Leave the regular Play profile alone.
 handle('bc2Uncapped', () => play('bfbc2', [
-  '--bfbc2.bfbc2_dx_dlss=false', '--bfbc2.bfbc2_dx_dlssg=false',
-  '--gpu.driver=d3d12', '--bfbc2.bfbc2_realtime_frames=true', '--bfbc2.bfbc2_menu_fps=30',
-  '--gpu.vsync=false', '--gpu.frame_limit=0', '--gpu.resolution_scale_x=1', '--gpu.resolution_scale_y=1',
-  '--gpu.xenos.swap_post_effect=none', '--bfbc2.show_fps_counter=true',
+  '--bfbc2.bfbc2_realtime_frames=true', '--bfbc2.bfbc2_menu_fps=30',
+  '--gpu.vsync=false', '--gpu.frame_limit=0', '--bfbc2.show_fps_counter=true',
 ]));
 handle('servers', (id) => servers.browse(id, master()));
 handle('join', (id, server) => play(id, servers.joinArgs(id, server || {})));

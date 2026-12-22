@@ -966,8 +966,10 @@ struct Builder {
     const bool ready = apt.Number(place.root, "gameIsReady", 0) != 0;
     const uint32_t decision = apt.Member(place.root, "squadDecision");
     const double left = apt.Number(Game("autoJoinTimer"), 0);
+    // Before the server has told the time it stands at its largest value (16777215).
+    const bool counting = left > 0 && left < 3600;
     if (ready && (apt.Defined(decision) || apt.Defined(apt.Member(place.root, "sentEnterInGame")))) out.Line({"wait", "1", "@PC_JOINING"});
-    else if (ready && left > 0) out.Line({"wait", "1", "@PC_AUTOJOIN\x1f" + Whole(left)});
+    else if (ready && counting) out.Line({"wait", "1", "@PC_AUTOJOIN\x1f" + Whole(left)});
     else out.Line({"wait", ready ? "1" : "-1", ready ? "@PC_MAP_READY" : "@PC_LOADING_MAP"});
     return true;
   }
@@ -1063,7 +1065,7 @@ struct Builder {
     const bool asked = Shown(apt, apt.Member(owner, "waitSpawn"));
     if (players > 0) out.Line({"note", "@PC_PLAYERS_NEEDED\x1f" + Whole(players)});
     else if (wait <= 0) out.Line({"note", "@MP_READY"});
-    else out.Line({"note", (asked ? "@MP_JOINING_IN\x1f" : "@MP_READY_TO_JOIN_IN\x1f") + Whole(std::ceil(wait))});
+    else if (wait < 3600) out.Line({"note", (asked ? "@MP_JOINING_IN\x1f" : "@MP_READY_TO_JOIN_IN\x1f") + Whole(std::ceil(wait))});
     // What the page's two buttons do, as large as a menu's rows.
     const uint32_t actions = apt.Member(place.common, "actions");
     const auto shown = [&](int i) { return apt.Number(apt.At(actions, i), "isShown", 0) != 0; };

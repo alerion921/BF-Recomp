@@ -13,9 +13,10 @@ The launcher installs each game from **your own** disc image, package or unpacke
 ## Getting started
 
 1. Run **`Build-Launcher.bat`**. It installs Node.js if needed, builds the launcher and puts `BF Recomp Launcher.exe` in this folder (optionally with a desktop shortcut). `Build-Launcher run` starts it afterwards.
-2. Open the launcher, pick a game, click **Choose game files** and select your disc image (`.iso`), package, or `default.xex`.
-3. Click **Install & build**. The first build downloads the tools (about 1 GB) and takes a while; after that it only rebuilds what changed.
-4. Click **Play**.
+2. For Bad Company 2 it has to be the European Limited Edition disc; the USA and Korea discs do not work.
+3. Open the launcher, pick a game, click **Choose game files** and select your disc image (`.iso`), package, or `default.xex`.
+4. Click **Install & build**. The first build downloads the tools (about 1 GB) and takes a while; after that it only rebuilds what changed.
+5. Click **Play**.
 
 Windows 10/11 x64 only. Nothing is installed into Windows: Visual Studio, LLVM, Python and so on are not needed.
 

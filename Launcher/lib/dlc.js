@@ -607,7 +607,7 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
   const tmp = path.join(D.store, '.incoming');
   rmrf(tmp);
   const py = toolchain.paths(root).python;
-  const tool = path.join(root, 'bf1943-recomp', 'tools', 'stfs_extract.py');
+  const tool = path.join(root, 'BFBC2-recomp', 'tools', 'stfs_extract.py');
   const res = { done: [], skipped: [] };
   const inTmp = (f) => path.resolve(f).toLowerCase().startsWith(path.resolve(tmp).toLowerCase() + path.sep);
   let n = 0;

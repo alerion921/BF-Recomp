@@ -6,8 +6,8 @@
 namespace bfbc2::crosshair {
 
 // Each frame of a match: the crosshair of what the soldier holds (sight), as the player chose it, the mark of a hit and
-// where a hit on the soldier came from. hits, kills: counted by the game's side.
-void Draw(const Stage& s, const UiBridge::Sight& sight, uint32_t hits, uint32_t kills);
+// where a hit on the soldier came from. hits, kills: counted by the game's side. campaign: kills are marked only when that is chosen.
+void Draw(const Stage& s, const UiBridge::Sight& sight, uint32_t hits, uint32_t kills, bool campaign);
 
 // The options page's picture of the choices, in stage units.
 void Preview(const Stage& s, float x, float y, float w, float h);

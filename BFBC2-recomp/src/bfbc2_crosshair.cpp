@@ -26,7 +26,7 @@ REXCVAR_DEFINE_BOOL(bfbc2_crosshair_moves, true, "BFBC2", "The crosshair opens a
 REXCVAR_DEFINE_STRING(bfbc2_crosshair_reddot_color, "FF4632", "BFBC2", "Colour of the dot in a red dot sight (RRGGBB)");
 REXCVAR_DEFINE_STRING(bfbc2_hitmarker, "cross", "BFBC2", "Hit marker: cross, slim, arrows, circle, dot or off");
 REXCVAR_DEFINE_STRING(bfbc2_hitmarker_color, "F2F2EE", "BFBC2", "Colour of the hit marker (RRGGBB)");
-REXCVAR_DEFINE_BOOL(bfbc2_hitmarker_kills, true, "BFBC2", "The hit marker has another colour for a kill");
+REXCVAR_DEFINE_BOOL(bfbc2_hitmarker_kills_campaign, false, "BFBC2", "The hit marker shows kills in the campaign too; multiplayer always does");
 REXCVAR_DEFINE_STRING(bfbc2_hitmarker_kill_color, "EC543A", "BFBC2", "Colour of the hit marker for a kill (RRGGBB)");
 REXCVAR_DEFINE_DOUBLE(bfbc2_hitmarker_size, 1.0, "BFBC2", "Size of the hit marker; 1 is the game's own");
 REXCVAR_DEFINE_DOUBLE(bfbc2_hitmarker_time, 0.25, "BFBC2", "How long the hit marker stays, in seconds");
@@ -43,7 +43,7 @@ struct Look {
   std::string style, shotgun, hit;
   Rgb color, red_dot, hit_color, kill_color, friendly, enemy;
   float opacity, size, width, hit_size, hit_time;
-  bool outline, dot, moves, kills;
+  bool outline, dot, moves, kills_campaign;
 };
 
 // The settings are texts: read ten times a second.
@@ -71,7 +71,7 @@ const Look& Now() {
   look.outline = REXCVAR_GET(bfbc2_crosshair_outline);
   look.dot = REXCVAR_GET(bfbc2_crosshair_dot);
   look.moves = REXCVAR_GET(bfbc2_crosshair_moves);
-  look.kills = REXCVAR_GET(bfbc2_hitmarker_kills);
+  look.kills_campaign = REXCVAR_GET(bfbc2_hitmarker_kills_campaign);
   return look;
 }
 
@@ -331,7 +331,7 @@ void Cross(const Stage& s, const Sight& sight, const Look& look) {
 void Hit(const Stage& s, float x, float y, const Look& look, bool kill, float t) {
   if (look.hit == "off" || t >= 1) return;
   const float size = look.hit_size * (1 + 0.18f * std::max(0.f, 1 - t * 5)) * (kill ? 1.12f : 1.f), alpha = t < 0.4f ? 1.f : 1 - (t - 0.4f) / 0.6f;
-  Brush b(s, x, y, kill && look.kills ? look.kill_color : look.hit_color, alpha, look.outline);
+  Brush b(s, x, y, kill ? look.kill_color : look.hit_color, alpha, look.outline);
   constexpr float k = 0.70711f;
   constexpr ImVec2 kWays[] = {{-k, -k}, {k, -k}, {k, k}, {-k, k}};
   b.Paint([&] {
@@ -381,20 +381,20 @@ void Blows(const Stage& s, const Sight& sight, const Look& look) {
 
 }  // namespace
 
-void Draw(const Stage& s, const Sight& sight, uint32_t hits, uint32_t kills) {
+void Draw(const Stage& s, const Sight& sight, uint32_t hits, uint32_t kills, bool campaign) {
   static uint32_t seen_hits = 0, seen_kills = 0;
   static double hit_at = -10, kill_at = -10;
   const Look& look = Now();
   const double now = ImGui::GetTime();
   if (hits != seen_hits) hit_at = now;
-  if (kills != seen_kills) kill_at = now;
+  if (kills != seen_kills && (!campaign || look.kills_campaign)) kill_at = now;
   seen_hits = hits;
   seen_kills = kills;
   if (sight.up) Cross(s, sight, look);
   if (sight.blow_count) Blows(s, sight, look);
   if (!sight.up) return;
   const double kill_time = look.hit_time * 1.6;
-  if (look.kills && now - kill_at < kill_time) Hit(s, 640, 360, look, true, float((now - kill_at) / kill_time));
+  if (now - kill_at < kill_time) Hit(s, 640, 360, look, true, float((now - kill_at) / kill_time));
   else Hit(s, 640, 360, look, false, float((now - hit_at) / look.hit_time));
 }
 

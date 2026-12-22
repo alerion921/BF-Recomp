@@ -312,8 +312,8 @@ std::string CheckPrograms(const std::function<std::string(std::string_view)>& di
     const std::string found = digest(program.name);
     if (found.empty()) return std::string(program.name) + " is missing or not an Xbox 360 program.";
     if (!program.digest.empty() && found != program.digest) {
-      return "This is another edition of the game: its " + std::string(program.name) +
-             " is not the one this version was made from. Use the same disc edition as this build.";
+      return "This is another edition of the game (" + std::string(program.name) + "). It has to be the European Limited Edition disc. "
+             "The USA and Korea discs do not work.";
     }
   }
   return {};
@@ -1073,7 +1073,7 @@ const std::vector<Part>& Overview(bool refresh) {
   }
   std::vector<Part> parts = {
       {Part::kGame, Part::kMissing, true, "Game disc", "The campaign, and what everything else builds on.",
-       "Your Battlefield: Bad Company 2 disc for Xbox 360 as an .iso file, or the folder it was extracted to.", {}},
+       "The European Limited Edition disc for Xbox 360 as an .iso file, or the folder it was extracted to. The USA and Korea discs do not work.", {}},
       {Part::kUpdate3, Part::kMissing, true, "Multiplayer Update 3",
        "All the multiplayer maps and modes, Onslaught, Vietnam and the Bad Company 1 maps. It has Updates 1 and 2 in it.",
        "The package 454108A800000003 (1.7 GB), often named Update #4 or VIP Map Pack 7, or an archive with it.", {}},
@@ -1163,7 +1163,7 @@ void Browse(Pick pick, void* window) {
       const COMDLG_FILTERSPEC files[] = {{L"All files", L"*.*"}, {L"Archives", L"*.zip;*.7z;*.rar;*.tar;*.gz"}, {L"PS Restored plugin", L"*.xex"}};
       if (pick == Pick::kDisc) dialog->SetFileTypes(2, disc);
       if (pick == Pick::kFiles) dialog->SetFileTypes(3, files);
-      dialog->SetTitle(pick == Pick::kDisc     ? L"Choose your Bad Company 2 disc image"
+      dialog->SetTitle(pick == Pick::kDisc     ? L"Bad Company 2, European Limited Edition disc"
                        : pick == Pick::kFolder ? L"Choose a folder with the game or its updates"
                                                : L"Choose the updates: packages, archives or the plugin");
       if (SUCCEEDED(dialog->Show(static_cast<HWND>(window)))) {

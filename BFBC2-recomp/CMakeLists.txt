@@ -142,6 +142,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_icon_atlas.cpp
     src/bfbc2_icons.cpp
     src/bfbc2_install.cpp
+    src/bfbc2_standard_settings.cpp
     src/bfbc2_keybinds.cpp
     src/bfbc2_live_settings.cpp
     src/bfbc2_net_list.cpp

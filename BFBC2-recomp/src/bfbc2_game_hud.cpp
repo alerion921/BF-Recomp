@@ -163,13 +163,24 @@ void InVehicle(Apt& apt, uint32_t game, uint32_t root, uint32_t maps, Hud::Vehic
   }
 }
 
+// The tip on the screen after a death. The game draws lots anew each time that extern.gameTip is read (sub_82D6B338, and
+// it loads the list for it), so it is read once for each death, as its own movie does.
+bool g_tip_read = false;
+std::string g_tip[2];
+
 // extern.killScreenInfo[0]: 0 the name, 1 the rank's number, 2 its name, 3 its picture, 4 the weapon, 6 and 7 the
 // specializations, 8 the health, 9 the kit, 10 a nemesis, 11 it was the player's own fault; extern.gameTip: the words,
 // the heading. A weapon's data has its picture at 3 and its name at 10.
 void Killer(Apt& apt, uint32_t game, Hud::Killer& to) {
-  const uint32_t info = apt.At(apt.Member(game, "killScreenInfo"), 0), tip = apt.Member(game, "gameTip");
-  Copy(to.tip[0], sizeof(to.tip[0]), Text(apt, tip, 1));
-  Copy(to.tip[1], sizeof(to.tip[1]), Text(apt, tip, 0));
+  const uint32_t info = apt.At(apt.Member(game, "killScreenInfo"), 0);
+  if (!g_tip_read) {
+    g_tip_read = true;
+    const uint32_t tip = apt.Member(game, "gameTip");
+    g_tip[0] = Text(apt, tip, 1);
+    g_tip[1] = Text(apt, tip, 0);
+  }
+  Copy(to.tip[0], sizeof(to.tip[0]), g_tip[0]);
+  Copy(to.tip[1], sizeof(to.tip[1]), g_tip[1]);
   to.suicide = apt.Number(apt.At(info, 11), 0) != 0;
   const std::string name = Text(apt, info, 0);
   to.shown = !name.empty() && !to.suicide;
@@ -559,7 +570,6 @@ void PollExtra(Apt& apt, UiBridge& bridge, uint32_t root, uint32_t game, bool le
 
 void PollSight(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   static bool taken = false;
-  static int hit_frame = 0;
   const bool on = bridge.hud_on.load();
   Sight now{};
   if (level && (on || taken)) {
@@ -569,10 +579,6 @@ void PollSight(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     if (on && apt.Defined(apt.Member(movie, "cch"))) {
       const uint32_t game = pages::Extern(apt);
       if (True(apt, movie, "_visible")) ReadSight(apt, game, movie, now);
-      // Its clip for a hit runs from the 2nd frame to the 6th, and starts again with the next one.
-      const int frame = int(apt.Number(apt.Member(movie, "hit"), "_currentframe", 0));
-      if (hit_frame && frame > 1 && frame < 6 && (hit_frame >= 6 || frame < hit_frame)) bridge.sight_hits.fetch_add(1);
-      hit_frame = frame;
       if (const uint32_t shared = apt.Member(root, "mcS"); apt.Defined(apt.Member(shared, "damage"))) {
         ReadBlows(apt, apt.Member(game, "dmg"), false, now);
         ReadBlows(apt, apt.Member(game, "vdmg"), true, now);
@@ -580,7 +586,6 @@ void PollSight(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     }
   } else if (!level) {
     taken = false;
-    hit_frame = 0;
   }
   while (bridge.hud_lock.test_and_set(std::memory_order_acquire)) {}
   bridge.sight = now;
@@ -594,7 +599,8 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   // What the marks that conquest and rush share stand for (bfbc2_icons.cpp).
   if (level) {
     const uint32_t match = pages::Extern(apt);
-    bridge.conquest = !True(apt, match, "singleplayer") && apt.String(apt.Member(match, "gameModeID")) == "conquest";
+    bridge.campaign = True(apt, match, "singleplayer");
+    bridge.conquest = !bridge.campaign && apt.String(apt.Member(match, "gameModeID")) == "conquest";
   }
   PollExtra(apt, bridge, root, level ? pages::Extern(apt) : 0, level, on);
   Layer layer = level && (on || hidden) ? LayerOf(apt, root) : Layer::kOther;
@@ -748,14 +754,10 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     now.mission_death = apt.Defined(death) && frame >= 2 && frame < 117;
   }
   if (killed) Killer(apt, game, now.killer);
+  else g_tip_read = false;
   if (!alone) {
     now.feed_count = Kills(apt, game, feed, "HUD_SERVER_KILLMESSAGE_SUICIDE", now.feed, int(std::size(now.feed)));
     now.own_count = Kills(apt, game, own, "HUD_LOCAL_KILLMESSAGE_SUICIDE", now.own, int(std::size(now.own)));
-    // The newest is in the first row, which is empty in between: an enemy in it was killed by the soldier.
-    static uint32_t last_row = 0;
-    const uint32_t row = apt.At(apt.Member(own, "p"), 0);
-    if (row != last_row && row && apt.Number(apt.At(row, 5), 0) == 3) bridge.sight_kills.fetch_add(1);
-    last_row = row;
     // The points: the first of those that wait is on the screen while its clip is there.
     if (const uint32_t words = apt.Member(score, "sc0"); apt.Defined(words)) {
       const uint32_t first = apt.At(apt.Member(score, "scoring"), 0);
@@ -880,6 +882,23 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
 }
 
 }  // namespace bfbc2::hud
+
+// The hit marker and the kill marker, from the game's own events for its movies and not from the movies: those run at 30
+// frames a second, and the rows of who killed whom wait for each other (24 frames each), so a second kill was late.
+// sub_82EA5290(menus, name) sends an event without values; "uCHit" is a shot of the soldier's that hit an enemy.
+REX_EXTERN(__imp__sub_82EA5290);
+REX_HOOK_RAW(sub_82EA5290) {
+  constexpr uint32_t kHitEvent = 0x82A1542C;  // the name itself, which only that caller has
+  if (ctx.r4.u32 == kHitEvent && bfbc2::hud::g_bridge) bfbc2::hud::g_bridge->sight_hits.fetch_add(1);
+  __imp__sub_82EA5290(ctx, base);
+}
+
+// sub_82EA6C40 sends who killed whom: r5 to the player's own rows, r10 whose side the dead one was on (3 the enemy's).
+REX_EXTERN(__imp__sub_82EA6C40);
+REX_HOOK_RAW(sub_82EA6C40) {
+  if ((ctx.r5.u32 & 0xFF) && ctx.r10.u32 == 3 && bfbc2::hud::g_bridge) bfbc2::hud::g_bridge->sight_kills.fetch_add(1);
+  __imp__sub_82EA6C40(ctx, base);
+}
 
 // Draws the marks of a match, once a frame. Its object's first word is the game's HUD, which holds the icon list
 // (menu/minimap/icons_data, loaded by sub_82D878C0) at +0x275A4, the list itself 4 bytes on.

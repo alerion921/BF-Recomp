@@ -6,7 +6,7 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your extracted Battlefield: Bad Company 2 for Xbox 360 (USA, Korea): the folder with default.xex. Disc images aren't read yet, so extract yours first with extract-xiso.",
+      "label": "The folder with default.xex, extracted from the European Limited Edition disc. The USA and Korea discs do not work.",
       "formats": [{ "type": "folder" }],
       "check": { "file": "default.xex", "ids": ["454108A8"] }
     }
@@ -28,12 +28,37 @@
       "game_path": "game_data_root",
       "new": {
         "bfbc2_gpu_system": "\"rexglue\"",
-        "gpu_backend": "\"d3d12\"",
+        "gpu_backend": "\"auto\"",
+        "native_x_renderer": "true",
+        "native_x_renderer_antialiasing": "\"smaa\"",
+        "native_x_renderer_scaling": "\"nis\"",
+        "native_x_renderer_sharpness": "1.0",
+        "native_x_renderer_resolution_scale": "2.0",
+        "native_x_renderer_scene_scale": "0.0",
+        "native_x_renderer_shadow_scale": "0.5",
+        "native_x_renderer_shadow_lift": "0.0",
+        "native_x_renderer_film_grain": "0.0",
+        "native_x_renderer_look": "\"stock\"",
+        "native_x_renderer_frame_generation": "false",
+        "native_x_renderer_window_present_mode": "\"immediate\"",
+        "native_x_renderer_ao": "\"off\"",
+        "native_x_renderer_ao_radius": "12.4",
+        "native_x_renderer_ao_strength": "1.16",
+        "native_x_renderer_ao_resolution": "\"half\"",
+        "vsync": "false",
+        "d3d12_present_frame_limiter": "true",
+        "d3d12_present_frame_limiter_fps": "300.0",
+        "anisotropic_override": "-1",
         "async_shader_compilation": "false",
-        "resolution": "\"720p\"",
-        "resolution_scale": "2",
-        "draw_resolution_scale_x": "2",
-        "draw_resolution_scale_y": "2",
+        "bfbc2_fov": "30.0",
+        "bfbc2_camera_shake": "0.0",
+        "bfbc2_motion_blur": "\"off\"",
+        "bfbc2_foreground_blur": "\"off\"",
+        "bfbc2_icon_size": "0.6",
+        "bfbc2_menu_fps": "0",
+        "show_fps_counter": "true",
+        "skip_splash": "true",
+        "fullscreen": "true",
         "mnk_mode": "true",
         "mnk_capture_mouse": "true",
         "mnk_raw_aim": "true",
@@ -54,7 +79,7 @@
         { "label": "Off", "set": { "skip_splash": "false" } },
         { "label": "On", "set": { "skip_splash": "true" } }
       ],
-      "defaults": { "skip_splash": "false" }
+      "defaults": { "skip_splash": "true" }
     },
     {
       "id": "window", "label": "Window mode", "group": "Display",
@@ -76,23 +101,13 @@
       "defaults": { "resolution": "\"720p\"" }
     },
     {
-      "id": "render_scale", "label": "Render scale", "group": "Display",
-      "help": "Scales supported targets from 720p. Higher scales add detail and use more GPU memory.",
-      "choices": [
-        { "label": "1×", "set": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" } },
-        { "label": "2×", "set": { "resolution_scale": "2", "draw_resolution_scale_x": "2", "draw_resolution_scale_y": "2" } },
-        { "label": "3×", "set": { "resolution_scale": "3", "draw_resolution_scale_x": "3", "draw_resolution_scale_y": "3" } }
-      ],
-      "defaults": { "resolution_scale": "1", "draw_resolution_scale_x": "1", "draw_resolution_scale_y": "1" }
-    },
-    {
       "id": "vsync", "label": "V-Sync", "group": "Display",
       "help": "Waits for your screen's refresh, so the picture doesn't tear.",
       "choices": [
         { "label": "Off", "set": { "vsync": "false" } },
         { "label": "On", "set": { "vsync": "true" } }
       ],
-      "defaults": { "vsync": "true" }
+      "defaults": { "vsync": "false" }
     },
     {
       "id": "native_x_renderer_present_mode", "label": "Presentation mode", "group": "Display",
@@ -115,7 +130,7 @@
         {"label":"Mailbox", "set":{"native_x_renderer_window_present_mode":"\"mailbox\""}},
         {"label":"Immediate", "set":{"native_x_renderer_window_present_mode":"\"immediate\""}}
       ],
-      "defaults": {"native_x_renderer_window_present_mode":"\"vsync\""}
+      "defaults": {"native_x_renderer_window_present_mode":"\"immediate\""}
     },
     {
       "id": "fps", "label": "Performance overlay", "group": "Display",
@@ -124,7 +139,7 @@
         { "label": "Off", "set": { "show_fps_counter": "false" } },
         { "label": "On", "set": { "show_fps_counter": "true" } }
       ],
-      "defaults": { "show_fps_counter": "false" }
+      "defaults": { "show_fps_counter": "true" }
     },
     {
       "id": "realtime_frames", "label": "Gameplay timing", "group": "Display",
@@ -149,7 +164,7 @@
         { "label": "240 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "240.0" } },
         { "label": "300 FPS", "set": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "300.0" } }
       ],
-      "defaults": { "d3d12_present_frame_limiter": "false", "d3d12_present_frame_limiter_fps": "120.0" }
+      "defaults": { "d3d12_present_frame_limiter": "true", "d3d12_present_frame_limiter_fps": "300.0" }
     },
     {
       "id": "menu_fps", "label": "Menu limit", "group": "Display",
@@ -159,16 +174,7 @@
         { "label": "60 FPS", "set": { "bfbc2_menu_fps": "60" } },
         { "label": "Follow gameplay", "set": { "bfbc2_menu_fps": "0" } }
       ],
-      "defaults": { "bfbc2_menu_fps": "30" }
-    },
-    {
-      "id": "aspect", "label": "Aspect ratio", "group": "Display",
-      "help": "Keep 16:9 adds black bars on wider or taller screens. Stretch fills the whole window.",
-      "choices": [
-        { "label": "Keep 16:9", "set": { "present_letterbox": "true" } },
-        { "label": "Stretch", "set": { "present_letterbox": "false" } }
-      ],
-      "defaults": { "present_letterbox": "true" }
+      "defaults": { "bfbc2_menu_fps": "0" }
     },
     {
       "id": "monitor", "label": "Monitor", "group": "Display",
@@ -180,53 +186,6 @@
         { "label": "Monitor 4", "set": { "monitor": "4" } }
       ],
       "defaults": { "monitor": "0" }
-    },
-    {
-      "id": "bfbc2_dx_dlss", "label": "NVIDIA DLSS Super Resolution", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\""},
-      "help": "Experimental. Upscales the full frame, including the HUD. Enable for NVIDIA frame generation.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_dlss":"false"}},
-        {"label":"On", "set":{"bfbc2_dx_dlss":"true"}}
-      ],
-      "defaults": {"bfbc2_dx_dlss":"false"}
-    },
-    {
-      "id": "bfbc2_dx_quality", "label": "DLSS quality", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "help": "Quality favors detail. Performance uses fewer input pixels. Render scale limits the available detail.",
-      "choices": [
-        {"label":"Quality", "set":{"bfbc2_dx_quality":"1"}},
-        {"label":"Balanced", "set":{"bfbc2_dx_quality":"2"}},
-        {"label":"Performance", "set":{"bfbc2_dx_quality":"3"}}
-      ],
-      "defaults": {"bfbc2_dx_quality":"3"}
-    },
-    {
-      "id": "bfbc2_dx_sharpness", "label": "DLSS sharpness", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "slider": {"key":"bfbc2_dx_sharpness","min":0,"max":1,"step":0.05,"format":"%.2f"},
-      "defaults": {"bfbc2_dx_sharpness":"0.3"}
-    },
-    {
-      "id": "bfbc2_dx_dlssg", "label": "Frame generation", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true"},
-      "help": "Inserts one generated frame per rendered frame. Check F2 in game to confirm activation.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_dlssg":"false"}},
-        {"label":"DLSS 2×", "set":{"bfbc2_dx_dlssg":"true"}}
-      ],
-      "defaults": {"bfbc2_dx_dlssg":"false"}
-    },
-    {
-      "id": "bfbc2_dx_adaptive_fg", "label": "Adaptive generation", "group": "Upscaling",
-      "when": {"gpu_backend":"\"d3d12\"", "bfbc2_dx_dlss":"true", "bfbc2_dx_dlssg":"true"},
-      "help": "Uses generation during sustained drops below half the gameplay limit.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_adaptive_fg":"false"}},
-        {"label":"On", "set":{"bfbc2_dx_adaptive_fg":"true"}}
-      ],
-      "defaults": {"bfbc2_dx_adaptive_fg":"false"}
     },
 
 
@@ -288,7 +247,7 @@
       "id": "bfbc2_fov", "label": "Field of view", "group": "Picture",
       "help": "Widens the view by this many degrees. Aiming down sights and scopes keep their zoom. Live in F1 > Picture.",
       "slider": {"key":"bfbc2_fov", "min":0, "max":30, "step":1, "format":"%.1f"},
-      "defaults": {"bfbc2_fov":"0.0"}
+      "defaults": {"bfbc2_fov":"30.0"}
     },
     {
       "id": "native_x_renderer_film_grain", "label": "Film grain", "group": "Picture",
@@ -309,7 +268,7 @@
       "when": {"gpu_backend":"\"native\""},
       "help": "Lifts dark tones in the game and HUD. 0 keeps the original shadows, 1 compensates for dark shadows and 2 is strongest. Live in F1 > Picture.",
       "slider": {"key":"native_x_renderer_shadow_lift", "min":0, "max":2, "step":0.05, "format":"%.2f"},
-      "defaults": {"native_x_renderer_shadow_lift":"1.0"}
+      "defaults": {"native_x_renderer_shadow_lift":"0.0"}
     },
     {
       "id": "native_x_renderer_look", "label": "Look", "group": "Picture",
@@ -344,7 +303,7 @@
       "when": {"gpu_backend":"\"native\""},
       "help": "Auto uses the filter default and skips NIS sharpening at native size to reduce grain. Zero disables sharpening.",
       "slider": {"key":"native_x_renderer_sharpness", "min":-1, "max":1, "step":0.05, "format":"%.2f"},
-      "defaults": {"native_x_renderer_sharpness":"-1.0"}
+      "defaults": {"native_x_renderer_sharpness":"1.0"}
     },
     {
       "id": "native_x_renderer_resolution_scale", "label": "Render scale", "group": "Upscaling",
@@ -378,14 +337,14 @@
       "when": {"gpu_backend":"\"native\""},
       "help": "Reach of the ambient occlusion in world units. Zero uses the game's profile radius. Applies after restarting BC2.",
       "slider": {"key":"native_x_renderer_ao_radius", "min":0, "max":100, "step":0.5, "format":"%.1f"},
-      "defaults": {"native_x_renderer_ao_radius":"0.0"}
+      "defaults": {"native_x_renderer_ao_radius":"12.4"}
     },
     {
       "id": "native_x_renderer_ao_strength", "label": "AO strength", "group": "Effects",
       "when": {"gpu_backend":"\"native\""},
       "help": "Darkening strength. 1.0 is the computed amount, 2.0 doubles it. Applies after restarting BC2.",
       "slider": {"key":"native_x_renderer_ao_strength", "min":0, "max":3, "step":0.05, "format":"%.2f"},
-      "defaults": {"native_x_renderer_ao_strength":"1.0"}
+      "defaults": {"native_x_renderer_ao_strength":"1.16"}
     },
     {
       "id": "native_x_renderer_ao_bright", "label": "AO fade-out luminance", "group": "Effects",
@@ -402,7 +361,7 @@
         {"label":"Full", "set":{"native_x_renderer_ao_resolution":"\"full\""}},
         {"label":"Half", "set":{"native_x_renderer_ao_resolution":"\"half\""}}
       ],
-      "defaults": {"native_x_renderer_ao_resolution":"\"full\""}
+      "defaults": {"native_x_renderer_ao_resolution":"\"half\""}
     },
     {
       "id": "native_x_renderer_ao_denoise", "label": "AO denoise passes", "group": "Effects",
@@ -463,13 +422,13 @@
       "when": {"gpu_backend":"\"native\""},
       "help": "Auto follows render scale. A higher multiplier increases shadow map detail and memory use. Applies after restarting BC2; also in F1 > Effects.",
       "slider": {"key":"native_x_renderer_shadow_scale", "min":0, "max":4, "step":0.5, "format":"%.2f"},
-      "defaults": {"native_x_renderer_shadow_scale":"0.0"}
+      "defaults": {"native_x_renderer_shadow_scale":"0.5"}
     },
     {
       "id": "bfbc2_camera_shake", "label": "Camera shake", "group": "Effects",
       "help": "How hard the view shakes from blasts and hits. 1.00 is the game's own, 0 disables it. Live in F1 > Effects.",
       "slider": {"key":"bfbc2_camera_shake", "min":0, "max":2, "step":0.05, "format":"%.2f"},
-      "defaults": {"bfbc2_camera_shake":"1.0"}
+      "defaults": {"bfbc2_camera_shake":"0.0"}
     },
     {
       "id": "bfbc2_motion_blur", "label": "Motion blur", "group": "Picture",
@@ -479,7 +438,7 @@
         {"label":"On", "set":{"bfbc2_motion_blur":"\"on\""}},
         {"label":"Off", "set":{"bfbc2_motion_blur":"\"off\""}}
       ],
-      "defaults": {"bfbc2_motion_blur":"\"game\""}
+      "defaults": {"bfbc2_motion_blur":"\"off\""}
     },
     {
       "id": "bfbc2_foreground_blur", "label": "Foreground blur", "group": "Picture",
@@ -489,7 +448,7 @@
         {"label":"On", "set":{"bfbc2_foreground_blur":"\"on\""}},
         {"label":"Off", "set":{"bfbc2_foreground_blur":"\"off\""}}
       ],
-      "defaults": {"bfbc2_foreground_blur":"\"game\""}
+      "defaults": {"bfbc2_foreground_blur":"\"off\""}
     },
     {
       "id": "bfbc2_shadows", "label": "Shadows", "group": "Shadows",
@@ -569,36 +528,6 @@
       "defaults": {"bfbc2_precipitation":"\"on\""}
     },
     {
-      "id": "present_dither", "label": "Output dithering", "group": "Graphics",
-      "help": "Adds fine noise to reduce banding in gradients.",
-      "choices": [
-        { "label": "Off", "set": {"present_dither":"false"} },
-        { "label": "On", "set": {"present_dither":"true"} }
-      ],
-      "defaults": {"present_dither":"false"}
-    },
-    {
-      "id": "bfbc2_dx_map_warmup", "label": "Map pipeline warmup", "group": "Performance",
-      "when": {"gpu_backend":"\"d3d12\""},
-      "help": "Prepares extra pipelines at startup to reduce hitches. Extended uses more time and memory. Off still loads recorded pipelines.",
-      "choices": [
-        {"label":"Off", "set":{"bfbc2_dx_map_warmup":"0"}},
-        {"label":"Standard", "set":{"bfbc2_dx_map_warmup":"384"}},
-        {"label":"Extended", "set":{"bfbc2_dx_map_warmup":"1024"}}
-      ],
-      "defaults": {"bfbc2_dx_map_warmup":"384"}
-    },
-    {
-      "id": "d3d12_submit_on_primary_buffer_end", "label": "GPU submissions", "group": "Performance",
-      "when": {"gpu_backend":"\"d3d12\""},
-      "help": "Batching reduces CPU overhead but can delay GPU work.",
-      "choices": [
-        { "label": "Per buffer", "set": {"d3d12_submit_on_primary_buffer_end":"true"} },
-        { "label": "Batched", "set": {"d3d12_submit_on_primary_buffer_end":"false"} }
-      ],
-      "defaults": {"d3d12_submit_on_primary_buffer_end":"true"}
-    },
-    {
       "id": "filtering", "label": "Anisotropic filtering", "group": "Graphics",
       "help": "Keeps textures sharp when viewed at an angle.",
       "choices": [
@@ -610,48 +539,7 @@
         { "label": "8x", "set": { "anisotropic_override": "4" } },
         { "label": "16x", "set": { "anisotropic_override": "5" } }
       ],
-      "defaults": { "anisotropic_override": "3" }
-    },
-    {
-      "id": "aa", "label": "Post-process AA", "group": "Graphics",
-      "help": "FXAA smooths the final image, including the HUD. It can soften text.",
-      "choices": [
-        { "label": "Off", "set": { "swap_post_effect": "\"none\"" } },
-        { "label": "FXAA", "set": { "swap_post_effect": "\"fxaa\"" } },
-        { "label": "FXAA Extreme", "set": { "swap_post_effect": "\"fxaa_extreme\"" } }
-      ],
-      "defaults": { "swap_post_effect": "\"none\"" }
-    },
-    {
-      "id": "backend", "label": "Renderer", "group": "Display",
-      "help": "Automatic uses NativeXRenderer (Vulkan). Direct3D 12 is the SDK's fallback renderer. Renderer changes take effect at the next launch.",
-      "choices": [
-        { "label": "Automatic", "set": { "gpu_backend": "\"auto\"", "native_x_renderer": "true" } },
-        { "label": "NativeXRenderer", "set": { "gpu_backend": "\"native\"", "native_x_renderer": "true" } },
-        { "label": "Direct3D 12", "set": { "gpu_backend": "\"d3d12\"", "native_x_renderer": "false" } }
-      ],
-      "defaults": { "gpu_backend": "\"auto\"", "native_x_renderer": "true" }
-    },
-
-    {
-      "id": "texture_budget", "label": "Texture cache limits", "group": "Performance",
-      "help": "Soft and hard limits for cached textures. Larger caches can reduce uploads but use more video memory.",
-      "choices": [
-        { "label": "Default (384 / 768 MiB)", "set": {"texture_cache_memory_limit_soft":"384","texture_cache_memory_limit_hard":"768"} },
-        { "label": "1 / 2 GiB", "set": {"texture_cache_memory_limit_soft":"1024","texture_cache_memory_limit_hard":"2048"} },
-        { "label": "2 / 4 GiB", "set": {"texture_cache_memory_limit_soft":"2048","texture_cache_memory_limit_hard":"4096"} },
-        { "label": "4 / 8 GiB", "set": {"texture_cache_memory_limit_soft":"4096","texture_cache_memory_limit_hard":"8192"} }
-      ],
-      "defaults": {"texture_cache_memory_limit_soft":"384","texture_cache_memory_limit_hard":"768"}
-    },
-    {
-      "id": "msaa", "label": "Hardware 2× MSAA", "group": "Advanced",
-      "help": "Uses hardware multisampling when the game requests it. Disable to troubleshoot rendering issues.",
-      "choices": [
-        { "label": "On", "set": { "native_2x_msaa": "true" } },
-        { "label": "Off", "set": { "native_2x_msaa": "false" } }
-      ],
-      "defaults": { "native_2x_msaa": "true" }
+      "defaults": { "anisotropic_override": "-1" }
     },
     {
       "id": "mouse", "label": "Mouse and keyboard", "group": "Controls",
@@ -661,7 +549,7 @@
         { "label": "On, free mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "false" } },
         { "label": "Controller only", "set": { "mnk_mode": "false", "mnk_capture_mouse": "false" } }
       ],
-      "defaults": { "mnk_mode": "false", "mnk_capture_mouse": "false" }
+      "defaults": { "mnk_mode": "true", "mnk_capture_mouse": "true" }
     },
     {
       "id": "bfbc2_native_keys", "label": "Infantry input", "group": "Controls",

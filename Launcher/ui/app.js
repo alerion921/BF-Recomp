@@ -132,7 +132,7 @@ function renderGame() {
       uncapped.disabled = !!otherBusy;
       uncapped.onclick = () => tryDo(async () => {
         await window.bfr.bc2Uncapped();
-        toast('DX12 with 1× rendering, V-Sync off and no gameplay FPS cap.', 'ok');
+        toast('V-Sync off and no FPS cap in a match.', 'ok');
         refresh();
       });
     }
@@ -483,12 +483,11 @@ function manifestScalar(raw) {
 const BC2_SECTIONS = {
   Graphics: {
     'Rendering & upscaling': [
-      'render_scale', 'native_x_renderer_resolution_scale',
-      'bfbc2_dx_dlss', 'bfbc2_dx_quality', 'bfbc2_dx_sharpness',
+      'native_x_renderer_resolution_scale',
       'native_x_renderer_antialiasing', 'native_x_renderer_dlss_model', 'native_x_renderer_scene_scale',
-      'bfbc2_dx_dlssg', 'bfbc2_dx_adaptive_fg', 'native_x_renderer_frame_generation',
+      'native_x_renderer_frame_generation',
     ],
-    'Image quality': ['native_x_renderer_scaling', 'native_x_renderer_sharpness', 'aa', 'filtering', 'present_dither'],
+    'Image quality': ['native_x_renderer_scaling', 'native_x_renderer_sharpness', 'filtering'],
   },
   Picture: {
     View: ['bfbc2_fov', 'bfbc2_motion_blur', 'bfbc2_foreground_blur'],
@@ -511,7 +510,7 @@ const BC2_SECTIONS = {
     Weather: ['bfbc2_fog', 'bfbc2_clouds', 'bfbc2_sky', 'bfbc2_sun', 'bfbc2_precipitation'],
   },
   Display: {
-    'Window & monitor': ['window', 'monitor', 'resolution', 'aspect'],
+    'Window & monitor': ['window', 'monitor', 'resolution'],
     Presentation: ['vsync', 'native_x_renderer_present_mode', 'native_x_renderer_window_present_mode'],
   },
   'Frame rate': {
@@ -520,8 +519,6 @@ const BC2_SECTIONS = {
   },
   Advanced: {
     Startup: ['skip_splash'],
-    'Pipeline cache & scheduling': ['bfbc2_dx_map_warmup', 'd3d12_submit_on_primary_buffer_end'],
-    'Memory & compatibility': ['texture_budget', 'msaa'],
   },
   Controls: {
     'Mouse & keyboard': ['mouse', 'raw_aim', 'sensitivity', 'ads_sensitivity', 'invert_y'],
@@ -574,9 +571,7 @@ function bc2Choices(s, values, matches, disabled, save) {
   const current = keys.map((k) => values[k]);
   const custom = keys.length === 1 && current[0] != null ? 'Custom (' + current[0] + ')' : 'Custom';
   const details = keys.map((k, i) => k + ' = ' + (current[i] ?? 'unset')).join('\n');
-  const renderer = s.id === 'backend';
-  const hints = { auto: 'NativeXRenderer', d3d12: 'ReXGlue fallback', native: 'Vulkan' };
-  if (!renderer && (s.choices.length > 4 || s.choices.map((c) => c.label).join('').length > 32)) {
+  if (s.choices.length > 4 || s.choices.map((c) => c.label).join('').length > 32) {
     const select = h('select', { disabled, 'aria-label': s.label, title: selected ? null : details,
       onchange: (e) => save(s.choices[Number(e.target.value)].set) });
     if (!selected) select.append(h('option', { disabled: true, selected: true }, custom));
@@ -596,12 +591,11 @@ function bc2Choices(s, values, matches, disabled, save) {
     });
     return select;
   }
-  const control = h('div', { class: renderer ? 'bc2-renderers' : 'seg', role: 'group',
-    'data-bc2-control': renderer ? s.id : null,
+  const control = h('div', { class: 'seg', role: 'group',
     'aria-label': s.label }, s.choices.map((c) => h('button', {
       class: c === selected ? 'on accent' : '', 'aria-pressed': String(c === selected),
       disabled, onclick: () => save(c.set),
-    }, c.label, renderer && h('small', {}, hints[manifestScalar(c.set.gpu_backend)]))));
+    }, c.label)));
   if (!selected) control.append(h('span', { class: 'custom-value', title: details }, custom));
   return control;
 }
@@ -610,35 +604,26 @@ function renderManifestSettings(g, data, body) {
   const root = h('div', { class: 'bc2-settings' });
   body.append(root);
   const rows = new Map(data.schema.map((s) => [s.id, s]));
-  const backend = rows.get('backend');
-  if (!backend) {
+  if (!rows.size) {
     root.append(h('div', { class: 'alert warn' }, 'BC2 settings are unavailable. Check recomplauncher.json.'));
     return;
   }
   const raw = Object.assign({}, ...data.schema.map((s) => s.defaults),
     data.installed ? {} : data.fresh, data.values);
   const v = Object.fromEntries(Object.entries(raw).map(([k, x]) => [k, manifestScalar(x)]));
-  // Automatic is NativeXRenderer (the game turns "any" into it at startup), as is an old Vulkan choice.
-  const native = v.native_x_renderer || ['native', 'auto', 'vulkan', undefined].includes(v.gpu_backend);
-  if (native) v.native_x_renderer = true;
-  const driver = native ? 'native' : v.gpu_backend;
+  // NativeXRenderer is the only renderer, whatever an older settings file names.
+  const native = true, driver = 'native';
   const matches = (fields) => Object.entries(fields).every(([k, x]) => v[k] === manifestScalar(x));
   const method = String(v.native_x_renderer_antialiasing ?? '');
   const nvidia = method === 'dlaa' || method.startsWith('dlss_');
   const temporal = nvidia || method.startsWith('fsr_');
   const nativeFG = native && temporal && v.native_x_renderer_frame_generation;
-  const vk = v.bfbc2_vk_upscaler;
   const cap = v.d3d12_present_frame_limiter && v.d3d12_present_frame_limiter_fps;
   const visible = (s) => {
     if (s.when && !Object.entries(s.when).every(([k, x]) =>
       (k === 'gpu_backend' ? driver : v[k]) === manifestScalar(x))) return false;
     switch (s.id) {
-      case 'render_scale': case 'vsync': case 'aspect': case 'aa':
-      case 'present_dither': case 'texture_budget': case 'msaa': return !native;
-      case 'd3d12_submit_on_primary_buffer_end': return driver === 'd3d12';
-      case 'bfbc2_dx_adaptive_fg': return cap > 0;
-      case 'bfbc2_vk_quality': return vk === 'dlss' || vk === 'fsr3';
-      case 'bfbc2_vk_sharpness': case 'bfbc2_vk_dlssg': return vk && vk !== 'off';
+      case 'vsync': return false;  // NativeXRenderer's own is the presentation mode
       case 'native_x_renderer_dlss_model': return nvidia;
       case 'native_x_renderer_frame_generation': return temporal;
       case 'native_x_renderer_scene_scale':
@@ -655,8 +640,8 @@ function renderManifestSettings(g, data, body) {
   const save = (patch) => saveSettings(g, patch);
   const choices = (s) => bc2Choices(s, v, matches, !data.installed, save);
   if (!data.installed) root.append(h('div', { class: 'alert warn' }, 'Build BC2 to edit these settings.'));
-  root.append(h('div', { class: 'bc2-heading' }, h('strong', {}, 'Renderer'),
-    h('span', {}, 'Launcher changes apply on the next game launch.')), choices(backend));
+  root.append(h('div', { class: 'bc2-heading' }, h('strong', {}, 'Settings'),
+    h('span', {}, 'Launcher changes apply on the next game launch.')));
 
   const sections = Object.entries(BC2_SECTIONS);
   root.append(h('nav', { class: 'bc2-sections', 'aria-label': 'BC2 settings', 'data-bc2-control': 'section' },
@@ -666,7 +651,7 @@ function renderManifestSettings(g, data, body) {
   // Keep new manifest options accessible even before they have a dedicated section.
   if (bc2Section === 'Advanced') {
     const known = new Set(Object.values(BC2_SECTIONS).flatMap((page) => Object.values(page).flat()));
-    groups.Other = [...rows.keys()].filter((id) => id !== 'backend' && !known.has(id));
+    groups.Other = [...rows.keys()].filter((id) => !known.has(id));
   }
   for (const [name, ids] of Object.entries(groups)) {
     const settings = ids.map((id) => rows.get(id)).filter((s) => s && visible(s));
@@ -683,12 +668,8 @@ function renderManifestSettings(g, data, body) {
         label = 'SDK frame limit';
         help = 'Limits the SDK overlay and can lower the menu cap. NativeXRenderer presents gameplay separately. Choose its sync mode under Display.';
       }
-      if (s.id === 'frame_limit' && driver === 'd3d12' && cap > 0 && v.bfbc2_dx_dlss && v.bfbc2_dx_dlssg)
-        help = 'With DLSS 2× active, ' + cap + ' FPS targets ' + cap / 2 + ' rendered frames per second.';
       if (s.id === 'menu_fps' && native)
         help = 'Limits the game menu. Follow gameplay removes the separate menu cap.';
-      if (s.id === 'bfbc2_dx_dlssg' && !cap && v.bfbc2_dx_dlssg)
-        help = 'Generation runs at fixed 2×. Set a gameplay limit under Frame rate to use adaptive generation.';
       if (s.id === 'menu_fps' && cap && v.bfbc2_menu_fps > cap)
         help = 'The lower gameplay limit also caps the menu at ' + cap + ' FPS.';
       const control = s.slider ? bc2Slider(s, v[s.slider.key], !data.installed, save) : choices(s);

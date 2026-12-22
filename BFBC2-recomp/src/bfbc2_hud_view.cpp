@@ -809,7 +809,7 @@ void DrawHud(ImGuiIO& io, bool menus) {
   bridge.hud_lock.clear(std::memory_order_release);
   game_font::Update(*io.Fonts);
   const Pen pen(StageOf(ImGui::GetBackgroundDrawList(), io.DisplaySize, 1), icons::Colors());
-  if (!menus) crosshair::Draw(pen.s, sight, bridge.sight_hits, bridge.sight_kills);
+  if (!menus) crosshair::Draw(pen.s, sight, bridge.sight_hits, bridge.sight_kills, bridge.campaign);
   if (match) {
     if (hud.map || (hud.hardcore && (hud.conquest || hud.rush))) Map(pen, hud);
     if (hud.deathmatch) Deathmatch(pen, hud);

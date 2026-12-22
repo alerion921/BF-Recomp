@@ -37,20 +37,16 @@ $files = @(
     @('BFBC2-recomp/CMakeLists.txt', ''), @('BFBC2-recomp/CMakePresets.json', ''),
     @('BFBC2-recomp/recomplauncher.json', ''), @('BFBC2-recomp/bfbc2_recomp_manifest.toml', ''),
     @('BFBC2-recomp/THIRD_PARTY_NOTICES.txt', ''),
-    # What cmake/bc2_graphics.cmake and the recipe use of the Battlefield 1943 project: tools, and AMD's FSR files,
-    # which may be passed on (license.md).
-    @('bf1943-recomp/tools/stfs_extract.py', ''), @('bf1943-recomp/tools/build_xenia_shaders.py', ''),
-    @('bf1943-recomp/tools/fetch_dlss.py', ''), @('bf1943-recomp/tools/fetch_fsr3fg.py', ''),
-    @('bf1943-recomp/thirdparty/fidelityfx/license.md', ''), @('bf1943-recomp/thirdparty/fidelityfx/3rdpartynotice.md', ''),
-    @('bf1943-recomp/thirdparty/fidelityfx/bin/amd_fidelityfx_loader_vk.dll', ''),
-    @('bf1943-recomp/thirdparty/fidelityfx/bin/amd_fidelityfx_loader_vk.lib', ''),
-    @('bf1943-recomp/thirdparty/fidelityfx/bin/amd_fidelityfx_upscaler_vk.dll', ''),
-    @('bf1943-recomp/thirdparty/fidelityfx_fg/license.md', ''))
+    # AMD's FSR files, which may be passed on (license.md). The build downloads NVIDIA's DLSS and FSR's frame
+    # generation from their makers.
+    @('BFBC2-recomp/third_party/fidelityfx/license.md', ''), @('BFBC2-recomp/third_party/fidelityfx/3rdpartynotice.md', ''),
+    @('BFBC2-recomp/third_party/fidelityfx/bin/amd_fidelityfx_loader_vk.dll', ''),
+    @('BFBC2-recomp/third_party/fidelityfx/bin/amd_fidelityfx_loader_vk.lib', ''),
+    @('BFBC2-recomp/third_party/fidelityfx/bin/amd_fidelityfx_upscaler_vk.dll', ''))
 # The tests are named in CMakeLists.txt.
 $folders = @('BFBC2-recomp/cmake', 'BFBC2-recomp/config', 'BFBC2-recomp/patches', 'BFBC2-recomp/src',
     'BFBC2-recomp/tests', 'BFBC2-recomp/tools', 'BFBC2-recomp/third_party/native_x_renderer',
-    'bf1943-recomp/thirdparty/fidelityfx/include', 'bf1943-recomp/thirdparty/fidelityfx_fg/api',
-    'bf1943-recomp/thirdparty/fidelityfx_fg/framegeneration')
+    'BFBC2-recomp/third_party/fidelityfx/include')
 # Kinds of files that are source. Another kind in these folders is left out and named.
 $kinds = @('.c', '.cpp', '.h', '.hpp', '.inc', '.inl', '.in', '.cmake', '.toml', '.json', '.patch', '.md', '.txt',
     '.py', '.hlsl', '.hlsli', '.glsl', '.ps1')
@@ -139,7 +135,8 @@ try {
         '================',
         '',
         'There are no game files in here. You need your own copy of the Xbox 360 game:',
-        '  - Battlefield: Bad Company 2 as a disc image (.iso)',
+        '  - Battlefield: Bad Company 2, the European Limited Edition disc, as an image (.iso)',
+        '    The USA and Korea discs do not work.',
         '  - for multiplayer: the Update 3 package and Title Update 6',
         '  - for the online servers: the plugin from PS Restored, from their own site',
         '',
@@ -148,9 +145,10 @@ try {
         '  2. It opens on Game files. Choose your disc image there, then your updates and DLC.',
         '  3. Press "Make the game ready". The tools are downloaded and the game is built on your PC, 1 to 2 hours or',
         '     more. You can stop at any time; it goes on from there.',
+        '  4. When it is ready: "Start the game", and a button for a shortcut on the desktop.',
         '',
-        'From then on bfbc2_recomp.exe starts the game at once. Hold Shift while it starts to see Game files again, for',
-        'updates or DLC. For a newer version unpack it over this one and start it: only what changed is built again.',
+        'bfbc2_recomp.exe always opens on this page, which shows what is installed. The desktop shortcut goes straight',
+        'into the game. For a newer version unpack it over this one and start it: only what changed is built again.',
         '',
         'Windows may warn about an unknown program the first time: More info, Run anyway.',
         'With a long path, or in OneDrive, the game is made in \BFBC2-Remastered on the same drive instead of "data".',
@@ -185,7 +183,7 @@ try {
             if ($env:USERNAME -and ($text -match ('[\\/]Users[\\/]+' + [regex]::Escape($env:USERNAME) + '\b'))) { $bad += "$short (a path of this PC)" }
             continue
         }
-        if ($short -match '^data[\\/]bf1943-recomp[\\/]thirdparty[\\/]fidelityfx[\\/]bin[\\/]amd_fidelityfx_(loader|upscaler)_vk\.(dll|lib)$') { continue }  # AMD's
+        if ($short -match '^data[\\/]BFBC2-recomp[\\/]third_party[\\/]fidelityfx[\\/]bin[\\/]amd_fidelityfx_(loader|upscaler)_vk\.(dll|lib)$') { continue }  # AMD's
         if ($file.Extension -match '^\.(xex|iso|exe|dll|lib|obj|pdb|fbrb|res|dbx|bik|god|stfs|xcp|key|log|raw|ppm|zip|7z|rar|jpg|png)$') { $bad += "$short (kind of file)" }
         if ($file.Name -match 'recomp_recomp\.|recomp_funcs\.|recomp_register\.|recomp_init\.') { $bad += "$short (translated game code)" }
         if ($file.Length -gt 3MB) { $bad += "$short (larger than any source file)" }

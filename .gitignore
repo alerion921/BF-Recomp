@@ -47,7 +47,9 @@ frames/
 *.so
 *.dylib
 *.a
-# bf1943 needs AMD FidelityFX runtime DLLs at build time (copied next to the game).
+# AMD FidelityFX runtime DLLs that the build copies next to the game (may be passed on).
+!BFBC2-recomp/third_party/fidelityfx/bin/*.dll
+!BFBC2-recomp/third_party/fidelityfx/bin/*.lib
 !bf1943-recomp/thirdparty/fidelityfx/bin/*.dll
 !bf1943-recomp/thirdparty/fidelityfx/bin/*.lib
 
@@ -72,6 +74,10 @@ desktop.ini
 .DS_Store
 *.swp
 *~
+
+# Downloaded by the build from their makers. NVIDIA's licence does not allow its SDK in an open repository.
+BFBC2-recomp/third_party/dlss/
+BFBC2-recomp/third_party/fidelityfx_fg/
 BFBC2-recomp/third_party/native_x_renderer/thirdparty/diligent-core/
 
 # --- What Make-Release.bat makes for others ---

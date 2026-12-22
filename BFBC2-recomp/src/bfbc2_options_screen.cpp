@@ -20,6 +20,7 @@
 #include "bfbc2_keybinds.h"
 #include "bfbc2_live_settings.h"
 #include "bfbc2_settings_dialog.h"
+#include "bfbc2_standard_settings.h"
 #include "bfbc2_menu_stage.h"
 #include "bfbc2_start_menu.h"
 #include "bfbc2_ui_bridge.h"
@@ -76,11 +77,6 @@ bool NativeRenderer() {
 
 bool Exists(const std::string& name) { return rex::cvar::Find(name) != nullptr; }
 
-bool Direct3D12() {
-  const auto* graphics = REX_GRAPHICS();
-  return graphics && graphics->GetDriverName() == "d3d12";
-}
-
 bool InMatch() { return rex::cvar::Query<int32_t>("client_phase") == 2; }
 
 // Two settings that are one choice here: the second gets its value with the first.
@@ -99,7 +95,7 @@ constexpr const char* kMarkColors[] = {"bfbc2_color_friendly", "bfbc2_color_squa
 constexpr const char* kCrosshairSettings[] = {
     "bfbc2_crosshair", "bfbc2_crosshair_shotgun", "bfbc2_crosshair_color", "bfbc2_crosshair_opacity", "bfbc2_crosshair_size", "bfbc2_crosshair_width",
     "bfbc2_crosshair_outline", "bfbc2_crosshair_dot", "bfbc2_crosshair_moves", "bfbc2_crosshair_reddot_color", "bfbc2_hitmarker", "bfbc2_hitmarker_color",
-    "bfbc2_hitmarker_kills", "bfbc2_hitmarker_kill_color", "bfbc2_hitmarker_size", "bfbc2_hitmarker_time", "bfbc2_sight_own_color", "bfbc2_sight_color"};
+    "bfbc2_hitmarker_kills_campaign", "bfbc2_hitmarker_kill_color", "bfbc2_hitmarker_size", "bfbc2_hitmarker_time", "bfbc2_sight_own_color", "bfbc2_sight_color"};
 constexpr float kWhitePart = 0.08f;
 
 ImVec4 ColorAt(float part) {
@@ -378,12 +374,7 @@ void OptionsScreen::BuildVideo() {
          {"Automatic", "Monitor 1", "Monitor 2", "Monitor 3", "Monitor 4"});
   Choice("ui.resolution", "Output resolution", "The video mode and the window's size. The render scale is under Graphics.", Save::kNative,
          {"720p", "1080p", "1440p", "4k"}, {"720p", "1080p", "1440p", "4K"});
-  if (!NativeRenderer()) {
-    Choice("gpu.xenos.present_letterbox", "Aspect ratio", "Keep: black bars on wider or taller displays.", Save::kLive, {"true", "false"},
-           {"Keep 16:9", "Stretch"});
-  } else {
-    Toggle("native_x_renderer.fill_screen", "Fill wide displays", "Off: black bars beside the game's 16:9 picture.", Save::kNative);
-  }
+  Toggle("native_x_renderer.fill_screen", "Fill wide displays", "Off: black bars beside the game's 16:9 picture.", Save::kNative);
   Header("Frame rate");
   Toggle("bfbc2_realtime_frames", "Unlocked frame rate", "Off: the console's timing of 30 frames a second.");
   Choice("gpu.frame_limit", "Limit in a match", "The highest frame rate during play.", Save::kLive,
@@ -444,35 +435,6 @@ void OptionsScreen::BuildVideo() {
 }
 
 void OptionsScreen::BuildGraphics() {
-  Header("Renderer");
-  Choice("bfbc2_renderer", "Renderer", "NativeXRenderer (Vulkan) is the fast one. Direct3D 12 is the fallback for cards that have trouble with it.",
-         Save::kNative, {"", "native", "d3d12"}, {"Automatic", "NativeXRenderer", "Direct3D 12"});
-  if (!NativeRenderer()) {
-    Choice("gpu.resolution_scale_x", "Render scale", "Times the console's 1280 x 720. More detail, more video memory.", Save::kNative,
-           {"1", "2", "3"}, {"1x", "2x", "3x"});
-    Choice("gpu.xenos.swap_post_effect", "Edge smoothing", "FXAA smooths the finished picture and the texts on it.", Save::kNative,
-           {"none", "fxaa", "fxaa_extreme"}, {"Off", "FXAA", "FXAA extreme"});
-    Toggle("gpu.xenos.present_dither", "Dithering", "Fine noise against bands in the sky.", Save::kNative);
-    Toggle("gpu.xenos.native_2x_msaa", "Hardware 2x MSAA", "Off only when the picture has faults.", Save::kNative);
-    Choice("gpu.xenos.texture_cache_memory_limit_soft", "Texture memory", "Larger: fewer textures are loaded again.", Save::kNative,
-           {"384", "1024", "2048", "4096"}, {"384 / 768 MB", "1 / 2 GB", "2 / 4 GB", "4 / 8 GB"});
-  }
-  if (Direct3D12()) {
-    Header("DLSS");
-    Toggle("bfbc2_dx_dlss", "NVIDIA DLSS", "Draws fewer pixels and makes the rest.", Save::kNative);
-    if (rex::cvar::Query<bool>("bfbc2_dx_dlss")) {
-      Choice("bfbc2_dx_quality", "Quality", "Of DLSS.", Save::kNative, {"1", "2", "3"}, {"Quality", "Balanced", "Performance"});
-      Slider("bfbc2_dx_sharpness", "Sharpness", "Of DLSS.", Save::kNative, 0, 1, 0.05, "%.2f");
-      Toggle("bfbc2_dx_dlssg", "Frame generation", "DLSS makes a frame between every two.", Save::kNative);
-      if (rex::cvar::Query<bool>("bfbc2_dx_dlssg")) {
-        Toggle("bfbc2_dx_adaptive_fg", "Real frames first", "None are made while the game itself is fast enough.", Save::kNative);
-      }
-    }
-    Header("Direct3D 12");
-    Choice("bfbc2_dx_map_warmup", "Prepare for maps", "More at the start, fewer pauses in a match.", Save::kNative, {"0", "384", "1024"},
-           {"Off", "Standard", "More"});
-    Toggle("gpu.d3d12.submit_on_primary_buffer_end", "Send work early", "Off: in larger pieces, which costs less of the processor.", Save::kNative);
-  }
   if (NativeRenderer()) {
     Header("Antialiasing and scaling");
     Choice("native_x_renderer.antialiasing", "Antialiasing", "Smooth edges. DLSS and FSR also raise the frame rate.",
@@ -558,8 +520,8 @@ void OptionsScreen::BuildCrosshair() {
          {"Cross", "Slim", "Arrows", "Circle", "Dot", "Off"});
   if (rex::cvar::GetFlagByName("bfbc2_hitmarker") != "off") {
     Colour("bfbc2_hitmarker_color", "Hit", "The marker's colour for a hit.");
-    Toggle("bfbc2_hitmarker_kills", "Mark kills", "The marker is larger, stays longer and has a colour of its own for a kill. In multiplayer.");
-    if (rex::cvar::Query<bool>("bfbc2_hitmarker_kills")) Colour("bfbc2_hitmarker_kill_color", "Kill", "The marker's colour for a kill.");
+    Colour("bfbc2_hitmarker_kill_color", "Kill", "The marker's colour for a kill. It is larger then and stays longer. Always on in multiplayer.");
+    Toggle("bfbc2_hitmarker_kills_campaign", "Mark kills in the campaign", "The kill marker in singleplayer too.");
     Slider("bfbc2_hitmarker_size", "Size", "Of the hit marker. 1.00 is the game's own.", Save::kLive, 0.5, 2.5, 0.1, "%.2f");
     Slider("bfbc2_hitmarker_time", "Time", "How long it stays, in seconds.", Save::kLive, 0.1, 1, 0.05, "%.2f s");
   }
@@ -749,7 +711,7 @@ void OptionsScreen::Reset(const Row& row) {
     SetKeys(row, keybinds::ParseKeys(action.keys));
     return;
   }
-  if (const auto* setting = rex::cvar::Find(row.key)) Set(row, setting->GetDefaultText());
+  if (rex::cvar::Find(row.key)) Set(row, standard::TextOf(row.key));
 }
 
 void OptionsScreen::SetKeys(const Row& row, std::vector<std::string> keys) {

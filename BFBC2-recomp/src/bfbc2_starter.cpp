@@ -18,10 +18,12 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <imgui.h>
@@ -131,7 +134,7 @@ bool BringSource(const Folders& f, std::string& why) {
   if (Exists(f.data / mark) && ReadText(f.data / mark) == ReadText(f.given / mark)) return true;
   std::error_code error;
   fs::create_directories(f.data, error);
-  for (const char* name : {"BFBC2-recomp", "bf1943-recomp", "Setup"}) {  // Setup last: its version says that all is there
+  for (const char* name : {"BFBC2-recomp", "Setup"}) {  // Setup last: its version says that all is there
     if (!error) fs::copy(f.given / name, f.data / name, fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
   }
   if (!error) return true;
@@ -145,17 +148,19 @@ bool Ready(const Folders& f) {
   return Exists(f.game()) && !made.empty() && made == Trimmed(ReadText(f.given / "Setup" / "version.txt"));
 }
 
-// Opens the page although the game is ready. The game's own Game files page starts this program with it (by the
-// variable, which names it), for an update that has a program of its own.
+// This program opens on its page. With --play, as the desktop shortcut has it, a game that is ready starts at once. The
+// game's own Game files page starts this program with --files (by the variable, which names it), for an update that has
+// a program of its own.
 constexpr const wchar_t* kFilesOption = L"--files";
+constexpr const wchar_t* kPlayOption = L"--play";
 constexpr const wchar_t* kStarterVariable = L"BFBC2_STARTER";
 
-bool AskedForFiles() {
-  if (GetAsyncKeyState(VK_SHIFT) & 0x8000) return true;
+bool AskedToPlay() {
+  if (GetAsyncKeyState(VK_SHIFT) & 0x8000) return false;
   bool asked = false;
   int count = 0;
   if (LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &count)) {
-    for (int i = 1; i < count; ++i) asked |= std::wstring_view(arguments[i]) == kFilesOption;
+    for (int i = 1; i < count; ++i) asked |= std::wstring_view(arguments[i]) == kPlayOption;
     LocalFree(arguments);
   }
   return asked;
@@ -170,7 +175,7 @@ bool StartGame(const Folders& f) {
   // What this program was started with goes on to the game.
   int count = 0;
   if (LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &count)) {
-    for (int i = 1; i < count; ++i) if (std::wstring_view(arguments[i]) != kFilesOption) line += L" \"" + std::wstring(arguments[i]) + L"\"";
+    for (int i = 1; i < count; ++i) if (const std::wstring_view one = arguments[i]; one != kFilesOption && one != kPlayOption) line += L" \"" + std::wstring(arguments[i]) + L"\"";
     LocalFree(arguments);
   }
   STARTUPINFOW start{};
@@ -365,9 +370,74 @@ std::vector<std::string> Choose(HWND window, const wchar_t* title, bool several,
   return out;
 }
 
+// "BFBC2 Remastered" on the desktop: straight into the game.
+bool MakeShortcut() {
+  std::wstring self(32768, L'\0');
+  self.resize(GetModuleFileNameW(nullptr, self.data(), DWORD(self.size())));
+  PWSTR desktop = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop))) return false;
+  const fs::path file = fs::path(desktop) / "BFBC2 Remastered.lnk";
+  CoTaskMemFree(desktop);
+  IShellLinkW* link = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) return false;
+  link->SetPath(self.c_str());
+  link->SetWorkingDirectory(fs::path(self).parent_path().c_str());
+  link->SetIconLocation(self.c_str(), 0);
+  link->SetArguments(kPlayOption);
+  link->SetDescription(L"Battlefield: Bad Company 2");
+  IPersistFile* store = nullptr;
+  bool made = false;
+  if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&store)))) {
+    made = SUCCEEDED(store->Save(file.c_str(), TRUE));
+    store->Release();
+  }
+  link->Release();
+  return made;
+}
+
 std::string NameOf(const std::string& path) {
   const size_t slash = path.find_last_of("\\/");
   return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// ---- What is installed (the folders and notes are the recipe's: Launcher/lib/dlc.js)
+
+struct Installed {
+  bool disc = false, update3 = false, title_update = false, plugin = false;
+  std::string others;  // the names of further packs
+  bool Online() const { return update3 && title_update && plugin; }
+};
+
+// A value of a small JSON file that Node wrote ("key": value), without its quotes.
+std::string JsonValue(const std::string& text, const std::string& key) {
+  size_t at = text.find("\"" + key + "\":");
+  if (at == std::string::npos) return {};
+  at = text.find_first_not_of(" ", at + key.size() + 3);
+  if (at == std::string::npos) return {};
+  if (text[at] != '"') return text.substr(at, text.find_first_of(",\r\n}", at) - at);
+  const size_t end = text.find('"', at + 1);
+  return end == std::string::npos ? std::string() : text.substr(at + 1, end - at - 1);
+}
+
+Installed LookAt(const Folders& f) {
+  Installed out;
+  const fs::path game = f.data / "Games" / "bfbc2";
+  out.disc = !JsonValue(ReadText(game / "state.json"), "data").empty();
+  out.plugin = Exists(game / "userdata" / "plugins" / "454108A8" / "psrestored-bfbc2.xex");
+  std::error_code error;
+  for (fs::directory_iterator it(game / "title-update", error), end; !error && it != end; it.increment(error)) {
+    out.title_update |= Exists(it->path() / "game_03.xex");
+  }
+  error.clear();
+  for (fs::directory_iterator it(game / "dlc", error), end; !error && it != end; it.increment(error)) {
+    fs::path folder = it->path();
+    if (folder.extension() != ".json") continue;
+    const std::string note = ReadText(folder);
+    if (!Exists(folder.replace_extension())) continue;
+    if (JsonValue(note, "update") == "3") out.update3 = true;
+    else if (const std::string name = JsonValue(note, "name"); !name.empty()) out.others += (out.others.empty() ? "" : ", ") + name;
+  }
+  return out;
 }
 
 // ---- The page
@@ -385,16 +455,15 @@ class FilesPage {
       if (line[0] == 'I') iso_ = std::move(file);
       else if (line[0] == 'D') packages_.push_back(std::move(file));
     }
-    disc_there_ = HasDisc();
+    Look();
     older_ = Exists(folders_.game());
     ready_ = Ready(folders_);
     runtime_there_ = HasRuntime();
-    form_.Reset(ready_ ? "play" : disc_there_ || !iso_.empty() ? "go" : "iso");
+    form_.Reset(ready_ ? "play" : have_.disc || !iso_.empty() ? "go" : "iso");
   }
 
   bool busy() const { return recipe_.Get().running; }
   bool start() const { return start_; }
-  bool quit() const { return quit_; }
   void Stop() { recipe_.Stop(); }
   void Tell(std::string text) { note_ = std::move(text); }
 
@@ -408,53 +477,82 @@ class FilesPage {
     Title(s, "BFBC2 REMASTERED", "GAME FILES", 700);
     form_.Begin(s, io, true);
     constexpr float w = 640, px = kLeft + w + 24, pw = kRight - px;
-    const bool disc = disc_there_ || !iso_.empty();
+    const bool disc = have_.disc || !iso_.empty();
 
-    // What is needed.
-    const std::string note = !note_.empty() ? note_
-                             : run.running  ? "The game is being made from your disc. You can use the PC meanwhile."
-                             : ready_       ? "The game is ready. Choose updates or DLC here to add them."
-                             : disc         ? older_ ? "A newer version is here. The game is brought up to date from your files."
-                                                     : "Ready to make the game from your files."
-                                            : "Choose your Battlefield: Bad Company 2 disc image for Xbox 360 (ISO).";
-    s.Box(kLeft, 126, w, 40, s.Color(0, 0, 0, 130));
-    s.Box(kLeft, 126, 4, 40, disc ? s.Color(130, 210, 100) : ink.red);
+    // How it stands.
+    const bool all = ready_ && runtime_there_ && have_.Online();
+    std::string missing;
+    for (const auto& [there, name] : {std::pair(have_.update3, "Update 3"), {have_.title_update, "Title Update 6"}, {have_.plugin, "the PS Restored plugin"}}) {
+      if (!there) missing += (missing.empty() ? "" : ", ") + std::string(name);
+    }
+    const std::string note = !note_.empty()     ? note_
+                             : run.running      ? "The game is being made from your files. You can use the PC meanwhile."
+                             : all              ? "All good, ready to play: the campaign, multiplayer and the online servers."
+                             : ready_ && !runtime_there_ ? "The game is ready. Install Microsoft's runtime at the right first."
+                             : ready_           ? "Ready to play. Missing for online: " + missing + "."
+                             : disc             ? older_ ? "Not ready yet: the game has to be brought up to date." : "Not ready yet: the game has to be made from your files."
+                                                : "Choose your disc image (ISO). It has to be the European Limited Edition.";
+    const ImU32 green = s.Color(130, 210, 100);
+    s.Box(kLeft, 126, w, 40, all && !run.running && note_.empty() ? s.Color(70, 130, 50, 150) : s.Color(0, 0, 0, 130));
+    s.Box(kLeft, 126, 4, 40, ready_ ? all ? green : ink.note : disc ? ink.orange : ink.red);
     Words(s, kLeft + 18, 126, w - 30, 40, note, ink.white, 'l', 17);
-    const auto row = [&](float y, const char* name, const char* kind, const std::string& state, bool good, bool need) {
-      s.Box(kLeft, y, w, 38, s.Color(255, 255, 255, 14));
-      s.Box(kLeft + 14, y + 14, 10, 10, good ? s.Color(130, 210, 100) : need ? ink.red : s.Color(110, 110, 106));
-      Words(s, kLeft + 38, y, 190, 38, name, ink.white);
-      Words(s, kLeft + 230, y, 100, 38, kind, ink.grey, 'l', 13);
-      Words(s, kLeft + 330, y, w - 344, 38, state, good ? s.Color(150, 214, 120) : need ? ink.red : ink.grey, 'r', 15);
-    };
-    row(176, "GAME DISC", "REQUIRED", disc_there_ && iso_.empty() ? "INSTALLED" : disc ? NameOf(iso_) : "MISSING", disc, true);
-    const bool more = !packages_.empty();
-    row(216, "UPDATES AND DLC", "FOR ONLINE", more ? packages_.size() == 1 ? NameOf(packages_[0]) : std::to_string(packages_.size()) + " FILES CHOSEN"
-                                              : disc_there_ ? "ADD MORE ANY TIME" : "NOT CHOSEN", more, false);
 
-    float y = 276;
+    // Every part of it.
+    enum class Is { kGood, kChosen, kMissing, kExtra };
+    float line = 174;
+    const auto row = [&](const char* name, const char* kind, Is is, const std::string& state) {
+      const ImU32 light = is == Is::kGood ? green : is == Is::kChosen ? ink.orange : is == Is::kMissing ? ink.red : s.Color(110, 110, 106);
+      s.Box(kLeft, line, w, 34, s.Color(255, 255, 255, 14));
+      s.Box(kLeft + 14, line + 12, 10, 10, light);
+      Words(s, kLeft + 38, line, 226, 34, name, ink.white);
+      Words(s, kLeft + 274, line, 100, 34, kind, ink.grey, 'l', 13);
+      Words(s, kLeft + 376, line, w - 390, 34, state, is == Is::kGood ? s.Color(150, 214, 120) : is == Is::kExtra ? ink.grey : light, 'r', 15);
+      line += 37;
+    };
+    const auto part_row = [&](const char* name, bool there, std::string_view named) {
+      const bool chosen = Chosen(named);
+      row(name, "FOR ONLINE", chosen ? Is::kChosen : there ? Is::kGood : Is::kMissing, chosen ? "CHOSEN" : there ? "INSTALLED" : "MISSING");
+    };
+    row("GAME DISC", "REQUIRED", !iso_.empty() ? Is::kChosen : have_.disc ? Is::kGood : Is::kMissing,
+        !iso_.empty() ? NameOf(iso_) : have_.disc ? "INSTALLED" : "MISSING");
+    part_row("MULTIPLAYER UPDATE 3", have_.update3, "454108A800000003");
+    part_row("TITLE UPDATE 6", have_.title_update, "tu0000000");
+    part_row("PS RESTORED PLUGIN", have_.plugin, "psrestored");
+    row("OTHER DLC", "NOT NEEDED", have_.others.empty() ? Is::kExtra : Is::kGood, have_.others.empty() ? "NONE" : Upper(have_.others));
+    row("THE GAME ITSELF", "", ready_ ? Is::kGood : run.running ? Is::kChosen : Is::kMissing,
+        ready_ ? "READY" : run.running ? "BEING MADE" : older_ ? "NOT UP TO DATE" : "NOT MADE YET");
+
+    float y = 406;
     if (!run.running) {
       constexpr float half = (w - 8) * 0.5f;
       if (form_.Button("iso", kLeft, y, half, disc ? "Choose another ISO" : "Choose the game's ISO", false, 'c', 42)) {
-        if (const auto files = Choose(window, L"Your Battlefield: Bad Company 2 disc image", false, true); !files.empty()) {
+        if (const auto files = Choose(window, L"Bad Company 2, European Limited Edition disc", false, true); !files.empty()) {
           iso_ = files[0];
           note_.clear();
           form_.Choose("go");
         }
       }
-      if (form_.Button("dlc", kLeft + half + 8, y, half, "Choose updates and DLC", false, 'c', 42)) {
+      const std::string dlc = packages_.empty() ? "Choose updates and DLC" : "Updates and DLC: " + std::to_string(packages_.size()) + " chosen";
+      if (form_.Button("dlc", kLeft + half + 8, y, half, dlc.c_str(), false, 'c', 42)) {
         if (auto files = Choose(window, L"Your updates, DLC packages and the PS Restored plugin (several with Ctrl)", true, false); !files.empty()) packages_ = std::move(files);
       }
       const char* make = ready_ ? "Add them to the game" : older_ ? "Bring the game up to date" : "Make the game ready";
-      if (form_.Button("go", kLeft, y + 52, ready_ ? half : w, make, !disc || (ready_ && packages_.empty()), 'c', 46)) Go();
-      if (ready_ && form_.Button("play", kLeft + half + 8, y + 52, half, "Start the game", !runtime_there_, 'c', 46)) start_ = true;
-      y += 118;
+      if (form_.Button("go", kLeft, y + 50, ready_ ? half : w, make, !disc || (ready_ && packages_.empty()), 'c', 46)) Go();
+      if (ready_ && form_.Button("play", kLeft + half + 8, y + 50, half, "Start the game", !runtime_there_, 'c', 46)) start_ = true;
+      y += 108;
+      if (ready_) {
+        if (form_.Button("shortcut", kLeft, y - 4, w, shortcut_ ? "The shortcut is on the desktop" : "Make a shortcut on the desktop", shortcut_, 'c', 36)) {
+          shortcut_ = MakeShortcut();
+          note_ = shortcut_ ? "" : "The shortcut could not be made.";
+        }
+        y += 42;
+      }
       if (run.failed) {
         y += s.WriteWrapped(kLeft, y, w, run.error, 17, ink.red) + 10;
         s.WriteWrapped(kLeft, y, w, "Press the button again to go on from there. The whole log is in " + Narrow((folders_.data / "Games" / "bfbc2" / "logs").wstring()), 15, ink.grey);
       } else {
         const char* what = ready_ || older_ ? "Only what changed is built again. An update with a program of its own takes the longest, up to an hour. Your own files stay as they are."
-                                            : "This is done once. The tools for it are downloaded and the game is built on this PC, which takes an hour or two and about 30 GB. After that this program starts the game at once. Your own files stay as they are.";
+                                            : "This is done once. The tools for it are downloaded and the game is built on this PC, which takes an hour or two and about 30 GB. After that the game starts from here at once. Your own files stay as they are.";
         s.WriteWrapped(kLeft, y, w, what, 16, ink.grey);
       }
     } else {
@@ -483,7 +581,9 @@ class FilesPage {
       at += s.WriteWrapped(px + 16, at, pw - 32, about, 16, ink.white) + 6;
       at += s.WriteWrapped(px + 16, at, pw - 32, look_for, 15, ink.grey) + 18;
     };
-    part("GAME DISC", "The campaign, and what everything else builds on.", "Your own Xbox 360 disc as an .iso file.");
+    part("GAME DISC", "The campaign, and what everything else builds on.", "The European Limited Edition disc for Xbox 360, as an .iso file.");
+    at -= 14;
+    at += s.WriteWrapped(px + 16, at, pw - 32, "The USA and Korea discs do not work.", 15, ink.red) + 18;
     part("MULTIPLAYER UPDATE 3", "All multiplayer maps and modes, Onslaught and Vietnam.", "The package 454108A800000003 (1.7 GB), often named VIP Map Pack 7.");
     part("TITLE UPDATE 6", "The newest multiplayer program. The online servers need it.", "The package tu00000007_00000000 (13 MB).");
     part("PS RESTORED PLUGIN", "Signs you in to the online servers.", "psrestored-bfbc2.xex, from their own site.");
@@ -494,22 +594,16 @@ class FilesPage {
       s.WriteWrapped(px + 16, 524, pw - 32, "The game needs this from Microsoft, and it is not on this PC yet:", 15, ink.note);
     }
 
-    const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_Escape, "ESC", run.running ? "STOP" : "QUIT"}});
-    if (key == 1 || form_.back()) {
-      if (run.running) recipe_.Stop();
-      else quit_ = true;
-    }
     form_.End();
 
     if (run.done && !run.running && !was_done_) {
-      was_done_ = ready_ = disc_there_ = true;
+      was_done_ = ready_ = true;
       iso_.clear();
       packages_.clear();
       Remember();
-      runtime_there_ = HasRuntime();
-      if (runtime_there_) start_ = true;
-      else note_ = "The game is ready. Install Microsoft's runtime at the right, then start the game.";
+      form_.Choose("play");
     }
+    if (Clock::now() - looked_ > std::chrono::seconds(1)) Look();
     SetThreadExecutionState(ES_CONTINUOUS | (run.running ? ES_SYSTEM_REQUIRED : 0));  // the PC does not go to sleep over it
   }
 
@@ -521,8 +615,20 @@ class FilesPage {
                                [&](const wchar_t* name) { return Exists(fs::path(system) / name); });
   }
 
-  // The recipe notes where the disc's files are when all of them are out.
-  bool HasDisc() const { return ReadText(folders_.data / "Games" / "bfbc2" / "state.json").find("\"data\"") != std::string::npos; }
+  void Look() {
+    looked_ = Clock::now();
+    have_ = LookAt(folders_);
+    runtime_there_ = HasRuntime();
+  }
+
+  // One of the chosen files is this part, by its name. (An archive is told apart only when it is unpacked.)
+  bool Chosen(std::string_view named) const {
+    return std::ranges::any_of(packages_, [&](const std::string& file) { return Lower(NameOf(file)).find(Lower(std::string(named))) != std::string::npos; });
+  }
+  static std::string Lower(std::string text) {
+    for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+  }
 
   void Remember() const {
     std::error_code error;
@@ -551,8 +657,9 @@ class FilesPage {
   Form form_;
   std::string iso_, note_;
   std::vector<std::string> packages_;
-  Clock::time_point began_ = Clock::now();
-  bool disc_there_ = false, older_ = false, runtime_there_ = true, ready_ = false, was_done_ = false, start_ = false, quit_ = false;
+  Clock::time_point began_ = Clock::now(), looked_ = began_;
+  Installed have_;
+  bool older_ = false, runtime_there_ = true, ready_ = false, was_done_ = false, start_ = false, shortcut_ = false;
 };
 
 // ---- The window
@@ -624,8 +731,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   const Folders folders = FindFolders();
-  // Ready: straight into the game. With Shift held the page comes, to add updates.
-  if (!AskedForFiles() && Ready(folders) && StartGame(folders)) return 0;
+  // Straight into the game, unless Shift is held.
+  if (AskedToPlay() && Ready(folders) && StartGame(folders)) return 0;
 
   if (HANDLE one = CreateMutexW(nullptr, TRUE, L"BFBC2RemasteredStarter"); one && GetLastError() == ERROR_ALREADY_EXISTS) {
     if (HWND other = FindWindowW(L"BFBC2RemasteredStarter", nullptr)) SetForegroundWindow(other);
@@ -699,7 +806,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
       if (g_screen.chain->Present(1, 0) == DXGI_STATUS_OCCLUDED) Sleep(50);
       if (page.start()) start = true;
-      if (page.start() || page.quit()) break;
+      if (page.start()) break;
     }
     g_page = nullptr;
     page.Stop();

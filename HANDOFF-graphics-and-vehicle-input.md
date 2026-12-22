@@ -514,12 +514,29 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
 - `src/bfbc2_starter.cpp` (CMake target bfbc2_starter -> `out/build/win-amd64-release/starter/bfbc2_recomp.exe`): the program that others
   get. Win32 + D3D11 + ImGui with our Stage/Form look, static runtime, no generated code. Game files page: disc, updates/DLC, "Make the
   game ready" runs `data\Setup\node.exe setup.js <data> --pipe` (its lines: top of the .cpp) in a job object; when `app\version.txt` equals
-  `data\Setup\version.txt` it starts the built game at once (Shift or `--files`: page anyway). A long or OneDrive path: works in
+  `data\Setup\version.txt` the game is ready (see 20:05 below). A long or OneDrive path: works in
   `<drive>:\BFBC2-Remastered`. It sets BFBC2_STARTER for the game, whose Game files page then has "Add them to the game" (install::OpenStarter).
 - `Launcher\setup.js`: the launcher's recipe without the launcher. Drops locks of a stopped run, gives new or changed source files
   the present time (zip times are another PC's; Ninja goes by them), skips packages that are in already, writes `app\version.txt`.
 - `Make-Release.bat` (untested on Windows) -> `Ship\Release` + `Ship\BFBC2-Remastered.zip`: starter, READ ME, `data\` with the source by an
   allow list, node.exe (nodejs.org, signature checked, kept in Tools\node), files.txt/version.txt; checks for game files and translated
   code, neutral icon. Never ship `Games\bfbc2\app`: Game/GameDlc/Splash DLLs and the exe hold translated EA code.
+- Bad Company 2 no longer needs `bf1943-recomp` (22 Dec, 18:10): its four Python tools are in `BFBC2-recomp\tools`, AMD's and NVIDIA's
+  files in `BFBC2-recomp\third_party` (fidelityfx kept in Git; dlss and fidelityfx_fg ignored, the build downloads them). Only the
+  launcher's Battlefield 1943 and Bad Company 1 entries still use that folder.
 - `ensureDiligent` (Launcher\lib\games.js) downloads the pinned DiligentCore; before, a clean PC could not build.
 - Later: ship our own parts prebuilt, so that only the game's code is compiled on the player's PC. No full build on a clean PC was tried yet.
+- Disc: only `Battlefield - Bad Company 2 (Europe) (En,Ja,Fr,De,Es,It,Pl,Ru) (Limited Edition).iso`; USA and Korea do not work (Kristian, 18:11).
+  `Launcher\lib\identify.js` compares the section digests of default/game/splash.xex when the file is chosen; the texts name the disc.
+- 22 Dec, 19:23: a fresh install drew with Direct3D 12 at 720p (`config.new` in recomplauncher.json was from before NativeXRenderer): old icons, 31 fps.
+  Now `src/bfbc2_standard_settings.cpp` sets Kristian's own settings (his toml of 22 Dec) as the standard under the settings file, for
+  every start and for "reset" in the options: not the controls (keys, mouse and aiming sensitivity) and not his 1440p (the display's own).
+  `config.new` and the `defaults` in recomplauncher.json have the same: keep both alike. writeToml takes Direct3D 12 out of a toml with the old start.
+- 22 Dec, 20:05: NativeXRenderer is the only renderer. main.cpp locks gpu.driver to "native" (unless "null"); the Direct3D 12 and
+  DLSS-for-DX12 settings are gone from the options, recomplauncher.json and the launcher. The SDK's d3d12/vulkan modules still build, unused.
+- The starter opens on its page always: a line per part (disc, Update 3, Title Update 6, plugin, other DLC, the game itself) as they are
+  installed (`LookAt`), and "All good, ready to play". `--play` (the desktop shortcut) goes straight into the game; Shift stops that.
+- 22 Dec, 20:09: hit and kill markers count the game's own events (hooks of sub_82EA5290 "uCHit" and sub_82EA6C40 in bfbc2_game_hud.cpp),
+  not the movies' clips: a kill row takes 24 movie frames and the next waits for it. The kill still comes from the server's message.
+- `extern.gameTip` draws a new tip at every read (sub_82D6B338): read once for each death.
+- Kill marker: always in multiplayer; in the campaign only with `bfbc2_hitmarker_kills_campaign` (off; Options > Crosshair).

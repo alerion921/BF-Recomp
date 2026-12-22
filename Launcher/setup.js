@@ -9,6 +9,7 @@ const { Job, readJson, writeJson } = require('./lib/util');
 const toolchain = require('./lib/toolchain');
 const games = require('./lib/games');
 const dlc = require('./lib/dlc');
+const { checkSource } = require('./lib/identify');
 
 const id = 'bfbc2';
 const [folder, ...rest] = process.argv.slice(2);
@@ -127,6 +128,9 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
   const began = Date.now();
   dropLocks();
   takeSource();
+  // Before anything is downloaded.
+  const wrong = source && checkSource(id, source).error;
+  if (wrong) throw new Error(wrong);
   fs.rmSync(made, { force: true });
   if (packages.length) {
     if (pipe) tell('S', 0, 0, 'Updates and DLC'); else console.log('\nUpdates and DLC');

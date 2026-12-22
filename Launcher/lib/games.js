@@ -7,7 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { run, rmrf, readJson, writeJson, slash } = require('./util');
 const toolchain = require('./toolchain');
-const { GAMES, checkSource, checkXex } = require('./identify');
+const { GAMES, checkSource, checkXex, checkPrograms, readFolder } = require('./identify');
 const { extractIso } = require('./xiso');
 const dlc = require('./dlc');
 
@@ -86,7 +86,7 @@ async function prepareFiles(job, root, rec, source) {
     } else {
       job.log(`Unpacking the game package ${source} into ${L.files}`);
       job.progress(null, 'Unpacking the game package…');
-      await py(job, root, ['-I', path.join(root, 'bf1943-recomp', 'tools', 'stfs_extract.py'), source, L.files], {}, (l) => job.quiet(l));
+      await py(job, root, ['-I', path.join(root, 'BFBC2-recomp', 'tools', 'stfs_extract.py'), source, L.files], {}, (l) => job.quiet(l));
     }
     data = L.files;
   }
@@ -103,7 +103,7 @@ function checkXexIn(id, dir, also = []) {
   const why = checkXex(id, fs.readFileSync(xex));
   if (why) return why;
   for (const f of also) if (!findCi(dir, f)) return `${f} is missing from the game files in ${dir}.`;
-  return null;
+  return checkPrograms(id, readFolder(dir));
 }
 
 // ---- Battlefield 1943 and Battlefield: Bad Company (bf1943-recomp's pipeline) ----
@@ -133,8 +133,7 @@ function xenonGame(o) {
     const st = loadState(root, o.id);
     const exe = path.join(L.app, o.exe);
     return {
-      // A copy for Bad Company 2 alone has only a tool of bf1943-recomp's.
-      source: rec.trees.every((t) => exists(path.join(root, t)) && (t !== 'bf1943-recomp' || exists(path.join(root, t, 'CMakeLists.txt')))),
+      source: rec.trees.every((t) => exists(path.join(root, t))),
       data: st.data || null,
       dataOk: !!st.data && exists(path.join(st.data, 'default.xex')),
       installed: exists(exe),
@@ -328,7 +327,7 @@ const bfbc2 = (() => {
     blurb: 'Arica Harbor, Valparaiso and Port Valdez. Frostbite 1.5 destruction, on the ReXGlue runtime.',
     tree: 'BFBC2-recomp', trees: ['BFBC2-recomp'],
     tools: ['llvm', 'cmake', 'ninja', 'git', 'python', 'vulkan', 'msvc', 'winsdk'],
-    source: { label: 'Disc image', help: 'Your Battlefield: Bad Company 2 disc image (.iso): USA/Korea or Europe (Limited Edition), or default.xex in an unpacked folder.',
+    source: { label: 'Disc image', help: 'It has to be the European Limited Edition disc (.iso, or default.xex in an unpacked folder). The USA and Korea discs do not work.',
       filters: [{ name: 'Disc image or default.xex', extensions: ['iso', 'xex'] }, { name: 'All files', extensions: ['*'] }] },
     steps: [
       ['tools', 'Build tools'], ['files', 'Game files'], ['sdk', 'ReXGlue SDK'],
@@ -795,7 +794,7 @@ const bfbc2 = (() => {
     d3d12_submit_on_primary_buffer_end: 'gpu.d3d12.submit_on_primary_buffer_end',
     vulkan_pipeline_creation_threads: 'gpu.vulkan.pipeline_creation_threads',
     show_fps_counter: 'bfbc2.show_fps_counter', bfbc2_realtime_frames: 'bfbc2.bfbc2_realtime_frames',
-    skip_splash: 'bfbc2.skip_splash', bfbc2_fov: 'bfbc2.bfbc2_fov',
+    skip_splash: 'bfbc2.skip_splash', bfbc2_fov: 'bfbc2.bfbc2_fov', bfbc2_icon_size: 'bfbc2.bfbc2_icon_size',
     bfbc2_camera_shake: 'bfbc2.bfbc2_camera_shake',
     bfbc2_shadows: 'bfbc2.bfbc2_shadows', bfbc2_nice_shadows: 'bfbc2.bfbc2_nice_shadows',
     bfbc2_shadow_distance: 'bfbc2.bfbc2_shadow_distance',
@@ -871,6 +870,14 @@ const bfbc2 = (() => {
     if (st.data) set.game_data_root = JSON.stringify(path.resolve(st.data));
     // Retire migrated flat keys so they cannot override later F1 saves.
     const remove = new Set(), pending = new Map();
+    // NativeXRenderer is the only renderer. A new installation used to start with the SDK's Direct3D 12 one at 720p.
+    // What the file does not name is the program's own (bfbc2_standard_settings.cpp).
+    const has = (key) => all.get(key) ?? all.get(keys[key]);
+    if (has('gpu_backend')?.value === '"d3d12"') {
+      set.gpu_backend = '"auto"';
+      set.native_x_renderer = 'true';
+      if (has('resolution')?.value === '"720p"') remove.add(has('resolution').index);  // the display's own
+    }
     const scale = set.resolution_scale ?? all.get('resolution_scale')?.value;
     if (scale != null) {
       for (const axis of ['draw_resolution_scale_x', 'draw_resolution_scale_y']) {
