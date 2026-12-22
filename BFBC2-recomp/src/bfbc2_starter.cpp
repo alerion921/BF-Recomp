@@ -1,4 +1,4 @@
-// bfbc2_recomp.exe as it is given to others: a program without any of the game in it (CMake target bfbc2_starter).
+// BFBC2Remastered.exe as it is given to others: a program without any of the game in it (CMake target bfbc2_starter).
 //
 // The real bfbc2_recomp.exe and its DLLs are translated from the game's own programs, so they cannot be passed on. This
 // one opens on the Game files page instead: the player chooses his disc image, updates and DLC, and the project's recipe
@@ -395,6 +395,22 @@ bool MakeShortcut() {
   return made;
 }
 
+// This program was called bfbc2_recomp.exe before. Who unpacks a new version over an old one has both: the old one goes,
+// and the shortcut on the desktop leads to this one.
+void DropOldProgram() {
+  const fs::path old = ProgramFolder() / "bfbc2_recomp.exe";
+  std::error_code error;
+  if (!fs::is_regular_file(old, error) || fs::file_size(old, error) > 8 * 1024 * 1024 || !Exists(ProgramFolder() / "data" / "Setup") ||
+      !fs::remove(old, error)) {
+    return;
+  }
+  PWSTR desktop = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop))) return;
+  const fs::path link = fs::path(desktop) / "BFBC2 Remastered.lnk";
+  CoTaskMemFree(desktop);
+  if (Exists(link)) (void)MakeShortcut();
+}
+
 std::string NameOf(const std::string& path) {
   const size_t slash = path.find_last_of("\\/");
   return slash == std::string::npos ? path : path.substr(slash + 1);
@@ -739,6 +755,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     return 0;
   }
   (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  DropOldProgram();
   ImGui_ImplWin32_EnableDpiAwareness();
   const float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
   WNDCLASSEXW c{};

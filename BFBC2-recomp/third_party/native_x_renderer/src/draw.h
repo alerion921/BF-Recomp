@@ -202,9 +202,11 @@ class DrawPath {
   }
   // The next draw waits for its shaders' translation and its pipeline instead of being skipped (D101): a draw into
   // an offscreen target, which may be drawn once and resolved (a mask, a blurred copy of the scene).
-  void SetWaitForPipelines(bool on, bool steady_pass) {
+  // `budget_ms` (BF1943 Reborn's D266): the draw waits only while the frame's waits together stay under it; 0 no limit.
+  void SetWaitForPipelines(bool on, bool steady_pass, double budget_ms = 0.0) {
     wait_for_pipelines_ = on;
     steady_pass_ = steady_pass;
+    wait_budget_ms_ = budget_ms;
   }
   // The float constants that hold a texture's size (Profile::texture_size_constants, D93).
   void SetTextureSizeConstants(const Profile::TextureSizeConstant* constants, uint32_t count) {
@@ -307,6 +309,9 @@ class DrawPath {
   bool aspect_box_ = false;  // D43
   bool wait_for_pipelines_ = false;  // D101
   bool steady_pass_ = false;         // D126
+  double wait_budget_ms_ = 0.0;      // Reborn's D266: this draw's, 0 none
+  double frame_waited_ms_ = 0.0;     // the budgeted waits of frame `waited_frame_`
+  uint64_t waited_frame_ = 0;
   bool jitter_on_ = false;   // D47
   float jitter_[2] = {};
   uint32_t jitter_size_[2] = {};

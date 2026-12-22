@@ -38,10 +38,12 @@ struct Part {
 const std::vector<Part>& Overview(bool refresh = false);
 bool ReadyOnline();
 
-enum class Pick { kDisc, kFiles, kFolder };
+enum class Pick { kDisc, kFiles, kFolder, kKey };
 // The system's own dialog on a thread of its own; what is chosen is installed.
 void Browse(Pick pick, void* window);
 bool Install(std::vector<std::filesystem::path> sources);
+// A console.key that was picked (kKey): 1 it is used from the next start, -1 it could not be used, 0 nothing new.
+int KeyTaken();
 void Cancel();
 
 struct Progress {
@@ -70,6 +72,14 @@ bool PrepareServerData(const std::filesystem::path& user);
 // The disc has the campaign's saves under a profile id; this is the one to play with: the newest save's, else one made
 // from the name (as the launcher makes it).
 std::string ProfileIdFor(const std::string& name);
+
+// The one who plays from now on. PS Restored knows a player by the name, the profile id and console.key together, and
+// lets nobody in with one of them changed. So each name keeps an id and a key of its own (players.txt beside the user
+// data, plugins\\454108A8\\keys): a new name starts as on a new PC, and an earlier one finds its own again. The newest
+// save goes along. given_id: the id that the launcher gave for this name. The id to play with is returned.
+std::string UsePlayer(const std::string& name, const std::string& given_id);
+// The names that were used here, the present one first.
+std::vector<std::string> KnownPlayers();
 std::string CleanPlayerName(std::string_view name);
 
 // The name that was chosen in the game (player.txt beside the user data). It counts until the launcher gives another

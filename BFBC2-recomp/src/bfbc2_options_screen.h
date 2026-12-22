@@ -42,6 +42,7 @@ class OptionsScreen {
     double low = 0, high = 1, step = 0.05;
     const char* format = "%.2f";
     const char* low_name = nullptr;      // shown for the lowest value
+    double shown_from = 0;               // added to what is shown: the setting counts from there
     size_t option = 0;                   // the game's option (UiBridge)
     int action = -1;                     // a key binding (keybinds::kActions)
     bool vehicle = false;                // of keybinds::kVehicleActions
@@ -53,6 +54,7 @@ class OptionsScreen {
   void BuildGameplay();
   void BuildSound();
   void BuildVideo();
+  void BuildUi();
   void BuildGraphics();
   void BuildEffects();
   void BuildCrosshair();
@@ -78,7 +80,7 @@ class OptionsScreen {
   void Set(const Row& row, const std::string& value);
   void Step(const Row& row, int direction);
   void Accept(const Row& row);
-  void Reset(const Row& row);
+  void ResetPage();
   void SetKeys(const Row& row, std::vector<std::string> keys);
   void Bind(const Row& row, size_t slot);
   void Unbind(const Row& row, size_t slot);
@@ -108,6 +110,7 @@ class OptionsScreen {
   size_t slot_ = 0;
   bool capture_ready_ = false, capture_done_ = false;
   unsigned options_read_ = 0;
+  double sure_until_ = 0;    // the controls' page is reset when it is asked for again before then
   bool restart_ = false;     // something was changed that waits for one
   // The stage (1280 x 720) on the screen, and the pointer on it.
   float left_ = 0, top_ = 0, scale_ = 1, mouse_x_ = -1, mouse_y_ = -1;

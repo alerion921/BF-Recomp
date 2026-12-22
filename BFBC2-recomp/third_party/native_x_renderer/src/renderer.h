@@ -43,6 +43,9 @@ void SetShaderWork(const ShaderWork& work);
 ShaderWork GetShaderWork();
 void SetShaderRush(bool on);
 bool ShaderRush();
+// native_x_renderer::HoldPipelineCache.
+void HoldPipelineCache(bool hold);
+bool PipelineCacheHeld();
 
 // See native_x_renderer::AspectFactor and native_x_renderer::SetGameAspectBox.
 double AspectFactor();

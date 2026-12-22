@@ -14,6 +14,7 @@
 #include <rex/logging/log_category.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <mutex>
 #include <unordered_set>
@@ -67,6 +68,19 @@ bool ReadsPackedWords(const ResolvedTexture& texture, const xenos::TextureFetch&
   auto guest_format = xenos::TextureFormat(texture.guest_format);
   return !cube && fetch.format == xenos::TextureFormat::k_8_8_8_8 &&
          (guest_format == xenos::TextureFormat::k_24_8 || guest_format == xenos::TextureFormat::k_24_8_FLOAT);
+}
+
+// Whether a fetch reads a tiled resolve's memory as a linear texture: its texels in the memory's order, not the image's
+// (BC2's particle light, ResolvedTexture::LinearView).
+bool ReadsLinearOrder(const ResolvedTexture& texture, const xenos::TextureFetch& fetch) {
+  return texture.linear_written && texture.LinearView() && !fetch.tiled &&
+         uint32_t(fetch.format) == texture.guest_format && fetch.dimension == xenos::DataDimension::k2DOrStacked;
+}
+
+// Whether a fetch is of BC2's table of last lights: a linear 256x32 k_32_32_32_32_FLOAT.
+bool ReadsParticleLight(const xenos::TextureFetch& fetch) {
+  return fetch.format == xenos::TextureFormat::k_32_32_32_32_FLOAT && !fetch.tiled &&
+         fetch.dimension == xenos::DataDimension::k2DOrStacked && fetch.size_2d.width == 255 && fetch.size_2d.height == 31;
 }
 
 // Whether a fetch may read a resolved texture: of a texture, in a format a resolve writes (D70).
@@ -174,7 +188,22 @@ ITextureView* Textures::FindView(const xenos::TextureFetch& fetch, uint32_t fetc
   bool flat = dimension != xenos::FetchOpDimension::k3DOrStacked && dimension != xenos::FetchOpDimension::kCube;
   bool cube = dimension == xenos::FetchOpDimension::kCube;
   if ((flat || cube) && MayReadResolve(fetch)) {
-    if (ResolvedTexture* texture = resolved_->FindNewest(fetch.base_address << 12, cube)) {
+    ResolvedTexture* texture = resolved_->FindNewest(fetch.base_address << 12, cube);
+    if (flat && ReadsParticleLight(fetch)) {
+      // The light of the frame before is always the table resolved last. A fetch that leads elsewhere (to a table of the
+      // level before, or to memory that no resolve wrote) would give every particle another light in every frame.
+      ResolvedTexture* table = resolved_->ParticleLight();
+      const bool elsewhere = table && (!texture || !resolved_->Recent(*texture) || !ReadsLinearOrder(*texture, fetch));
+      static std::array<uint32_t, 32> told{};  // each table's address once
+      static size_t tables = 0;
+      if (tables < told.size() && std::find(told.begin(), told.begin() + tables, uint32_t(fetch.base_address)) == told.begin() + tables) {
+        told[tables++] = fetch.base_address;
+        REXLOG_INFO("[nxr-particles] last light asked for at {:#x}: {}", fetch.base_address << 12,
+                    elsewhere ? "not a table of the last frames, the newest one is given" : table ? "the newest table" : "no table yet");
+      }
+      if (elsewhere) texture = table;
+    }
+    if (texture) {
       if (ReadsPackedWords(*texture, fetch, cube)) {
         // Depth resolves into it write the words from now on; until then zero words, no stencil (D64).
         texture->read_packed = true;
@@ -186,6 +215,17 @@ ITextureView* Textures::FindView(const xenos::TextureFetch& fetch, uint32_t fetc
         }
         kind = 2;
         return placeholder_packed_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
+      }
+      if (!cube && ReadsLinearOrder(*texture, fetch)) {
+        static bool logged = false;
+        if (!logged) {
+          logged = true;
+          REXLOG_INFO("[nxr-particles] last light read in memory order: {}x{} at {:#x}, pitch {}", texture->guest_width,
+                      texture->guest_height, texture->address, uint32_t(fetch.pitch) << 5);
+        }
+        resolved_->MarkUsed(texture);
+        kind = 0;
+        return texture->LinearView();
       }
       if (ITextureView* view = cube ? texture->CubeView() : texture->ArrayView()) {
         if (GetSettings().dump_resolves.Get()) {
@@ -249,7 +289,9 @@ bool Textures::IsResolutionScaled(uint32_t fetch_constant, const xenos::TextureF
   Kept<bool>& kept = resolved_kept_[fetch_constant];
   if (!kept.Matches(fetch, generation_)) {
     ResolvedTexture* texture = resolved_->FindNewest(fetch.base_address << 12, false);
-    kept.Keep(fetch, generation_, texture && texture->ArrayView() && !texture->native);
+    kept.Keep(fetch, generation_,
+              texture && texture->ArrayView() && !texture->native && !ReadsLinearOrder(*texture, fetch) &&
+                  !(ReadsParticleLight(fetch) && resolved_->ParticleLight()));
   }
   return kept.value;
 }

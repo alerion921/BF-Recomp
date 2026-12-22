@@ -1,2 +1,25 @@
 // The program's icon, which Windows, the taskbar and the window take.
 1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/src/bfbc2.ico"
+
+// What the task manager and the file's properties say.
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Battlefield Bad Company 2 Remastered"
+      VALUE "ProductName", "BFBC2 Remastered"
+      VALUE "InternalName", "bfbc2_recomp"
+      VALUE "OriginalFilename", "bfbc2_recomp.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

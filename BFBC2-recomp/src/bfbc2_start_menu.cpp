@@ -318,6 +318,10 @@ void StartMenu::Update(bool hosting, bool dialog) {
     updates_ = updates;
     updated_ = now;
   }
+  if (bridge.choice_dropped.exchange(false)) {
+    sent_ = 0;
+    wait_id_.clear();
+  }
   const bool running = updates_ && now - updated_ < 1.5;
   const bool in_level = rex::cvar::Query<int32_t>("client_phase") == 2;
   const bool ready = running && !in_level && bridge.main_menu.load() == 1;
@@ -330,6 +334,10 @@ void StartMenu::Update(bool hosting, bool dialog) {
     Build(from_game_, hosting);
   }
   ready_ = ready;
+  if (ready_ && !headings_.empty()) {
+    const bool vietnam = std::ranges::find(headings_, "MAINMENU_NAM", &Heading::key) != headings_.end();
+    bridge.menu_mod = !vietnam ? 0 : headings_[size_t(heading_)].key == "MAINMENU_NAM" ? 2 : 1;
+  }
   if (loading_) {
     // Something of the game's needs an answer first, or its main menu does not come: the game's own screen.
     // Another page of ours takes over; its questions are shown over this menu. A main menu that is not found, or a

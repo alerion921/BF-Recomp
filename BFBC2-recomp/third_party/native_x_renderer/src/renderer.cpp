@@ -1225,7 +1225,12 @@ void ExecuteDraw(const Command& c) {
     }
     steady = first_target->drawn_frames > kSteadyPassFrames && GetSettings().skip_steady_passes.Get();
   }
-  g_draw->SetWaitForPipelines(GetSettings().wait_offscreen_pipelines.Get() && offscreen && !steady, steady);
+  // BF1943 Reborn's D266: a draw into the game's own picture waits too, a few milliseconds a frame in all, instead of
+  // leaving a building or a tree out until its pipeline is ready. Most come from the driver's cache within that.
+  const double scene_wait = offscreen ? 0.0 : std::clamp(GetSettings().scene_pipeline_wait_ms.Get(), 0.0, 50.0);
+  g_draw->SetWaitForPipelines(
+      offscreen ? GetSettings().wait_offscreen_pipelines.Get() && !steady : first_target && scene_wait > 0.0, steady,
+      scene_wait);
   g_draw->SetAspectBox(g_aspect_box);
   // The main view's draws: their targets kept for the upscaler, and jittered (a view found from the draws only after a
   // frame whose view reached the upscale point, D119). D174's spatial filter keeps the targets, without jitter.
@@ -2614,6 +2619,29 @@ void ExecuteResolve(const Command& c) {
       target->vertex_endian = write.endian;
     }
   }
+  // BC2's particle light. The game keeps three of these tables and each frame's pass blends every particle's new light
+  // into its last one, which it reads from the table of the frame before by the particle's place in that frame's list:
+  // through a linear texture made over the table's memory (TU6 82F7E398: format 1A22AAA6 at the resolve texture's own
+  // address), while a resolve always writes tiled. The host's image has its texels where the image has them, so each
+  // particle went on from another one's light, a new one whenever the list changed: sand, snow, mist, smoke and dust
+  // flickered at any frame rate. The table is kept in the memory's order too (Textures::ReadsLinearOrder).
+  const bool particle_light = target && format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
+                              width == 256 && height == 32 && !source->depth && !cube && !volume && slices == 1 &&
+                              !slice && !level && write.pitch == width && target->ArrayView() && g_profile &&
+                              g_profile->title_id == 0x454108A8;
+  if (target) target->linear_written = false;
+  if (particle_light) {
+    if (ITexture* linear = target->LinearTexture(g_device->device())) {
+      Record([write, view = RefCntAutoPtr<ITextureView>(target->ArrayView()),
+              linear = RefCntAutoPtr<ITexture>(linear)](IDeviceContext* context) {
+        context->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+        g_blit.WriteLinearOrder(context, view, linear, write);
+      });
+      if (g_draw) g_draw->TargetsChanged();  // (the compute pass bound its own pipeline)
+      target->linear_written = true;
+      g_resolved.NoteParticleLight(*target);
+    }
+  }
   if (luminance_queued) {
     // (Touch's counter is now this resolve's: the write, once done, marks the memory this resolve's again.)
     luminance_queued->resolve = target->last_resolve;
@@ -2627,8 +2655,9 @@ void ExecuteResolve(const Command& c) {
   // At 300 FPS, a tick can be ten presents apart. Keep up to three ticks
   // of history, but only for the same layout and the exact live resolves
   // that previously participated. Never copy into a recycled allocation.
+  // Not for BC2's own table (above): its passes already make one chain, each from the frame before's.
   std::vector<ResolvedTexture*> ring_others;
-  if ((mirror_gpu || read_back) && format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
+  if (!particle_light && (mirror_gpu || read_back) && format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
       width == 256 && height == 32 && target->guest_bytes) {
     struct RingBuffer {
       uint32_t address = 0, layout = 0;
@@ -3885,6 +3914,7 @@ namespace {
 std::atomic<uint64_t> g_shader_counts{0};  // done, total
 std::atomic<uint32_t> g_shader_state{0};   // 1 first, 2 busy
 std::atomic<bool> g_shader_rush{false};
+std::atomic<bool> g_hold_pipeline_cache{false};
 }  // namespace
 
 void SetShaderWork(const ShaderWork& work) {
@@ -3898,6 +3928,8 @@ ShaderWork GetShaderWork() {
 }
 void SetShaderRush(bool on) { g_shader_rush.store(on, std::memory_order_relaxed); }
 bool ShaderRush() { return g_shader_rush.load(std::memory_order_relaxed); }
+void HoldPipelineCache(bool hold) { g_hold_pipeline_cache.store(hold, std::memory_order_relaxed); }
+bool PipelineCacheHeld() { return g_hold_pipeline_cache.load(std::memory_order_relaxed); }
 
 void LoadingFrame(float progress) {
   SetLoadingProgress(progress);

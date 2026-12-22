@@ -569,6 +569,11 @@ void MenuHandlerHook(PPCContext& ctx, uint8_t* base) {
   g.menu_this = ctx.r3.u32;
   int64_t expected = 0;
   g.menu_seen_ms.compare_exchange_strong(expected, NowMs());
+  // Vietnam's menu and music go with the heading of our start menu. The game's own menu asks for one or the other with
+  // every column it passes on its way to an entry, and each change would start the music again.
+  if (const int mod = GetUiBridge().menu_mod.load(); mod && (mod == 2 || GetUiBridge().main_menu.load() == 1)) {
+    if (LoadString(ctx.r4.u32) == "changeMod" && (LoadString(ctx.r5.u32, 96) == "VIETNAM") != (mod == 2)) return;
+  }
   const bool log = g.trace || (g.mode != Mode::kNone && logged.fetch_add(1) < 60);
   if (g.mode == Mode::kNone || log) {
     const auto action = LoadString(ctx.r4.u32);

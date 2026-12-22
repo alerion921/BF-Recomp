@@ -181,6 +181,9 @@ class Settings final : public rex::SettingOwner {
   REX_SETTING(bool, pipeline_storage, true,
               "Keep the shaders and pipelines used between runs, and prepare them at startup (read at startup)");
   // renderer.cpp
+  REX_SETTING(double, scene_pipeline_wait_ms, 4.0,
+              "How long the draws of a frame into the game's own picture may wait, in all, for shaders and pipelines that are "
+                    "not ready (BF1943 Reborn's D266), in milliseconds; after that they are left out of the frame. 0: never wait");
   REX_SETTING(bool, wait_offscreen_pipelines, true,
               "A draw into a target not of the game's output size (post-processing, masks, shadows) waits for "
                     "its shaders and pipeline instead of being skipped (D101); false: skipped, as the scene's draws");
@@ -520,6 +523,7 @@ inline constexpr struct {
     {"native_x_renderer_frame_generation", "native_x_renderer.frame_generation"},
     {"native_x_renderer_pipeline_storage", "native_x_renderer.pipeline_storage"},
     {"native_x_renderer_wait_offscreen_pipelines", "native_x_renderer.wait_offscreen_pipelines"},
+    {"native_x_renderer_scene_pipeline_wait_ms", "native_x_renderer.scene_pipeline_wait_ms"},
     {"native_x_renderer_read_back_locks", "native_x_renderer.read_back_locks"},
     {"native_x_renderer_read_back_cpu_masks", "native_x_renderer.read_back_cpu_masks"},
     {"native_x_renderer_quad_predication", "native_x_renderer.quad_predication"},

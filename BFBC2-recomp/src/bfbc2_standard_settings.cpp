@@ -48,6 +48,7 @@ constexpr Entry kEntries[] = {
     {"bfbc2.bfbc2_foreground_blur", "off"},
     {"bfbc2.bfbc2_icon_size", "0.6"},
     {"bfbc2.bfbc2_menu_fps", "0"},
+    {"bfbc2.bfbc2_name_size", "0.65"},
     {"bfbc2.show_fps_counter", "true"},
     {"bfbc2.skip_splash", "true"},
     {"ui.fullscreen", "true"},
@@ -67,10 +68,9 @@ const char* DisplayLines() {
   return "1080p";
 }
 
-// The options name the settings of BFBC2's own without their scope.
+// The options name some settings without their scope ("bfbc2_fov", "mnk_mode").
 bool Same(std::string_view entry, std::string_view name) {
-  constexpr std::string_view kOwn = "bfbc2.";
-  return entry == name || (entry.starts_with(kOwn) && entry.substr(kOwn.size()) == name);
+  return entry == name || (name.find('.') == name.npos && entry.substr(entry.rfind('.') + 1) == name);
 }
 
 }  // namespace

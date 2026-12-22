@@ -11,6 +11,8 @@ extern std::atomic<bool> g_game_menu;
 // The weapon in the soldier's hands: its place among his weapons (0 the primary one, 1 the sidearm, gadgets after them),
 // some 30 times a second from the game's interface; -1: not known. Defined in bfbc2_vehicle_input.cpp.
 extern std::atomic<int> g_weapon_slot;
+// The key for the scoreboard was held at this time (steady_clock's count), bfbc2_vehicle_input.cpp.
+extern std::atomic<int64_t> g_score_key;
 
 // Where the player's controls are: 0 on foot, a driver's keybinds::VehicleContext, or one of these. For the keys that
 // the HUD shows. Defined in bfbc2_vehicle_input.cpp.

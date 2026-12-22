@@ -460,6 +460,7 @@ void Bfbc2InputNode(PPCRegister& node, PPCRegister& concept_index, PPCRegister& 
 }
 
 std::atomic<int> bfbc2::g_weapon_slot{-1};
+std::atomic<int64_t> bfbc2::g_score_key{0};
 std::atomic<int> bfbc2::g_place{0};
 std::atomic<int> bfbc2::g_seats{0};
 
@@ -640,6 +641,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       if (keybinds::kVehicleActions[a].contexts & context) held[a] = Held(*in, a);
     }
   }
+  if (on_foot ? FootHeld(*in, fScoreboard) : held[aScoreboard]) bfbc2::g_score_key.store(now.time_since_epoch().count(), std::memory_order_relaxed);
   const bool menu_key = on_foot ? RowHeld(*in, "keybind_start") : held[aMenu];
   const bool moving = on_foot ? RowHeld(*in, "keybind_lstick_up") || RowHeld(*in, "keybind_lstick_down") ||
                                     RowHeld(*in, "keybind_lstick_left") || RowHeld(*in, "keybind_lstick_right")

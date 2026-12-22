@@ -41,6 +41,7 @@
 #endif
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
+#include "bfbc2_level_movie.h"
 #include "bfbc2_game_text.h"
 #include "bfbc2_host.h"
 #include "bfbc2_install.h"
@@ -80,10 +81,10 @@ REXCVAR_DEFINE_BOOL(bfbc2_effects_tick, true, "BFBC2",
                     "(BF1943 Reborn's bf_effects_tick): no speed-up or flicker of effects at high frame rates");
 REXCVAR_DEFINE_DOUBLE(bfbc2_fov, 0.0, "BFBC2",
                       "Degrees added to the camera's field of view (0 the game's own; aiming and scopes keep their zoom)")
-    .range(0.0, 30.0);
+    .range(0.0, 55.0);
 REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_fov, 0.0, "BFBC2",
                       "Degrees added to the field of view while driving or at a vehicle's gun (0 the game's own)")
-    .range(0.0, 30.0);
+    .range(0.0, 55.0);
 REXCVAR_DEFINE_DOUBLE(bfbc2_camera_shake, 1.0, "BFBC2",
                       "Camera shake strength from hits and blasts (1 the game's own, 0 none)")
     .range(0.0, 2.0);
@@ -269,6 +270,10 @@ std::vector<std::string> GameGraphicsSettingsDirectives() {
   choice(REXCVAR_GET(bfbc2_motion_blur), "Render.BlurEnable");
   choice(REXCVAR_GET(bfbc2_foreground_blur), "Render.ForegroundBlurEnable");
   choice(REXCVAR_GET(bfbc2_plant_wind), "Overgrowth.WindEnable");
+  // The game leaves out the pieces of ground that a coarse picture of the hills before them says are hidden, from
+  // VisualTerrain.OccludedMinDistance on. The picture is a tick's, with few pixels: far ground and mountains that could
+  // be seen were left out until the player came nearer (Atacama Desert, Arica Harbor).
+  lines.emplace_back("VisualTerrain.OccludedEnable false");
   return lines;
 }
 
@@ -394,10 +399,17 @@ void SettleInstallation() {
 
   const std::string name = REXCVAR_GET(user_profile_name);
   rex::cvar::SetFlagByName("user_profile_given", name);
+  std::string given_id = REXCVAR_GET(user_profile_xuid);
   if (const std::string chosen = install::ChosenName(name); !chosen.empty() && chosen != name) {
     Lock("bfbc2.user_profile_name", chosen);
+    given_id.clear();  // the id that came with the other name is that name's
   }
-  if (launcher) return;
+  // The id is locked once, here or at the end: what is locked takes no second value, and without it the game signs in
+  // with the SDK's own id, which PS Restored does not know for this name.
+  if (launcher) {
+    Lock("bfbc2.user_profile_xuid", install::UsePlayer(REXCVAR_GET(user_profile_name), given_id));
+    return;
+  }
   // What the launcher starts the game with.
   if (LayerOf("gpu.xenos.async_shader_compilation") <= rex::SettingLayer::kTitle) {
     (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "gpu.xenos.async_shader_compilation", "false");
@@ -412,9 +424,7 @@ void SettleInstallation() {
 #endif
     Lock("bfbc2.user_profile_name", player.empty() ? "Player" : player);
   }
-  if (REXCVAR_GET(user_profile_xuid).empty()) {
-    Lock("bfbc2.user_profile_xuid", install::ProfileIdFor(REXCVAR_GET(user_profile_name)));
-  }
+  Lock("bfbc2.user_profile_xuid", install::UsePlayer(REXCVAR_GET(user_profile_name), given_id));
   if (LayerOf("bfbc2.user_live_signed_in") == rex::SettingLayer::kDefault) Lock("bfbc2.user_live_signed_in", "true");
 }
 
@@ -428,6 +438,7 @@ rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
     needs.graphics_family = rex::GraphicsFamily::kXenos;
     return needs;
   }
+  (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "ui.title", "Battlefield Bad Company 2 Remastered");
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
   if (native_x_renderer::ToolModeRequested()) {
     auto& settings = REX_SETTINGS();
@@ -594,13 +605,16 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
         pictures.push_back(archive.parent_path() / "async" / "ondemand_awards-00.fbrb");
       }
       bfbc2::game_images::Install(std::move(pictures));
+      // What is installed over the disc comes first: its levels are the newer ones.
+      bfbc2::level_movie::Install({folders.rbegin(), folders.rend()});
       bfbc2::SetShaderArchiveRoots(std::move(folders));
     }
     bfbc2::profiler::Start();                // the sampling profiler, if bfbc2_profile asks for it
 #ifdef _WIN32
-    // In the menu only: a level that loads stands still by itself.
+    // Longer in a match or mission: a level that loads stands still by itself.
     bfbc2::StartHangWatch([] {
-      return rex::cvar::Query<int32_t>("client_phase") == 1 ? bfbc2::GetUiBridge().updates.load(std::memory_order_relaxed) : 0u;
+      return bfbc2::Beat{bfbc2::GetUiBridge().updates.load(std::memory_order_relaxed),
+                         rex::cvar::Query<int32_t>("client_phase") == 1 ? 6 : 25};
     });
 #endif
   }

@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -267,6 +269,85 @@ void SizeIcons(uint8_t* base, uint32_t data) {
   done = size;
 }
 
+float Real(const uint8_t* base, uint32_t at) { return std::bit_cast<float>(Word(base, at)); }
+void SetReal(uint8_t* base, uint32_t at, float value) { SetWord(base, at, std::bit_cast<uint32_t>(value)); }
+
+// The marks in the world are a list of 240 bytes each, made and drawn by sub_82D98BA0: +0 the list of icons, +80 the
+// name (16 bit letters; +104: it is the name of a text instead), +92 the distance, +188 the bar's part, +212 the place
+// on the screen where +220 is set, +228 the bar belongs to a name. A name of more than two letters that is no text of
+// the game's is a player's.
+bool IsPlayerTag(const uint8_t* base, uint32_t mark) {
+  return !base[mark + 104] && Word(base, mark + 84) - Word(base, mark + 80) > 4;
+}
+// What a mark's words and bar are scaled with, and how far they stay from the icon: a small name beside a large icon
+// must not run into it.
+struct TagSize {
+  float words = 1, apart = 1;
+};
+TagSize SizeOf(const uint8_t* base, uint32_t mark) {
+  if (!g_bridge) return {};
+  const float icon = g_bridge->icon_size.load(std::memory_order_relaxed);
+  if (!IsPlayerTag(base, mark)) return {icon, icon};
+  const float name = g_bridge->name_size.load(std::memory_order_relaxed);
+  return {name, std::max(name, icon)};
+}
+
+// The game's writer of words has the matrix from pixels to the screen at +48, by rows: +48 the scale across, +68 down,
+// +96 and +100 the move. Each text takes a copy of it, so it is changed for one text and put back. frame: the icon that
+// the words stand in (left, top, right, bottom). It has its own size already, so it keeps it.
+struct ScaledWords {
+  uint8_t* const base;
+  const uint32_t writer, frame;
+  const std::array<uint32_t, 4> kept;
+  std::array<uint32_t, 4> kept_frame{};
+  ScaledWords(uint8_t* base, uint32_t writer, float size, float x, float y, float move, uint32_t frame)
+      : base(base), writer(writer), frame(frame),
+        kept{Word(base, writer + 48), Word(base, writer + 68), Word(base, writer + 96), Word(base, writer + 100)} {
+    for (uint32_t i = 0; frame && i < 4; ++i) {
+      kept_frame[i] = Word(base, frame + 4 * i);
+      const float middle = i & 1 ? y : x;
+      SetReal(base, frame + 4 * i, middle + (Real(base, frame + 4 * i) - middle) / size);
+    }
+    const float across = Real(base, writer + 48), down = Real(base, writer + 68);
+    SetReal(base, writer + 48, across * size);
+    SetReal(base, writer + 68, down * size);
+    SetReal(base, writer + 96, Real(base, writer + 96) + across * (x * (1 - size) + move));
+    SetReal(base, writer + 100, Real(base, writer + 100) + down * y * (1 - size));
+  }
+  ~ScaledWords() {
+    SetWord(base, writer + 48, kept[0]);
+    SetWord(base, writer + 68, kept[1]);
+    SetWord(base, writer + 96, kept[2]);
+    SetWord(base, writer + 100, kept[3]);
+    for (uint32_t i = 0; frame && i < 4; ++i) SetWord(base, frame + 4 * i, kept_frame[i]);
+  }
+};
+
+// The words of the marks (a flag's letter, a name, a distance) and of the icons on the map, around the icon's place.
+// frame: the stack of the one who writes; its +116 and +124 say how the words stand in the icon (0 both: from r7 on).
+std::optional<ScaledWords> ScaleWords(uint8_t* base, const PPCContext& ctx) {
+  if (!g_bridge) return std::nullopt;
+  const uint32_t frame = ctx.r1.u32, at = ctx.r7.u32, from = uint32_t(ctx.lr);
+  const auto inside = [&] { return Word(base, frame + 0x74) || Word(base, frame + 0x7C); };
+  const auto icon = [&] { return inside() ? Word(base, frame + 0x84) : 0; };
+  if (from == 0x82E9A020 || from == 0x82E9A168) {
+    const float size = g_bridge->icon_size.load(std::memory_order_relaxed);
+    if (size == 1) return std::nullopt;
+    return std::optional<ScaledWords>(std::in_place, base, ctx.r3.u32, size, Real(base, at), Real(base, at + 4), 0.f, icon());
+  }
+  if (from != 0x82D99EE0 && from != 0x82D99FD8 && from != 0x82D9A278 && from != 0x82D9A390) return std::nullopt;
+  const TagSize size = SizeOf(base, ctx.r25.u32);
+  if (size.words == 1 && size.apart == 1) return std::nullopt;
+  const float x = Real(base, frame + 0x90), y = Real(base, frame + 0x94);
+  const float move = inside() ? 0.f : (Real(base, at) - x) * (size.apart - size.words);
+  return std::optional<ScaledWords>(std::in_place, base, ctx.r3.u32, size.words, x, y, move, icon());
+}
+
+// Where the mark whose bar is drawn next is on the screen.
+std::array<float, 2> g_bar_place{};
+// What the row of icons that is drawn now is scaled with.
+float g_row_apart = 1;
+
 // The crosshairs of the hud_crosshair movie by their ids (extern.chId). Each is an object in its list crossHairs with the
 // frame of the movie that has its clip (frameId) and whether the movie's dot is shown with it (useDot). For ours frameId
 // is 'none', the frame without a clip, as the knife's: the game's scripts go on, and nothing of the old look is made.
@@ -508,7 +589,9 @@ void PollExtra(Apt& apt, UiBridge& bridge, uint32_t root, uint32_t game, bool le
           const uint32_t fields = apt.Member(column, "fields");
           for (int i = 0; i < 10; ++i) {
             const uint32_t row = apt.Member(fields, "cr" + std::to_string(9 - i));
-            Copy(kept[side][i], sizeof(kept[side][i]), Plain(apt.Caption(apt.Member(row, "textBox"))));
+            // A row that no name was put in yet has the words it was drawn with.
+            const std::string words = Plain(apt.Caption(apt.Member(row, "textBox")));
+            Copy(kept[side][i], sizeof(kept[side][i]), words == "the text" ? std::string() : words);
           }
           apt.Release(mark);
         }
@@ -592,6 +675,16 @@ void PollSight(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   bridge.hud_lock.clear(std::memory_order_release);
 }
 
+// The words around Vietnam's map have washed out colours (hudlayer_shared: hudTextColorNAM), taken as each of them is made.
+void BrightVietnam(Apt& apt, uint32_t root, bool on) {
+  constexpr struct {
+    const char *name, *own, *bright;
+  } kColors[] = {{"WHITE", "0xCBCDC6", "0xF6F6F0"}, {"GREEN", "0x809A5D", "0x96D678"}, {"RED", "0xA7643B", "0xEC543A"}, {"BLUE", "0x6C949E", "0x60BEFF"}};
+  const uint32_t colors = apt.Member(root, "hudTextColorNAM");
+  if (!apt.Defined(colors) || apt.String(apt.Member(colors, "BLUE")) == (on ? kColors[3].bright : kColors[3].own)) return;
+  for (const auto& color : kColors) apt.Set(colors, color.name, apt.Make(on ? color.bright : color.own));
+}
+
 void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   static bool hidden = false;  // the game's own parts are
   const bool on = bridge.hud_on.load();
@@ -633,7 +726,10 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   const uint32_t timer = apt.Member(shared, "onslaught_timer"), order = apt.Member(mode, "adhint");
   for (const uint32_t clip : {hint, notice, counter, last_man, revived, lock, award, found, maps, health, timer, order}) apt.Hide(clip, on);
   const uint32_t squads = apt.Member(mode, "fBars");
-  if (apt.Defined(squads)) {
+  // Vietnam's round map with what stands around it stays the game's own.
+  const bool vietnam = apt.String(apt.Member(game, "mod")) == "VIETNAM", map_on = on && !vietnam;
+  if (vietnam) BrightVietnam(apt, root, on);
+  if (apt.Defined(squads) && !vietnam) {
     for (const uint32_t clip : {squads, apt.Member(mode, "mapInfo1")}) apt.Hide(clip, on);
   }
   const uint32_t updated = apt.Member(mode, "messageUpdate"), finished = apt.Member(mode, "messageFinished");
@@ -645,12 +741,12 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   if (killed) apt.Hide(apt.ChildWith(shared, "killedGametipHeader"), on);  // the clip with all of that screen has no name
   // Onslaught has conquest's map frame, under its round's time.
   if (conquest || apt.String(apt.Member(game, "gameModeID")) == "onslaught") {
-    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_NAM_HC", "mmFrame"}) apt.Hide(apt.Member(mode, name), on);
+    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_NAM_HC", "mmFrame"}) apt.Hide(apt.Member(mode, name), map_on);
   }
   const uint32_t objective = alone || conquest ? 0 : apt.Member(apt.Member(mode, "mapInfo1"), "reinf");
   const bool rush = apt.Defined(objective);
   if (rush) {
-    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_HC_NAM", "mmFrame"}) apt.Hide(apt.Member(mode, name), on);
+    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_HC_NAM", "mmFrame"}) apt.Hide(apt.Member(mode, name), map_on);
   }
   // What the use key does here: the words and the bar are ours, a picture beside them (a weapon, a kit) stays.
   const uint32_t use = apt.Member(shared, "interactives"), types = apt.Member(use, "types");
@@ -827,12 +923,12 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   now.map = !now.killed && !victory && !hardcore && (view == 1 || (alone && view == 4));  // small, or a mission's
   const auto teams = [&] {
     const uint32_t faction = apt.Member(game, "hudFaction");
-    const bool vietnam = apt.String(apt.Member(game, "mod")) == "VIETNAM";
     for (int side = 0; side < 2; ++side) {
       const int who = int(apt.Number(apt.At(faction, side), 0));
       std::snprintf(now.team[side], sizeof(now.team[side]), who == 2 && vietnam ? "MP_SHORT_TEAM_NAM_CQ_%d" : "MP_SHORT_TEAM_CQ_%d", who);
     }
   };
+  now.own_map = vietnam;
   const bool head = now.map || (hardcore && !alone);
   if (head && rush) {
     now.rush = true;
@@ -850,7 +946,7 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
       now.crate[i - first] = int8_t(is >= 0 && is <= 2 ? is : -1);
     }
   }
-  if ((now.map || hardcore) && !alone && apt.Defined(squads)) {
+  if ((now.map || hardcore) && !alone && !vietnam && apt.Defined(squads)) {
     now.deathmatch = true;
     now.kills_to_win = int(apt.Number(game, "tdmMaxKillCount", 0));
     now.own_squad = int(apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 1)) - 1;
@@ -886,17 +982,105 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
 // The hit marker and the kill marker, from the game's own events for its movies and not from the movies: those run at 30
 // frames a second, and the rows of who killed whom wait for each other (24 frames each), so a second kill was late.
 // sub_82EA5290(menus, name) sends an event without values; "uCHit" is a shot of the soldier's that hit an enemy.
+//
+// Who killed whom comes as a message of its own, behind the server's other ones: with a real server that is a good while
+// after the enemy fell. The hit and the enemy's fall come with the state of the world, in the same update. So an enemy
+// who falls in the moment that a hit of ours is told is ours, and the message about it later is not shown again.
+namespace bfbc2::hud {
+struct KillWatch {
+  using Clock = std::chrono::steady_clock;
+  static constexpr auto kTogether = std::chrono::milliseconds(120);
+  struct Player {
+    uint32_t object = 0;
+    bool alive = false;
+  };
+  std::array<Player, 64> players{};
+  Clock::time_point polled{}, hit{}, fell{}, told{};
+  int early = 0;  // shown before their message
+
+  void Kill(Clock::time_point now) {
+    hit = fell = {};
+    told = now;
+    ++early;
+    if (g_bridge) g_bridge->sight_kills.fetch_add(1);
+  }
+  void Hit() {
+    const auto now = Clock::now();
+    hit = now;
+    if (now - fell < kTogether) Kill(now);
+  }
+  void Message() {
+    if (early > 0 && Clock::now() - told < std::chrono::seconds(3)) {
+      --early;
+      return;
+    }
+    early = 0;
+    if (g_bridge) g_bridge->sight_kills.fetch_add(1);
+  }
+};
+KillWatch g_kills;
+}  // namespace bfbc2::hud
+
+// The object that knows the players: at +0x2C their list, which has their number at +4, the own one at +0xB4 and all of
+// them by number at +0xB8. A player has his side at +0x30 (the soldier has a function for it, the player does not) and
+// gives his soldier, or none, by the function at 0x34; a soldier has his health's at +0x2C, function 8.
+REX_EXTERN(sub_82CED8F0);
+static void WatchKills(PPCContext& from, uint8_t* base) {
+  using bfbc2::hud::Word;
+  auto& watch = bfbc2::hud::g_kills;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - watch.polled < std::chrono::milliseconds(8)) return;
+  watch.polled = now;
+  PPCContext ctx = from;
+  ctx.r1.u64 = (from.r1.u32 - 512) & ~15u;
+  sub_82CED8F0(ctx, base);
+  const uint32_t list = ctx.r3.u32 ? Word(base, ctx.r3.u32 + 0x2C) : 0;
+  const uint32_t own = list ? Word(base, list + 0xB4) : 0, all = list ? Word(base, list + 0xB8) : 0;
+  if (!own || !all) return;
+  const auto call = [&](uint32_t object, uint32_t slot) -> uint32_t {
+    ctx.r3.u64 = object;
+    const uint32_t functions = Word(base, object), function = functions ? Word(base, functions + slot) : 0;
+    if (!function) return 0;
+    ctx.ctr.u64 = function;
+    REX_CALL_INDIRECT_FUNC(function);
+    return ctx.r3.u32;
+  };
+  const uint32_t side = Word(base, own + 0x30);
+  const uint32_t count = std::min<uint32_t>(Word(base, list + 4), uint32_t(watch.players.size()));
+  for (uint32_t i = 0; i < count; ++i) {
+    auto& player = watch.players[i];
+    const uint32_t object = Word(base, all + 4 * i);
+    if (object != player.object) player = {object, false};
+    if (!object || object == own) continue;
+    const uint32_t soldier = call(object, 0x34);
+    bool alive = false;
+    if (soldier) {
+      ctx.f1.f64 = 0;
+      (void)call(soldier + 0x2C, 8);
+      alive = ctx.f1.f64 > 0;
+    }
+    if (player.alive && !alive && Word(base, object + 0x30) != side) {
+      watch.fell = now;
+      if (now - watch.hit < watch.kTogether) watch.Kill(now);
+    }
+    player.alive = alive;
+  }
+}
+
 REX_EXTERN(__imp__sub_82EA5290);
 REX_HOOK_RAW(sub_82EA5290) {
   constexpr uint32_t kHitEvent = 0x82A1542C;  // the name itself, which only that caller has
-  if (ctx.r4.u32 == kHitEvent && bfbc2::hud::g_bridge) bfbc2::hud::g_bridge->sight_hits.fetch_add(1);
+  if (ctx.r4.u32 == kHitEvent && bfbc2::hud::g_bridge) {
+    bfbc2::hud::g_bridge->sight_hits.fetch_add(1);
+    bfbc2::hud::g_kills.Hit();
+  }
   __imp__sub_82EA5290(ctx, base);
 }
 
 // sub_82EA6C40 sends who killed whom: r5 to the player's own rows, r10 whose side the dead one was on (3 the enemy's).
 REX_EXTERN(__imp__sub_82EA6C40);
 REX_HOOK_RAW(sub_82EA6C40) {
-  if ((ctx.r5.u32 & 0xFF) && ctx.r10.u32 == 3 && bfbc2::hud::g_bridge) bfbc2::hud::g_bridge->sight_kills.fetch_add(1);
+  if ((ctx.r5.u32 & 0xFF) && ctx.r10.u32 == 3) bfbc2::hud::g_kills.Message();
   __imp__sub_82EA6C40(ctx, base);
 }
 
@@ -904,6 +1088,63 @@ REX_HOOK_RAW(sub_82EA6C40) {
 // (menu/minimap/icons_data, loaded by sub_82D878C0) at +0x275A4, the list itself 4 bytes on.
 REX_EXTERN(__imp__sub_82D98BA0);
 REX_HOOK_RAW(sub_82D98BA0) {
+  if (bfbc2::hud::g_bridge && !bfbc2::hud::g_bridge->campaign.load()) WatchKills(ctx, base);
   if (const uint32_t hud = bfbc2::hud::Word(base, ctx.r3.u32)) bfbc2::hud::SizeIcons(base, bfbc2::hud::Word(base, hud + 0x275A4 + 4));
   __imp__sub_82D98BA0(ctx, base);
+}
+
+// The writer of words, once for texts and once for the names of texts.
+REX_EXTERN(__imp__sub_82D7D420);
+REX_HOOK_RAW(sub_82D7D420) {
+  const auto scaled = bfbc2::hud::ScaleWords(base, ctx);
+  __imp__sub_82D7D420(ctx, base);
+}
+REX_EXTERN(__imp__sub_82D7D510);
+REX_HOOK_RAW(sub_82D7D510) {
+  const auto scaled = bfbc2::hud::ScaleWords(base, ctx);
+  __imp__sub_82D7D510(ctx, base);
+}
+
+// How far an icon of a mark, its words and its bar are from the mark's place (UIHudConfig). r5: the icon's. sub_82D98BA0
+// asks at 82D98F20 for each icon of the mark r24.
+REX_EXTERN(__imp__sub_82D63DC8);
+REX_HOOK_RAW(sub_82D63DC8) {
+  const uint32_t from = uint32_t(ctx.lr), mark = ctx.r24.u32, apart = ctx.r5.u32;
+  __imp__sub_82D63DC8(ctx, base);
+  if (from != 0x82D98F24) return;
+  const float size = bfbc2::hud::g_row_apart = bfbc2::hud::SizeOf(base, mark).apart;
+  for (const uint32_t at : {apart, apart + 4}) bfbc2::hud::SetReal(base, at, bfbc2::hud::Real(base, at) * size);
+}
+// The icons of a mark stand 20 pixels apart. f7: the icon's number in the row, just before it is drawn.
+void Bfbc2MarkIconRow(PPCRegister& f7) { f7.f64 = double(float(f7.f64 * bfbc2::hud::g_row_apart)); }
+
+// A place in the world on the screen (r7). The one for a mark's bar (r30) is kept for the bar.
+REX_EXTERN(__imp__sub_82D5CE40);
+REX_HOOK_RAW(sub_82D5CE40) {
+  const uint32_t from = uint32_t(ctx.lr), place = ctx.r7.u32, mark = ctx.r30.u32;
+  __imp__sub_82D5CE40(ctx, base);
+  if (from != 0x82D9A4B0 && from != 0x82D9A64C) return;
+  const uint32_t at = base[mark + 220] ? mark + 212 : place;
+  bfbc2::hud::g_bar_place = {bfbc2::hud::Real(base, at), bfbc2::hud::Real(base, at + 4)};
+}
+
+// Draws a picture; r6: its middle, width and height. At 82D9A5EC the back of the bar of the mark r30, at 82D9A7E0 its
+// filled part.
+REX_EXTERN(__imp__sub_82D5DA50);
+REX_HOOK_RAW(sub_82D5DA50) {
+  const uint32_t from = uint32_t(ctx.lr);
+  if (from == 0x82D9A5F0 || from == 0x82D9A7E4) {
+    using namespace bfbc2::hud;
+    const uint32_t at = ctx.r6.u32;
+    const TagSize size = SizeOf(base, ctx.r30.u32);
+    const auto [px, py] = g_bar_place;
+    const float x = Real(base, at), y = Real(base, at + 4), w = Real(base, at + 8), h = Real(base, at + 12);
+    // By its left end, so that both parts begin together.
+    const float left = px + (x - w * 0.5f - px) * size.apart;
+    SetReal(base, at, left + w * size.words * 0.5f);
+    SetReal(base, at + 4, py + (y - py) * size.words);
+    SetReal(base, at + 8, w * size.words);
+    SetReal(base, at + 12, h * size.words);
+  }
+  __imp__sub_82D5DA50(ctx, base);
 }

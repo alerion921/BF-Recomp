@@ -1,5 +1,5 @@
 // Builds Bad Company 2 from the player's own disc image and packages with the launcher's recipe, without the launcher.
-// bfbc2_recomp.exe as it is given to others (BFBC2-recomp\src\bfbc2_starter.cpp) runs it behind its Game files page.
+// BFBC2Remastered.exe as it is given to others (BFBC2-recomp\src\bfbc2_starter.cpp) runs it behind its Game files page.
 //   node setup.js <folder> [--pipe] [--iso <file>] [--dlc <file>...]
 // With --pipe it reports in lines for that page (listed there), otherwise in words.
 'use strict';

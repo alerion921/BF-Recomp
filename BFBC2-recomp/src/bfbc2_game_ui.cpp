@@ -365,11 +365,17 @@ struct State {
   int page = 0;
   bool screen_was_open = false;
   int frames_to_leave = 0;
+  int leave_again = 0;  // times that Back is still pressed on an options page that did not hear it
+  Clock::time_point leave_at{}, mod_at{};
   // The in-game menu's page is hidden, since when, and without entries that are known: then it is shown after all.
   bool covered = false, given_up = false;
   Clock::time_point unknown_since{};  // a page that ours does not have
   Clock::time_point cover_since{}, told{};
   Clock::time_point known_at{};  // a page of ours was there in a level
+  Clock::time_point entered{};   // the level's movie came
+  Clock::time_point waits{};     // since when a server is waited for
+  bool score = false;            // the scoreboard is up for its key
+  Clock::time_point lost{};      // the main menu stands there without its keys, since when
   // What was clicked on a page of ours: its list and row are stepped to, then code is pressed (0: only chosen).
   struct {
     bool on = false;
@@ -927,6 +933,20 @@ void ReadServers(Apt& apt, bfbc2::UiBridge& bridge) {
   if (!same) bridge.servers_version.fetch_add(1);
 }
 
+// Closes the plugin's browser with its own script's way out. Back does not do it: in the main menu no page listens to
+// that button, and in a level it closes the whole menu.
+bool CloseBrowser(Apt& apt, uint32_t common, bool in_level) {
+  if (!bfbc2::pages::BrowserUp(apt, in_level)) return false;
+  if (in_level) {
+    apt.InvokeOn(apt.Member(apt.At(apt.Member(common, "actions"), 4), "callbackObj"), "psrToggle", {});
+  } else {
+    apt.InvokeOn(MainOf(apt, apt.Member(common, "dpadVObj")), "onKeypress", {apt.Make("buttonright")});
+  }
+  if (!bfbc2::pages::BrowserUp(apt, in_level)) return true;
+  REXLOG_WARN("[GameUI] the server browser did not close");
+  return false;
+}
+
 // What the plugin's own "refresh" row does.
 void AskServers(Apt& apt) {
   for (uint32_t at : {kPsrTold, kPsrWait, kPsrFirst, kPsrGot, kPsrCount, kPsrState}) apt.Put(at, 0);
@@ -1053,6 +1073,8 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
   switch (kind) {
     case UiAction::kPrompt:
       if (bridge.dialog_sheet.version.load()) Answer(apt, ui, uint32_t(b));
+      else if (b == int(bfbc2::apt::kMatchMenu)) apt.InvokeOn(apt.Member(place.root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      else if (b == int(bfbc2::apt::kOptionsPage)) bridge.options_asked = true;
       else if (!LoadingKey(apt, ui, bridge, place.root, uint32_t(b))) {
         if (b == int(kB) && !place.in_level) bridge.back_sheet = bridge.page_sheet.version.load();
         apt.Press(ui, uint32_t(b));
@@ -1132,7 +1154,9 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
 
   // In a level the in-game menu is seen soon enough to be hidden before it has faded in.
   const bool in_level = bfbc2::ReadSetting<int32_t>("bfbc2.client_phase", 0) == 2;
-  const bool poll = g.covered || now - g.polled >= milliseconds(in_level ? 12 : 50);
+  // While it loads and just after, too: its first page must not be drawn once before it is seen.
+  bool poll = g.covered || (in_level && (!bridge->level_there.load() || now - g.entered < milliseconds(8000))) ||
+              now - g.polled >= milliseconds(in_level ? 12 : 50);
   const bool work = bridge->form_press.load() || bridge->typed_version.load() != g.typed || bridge->browse_join.load() || bridge->browse_back.load() || bridge->browse_refresh.load() || g.browser || bridge->pause_back.load() || bridge->pause_choose.load() || bridge->sound.load() || bridge->leave.load() || g.frames_to_leave || screen != g.screen_was_open ||
                     std::ranges::any_of(bridge->options, [](const auto& o) { return o.changed.load(); });
   if (!poll && !work && !g.active) return;
@@ -1152,13 +1176,24 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     }
     if (screen != g.screen_was_open) g.seed = true;
     g.screen_was_open = screen;
-    if (bridge->leave.exchange(false) && g.page) g.frames_to_leave = 6;
-    else if (g.frames_to_leave && --g.frames_to_leave == 0) apt.Press(ui, kB);
+    if (bridge->leave.exchange(false) && g.page) {
+      g.frames_to_leave = 6;
+    } else if (g.frames_to_leave && --g.frames_to_leave == 0) {
+      apt.Press(ui, kB);
+      g.leave_again = 5;
+      g.leave_at = now;
+    }
   }
 
   const uint32_t root = apt.Variable("_root");
   const uint32_t common = apt.Member(root, "menuCommon");
   bfbc2::pages::Place place{root, common, 0, in_level, {}, g.tab, false};
+  if (bridge->browse_back.exchange(false)) {
+    // Also while it still opens: A is not pressed again then.
+    if (g.going || !g.browser) bridge->choice_dropped = true;
+    g.going = g.click.on = false;
+    if (CloseBrowser(apt, common, in_level)) poll = true;  // the menu behind it is told in the same step
+  }
   if (poll) {
     g.polled = now;
     const uint32_t menu = apt.Member(common, "currentMenu");
@@ -1170,7 +1205,28 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     const bool level_there = apt.Defined(apt.Member(root, "mcMenu"));
     const bool loading = in_level && !level_there &&
                          (apt.Defined(apt.Member(root, "jsquestion")) || apt.Defined(apt.Member(root, "levelInfo")));
+    if (in_level && level_there && !bridge->level_there.load()) g.entered = now;
     bridge->level_there = in_level && level_there;
+    // A server that does not let the player in often says nothing at all: the game then waits in front of its own menu,
+    // which hears no key. After a while, or with Escape, it is left the way that the in-game menu's Quit does it.
+    const bool waits = in_level && !level_there && !loading;
+    bridge->level_known = in_level && !waits;
+    if (!waits) {
+      g.waits = now;
+      bridge->give_up = false;
+    } else {
+      const bool joins = bridge->joining.load();
+      if (bridge->give_up.exchange(false) || ((joins || bridge->online_page.load()) && now - g.waits > std::chrono::seconds(joins ? 20 : 45))) {
+        g.waits = now - std::chrono::seconds(joins ? 10 : 35);  // once more after ten seconds
+        REXLOG_WARN("[GameUI] the server did not answer: back to the menu");
+        apt.Invoke(ui, "_root.fscommandProxy", {"doExitLevel", " "});
+      }
+    }
+    if (!in_level && bridge->main_menu.load() && bridge->loading_level[0]) {
+      while (bridge->loading_lock.test_and_set(std::memory_order_acquire)) {}
+      bridge->loading_level[0] = 0;
+      bridge->loading_lock.clear(std::memory_order_release);
+    }
     if (level_there) {
       // In a level the page's own word: menuCommon may keep its last menu after a spawn. The movie's functions keep it
       // in _root.
@@ -1178,6 +1234,20 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       const bool menu_up = apt.Defined(menu_page) && apt.TypeOf(menu_page) == kTypeString;
       const bool hud_up = apt.Defined(hud_page) && apt.TypeOf(hud_page) == kTypeString;
       place.level_page = menu_up || hud_up ? apt.String(menu_up ? menu_page : hud_page) : std::string();
+      // The scoreboard's key: the pad's button for it reaches the game's movies only while they have the keyboard.
+      const bool score = Clock::now().time_since_epoch().count() - bfbc2::g_score_key.load(std::memory_order_relaxed) <
+                         std::chrono::duration_cast<Clock::duration>(milliseconds(150)).count();
+      if (score != g.score) {
+        const uint32_t movie = apt.Member(root, "mcMenu"), game = Extern(apt);
+        const bool over = apt.Number(apt.Member(game, "hudState"), -1) == apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
+        if (score && !menu_up && !over && apt.Number(apt.Member(game, "singleplayer"), 0) == 0) {
+          apt.InvokeOn(movie, "gotoPageMenu", {apt.Make("lightboard")});
+        } else if (!score && place.level_page == "lightboard") {
+          apt.InvokeOn(movie, "exitPageMenu", {});
+        }
+        g.score = score;
+        g.built = {};
+      }
       // The scores while their key is held: the soldier keeps the keys.
       up = up && (menu_up || hud_up) && place.level_page != "lightboard";
       start = in_level && place.level_page == "start";
@@ -1203,9 +1273,32 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     const bool main_name = type == kTypeString && apt.String(menu).empty();
     const uint32_t main = up && main_name ? MainOf(apt, owner) : 0;
     if (main && !in_level) place.browser = bfbc2::pages::BrowserUp(apt, false);
+    if (!in_level) {
+      const std::string page = apt.String(apt.Member(root, "currentPage"));
+      bridge->online_page = page.starts_with("mp-") || page.starts_with("coop-");
+    }
+    // A connection that failed can leave the main menu there without its keys: nothing in it hears anything and ours
+    // does not find it. It is given them again, as its own script does when it opens.
+    if (main || in_level || level_there || dialog || !g.page_text.empty() || g.page) {
+      g.lost = now;
+    } else if (now - g.lost > milliseconds(1200)) {
+      g.lost = now;
+      const uint32_t stage = apt.Member(root, "menuMC");
+      if (apt.Defined(stage) && MainOf(apt, stage)) {
+        apt.InvokeOn(stage, "defaultAllMapping", {});
+        static int told = 0;
+        if (told++ < 20) REXLOG_WARN("[GameUI] the main menu was there without its keys; it has them again");
+      }
+    }
     const bool main_up = main != 0 && !place.browser;
     if (!main_up) bridge->main_menu = 0;
     else if (!bridge->main_menu.load() && ReadEntries(apt, *bridge, main)) bridge->main_menu = 1;
+    // The music and the skin go with the heading that is chosen in ours. The same again does nothing.
+    if (const int mod = bridge->menu_mod.load(); main_up && mod && now - g.mod_at > milliseconds(400) &&
+        (apt.String(apt.Member(Extern(apt), "mod")) == "VIETNAM") != (mod == 2)) {
+      g.mod_at = now;
+      apt.Invoke(ui, "_root.fscommandProxy", {"changeMod", mod == 2 ? "VIETNAM" : "BC2"});
+    }
     if (place.level_page != g.level_page) {
       // A page that has just come up has nothing to read yet: the game's own stays hidden until ours is there.
       g.known_at = g.unknown_since = now;
@@ -1265,6 +1358,13 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       g.page = options;
       bridge->page = options;
     }
+    if (!g.page) {
+      g.leave_again = 0;
+    } else if (g.leave_again && !dialog && now - g.leave_at > milliseconds(400)) {
+      --g.leave_again;
+      g.leave_at = now;
+      apt.Press(ui, kB);
+    }
     if (up) {
       g.closed = now;
       Activate(true);
@@ -1287,7 +1387,6 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   }
   if (g.browser) {
     if (bridge->browse_refresh.exchange(false)) AskServers(apt);
-    if (bridge->browse_back.exchange(false)) apt.Press(ui, kB);
     if (const int join = bridge->browse_join.exchange(0); join > 0 && join <= int(apt.Word(kPsrCount))) {
       // Its page from this server on: the server is the first of the four, under the row that leads back.
       apt.Put(kPsrFirst, uint32_t(join - 1));
@@ -1302,7 +1401,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     }
   } else {
     bridge->browse_join = 0;
-    bridge->browse_back = bridge->browse_refresh = false;
+    bridge->browse_refresh = false;
   }
   if (FormUp()) StepForm(apt, ui, *bridge);
   else bridge->form_press = 0, g.typed = bridge->typed_version.load();
@@ -1335,6 +1434,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   const bool covered = bridge->covered.load();
   // Ours are drawn over the game's page: then a click means what is drawn.
   const bool ours = bridge->page_sheet.version.load() || bridge->dialog_sheet.version.load();
+  const bool hidden = bridge->hidden.load() && !ours;
   const auto leaves = [&] {
     if (!in_level && !bridge->dialog_sheet.version.load()) bridge->back_sheet = bridge->page_sheet.version.load();
   };
@@ -1399,7 +1499,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   const bool clicked = left && !g.left && over, back = right && !g.right && over;
   const bool look = clicked || g.going || now - g.looked >= milliseconds(60);
   Page page;
-  if (ours) {
+  if (ours || hidden) {
     Hover(*bridge, nullptr);
   } else if (look) {
     g.looked = now;
@@ -1425,6 +1525,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       continue;
     }
     if (LoadingKey(apt, ui, *bridge, root, code)) continue;
+    if (hidden && code != kB) continue;
     if (code == kA) {
       // A page that only shows Start takes it for Enter.
       Page prompts;
@@ -1433,10 +1534,14 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       if (seen.start && !seen.accept) code = kStart;
     }
     if (code == kB) leaves();
+    if (code == kStart && in_level && (g.level_page == "spawn" || g.level_page == "newspawn")) {
+      apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      continue;
+    }
     apt.Press(ui, code);
   }
   g.held = held;
-  if (wheel && !FormUp() && !bridge->dialog_sheet.version.load()) {
+  if (wheel && !FormUp() && !hidden && !bridge->dialog_sheet.version.load()) {
     g.used = now;
     g.going = false;
     g.click.on = false;
@@ -1450,7 +1555,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     if (bridge->dialog_sheet.version.load()) DialogKey(apt, ui, *bridge, kB);
     else if (!LoadingKey(apt, ui, *bridge, root, kB)) leaves(), apt.Press(ui, kB);
   }
-  if (clicked && !FormUp()) {
+  if (clicked && !FormUp() && !hidden) {
     g.used = now;
     place.menu = apt.Member(common, "currentMenu");
     place.level_page = g.level_page;
@@ -1483,4 +1588,27 @@ REX_HOOK_RAW(sub_82E98258) {
   __imp__sub_82E98258(ctx, base);
   const uint8_t* at = base + kUi;
   if (ui && ui == (uint32_t(at[0]) << 24 | uint32_t(at[1]) << 16 | uint32_t(at[2]) << 8 | at[3])) Frame(ctx, base, ui);
+}
+
+// Starts the page of a level that loads. Its object has the level's description at +140, and that one the level's path
+// at +172 to +176.
+REX_EXTERN(__imp__sub_82D85470);
+REX_HOOK_RAW(sub_82D85470) {
+  const auto word = [base](uint32_t at) {
+    const uint8_t* p = base + at;
+    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]);
+  };
+  if (const uint32_t level = ctx.r3.u32 ? word(ctx.r3.u32 + 140) : 0) {
+    const uint32_t from = word(level + 172), to = word(level + 176);
+    if (from && to > from && to - from < 64) {
+      bfbc2::pages::SetLoadingLevel({reinterpret_cast<const char*>(base + from), size_t(to - from)});
+      if (bfbc2::UiBridge* bridge = Bridge()) {
+        const std::string level = bfbc2::pages::LoadingLevel();
+        while (bridge->loading_lock.test_and_set(std::memory_order_acquire)) {}
+        CopyText(bridge->loading_level, sizeof(bridge->loading_level), level);
+        bridge->loading_lock.clear(std::memory_order_release);
+      }
+    }
+  }
+  __imp__sub_82D85470(ctx, base);
 }

@@ -255,7 +255,7 @@ void PcPages::JoinPsRestored(const std::string& server) {
   Note("Joining " + server + " ...");
 }
 
-void PcPages::Update(bool in_menu) {
+void PcPages::Update(bool in_menu, bool dialog) {
   UiBridge& bridge = GetUiBridge();
   const double now = ImGui::GetTime();
   const int phase = rex::cvar::Query<int32_t>("client_phase");
@@ -280,7 +280,9 @@ void PcPages::Update(bool in_menu) {
   }
   if (!browser && browser_was_ && page_ == Page::kServers && tab_ == 0 && join_address_.empty()) Close();
   browser_was_ = browser;
-  if (leaving_ > 0 && (!browser || now - leaving_ > 1.5)) Close();
+  // The game's own page would show without this one: it stays until the browser behind it is gone.
+  if (leaving_ > 0 && !browser) Close();
+  else if (leaving_ > 0 && now - leaving_ > 1.5) leaving_ = 0;
 
   // The players of the match, for the friends page.
   if (const uint32_t version = bridge.match_version.load(); version != met_version_) {
@@ -305,6 +307,27 @@ void PcPages::Update(bool in_menu) {
     }
     met_ = std::move(now_there);
   }
+
+  // Back in the menu without the match: said why, on the list of servers.
+  if (!entering_.empty()) {
+    if (phase == 2 && bridge.level_known.load()) entering_loads_ = true;
+    if (!in_menu || phase == 2) back_at_ = -1;
+    else if (back_at_ < 0) back_at_ = now;
+    // Its answer was waited for (phase 2) or it was never asked.
+    if (phase == 2) entering_asked_ = true;
+    const bool failed = back_at_ >= 0 && now - back_at_ > (entering_loads_ || entering_asked_ ? 1.0 : 20.0);
+    if (bridge.level_there.load() || dialog || now - entering_at_ > 240) {
+      entering_.clear();
+    } else if (failed) {
+      const std::string server = entering_;
+      const bool loads = entering_loads_;
+      entering_.clear();
+      Open(Page::kServers);
+      Note(loads ? "The connection to " + server + " ended while its map was loading. Try it again, or take another server."
+                 : server + " did not let you in or did not answer. Try it again, or take another server.", true);
+    }
+  }
+  bridge.joining = !entering_.empty() && now - entering_at_ < 60;
 
   if (join_address_.empty() && join_server_.empty()) return;
   if (phase == 2 && !browser) {
@@ -352,6 +375,10 @@ void PcPages::Update(bool in_menu) {
   bridge.browse_join = int(found - servers.begin()) + 1;
   playing_on_ = found->name;
   joined_at_ = now;
+  entering_ = found->name;
+  entering_at_ = now;
+  entering_loads_ = entering_asked_ = false;
+  back_at_ = -1;
 }
 
 void PcPages::Back() {
@@ -368,7 +395,8 @@ void PcPages::Back() {
     return;
   }
   if (page_ == Page::kHost) host::Save(host::PlanFile(), plan_);
-  if (page_ == Page::kServers && bridge.browser_up.load()) bridge.browse_back = true, leaving_ = ImGui::GetTime();
+  if (page_ == Page::kServers) bridge.browse_back = true;  // also when it still opens
+  if (page_ == Page::kServers && bridge.browser_up.load()) leaving_ = ImGui::GetTime();
   else Close();
 }
 
@@ -993,7 +1021,7 @@ void PcPages::DrawProfile(const Shown& c) {
   if (form_.Text("name", kLeft, 130, w, "Player name", name_, 15, "Your name", NameChar, false, &done)) name_changed_ = false;
   const std::string clean = install::CleanPlayerName(name_);
   const bool can = !clean.empty() && clean != now && !name_changed_;
-  c.s.WriteWrapped(kLeft, 196, w, "Up to 15 letters, numbers, spaces, - and _. Your campaign and settings stay with the profile. PS Restored may count a new name as a new player.", 16, c.grey);
+  c.s.WriteWrapped(kLeft, 196, w, "Up to 15 letters, numbers, spaces, - and _. Your campaign and settings stay with the profile. PS Restored keeps a player by the name and this PC's key: a new name starts there as a new player, and an earlier one stays yours.", 16, c.grey);
   if (form_.Button("save", kLeft, 256, 256, "Save the name", !can, 'c', 38) || (done && can)) {
     if (install::ChooseName(clean, rex::cvar::GetFlagByName("user_profile_given"))) {
       name_ = clean;
@@ -1007,12 +1035,42 @@ void PcPages::DrawProfile(const Shown& c) {
     c.s.WriteWrapped(kLeft, 306, w, "Saved. The game and the online servers use the new name after a restart.", 18, c.note);
     if (form_.Button("restart", kLeft + 264, 256, 256, "Restart the game now", false, 'c', 38)) rex::app::RequestRestart();
   }
-  float y = 360;
+  if (const int taken = install::KeyTaken()) {
+    if (taken > 0) {
+      name_changed_ = true;
+      form_.Choose("restart");
+    } else {
+      Note("That file is not a console.key.", true);
+    }
+  }
+  float y = 352;
   if (form_.Button("stats", kLeft, y, w, MenuText("MENU_MP_STATS"), false, 'l', 36)) entry_ = "mp-stats", Close();
   if (form_.Button("unlocks", kLeft, y + 40, w, MenuText("MENU_MP_WNG"), false, 'l', 36)) entry_ = "mp-unlocks", Close();
   if (form_.Button("friends", kLeft, y + 80, w, "Friends", false, 'l', 36)) {
     Open(Page::kFriends);
     return;
+  }
+  // The names from before, and a name's key from another installation.
+  y += 124;
+  static const std::vector<std::string> kNames = install::KnownPlayers();
+  c.Fit(kLeft, y, w, "Names on this PC", 15, c.grey);
+  y += 22;
+  int at = 0;
+  for (const std::string& name : kNames) {
+    if (name == now || at == 4) continue;
+    const float px = kLeft + float(at % 2) * 264, py = y + float(at / 2) * 40;
+    if (form_.Button("name" + std::to_string(at), px, py, 256, name, name_changed_, 'c', 34) &&
+        install::ChooseName(name, rex::cvar::GetFlagByName("user_profile_given"))) {
+      name_ = name;
+      name_changed_ = true;
+      form_.Choose("restart");
+    }
+    ++at;
+  }
+  if (!at) c.s.WriteWrapped(kLeft, y, w, "No other name yet.", 16, c.white);
+  y += at ? float((at + 1) / 2) * 40 + 6 : 34;
+  if (form_.Button("key", kLeft, y, w, "Bring this name's console.key from another installation", name_changed_ || install::GetProgress().picking, 'c', 34)) {
+    install::Browse(install::Pick::kKey, Window());
   }
   constexpr float x = 640, pw = kRight - x, in = x + 16, iw = pw - 32;
   c.Panel(x, 130, pw, kBottom - 130, now.empty() ? "No name yet" : now);

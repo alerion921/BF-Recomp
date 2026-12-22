@@ -102,7 +102,7 @@ void Ammunition(const Pen& p, const Hud& hud) {
 void Squad(const Pen& p, const Hud& hud) {
   // The game's rows: the first one at the bottom.
   constexpr float bottom = 648, row = 20;
-  const float x = hud.killed ? 104.f : 268.f;
+  const float x = hud.killed ? 104.f : hud.own_map ? 306.f : 268.f;  // Vietnam's map is round and wider
   const Stage& s = p.s;
   if (hud.looking) {
     const std::string text = FieldText("@PC_LOOKING_FOR_SQUAD");
@@ -199,6 +199,9 @@ void Map(const Pen& p, const Hud& hud) {
   }
 }
 
+// The computer's soldiers (Onslaught) have their kit's text for a name: KILL_KIT0 to KILL_KIT3.
+std::string SoldierName(std::string_view name) { return name.starts_with("KILL_KIT") ? FieldText(name) : std::string(name); }
+
 // One line of who killed whom, from x to the right or around it.
 void KillRow(const Pen& p, Stage s, const Hud::Kill& kill, float x, float y, float size, bool middle) {
   s.fade = kill.fade;
@@ -206,7 +209,7 @@ void KillRow(const Pen& p, Stage s, const Hud::Kill& kill, float x, float y, flo
     const icons::Rgb c = team == 1 ? p.colors.squad : team == 2 ? p.colors.friendly : p.colors.enemy;
     return team ? s.Color(c.r, c.g, c.b) : s.Color(240, 240, 236);
   };
-  const std::string who = kill.who, by = FieldText(kill.by), whom = kill.whom;
+  const std::string who = SoldierName(kill.who), by = FieldText(kill.by), whom = SoldierName(kill.whom);
   constexpr float gap = 7, pad = 8;
   const float a = s.Width(who, size), b = s.Width(by, size), c = whom.empty() ? 0 : gap + s.Width(whom, size);
   const float w = a + gap + b + c + 2 * pad, h = size + 7;
@@ -260,7 +263,7 @@ void Killer(const Pen& p, const Hud& hud) {
     s.Box(x, y, w, 2, p.orange);
     s.Box(x, y, 4, h, k.nemesis ? p.red : p.orange);
     look::Fit(s, x + 18, y + 13, first - 30, Upper(FieldText(k.nemesis ? "HUD_KILL_CAM_NEMESIS" : "HUD_KILL_CAM_KILLER")), 15, k.nemesis ? p.red : p.orange);
-    look::Fit(s, x + 18, y + 37, first - 30, k.name, 27, p.white);
+    look::Fit(s, x + 18, y + 37, first - 30, SoldierName(k.name), 27, p.white);
     float at = x + first;
     for (int i = 0; i < 5; ++i) {
       const float cw = cells[i].w, middle = at + cw * 0.5f, words = y + h - 24;
@@ -789,6 +792,53 @@ void Paused(Stage s, float part, const ImVec2& size) {
   s.Write(640 - s.Width(text, 46, true) * 0.5f, 329, text, 46, ink.white, true);
 }
 
+// The game's movies take 30 steps a second, and what they fade is gone from them at the last one. Here a fade runs with
+// the picture, and what is said stays until it is really gone.
+struct Smooth {
+  float shown = 0;
+  bool Step(float target, float dt) {
+    // A little faster to come than to go.
+    shown += (target - shown) * (1 - std::exp(-dt * (target > shown ? 16.f : 11.f)));
+    if (std::abs(target - shown) < 0.004f) shown = target;
+    return shown > 0.02f;
+  }
+};
+
+template <size_t N>
+bool Same(const char (&a)[N], const char (&b)[N]) {
+  return std::strncmp(a, b, N) == 0;
+}
+
+void SmoothFades(Hud& hud, float dt) {
+  static Hud last;
+  static Smooth award, notice, revived, order, mission, score;
+  const auto fade = [dt](Smooth& smooth, bool there, bool other, float& value, const auto& keep) {
+    // Something new begins its own fade; what has left the game's movie fades on with its last words.
+    if (there && other) smooth.shown = std::min(smooth.shown, 0.25f);
+    const bool visible = smooth.Step(there ? value : 0, dt);
+    if (!there && visible) keep();
+    value = visible ? smooth.shown : 0;
+  };
+  fade(award, hud.award[0] && hud.award_fade > 0.02f, !Same(hud.award, last.award), hud.award_fade, [&] {
+    std::memcpy(hud.award, last.award, sizeof(hud.award));
+    std::memcpy(hud.award_picture, last.award_picture, sizeof(hud.award_picture));
+    std::memcpy(hud.award_rank, last.award_rank, sizeof(hud.award_rank));
+  });
+  fade(notice, hud.notice[0] && hud.notice_fade > 0.02f, !Same(hud.notice, last.notice), hud.notice_fade,
+       [&] { std::memcpy(hud.notice, last.notice, sizeof(hud.notice)); });
+  fade(revived, hud.revived[0] && hud.revived_fade > 0.02f, !Same(hud.revived, last.revived), hud.revived_fade,
+       [&] { std::memcpy(hud.revived, last.revived, sizeof(hud.revived)); });
+  fade(order, hud.order && hud.order_fade > 0.02f, hud.order != last.order, hud.order_fade, [&] { hud.order = last.order; });
+  fade(mission, hud.mission[0] && hud.mission_fade > 0.02f, !Same(hud.mission, last.mission), hud.mission_fade, [&] {
+    std::memcpy(hud.mission, last.mission, sizeof(hud.mission));
+    hud.mission_done = last.mission_done;
+  });
+  // The points count up while they show: only their fade is made smooth.
+  fade(score, hud.score[0] && hud.score_fade > 0.02f, false, hud.score_fade,
+       [&] { std::memcpy(hud.score, last.score, sizeof(hud.score)); });
+  last = hud;
+}
+
 }  // namespace
 
 void DrawHud(ImGuiIO& io, bool menus) {
@@ -811,7 +861,8 @@ void DrawHud(ImGuiIO& io, bool menus) {
   const Pen pen(StageOf(ImGui::GetBackgroundDrawList(), io.DisplaySize, 1), icons::Colors());
   if (!menus) crosshair::Draw(pen.s, sight, bridge.sight_hits, bridge.sight_kills, bridge.campaign);
   if (match) {
-    if (hud.map || (hud.hardcore && (hud.conquest || hud.rush))) Map(pen, hud);
+    SmoothFades(hud, io.DeltaTime);
+    if (!hud.own_map && (hud.map || (hud.hardcore && (hud.conquest || hud.rush)))) Map(pen, hud);
     if (hud.deathmatch) Deathmatch(pen, hud);
     if (hud.timer[0]) Timer(pen, hud);
     if (hud.vehicle.shown) Vehicle(pen, hud);

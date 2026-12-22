@@ -1,7 +1,7 @@
 @echo off
 setlocal
 rem Make-Release.bat: collects what others need into Ship\Release and packs it into a zip. Build the game in the
-rem launcher first. What the others start is bfbc2_recomp.exe, but not the one of the built game: that one and its DLLs
+rem launcher first. What the others start is BFBC2Remastered.exe, not the bfbc2_recomp.exe of the built game: that one and its DLLs
 rem (Games\...\app) are translated from the game's own programs and stay here, as do the disc, DLC, updates, saves and
 rem keys. Theirs is the starter (BFBC2-recomp\src\bfbc2_starter.cpp). It has nothing of the game in it, opens on the Game
 rem files page and makes the game on their PC from their own disc, with the project's source in the folder "data".
@@ -18,7 +18,7 @@ $root = (Get-Location).Path
 $ship = Join-Path $root 'Ship'
 $out = Join-Path $ship 'Release'
 $data = Join-Path $out 'data'
-$starter = 'BFBC2-recomp/out/build/win-amd64-release/starter/bfbc2_recomp.exe'
+$starter = 'BFBC2-recomp/out/build/win-amd64-release/starter/BFBC2Remastered.exe'
 $zip = Join-Path $ship 'BFBC2-Remastered.zip'
 $utf8 = New-Object Text.UTF8Encoding($false)
 
@@ -98,7 +98,7 @@ try {
     Write-Host "`n  BFBC2 Remastered - release for others`n  ================================================`n"
     if (-not (Test-Path -LiteralPath (Join-Path $root 'BFBC2-recomp/CMakeLists.txt'))) { throw 'Start this from the BF-Recomp folder.' }
     $exe = Join-Path $root $starter
-    if (-not (Test-Path -LiteralPath $exe)) { throw 'Build Bad Company 2 in the launcher first: that makes the bfbc2_recomp.exe to send as well.' }
+    if (-not (Test-Path -LiteralPath $exe)) { throw 'Build Bad Company 2 in the launcher first: that makes the BFBC2Remastered.exe to send as well.' }
     foreach ($part in 'bfbc2_starter.cpp', 'bfbc2_form.cpp', 'bfbc2_menu_stage.cpp') {
         if ((Get-Item -LiteralPath (Join-Path $root "BFBC2-recomp/src/$part")).LastWriteTimeUtc -gt (Get-Item -LiteralPath $exe).LastWriteTimeUtc) {
             throw "$part is newer than the last build. Build Bad Company 2 in the launcher first."
@@ -119,7 +119,7 @@ try {
         }
     }
     foreach ($f in $files) { Copy-One $f[0] $f[1] }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $out 'bfbc2_recomp.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $out 'BFBC2Remastered.exe')
     $node = Get-Node
     Copy-Item -LiteralPath (Join-Path $node 'node.exe') -Destination (Join-Path $data 'Setup/node.exe')
     Copy-Item -LiteralPath (Join-Path $node 'LICENSE') -Destination (Join-Path $data 'Setup/node-LICENSE.txt')
@@ -140,14 +140,14 @@ try {
         '  - for multiplayer: the Update 3 package and Title Update 6',
         '  - for the online servers: the plugin from PS Restored, from their own site',
         '',
-        'Start bfbc2_recomp.exe (64-bit Windows 10 or 11, about 30 GB free):',
+        'Start BFBC2Remastered.exe (64-bit Windows 10 or 11, about 30 GB free):',
         '  1. Unpack everything first, best to a short path such as C:\BFBC2. Keep the folder "data" beside the program.',
         '  2. It opens on Game files. Choose your disc image there, then your updates and DLC.',
         '  3. Press "Make the game ready". The tools are downloaded and the game is built on your PC, 1 to 2 hours or',
         '     more. You can stop at any time; it goes on from there.',
         '  4. When it is ready: "Start the game", and a button for a shortcut on the desktop.',
         '',
-        'bfbc2_recomp.exe always opens on this page, which shows what is installed. The desktop shortcut goes straight',
+        'BFBC2Remastered.exe always opens on this page, which shows what is installed. The desktop shortcut goes straight',
         'into the game. For a newer version unpack it over this one and start it: only what changed is built again.',
         '',
         'Windows may warn about an unknown program the first time: More info, Run anyway.',
@@ -176,7 +176,7 @@ try {
         $count++; $size += $file.Length
         $short = $file.FullName.Substring($out.Length + 1)
         if ($short -eq 'data\Setup\node.exe') { continue }  # signed, from nodejs.org
-        if ($short -eq 'bfbc2_recomp.exe') {
+        if ($short -eq 'BFBC2Remastered.exe') {
             # The starter, not the game: small, and with none of the game's or the SDK's libraries.
             $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file.FullName))
             if ($file.Length -gt 8MB -or $text -match 'rexruntime|bfbc2_recomp_(Game|Splash|PsRestored)') { $bad += "$short (the built game, not the starter)" }

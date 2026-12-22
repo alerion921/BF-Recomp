@@ -39,7 +39,7 @@ class PcPages {
   bool question() const { return page_ == Page::kQuit; }
 
   // Once a frame, before the menus are drawn. in_menu: the game's main menu is up and nothing is over it.
-  void Update(bool in_menu);
+  void Update(bool in_menu, bool dialog);
   // interactive: no question of the game's is over it.
   void Draw(ImGuiIO& io, MenuBackdrop* backdrop, bool interactive);
   // An entry of the game's main menu that a page wants chosen: part of its id ("psr-browse"), once.
@@ -103,6 +103,10 @@ class PcPages {
   std::string join_server_, join_address_, join_map_, join_sky_, join_name_;
   double join_at_ = 0, joined_at_ = -100, browser_at_ = -100;
   std::string playing_on_;
+  // A server that was chosen: not in its match yet, and whether its map began to load.
+  std::string entering_;
+  double entering_at_ = 0, back_at_ = -1;
+  bool entering_loads_ = false, entering_asked_ = false;
 
   // Host
   host::Plan plan_;

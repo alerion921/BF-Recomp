@@ -63,6 +63,22 @@ struct UiBridge {
   std::atomic<int> main_menu{0};
   // Choose an entry of it: (column + 1) << 8 | row.
   std::atomic<int> choose{0};
+  // What was chosen is not carried out any more: its page was left before it was there.
+  std::atomic<bool> choice_dropped{false};
+  // Whose menu and music the main menu has, by the heading of ours: 0 the game's own choice, 1 Bad Company 2,
+  // 2 Vietnam. The game changes it with the column its own menu is on, and starts the music again each time.
+  std::atomic<int> menu_mod{0};
+  // Ours covers a page of the game's that is not one of ours: it gets no clicks and only Back.
+  std::atomic<bool> hidden{false};
+  // The way into a match may have begun: a server was chosen, or an online page was the last one. Nothing of the game's
+  // shows until the match loads or the menu is back.
+  std::atomic<bool> joining{false}, online_page{false};
+  // The server answered: the level's page or the level is there. give_up: go back to the menu instead of waiting on.
+  std::atomic<bool> options_asked{false};  // the options, from a page of the match
+  std::atomic<bool> level_known{false}, give_up{false};
+  // The level that loads, as its folder is called; empty: not known yet.
+  std::atomic_flag loading_lock = ATOMIC_FLAG_INIT;
+  char loading_level[64]{};
   // One of them is up and takes the keys and the pointer.
   std::atomic<bool> covered{false};
 
@@ -173,6 +189,7 @@ struct UiBridge {
     int mate_count;
     Mate mates[4];
     bool map, conquest;      // the small map is up; its head has the teams and the flags
+    bool own_map;            // Vietnam: the round map and its head are the game's
     char team[2][28];        // text keys: the own one, the other
     int tickets[2];
     int flags;
@@ -259,6 +276,7 @@ struct UiBridge {
   std::atomic<bool> campaign{false};        // the match is a mission
   std::atomic<bool> conquest{false};        // the match is about flags (else bombs, or the campaign's objectives)
   std::atomic<float> icon_size{1};          // of the icons on the small map and in the world (bfbc2_icon_size)
+  std::atomic<float> name_size{1};          // of the players' names and their bars of health in the world (bfbc2_name_size)
   std::atomic<float> prompt_size{1};        // of what the match says on the screen (bfbc2_prompt_size)
 
   // What the soldier aims with, read more often than the rest (hud::PollSight), for bfbc2_crosshair.cpp.

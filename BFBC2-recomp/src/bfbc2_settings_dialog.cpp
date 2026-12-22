@@ -172,7 +172,7 @@ void RuntimeSettingsDialog::CloseScreen() {
   auto& bridge = GetUiBridge();
   if (screen_.over_game_page() && bridge.page.load() && !page_done_) {
     page_done_ = true;
-    leaving_until_ = ImGui::GetTime() + 1.2;
+    leaving_until_ = ImGui::GetTime() + 3;
     bridge.leave = true;
   }
 }
@@ -218,7 +218,7 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
   }
   pages_.Update(start_.visible());
   const bool dialog = pages_.dialog_up();
-  pc_.Update(start_.ready() && !dialog);
+  pc_.Update(start_.ready() && !dialog, pages_.dialog_asks());
   start_.SetFiles(PcPages::FilesMissing());
   start_.SetBehind(pc_.up() && !pc_.question());
   switch (start_.Draw(io, !PageOpen(), dialog, !online_.private_levels().empty())) {
@@ -232,6 +232,7 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
     case StartMenu::Choice::kQuit: pc_.Open(Page::kQuit); break;
     default: break;
   }
+  if (GetUiBridge().options_asked.exchange(false) && !PageOpen()) screen_.Open(0, false);
   // A page of ours that needs one of the game's.
   if (const std::string entry = pc_.TakeEntry(); !entry.empty() && !dialog) (void)start_.ChooseEntry(entry);
   if (pause_.Draw(io, !PageOpen(), dialog) == PauseMenu::Choice::kOptions) screen_.Open(0, false);
@@ -1068,13 +1069,13 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
       // Field of view (src/bfbc2_fov.cpp): degrees added to the game's own, live.
       constexpr auto kFov = "bfbc2_fov";
       float fov = static_cast<float>(rex::cvar::Query<double>(kFov));
-      if (ImGui::SliderFloat("Field of view", &fov, 0.f, 30.f, fov < 0.5f ? "Game" : "+%.0f degrees",
+      if (ImGui::SliderFloat("Field of view", &fov, 0.f, 55.f, fov < 0.5f ? "Game" : "+%.0f degrees",
                              ImGuiSliderFlags_AlwaysClamp)) {
         Apply(kFov, std::to_string(std::round(fov)));
       }
       ImGui::TextDisabled("Live. Wider than the game's own view; aiming and scopes keep their zoom.");
       float seat_fov = static_cast<float>(rex::cvar::Query<double>("bfbc2_vehicle_fov"));
-      if (ImGui::SliderFloat("Field of view in vehicles", &seat_fov, 0.f, 30.f, seat_fov < 0.5f ? "Game" : "+%.0f degrees",
+      if (ImGui::SliderFloat("Field of view in vehicles", &seat_fov, 0.f, 55.f, seat_fov < 0.5f ? "Game" : "+%.0f degrees",
                              ImGuiSliderFlags_AlwaysClamp)) {
         Apply("bfbc2_vehicle_fov", std::to_string(std::round(seat_fov)));
       }

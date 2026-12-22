@@ -412,35 +412,40 @@ void StartHangReporter() {
   });
 }
 
-void StartHangWatch(std::function<uint32_t()> beat) {
+void StartHangWatch(std::function<Beat()> beat) {
   static std::once_flag once;
   std::call_once(once, [&] {
     std::thread([beat = std::move(beat)] {
-      constexpr int kStill = 6;  // seconds
-      uint32_t last = 0;
-      for (int still = 0; still < kStill;) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        const uint32_t now = beat();
-        still = now && now == last ? still + 1 : 0;
-        last = now;
-      }
-      ThreadCpuUsageText(1.0);
-      std::this_thread::sleep_for(std::chrono::seconds(1));
-      const std::string cpu = ThreadCpuUsageText(1.0);
-      const std::string stacks = AllThreadStacksText(48);
-      const std::string report = "=== the menu stands still for 6 s ===\nCPU over one second:" + cpu + "\n" + stacks + "\n";
-      // The file first: what hangs may hold the log.
-      if (g_abort_report_path[0] != L'\0') {
-        std::wstring path = g_abort_report_path;
-        const size_t slash = path.find_last_of(L"\\/");
-        path = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"bfbc2_hang_report.txt";
-        FILE* file = nullptr;
-        if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
-          std::fputs(report.c_str(), file);
-          std::fclose(file);
+      uint32_t last = 0, reported = 0;
+      for (int reports = 0; reports < 3; ++reports) {
+        int most = 1;
+        for (int still = 0; still < most;) {
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+          const Beat now = beat();
+          still = now.count && now.count == last && now.count != reported ? still + 1 : 0;
+          most = std::max(now.seconds, 1);
+          last = now.count;
         }
+        reported = last;
+        ThreadCpuUsageText(1.0);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const std::string cpu = ThreadCpuUsageText(1.0);
+        const std::string stacks = AllThreadStacksText(48);
+        const std::string report =
+            "=== the game stands still for " + std::to_string(most) + " s ===\nCPU over one second:" + cpu + "\n" + stacks + "\n";
+        // The file first: what hangs may hold the log.
+        if (g_abort_report_path[0] != L'\0') {
+          std::wstring path = g_abort_report_path;
+          const size_t slash = path.find_last_of(L"\\/");
+          path = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"bfbc2_hang_report.txt";
+          FILE* file = nullptr;
+          if (_wfopen_s(&file, path.c_str(), reports ? L"a" : L"w") == 0 && file) {
+            std::fputs(report.c_str(), file);
+            std::fclose(file);
+          }
+        }
+        REXLOG_WARN("[HangReport] the game stands still: where each thread is stands in bfbc2_hang_report.txt beside this log");
       }
-      REXLOG_WARN("[HangReport] the menu stands still: where each thread is stands in bfbc2_hang_report.txt beside this log");
     }).detach();
   });
 }

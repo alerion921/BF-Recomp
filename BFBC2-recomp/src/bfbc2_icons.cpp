@@ -37,8 +37,16 @@ REXCVAR_DEFINE_STRING(bfbc2_color_flag_free, "E2E2DE", "BFBC2", "Colour of flags
 REXCVAR_DEFINE_STRING(bfbc2_color_bomb_attack, "F0961E", "BFBC2", "Colour of the bombs and objectives to attack (RRGGBB)");
 REXCVAR_DEFINE_STRING(bfbc2_color_bomb_defend, "60BEFF", "BFBC2", "Colour of the bombs and objectives to defend (RRGGBB)");
 REXCVAR_DEFINE_DOUBLE(bfbc2_icon_size, 1.0, "BFBC2", "Size of the icons on the small map and in the world; 1 is the game's own");
+REXCVAR_DEFINE_DOUBLE(bfbc2_name_size, 1.0, "BFBC2", "Size of the players' names and bars of health in the world; 1 is the game's own");
 
 namespace bfbc2::icons {
+
+namespace {
+void SetSizes(UiBridge& bridge) {
+  bridge.icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.2, 2.5));
+  bridge.name_size = float(std::clamp(REXCVAR_GET(bfbc2_name_size), 0.2, 2.5));
+}
+}  // namespace
 
 Rgb ColorOf(const std::string& text, Rgb fallback) {
   const size_t at = text.starts_with('#') ? 1 : 0;
@@ -127,12 +135,13 @@ struct Worker {
 void Update(bool on, bool conquest, uint32_t sights) {
   static double last = 0;
   UiBridge& bridge = GetUiBridge();
-  bridge.icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.5, 2.5));
+  SetSizes(bridge);
   static Look shown;  // at the start: the game's own
   // The settings are texts: read ten times a second.
   const double now = double(GetTickCount64());
   if (now - last < 100 && on == shown.on && (on && conquest) == shown.conquest && sights == shown.sights) return;
   last = now;
+  native_x_renderer::HoldPipelineCache(rex::cvar::Query<int32_t>("client_phase") == 2);
   const Look look{on ? Colors() : Palette{}, on, on && conquest, sights};
   if (look == shown) return;
   shown = look;
@@ -153,7 +162,7 @@ void Update(bool on, bool conquest, uint32_t sights) {
 
 #else
 
-void Update(bool, bool, uint32_t) { GetUiBridge().icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.5, 2.5)); }
+void Update(bool, bool, uint32_t) { SetSizes(GetUiBridge()); }
 
 #endif
 

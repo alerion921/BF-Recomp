@@ -136,6 +136,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_frontend_settings.cpp
     src/bfbc2_game_font.cpp
     src/bfbc2_game_images.cpp
+    src/bfbc2_level_movie.cpp
     src/bfbc2_game_text.cpp
     src/bfbc2_host.cpp
     src/bfbc2_hud_view.cpp
@@ -328,7 +329,7 @@ if(WIN32)
     )
     target_compile_definitions(bfbc2_launcher PRIVATE UNICODE _UNICODE)
 
-    # starter/bfbc2_recomp.exe: what others get in place of the game (src/bfbc2_starter.cpp, Make-Release.bat). Nothing
+    # starter/BFBC2Remastered.exe: what others get in place of the game (src/bfbc2_starter.cpp, Make-Release.bat). Nothing
     # that is generated from the game's programs may be linked into it. It runs on its own: a static C++ runtime.
     set(_bc2_imgui "${REXSDK_DIR}/thirdparty/imgui")
     if(EXISTS "${_bc2_imgui}/backends/imgui_impl_dx11.cpp")
@@ -353,7 +354,7 @@ if(WIN32)
         target_compile_definitions(bfbc2_starter PRIVATE UNICODE _UNICODE NDEBUG)
         target_link_libraries(bfbc2_starter PRIVATE d3d11 d3dcompiler dxgi dwmapi gdi32 ole32 shell32 user32 uuid)
         set_target_properties(bfbc2_starter PROPERTIES
-            OUTPUT_NAME bfbc2_recomp
+            OUTPUT_NAME BFBC2Remastered
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/starter"
             MSVC_RUNTIME_LIBRARY MultiThreaded
         )

@@ -497,6 +497,39 @@ void main() {
 }
 )";
 
+// BC2's particle light (see Blitter::WriteLinearOrder): each guest texel, from the middle of its host texels, stored
+// where a linear fetch of the tiled memory finds it.
+const char kLinearOrderShader[] = R"(#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2DArray XeMirrorSource;
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2DArray XeLinearDest;
+layout(std140, set = 0, binding = 2) uniform XeMirrorConstants {
+  uvec4 a;  // -, width, height, pitch (texels)
+  uvec4 b;  // -, -, -, log2 of the bytes per texel
+  vec4 s;   // host texels per guest texel across and down, the slice
+};
+int TiledOffset2D(int x, int y, uint pitch, int bpb_log2) {
+  int p = int((pitch + 31u) & ~31u);
+  int macro_ = ((x >> 5) + (y >> 5) * (p >> 5)) << (bpb_log2 + 7);
+  int micro = ((x & 7) + ((y & 0xE) << 2)) << bpb_log2;
+  int offset = macro_ + ((micro & ~0xF) << 1) + (micro & 0xF) + ((y & 1) << 4);
+  return ((offset & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset & 0x1C0) << 2) +
+         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset & 0x3F);
+}
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy;
+  if (p.x >= a.y || p.y >= a.z) return;
+  ivec3 h = ivec3(int((float(p.x) + 0.5) * s.x), int((float(p.y) + 0.5) * s.y), int(s.z));
+  vec4 v = texelFetch(XeMirrorSource, h, 0);
+  // Each frame's light is made from the one before, so one that is no number (what an earlier level left in the memory)
+  // would stay for as long as its particle lives. By its bits: a driver may take it that there is no such value.
+  v = mix(v, vec4(0.0), equal(floatBitsToUint(v) & uvec4(0x7F800000u), uvec4(0x7F800000u)));
+  uint texel = uint(TiledOffset2D(int(p.x), int(p.y), a.w, int(b.w))) >> b.w;
+  uvec2 to = uvec2(texel % a.w, texel / a.w);
+  if (to.x < a.y && to.y < a.z) imageStore(XeLinearDest, ivec3(ivec2(to), 0), v);
+}
+)";
+
 struct MirrorConstants {
   uint32_t a[4];
   uint32_t b[4];
@@ -788,6 +821,75 @@ bool Blitter::WriteToMirror(IDeviceContext* context, ITextureView* source_array,
   // Back to the state the draws read the mirror in (GuestMemory::PrepareForRead), so its bookkeeping stays true.
   StateTransitionDesc barrier{mirror, RESOURCE_STATE_UNKNOWN,
                               RESOURCE_STATE_SHADER_RESOURCE | RESOURCE_STATE_INDEX_BUFFER,
+                              STATE_TRANSITION_FLAG_UPDATE_STATE};
+  context->TransitionResourceStates(1, &barrier);
+  return true;
+}
+
+bool Blitter::WriteLinearOrder(IDeviceContext* context, ITextureView* source_array, ITexture* dest,
+                               const MirrorWrite& write) {
+  if (!context || !source_array || !dest || !write.width || !write.height || write.pitch < write.width) return false;
+  if (!linear_tried_) {
+    linear_tried_ = true;
+    RefCntAutoPtr<IShader> shader =
+        CreateShader(device_, SHADER_TYPE_COMPUTE, CompileGlsl(GlslStage::kCompute, kLinearOrderShader, "linear order"),
+                     "NativeXRenderer linear order CS");
+    BufferDesc constants;
+    constants.Name = "NativeXRenderer linear order constants";
+    constants.Size = sizeof(MirrorConstants);
+    constants.Usage = USAGE_DYNAMIC;
+    constants.BindFlags = BIND_UNIFORM_BUFFER;
+    constants.CPUAccessFlags = CPU_ACCESS_WRITE;
+    device_->CreateBuffer(constants, nullptr, &linear_constants_);
+    if (shader && linear_constants_) {
+      ComputePipelineStateCreateInfo info;
+      info.PSODesc.Name = "NativeXRenderer linear order";
+      info.PSODesc.PipelineType = PIPELINE_TYPE_COMPUTE;
+      info.pCS = shader;
+      ShaderResourceVariableDesc variables[] = {
+          {SHADER_TYPE_COMPUTE, "XeMirrorSource", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC},
+          {SHADER_TYPE_COMPUTE, "XeLinearDest", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC}};
+      SamplerDesc point;
+      point.MinFilter = point.MagFilter = point.MipFilter = FILTER_TYPE_POINT;
+      point.AddressU = point.AddressV = point.AddressW = TEXTURE_ADDRESS_CLAMP;
+      ImmutableSamplerDesc samplers[] = {{SHADER_TYPE_COMPUTE, "XeMirrorSource", point}};
+      info.PSODesc.ResourceLayout.DefaultVariableType = SHADER_RESOURCE_VARIABLE_TYPE_STATIC;
+      info.PSODesc.ResourceLayout.Variables = variables;
+      info.PSODesc.ResourceLayout.NumVariables = 2;
+      info.PSODesc.ResourceLayout.ImmutableSamplers = samplers;
+      info.PSODesc.ResourceLayout.NumImmutableSamplers = 1;
+      device_->CreateComputePipelineState(info, &linear_.pso);
+      if (linear_.pso) {
+        if (auto* variable = linear_.pso->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "XeMirrorConstants"))
+          variable->Set(linear_constants_);
+        linear_.pso->CreateShaderResourceBinding(&linear_.srb, true);
+      }
+    }
+    if (!linear_.srb) REXLOG_ERROR("[native_x_renderer] particle light order: the compute pass could not be made");
+  }
+  if (!linear_.srb) return false;
+  IShaderResourceVariable* source_var = linear_.srb->GetVariableByName(SHADER_TYPE_COMPUTE, "XeMirrorSource");
+  IShaderResourceVariable* dest_var = linear_.srb->GetVariableByName(SHADER_TYPE_COMPUTE, "XeLinearDest");
+  ITextureView* dest_view = dest->GetDefaultView(TEXTURE_VIEW_UNORDERED_ACCESS);
+  if (!source_var || !dest_var || !dest_view) return false;
+  {
+    void* data = nullptr;
+    context->MapBuffer(linear_constants_, MAP_WRITE, MAP_FLAG_DISCARD, data);
+    if (!data) return false;
+    MirrorConstants c{};
+    c.a[1] = write.width, c.a[2] = write.height, c.a[3] = write.pitch;
+    c.b[3] = 4;  // k_32_32_32_32_FLOAT, 16 bytes
+    c.s[0] = write.scale_x, c.s[1] = write.scale_y, c.s[2] = float(write.slice);
+    std::memcpy(data, &c, sizeof(c));
+    context->UnmapBuffer(linear_constants_, MAP_WRITE);
+  }
+  source_var->Set(source_array);
+  dest_var->Set(dest_view);
+  context->SetPipelineState(linear_.pso);
+  context->CommitShaderResources(linear_.srb, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+  DispatchComputeAttribs dispatch((write.width + 7) / 8, (write.height + 7) / 8, 1);
+  context->DispatchCompute(dispatch);
+  StateTransitionDesc barrier{dest, RESOURCE_STATE_UNKNOWN, RESOURCE_STATE_SHADER_RESOURCE,
                               STATE_TRANSITION_FLAG_UPDATE_STATE};
   context->TransitionResourceStates(1, &barrier);
   return true;

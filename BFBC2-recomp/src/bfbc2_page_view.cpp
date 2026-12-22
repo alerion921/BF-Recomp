@@ -1,4 +1,5 @@
 #include "bfbc2_page_view.h"
+#include <rex/cvar.h>
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 
 #include "bfbc2_apt_codes.h"
 #include "bfbc2_game_images.h"
+#include "bfbc2_level_movie.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_menu_stage.h"
 #include "bfbc2_start_menu.h"
@@ -42,6 +44,17 @@ struct PageView::Canvas : look::Ink {
     s.list->AddImage(picture->texture->GetTexRef(), s.At(x, y), s.At(x + pw, y + ph), ImVec2(0, 0), ImVec2(1, 1), s.Color(255, 255, 255, alpha));
     return true;
   }
+  // The same as a plate of ours, from the top of its room on. Returns its height, 0 until it is there.
+  float Framed(const std::string& name, float x, float y, float w, float h) const {
+    const game_images::Picture* picture = game_images::Find(name, true);
+    if (!picture) return 0;
+    const float scale = std::min(w / picture->width, h / picture->height), pw = picture->width * scale, ph = picture->height * scale;
+    x += (w - pw) * 0.5f;
+    s.Box(x - 1, y - 1, pw + 2, ph + 2, s.Color(255, 255, 255, 60));
+    s.list->AddImage(picture->texture->GetTexRef(), s.At(x, y), s.At(x + pw, y + ph), ImVec2(0, 0), ImVec2(1, 1), s.Color(255, 255, 255));
+    s.Box(x - 1, y - 3, pw + 2, 3, orange);
+    return ph;
+  }
 };
 
 namespace {
@@ -68,7 +81,9 @@ std::string KeyOf(uint32_t code) {
     case apt::kRB: return "E";
     case apt::kLT: return "HOME";
     case apt::kRT: return "END";
-    case apt::kStart: return "TAB";
+    case apt::kStart:
+    case apt::kMatchMenu: return "TAB";
+    case apt::kOptionsPage: return Upper(keybinds::DisplayName(keybinds::FirstKey("bfbc2_key_options")));
     case apt::kX: row = "keybind_x"; break;
     case apt::kY: row = "keybind_y"; break;
     case apt::kSelect: row = "keybind_back"; break;
@@ -558,14 +573,23 @@ void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool
     cover_at_ = now;
   }
   const bool keep = loads && !page_up() && !cover_.lines.empty() && now - cover_at_ < 1.5;
-  const bool plain = loads && !page_up() && cover_.lines.empty() && now - loads_since_ < 15.0;
+  const bool server = bridge.joining.load() || bridge.online_page.load();
+  const bool plain = loads && !page_up() && cover_.lines.empty() && now - loads_since_ < (server ? 180.0 : 15.0);
   if (plain) {
-    static const Doc kPlain = [] {
-      Doc doc;
-      doc.lines = {{"cover", ""}, {"page", "", "@PC_LOADING"}, {"half"}, {"wait", "-1", "@PC_LOADING_MAP"}};
-      return doc;
-    }();
+    static Doc kPlain;
+    char level[sizeof(bridge.loading_level)];
+    while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
+    std::memcpy(level, bridge.loading_level, sizeof(level));
+    bridge.loading_lock.clear(std::memory_order_release);
+    level[sizeof(level) - 1] = 0;
+    // The server has not answered yet: then it can be left.
+    const bool asks = server && !bridge.level_known.load() && now - loads_since_ > 4;
+    kPlain.lines = {{"cover", level[0] ? "/awards/images/levels/" + std::string(level) : std::string(), level},
+                    {"page", "", "@PC_LOADING"}, {"half"},
+                    {"wait", "-1", asks ? "Waiting for the server ... ESC goes back" : "@PC_LOADING_MAP"}};
+    if (asks && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) bridge.give_up = true;
     cover_at_ = now;
+    bridge.hidden = false;
     DrawSheet(io, backdrop, kPlain, true, false);
     return;
   }
@@ -573,7 +597,11 @@ void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool
   const bool page = !doc.lines.empty() && !menus_up;
   // Between two pages, too, the game's own do not show; also while the game stands still because it reads something.
   if (frontend && now - updated_ > 0.2 && gone_ >= 0 && now - gone_ < 20) known_ += ImGui::GetIO().DeltaTime;
-  const bool between = now - known_ < 1.5 && (now - updated_ < 0.5 || (gone_ >= 0 && now - gone_ < 20));
+  // A page of the game's that ours does not have yet stays covered too, as long as it can take to load.
+  const bool waits = bridge.menu.load() && !bridge.page.load() && now - known_ < 20 && now - updated_ < 0.5;
+  const bool way_in = (bridge.joining.load() || bridge.online_page.load()) && now - known_ < 20;
+  const bool between = waits || way_in || (now - known_ < 1.5 && (now - updated_ < 0.5 || (gone_ >= 0 && now - gone_ < 20)));
+  bridge.hidden = frontend && between && !page && !menus_up && !raw;
   if (page || menus_up || !frontend || !between) gone_ = -1;
   else if (gone_ < 0) gone_ = now;
   // Back was pressed and the page is still the same.
@@ -596,13 +624,14 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     return;
   }
   ImDrawList* list = ImGui::GetWindowDrawList();
-  const Line *title = nullptr, *cover = nullptr, *figure = nullptr, *wait = nullptr;
+  const Line *title = nullptr, *cover = nullptr, *figure = nullptr, *wait = nullptr, *next = nullptr;
   bool half = false, below = false, loadout = false;
   for (const Line& line : doc.lines) {
     if (line[0] == "page") title = &line;
     if (line[0] == "cover") cover = &line;
     if (line[0] == "figure" && !Field(line, 1).empty()) figure = &line;
     if (line[0] == "wait") wait = &line;
+    if (line[0] == "next") next = &line;
     half = half || line[0] == "half";
     below = below || line[0] == "below";
     loadout = loadout || line[0] == "loadout";
@@ -613,11 +642,18 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     slides_.clear();
     fade_ = cover ? 1.0f : 0.0f;
   }
+  auto movie = level_movie::State::kNone;
   if (frontend || cover) {
     list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(12, 12, 12, 255));
-    if (title) backdrop.Show(cover ? "mp" : PartOf(Field(*title, 1)));
-    backdrop.Draw(list, io.DisplaySize, 1);
-    list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(8, 8, 8, page ? cover ? 150 : 176 : 90));
+    // The level's own movie, which leaves the left side free; behind the results of a round it is only a background.
+    if (cover) movie = level_movie::Draw(list, io.DisplaySize, Field(*cover, 2));
+    if (movie == level_movie::State::kNone) {
+      if (title) backdrop.Show(cover ? Field(*cover, 2).starts_with("sp_") ? "sp" : "mp" : PartOf(Field(*title, 1)));
+      backdrop.Draw(list, io.DisplaySize, 1);
+      list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(8, 8, 8, page ? cover ? 150 : 176 : 90));
+    } else if (!half) {
+      list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(8, 8, 8, 205));
+    }
   }
   if (!page || !title) {
     if (gone_ >= 0 && ImGui::GetTime() - gone_ > 0.2) look::Busy(StageOf(list, io.DisplaySize, 1), FieldText("@PC_LOADING"));
@@ -630,9 +666,8 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   if (dialog_up()) c.mx = c.my = -1;
   constexpr float kLeft = look::kLeft;
   const float right = half ? kLeft + look::kMenu : figure ? 996.f : look::kRight;
-  if (cover && half && c.Picture(Field(*cover, 1), 560, 130, 654, 430)) {
-    // The map, where the game shows it too.
-  }
+  // Without a movie the level's picture, where the movie has its map.
+  if (cover && half && movie == level_movie::State::kNone) (void)c.Framed(Field(*cover, 1), 574, 150, 640, 420);
   if (half) look::HalfSheet(s, io.DisplaySize);
   else if (!frontend && !cover) list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(10, 10, 10, 214));
 
@@ -712,6 +747,24 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     }
   }
   const float notes_from = buttons.empty() ? bottom : buttons_from - 10;
+  // Beside the results of a round: the map that comes next.
+  constexpr float kNext = 288;
+  const float end_x = next ? right - kNext - kGap : right;
+  if (next) {
+    const float x = right - kNext;
+    s.Box(x, top, kNext, bottom - top, s.Color(10, 10, 10, 224));
+    s.Box(x, top, kNext, 2, c.orange);
+    float y = top + 14;
+    c.Fit(x + 16, y, kNext - 32, Upper(FieldText("@PC_NEXT_MAP")), 18, c.orange);
+    y += 34;
+    if (const float h = c.Framed(Field(*next, 1), x + 16, y, kNext - 32, 190); h > 0) y += h + 16;
+    if (const std::string map = Upper(FieldText(Field(*next, 2))); !map.empty()) y += s.WriteWrapped(x + 16, y, kNext - 32, map, 25, c.white) + 4;
+    c.Fit(x + 16, y, kNext - 32, FieldText(Field(*next, 3)), 17, c.grey);
+    y += 34;
+    const std::string team = FieldText("@" + Field(*next, 4)), task = FieldText("@" + Field(*next, 5));
+    if (!team.empty() && y < bottom - 60) y += s.WriteWrapped(x + 16, y, kNext - 32, Upper(team), 17, c.orange) + 4;
+    if (!task.empty() && y < bottom - 60) y += s.WriteWrapped(x + 16, y, kNext - 32, task, 16, c.white);
+  }
   if (loadout) {
     DrawLoadout(c, lists, panels.empty() ? nullptr : &panels.front(), figure, io.DeltaTime);
   } else if (half) {
@@ -738,8 +791,8 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     if (!below) {
       for (const Panel& p : panels) total += p.weight, ++parts;
     }
-    const float gap = parts > 5 ? 8.f : kGap;
-    const float room = right - kLeft - gap * float(parts > 1 ? parts - 1 : 0);
+    const float gap = parts > 5 || (next && parts > 3) ? 8.f : kGap;
+    const float room = end_x - kLeft - gap * float(parts > 1 ? parts - 1 : 0);
     float x = kLeft;
     if (grid) {
       const float w = room * 1.5f / total;
@@ -917,7 +970,14 @@ void PageView::DrawDialog(ImGuiIO& io) {
   ImDrawList* list = ImGui::GetForegroundDrawList();
   const Canvas c(StageOf(list, io.DisplaySize, dialog_fade_), bridge.pointer_x.load(), bridge.pointer_y.load(), &hits_);
   const Stage& s = c.s;
-  const std::string title = Upper(FieldText(Field(head, 1))), text = FieldText(Field(head, 2));
+  const std::string title = Upper(FieldText(Field(head, 1)));
+  std::string text = FieldText(Field(head, 2));
+  if (Field(head, 2).find("DIALOG_LOGIN_FAILED") != std::string::npos || Field(head, 2).find("CREATE_ACCOUNT") != std::string::npos ||
+      Field(head, 2).find("DIALOG_CONNECTION_LOST_AUTH") != std::string::npos) {
+    text += "\n\nPS Restored did not let " + rex::cvar::GetFlagByName("user_profile_name") +
+            " in. A name there belongs to the console key that it was first used with. If the name is new, someone may have it already: take "
+            "another one in My profile, go back to an earlier one, or bring this name's console.key from your other installation.";
+  }
   const bool busy = Field(head, 3) == "1";
   std::string picture;
   float buttons = 0;

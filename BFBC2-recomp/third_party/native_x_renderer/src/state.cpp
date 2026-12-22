@@ -541,54 +541,70 @@ struct RecordedDraws {
     uint64_t generation = 0;
     std::array<SurfaceSnapshot, 5> surfaces{};
   };
-  std::mutex mutex;
-  std::map<uint32_t, Entry> by_begin;
-  uint64_t generation = 0;
-  uint64_t swept = 0;  // the generation of the last sweep of old entries
+  // All threads that record draws write here at once, and one lock for all of them was a tenth of each one's time (BC2's
+  // five; profile of 22 December). Each records in memory of its own, so a lock for each 64 KB of it is never waited for.
+  // A draw that reaches into the next 64 KB stands in both.
+  struct alignas(64) Part {
+    std::mutex mutex;
+    std::map<uint32_t, Entry> by_begin;
+    uint64_t swept = 0;  // the generation of the last sweep of old entries
+  };
+  static constexpr uint32_t kPageBits = 16, kParts = 128;
+  std::array<Part, kParts> parts;
+  alignas(64) std::atomic<uint64_t> generation{0};
+  Part& PartOf(uint32_t address) { return parts[(address >> kPageBits) % kParts]; }
 };
 RecordedDraws& Recorded() {
   static RecordedDraws r;
   return r;
 }
 constexpr size_t kRecordedDraws = 1u << 16;
-bool Fresh(const RecordedDraws& r, const RecordedDraws::Entry& e) {
-  return e.generation + kRecordedDraws > r.generation;
-}
-void Sweep(RecordedDraws& r) {
-  for (auto it = r.by_begin.begin(); it != r.by_begin.end();) {
-    it = Fresh(r, it->second) ? std::next(it) : r.by_begin.erase(it);
+bool Fresh(uint64_t generation, const RecordedDraws::Entry& e) { return e.generation + kRecordedDraws > generation; }
+void Sweep(RecordedDraws::Part& part, uint64_t generation) {
+  for (auto it = part.by_begin.begin(); it != part.by_begin.end();) {
+    it = Fresh(generation, it->second) ? std::next(it) : part.by_begin.erase(it);
   }
-  r.swept = r.generation;
+  part.swept = generation;
+}
+void NoteRecordedDrawIn(RecordedDraws::Part& part, uint64_t generation, uint32_t begin, uint32_t end,
+                        const std::array<SurfaceSnapshot, 5>& surfaces) {
+  std::lock_guard lock(part.mutex);
+  auto& by_begin = part.by_begin;
+  // Older recordings the new one overlaps: the command buffer's memory holds other packets now.
+  auto it = by_begin.lower_bound(begin);
+  if (it != by_begin.begin()) {
+    auto before = std::prev(it);
+    if (before->second.end > begin) it = before;
+  }
+  if (it != by_begin.end() && it->first == begin) {
+    // Recorded again where it was: the node kept, the ones after it that the new range overlaps erased.
+    for (auto next = std::next(it); next != by_begin.end() && next->first < end;) next = by_begin.erase(next);
+    it->second = RecordedDraws::Entry{end, generation, surfaces};
+  } else {
+    while (it != by_begin.end() && it->first < end) it = by_begin.erase(it);
+    by_begin.emplace_hint(it, begin, RecordedDraws::Entry{end, generation, surfaces});
+  }
+  if (generation - part.swept >= kRecordedDraws) Sweep(part, generation);
 }
 }  // namespace
 
 void NoteRecordedDraw(uint32_t begin, uint32_t end, const std::array<SurfaceSnapshot, 5>& surfaces) {
   RecordedDraws& r = Recorded();
-  std::lock_guard lock(r.mutex);
-  // Older recordings the new one overlaps: the command buffer's memory holds other packets now.
-  auto it = r.by_begin.lower_bound(begin);
-  if (it != r.by_begin.begin()) {
-    auto before = std::prev(it);
-    if (before->second.end > begin) it = before;
+  const uint64_t generation = r.generation.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t first = begin >> RecordedDraws::kPageBits;
+  const uint32_t last = end > begin ? (end - 1) >> RecordedDraws::kPageBits : first;
+  for (uint32_t page = first; page <= last && page - first < RecordedDraws::kParts; ++page) {
+    NoteRecordedDrawIn(r.parts[page % RecordedDraws::kParts], generation, begin, end, surfaces);
   }
-  const uint64_t generation = ++r.generation;
-  if (it != r.by_begin.end() && it->first == begin) {
-    // Recorded again where it was: the node kept, the ones after it that the new range overlaps erased.
-    for (auto next = std::next(it); next != r.by_begin.end() && next->first < end;) next = r.by_begin.erase(next);
-    it->second = RecordedDraws::Entry{end, generation, surfaces};
-  } else {
-    while (it != r.by_begin.end() && it->first < end) it = r.by_begin.erase(it);
-    r.by_begin.emplace_hint(it, begin, RecordedDraws::Entry{end, generation, surfaces});
-  }
-  if (r.generation - r.swept >= kRecordedDraws) Sweep(r);
 }
 
 bool FindRecordedDraw(uint32_t address, std::array<SurfaceSnapshot, 5>& surfaces) {
   RecordedDraws& r = Recorded();
-  std::lock_guard lock(r.mutex);
-  auto it = r.by_begin.upper_bound(address);
-  if (it == r.by_begin.begin() || address >= std::prev(it)->second.end ||
-      !Fresh(r, std::prev(it)->second)) {
+  const uint64_t generation = r.generation.load(std::memory_order_relaxed);
+  RecordedDraws::Part& part = r.PartOf(address);
+  std::lock_guard lock(part.mutex);
+  auto it = part.by_begin.upper_bound(address);
+  if (it == part.by_begin.begin() || address >= std::prev(it)->second.end || !Fresh(generation, std::prev(it)->second)) {
     return false;
   }
   surfaces = std::prev(it)->second.surfaces;

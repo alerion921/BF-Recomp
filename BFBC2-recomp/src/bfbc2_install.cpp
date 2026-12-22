@@ -1141,6 +1141,38 @@ Progress GetProgress() {
   return g_progress;
 }
 
+namespace {
+std::atomic<int> g_key_taken{0};
+
+// A key from another installation: this PC's own is kept beside it.
+void TakeKey(const fs::path& file) {
+  std::error_code ec;
+  const fs::path active = g_layout.user / "plugins" / "454108A8" / "console.key";
+  // As large as each one that the plugin makes.
+  if (fs::file_size(file, ec) != 33 || ec) {
+    g_key_taken = -1;
+    return;
+  }
+  if (fs::equivalent(file, active, ec)) {
+    g_key_taken = 1;
+    return;
+  }
+  fs::create_directories(active.parent_path(), ec);
+  if (fs::exists(active, ec)) {
+    fs::path kept = active;
+    kept += ".before";
+    for (int i = 2; fs::exists(kept, ec) && i < 100; ++i) kept = active, kept += ".before" + std::to_string(i);
+    if (!fs::copy_file(active, kept, ec)) {
+      g_key_taken = -1;
+      return;
+    }
+  }
+  g_key_taken = fs::copy_file(file, active, fs::copy_options::overwrite_existing, ec) ? 1 : -1;
+}
+}  // namespace
+
+int KeyTaken() { return g_key_taken.exchange(0); }
+
 void Browse(Pick pick, void* window) {
 #ifdef _WIN32
   {
@@ -1160,10 +1192,13 @@ void Browse(Pick pick, void* window) {
       if (pick == Pick::kFiles) options |= FOS_ALLOWMULTISELECT;
       dialog->SetOptions(options);
       const COMDLG_FILTERSPEC disc[] = {{L"Disc image or default.xex", L"*.iso;default.xex"}, {L"All files", L"*.*"}};
+      const COMDLG_FILTERSPEC key[] = {{L"console.key", L"*.key"}, {L"All files", L"*.*"}};
+      if (pick == Pick::kKey) dialog->SetFileTypes(2, key);
       const COMDLG_FILTERSPEC files[] = {{L"All files", L"*.*"}, {L"Archives", L"*.zip;*.7z;*.rar;*.tar;*.gz"}, {L"PS Restored plugin", L"*.xex"}};
       if (pick == Pick::kDisc) dialog->SetFileTypes(2, disc);
       if (pick == Pick::kFiles) dialog->SetFileTypes(3, files);
       dialog->SetTitle(pick == Pick::kDisc     ? L"Bad Company 2, European Limited Edition disc"
+                       : pick == Pick::kKey    ? L"The console.key that belongs to this name (userdata\\plugins\\454108A8)"
                        : pick == Pick::kFolder ? L"Choose a folder with the game or its updates"
                                                : L"Choose the updates: packages, archives or the plugin");
       if (SUCCEEDED(dialog->Show(static_cast<HWND>(window)))) {
@@ -1190,6 +1225,10 @@ void Browse(Pick pick, void* window) {
     {
       std::lock_guard lock(g_mutex);
       g_progress.picking = false;
+    }
+    if (pick == Pick::kKey) {
+      if (!chosen.empty()) TakeKey(chosen.front());
+      return;
     }
     Install(std::move(chosen));
   }).detach();
@@ -1272,6 +1311,139 @@ bool HasStarter() { return false; }
 bool OpenStarter() { return false; }
 #endif
 
+namespace {
+fs::path KeyFolder() { return g_layout.user / "plugins" / "454108A8"; }
+fs::path KeyOf(const std::string& name) { return KeyFolder() / "keys" / ("player " + Lower(name) + ".key"); }
+
+std::string IdFromName(const std::string& name) {
+  const std::string lower = Lower(name);
+  uint8_t hash[20] = {};
+  Sha1(reinterpret_cast<const uint8_t*>(lower.data()), lower.size(), hash);
+  std::string id = "0009";
+  for (int i = 0; i < 6; ++i) {
+    char hex[3];
+    std::snprintf(hex, sizeof(hex), "%02X", hash[i]);
+    id += hex;
+  }
+  return id;
+}
+
+// name, id: the one who played last first.
+std::vector<std::pair<std::string, std::string>> ReadPlayers() {
+  std::vector<std::pair<std::string, std::string>> out;
+  std::ifstream in(g_layout.root / "players.txt");
+  for (std::string line; std::getline(in, line) && out.size() < 64;) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const size_t tab = line.find('\t');
+    if (tab == std::string::npos || !tab || line.size() - tab != 17) continue;
+    out.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+  }
+  return out;
+}
+
+// A key for a player who has none: 128 random bits from Windows, as the 32 digits that the plugin reads. The one that
+// the plugin would make itself hangs on nothing but the console's clock (its random numbers are always the same here).
+void MakeKey() {
+  std::error_code ec;
+  const fs::path active = KeyFolder() / "console.key", fresh = KeyFolder() / "console.key.new";
+  if (fs::exists(active, ec) || ec) return;
+  std::array<uint8_t, 16> bits{};
+  if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, bits.data(), ULONG(bits.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) return;
+  std::string text;
+  for (const uint8_t byte : bits) {
+    char hex[3];
+    std::snprintf(hex, sizeof(hex), "%02x", unsigned(byte));
+    text += hex;
+  }
+  text += '\n';
+  bool written = false;
+  {
+    std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
+    out << text;
+    written = bool(out.flush());
+  }
+  if (written) fs::rename(fresh, active, ec);
+  if (!written || ec) {
+    fs::remove(fresh, ec);
+    REXLOG_ERROR("[Player] no key could be written; the online plugin makes one");
+  } else {
+    REXLOG_INFO("[Player] this name has a new key of its own");
+  }
+}
+
+// console.key is the present player's; the others' wait in keys. Nothing is taken away before its copy is there.
+void UseKey(const std::string& before, const std::string& name) {
+  std::error_code ec;
+  const fs::path active = KeyFolder() / "console.key";
+  fs::create_directories(KeyFolder() / "keys", ec);
+  if (fs::is_regular_file(active, ec) && !fs::copy_file(active, KeyOf(before), fs::copy_options::overwrite_existing, ec)) {
+    REXLOG_ERROR("[Player] the key of the name before could not be kept; it stays in use: {}", ec.message());
+    return;
+  }
+  if (fs::is_regular_file(KeyOf(name), ec)) {
+    if (Lower(before) != Lower(name) || !fs::exists(active, ec)) {
+      fs::copy_file(KeyOf(name), active, fs::copy_options::overwrite_existing, ec);
+    }
+  } else if (Lower(before) != Lower(name)) {
+    fs::remove(active, ec);
+  }
+  MakeKey();
+}
+
+// The campaign and the settings go along with the player.
+void CarrySave(const std::string& from, const std::string& to) {
+  if (from == to) return;
+  const fs::path save = fs::path("454108A8") / "00000001" / "PROF_SAVE" / "PROF_SAVE";
+  const fs::path header = fs::path("454108A8") / "Headers" / "00000001" / "PROF_SAVE.header";
+  std::error_code ec, none;
+  const fs::path source = g_layout.user / from, target = g_layout.user / to;
+  const auto newer = fs::last_write_time(source / save, ec);
+  if (ec) return;
+  const auto there = fs::last_write_time(target / save, none);
+  if (!none && there >= newer) return;
+  for (const fs::path& file : {header, save}) {
+    if (!fs::is_regular_file(source / file, ec)) continue;
+    fs::create_directories((target / file).parent_path(), ec);
+    if (fs::exists(target / file, ec)) {
+      const fs::path kept = g_layout.root / "save-backups" / to / file.filename();
+      fs::create_directories(kept.parent_path(), ec);
+      if (!fs::copy_file(target / file, kept, fs::copy_options::overwrite_existing, ec)) return;
+    }
+    if (!fs::copy_file(source / file, target / file, fs::copy_options::overwrite_existing, ec)) {
+      REXLOG_ERROR("[Player] the save could not be taken along: {}", ec.message());
+      return;
+    }
+  }
+}
+}  // namespace
+
+std::string UsePlayer(const std::string& name, const std::string& given_id) {
+  auto players = ReadPlayers();
+  const std::string lower = Lower(name);
+  const auto known = std::ranges::find_if(players, [&](const auto& p) { return Lower(p.first) == lower; });
+  const std::string before = players.empty() ? name : players.front().first;
+  const std::string before_id = players.empty() ? std::string() : players.front().second;
+  std::string id = !given_id.empty() ? given_id
+                   : known != players.end() ? known->second
+                   : players.empty() ? ProfileIdFor(name) : IdFromName(name);
+  if (given_id.empty() && !before_id.empty()) CarrySave(before_id, id);
+  UseKey(before, name);
+  if (known != players.end()) players.erase(known);
+  players.insert(players.begin(), {name, id});
+  std::error_code ec;
+  fs::create_directories(g_layout.root, ec);
+  std::ofstream out(g_layout.root / "players.txt", std::ios::trunc);
+  for (const auto& [who, theirs] : players) out << who << '\t' << theirs << '\n';
+  if (Lower(before) != lower) REXLOG_INFO("[Player] another name than last time: it plays online with its own profile id and key");
+  return id;
+}
+
+std::vector<std::string> KnownPlayers() {
+  std::vector<std::string> out;
+  for (const auto& player : ReadPlayers()) out.push_back(player.first);
+  return out;
+}
+
 bool ChooseName(const std::string& name, const std::string& given) {
   std::error_code ec;
   fs::create_directories(g_layout.root, ec);
@@ -1295,16 +1467,7 @@ std::string ProfileIdFor(const std::string& name) {
     newest = time;
   }
   if (!id.empty()) return id;
-  const std::string lower = Lower(name);
-  uint8_t hash[20] = {};
-  Sha1(reinterpret_cast<const uint8_t*>(lower.data()), lower.size(), hash);
-  id = "0009";
-  for (int i = 0; i < 6; ++i) {
-    char hex[3];
-    std::snprintf(hex, sizeof(hex), "%02X", hash[i]);
-    id += hex;
-  }
-  return id;
+  return IdFromName(name);
 }
 
 }  // namespace bfbc2::install

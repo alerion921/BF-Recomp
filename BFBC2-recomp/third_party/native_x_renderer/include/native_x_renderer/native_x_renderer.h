@@ -415,6 +415,10 @@ struct ShaderWork {
 ShaderWork GetShaderWork();
 // All the processor for that work while nothing is played (a menu that shows its progress); off: a little at a time.
 void SetShaderRush(bool on);
+// The pipeline cache is not saved while a match or mission is played: with more than a gigabyte in it the driver holds
+// its pipelines for seconds. The save waits for the menu; what is not saved is in the list and made again at the next
+// start. From any thread.
+void HoldPipelineCache(bool hold);
 
 // The program's own pages before the game (it has no game files yet), on the UI thread: a device of their own on the
 // window, one frame a call. The program starts itself anew afterwards. native_window: the Win32 window.

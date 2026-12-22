@@ -316,6 +316,22 @@ ITextureView* ResolvedTexture::PackedSliceView(IRenderDevice* device, uint32_t s
   return view;
 }
 
+ITexture* ResolvedTexture::LinearTexture(IRenderDevice* device) {
+  if (!linear_) {
+    TextureDesc desc;
+    desc.Name = "NativeXRenderer resolve in linear order";
+    desc.Type = RESOURCE_DIM_TEX_2D_ARRAY;
+    desc.Width = guest_width;
+    desc.Height = guest_height;
+    desc.ArraySize = 1;
+    desc.Format = TEX_FORMAT_RGBA32_FLOAT;
+    desc.BindFlags = BIND_SHADER_RESOURCE | BIND_UNORDERED_ACCESS;
+    device->CreateTexture(desc, nullptr, &linear_);
+    linear_view_ = linear_ ? linear_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE) : nullptr;
+  }
+  return linear_;
+}
+
 void ResolvedTextures::Watch(GuestMemory* memory) {
   watch_ = {};
   memory_ = memory;
@@ -560,6 +576,11 @@ ResolvedTexture* ResolvedTextures::FindNewest(uint32_t address, bool cube) {
     }
   }
   return newest && !newest->invalidated ? newest : nullptr;
+}
+
+ResolvedTexture* ResolvedTextures::ParticleLight() {
+  ResolvedTexture* table = particle_light_ ? FindNewest(particle_light_, false) : nullptr;
+  return table && table->linear_written && table->LinearView() && Recent(*table) ? table : nullptr;
 }
 
 ResolvedTexture* ResolvedTextures::FindNewestVolume(uint32_t address) {

@@ -20,6 +20,7 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include <thread>
 
 #include "EngineFactoryVk.h"
 #include "CommandQueue.h"
@@ -360,7 +361,9 @@ bool Device::Create(void* native_window, bool half_precision, uint32_t compile_t
   // (a level, a new effect), and the game's own threads need the CPU.
   create_info.Features.AsyncShaderCompilation = DEVICE_FEATURE_STATE_OPTIONAL;
   if (half_precision) create_info.Features.ShaderFloat16 = DEVICE_FEATURE_STATE_OPTIONAL;
-  create_info.NumAsyncShaderCompilationThreads = compile_threads ? compile_threads : 4;
+  // Six with 16 hardware threads or more (BF1943 Reborn's D128).
+  create_info.NumAsyncShaderCompilationThreads =
+      compile_threads ? compile_threads : std::thread::hardware_concurrency() >= 16 ? 6 : 4;
   // D130: no render pass or framebuffer objects; DiligentCore begins and ends rendering itself (vkCmdBeginRendering).
   if (GetSettings().dynamic_rendering.Get()) {
     create_info.FeaturesVk.DynamicRendering = DEVICE_FEATURE_STATE_OPTIONAL;

@@ -169,7 +169,10 @@ bool ShaderCache::Initialize(IRenderDevice* device, const RenderScale& scale, bo
               specialize_ ? "on" : "off");
   // Two workers: a level load translates about a hundred shaders at up to 2.7 ms each, and the game's
   // threads and DiligentCore's four pipeline compilation threads (D28) need the cores at the same time.
-  if (!worker_count) worker_count = std::thread::hardware_concurrency() >= 4 ? 2 : 1;
+  // Four with 16 hardware threads or more (BF1943 Reborn's D128).
+  if (const unsigned threads = std::thread::hardware_concurrency(); !worker_count) {
+    worker_count = threads >= 16 ? 4 : threads >= 4 ? 2 : 1;
+  }
   for (unsigned i = 0; i < worker_count; ++i) workers_.emplace_back([this] { Worker(); });
   return true;
 }

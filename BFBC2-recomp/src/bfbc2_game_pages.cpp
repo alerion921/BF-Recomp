@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <utility>
 
 namespace bfbc2::pages {
@@ -933,8 +934,10 @@ struct Builder {
 
   bool Loading() {
     const uint32_t map = Game("mapInfo"), names = apt.At(map, 0);
-    const std::string picture = Text(apt, apt.At(map, 1), 0);
-    out.Line({"cover", picture});
+    // The game has a movie for each level here and a picture of it for its lists; both go by the level's name.
+    const std::string level = LoadingLevel();
+    const std::string picture = level.empty() ? Text(apt, apt.At(map, 1), 0) : "/awards/images/levels/" + level;
+    out.Line({"cover", picture, level});
     if (apt.Defined(apt.Member(place.root, "levelInfo"))) {
       // A mission: its name, what it is about, what there is to find.
       Title("@VERTICAL_SINGLEPLAYER", Text(apt, names, 0));
@@ -959,6 +962,12 @@ struct Builder {
     }
     std::string name;
     if (apt.TypeOf(place.menu) == apt::kTypeArray) name = Text(apt, place.menu, 1);
+    if (name.starts_with("MENU_EOR_")) {
+      // The results of the round, and beside them what comes next.
+      std::string team, objective;
+      TeamKeys(apt, true, team, objective);
+      out.Line({"next", picture, Text(apt, names, 0), Mode(), team, objective});
+    }
     if (name == "MENU_EOR_STATS") RoundStats();
     else if (name == "MENU_EOR_UNLOCKS") RoundUnlocks();
     else if (name == "MENU_EOR_SCOREBOARD" || name == "MENU_EOR_SQUAD") Scoreboard(false, true);
@@ -1035,7 +1044,7 @@ struct Builder {
     constexpr struct { int now, all, kit; } kMeters[] = {{9, 15, 0}, {10, 16, 1}, {12, 18, 2}, {11, 17, 3}, {13, 19, -1}};
     for (const auto& meter : kMeters) {
       out.Panel(meter.kit < 0 ? std::string("@TAB_MP_VEHICLES") : KitName(meter.kit));
-      out.Pair("@PC_ROUND_SCORE", "+" + Whole(Value(apt, stats, meter.now)));
+      out.Pair("@PC_ROUND", "+" + Whole(Value(apt, stats, meter.now)));
       out.Pair("@PC_TOTAL", Whole(Value(apt, stats, meter.all)));
     }
   }
@@ -1114,7 +1123,14 @@ struct Builder {
       if (name == "MENU_IGM_SQUAD") return Squad();
       if (name == "VERTICAL_COLLECTABLES") return Collectables();
       // The game's page "spawn" is the kit's columns, "newspawn" the places to deploy at.
-      if (Spawn() || Slots() || SquadFirst()) return true;
+      if (Spawn() || Slots() || SquadFirst()) {
+        // Escape leads back between these two: the match's menu and the options have their own ways.
+        if (place.level_page == "spawn" || place.level_page == "newspawn") {
+          out.Line({"prompt", std::to_string(apt::kMatchMenu), "@PC_MATCH_MENU"});
+          out.Line({"prompt", std::to_string(apt::kOptionsPage), "@PC_OPTIONS"});
+        }
+        return true;
+      }
       if (name == "VERTICAL_GAME") return Plain("@MAINMENU_SP", "@PC_MISSION");
       if (name == "MENU_IGM_GAME") return Plain(Mode(), "@PC_GAME");
       return false;
@@ -1144,6 +1160,28 @@ struct Builder {
 };
 
 }  // namespace
+
+namespace {
+std::mutex g_level_mutex;
+std::string g_loading_level;
+}  // namespace
+
+std::string LoadingLevel() {
+  std::lock_guard lock(g_level_mutex);
+  return g_loading_level;
+}
+
+// "Levels/MP_006CQ"
+void SetLoadingLevel(std::string_view path) {
+  std::string name(path.substr(path.find_last_of("/\\") + 1));
+  for (char& c : name) c = c >= 'A' && c <= 'Z' ? char(c + 32) : c;
+  // It becomes a part of a path.
+  for (const char c : name) {
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return;
+  }
+  std::lock_guard lock(g_level_mutex);
+  g_loading_level = std::move(name);
+}
 
 uint32_t Extern(Apt& apt) {
   const uint32_t object = apt.Variable("extern");

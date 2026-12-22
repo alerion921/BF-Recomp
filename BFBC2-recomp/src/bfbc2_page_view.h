@@ -20,6 +20,13 @@ class PageView {
   bool page_up() const { return !page_.lines.empty(); }
   // A form of the game's is up, with text to type.
   bool form_up() const { return dialog_up() && dialog_.lines.front().front() == "form"; }
+  // It wants an answer, unlike one that only says what is waited for.
+  bool dialog_asks() const {
+    for (const auto& line : dialog_.lines) {
+      if (line[0] == "button") return dialog_up();
+    }
+    return false;
+  }
   bool dialog_up() const { return !dialog_.lines.empty() && !quiet_ && !behind_; }
   // Once a frame, before the menus are drawn: takes over what the game's thread wrote. covered: the start menu is over
   // the game's screen; then the game's word that it loads or saves needs no box of its own.

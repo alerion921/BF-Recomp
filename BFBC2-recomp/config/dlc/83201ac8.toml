@@ -188,6 +188,13 @@ name = "Bfbc2EmitterRender"
 registers = ["r6", "r24"]
 after_instruction = true
 
+# A mark in the world: f7 is the number of the icon in its row.
+[[midasm_hook]]
+address = 0x82D990A8
+name = "Bfbc2MarkIconRow"
+registers = ["f7"]
+after_instruction = false
+
 # Match-only call to sub_82BF6BA8. f1 is the simulation step, f2 the smoothed
 # frame time, r27 the tick count and r30 the zero-based index in this frame.
 [[midasm_hook]]

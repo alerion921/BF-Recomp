@@ -157,6 +157,7 @@ float LoadingProgress() { return renderer::LoadingProgress(); }
 
 ShaderWork GetShaderWork() { return renderer::GetShaderWork(); }
 void SetShaderRush(bool on) { renderer::SetShaderRush(on); }
+void HoldPipelineCache(bool hold) { renderer::HoldPipelineCache(hold); }
 
 double AspectFactor() { return g_renderer ? renderer::AspectFactor() : 1.0; }
 

@@ -30,7 +30,6 @@
 namespace {
 std::mutex g_mutex;
 std::unordered_set<uint32_t> g_precipitation;
-std::unordered_set<uint32_t> g_other;
 
 bool AmbientPrecipitationName(uint32_t definition) {
   auto* memory = REX_GUEST_MEMORY();
@@ -71,13 +70,11 @@ bool AmbientPrecipitationName(uint32_t definition) {
 
 void RememberWrapper(uint32_t wrapper, uint32_t definition) {
   if (!wrapper || !definition) return;
-  {
-    std::lock_guard lock(g_mutex);
-    if (g_precipitation.contains(wrapper) || g_other.contains(wrapper)) return;
-  }
+  // Looked at each time: another level has other emitters at the same addresses.
   const bool precipitation = AmbientPrecipitationName(definition);
   std::lock_guard lock(g_mutex);
-  (precipitation ? g_precipitation : g_other).insert(wrapper);
+  if (precipitation) g_precipitation.insert(wrapper);
+  else g_precipitation.erase(wrapper);
 }
 
 bool IsPrecipitation(uint32_t wrapper) {

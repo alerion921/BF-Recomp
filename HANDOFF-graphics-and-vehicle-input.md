@@ -7,7 +7,8 @@ Read the "Rules" section before changing anything.
 - Do not build or run the game; Kristian builds and tests, then reports back. Never commit.
 - "We only want things we are certain of." No speculative debug code; small, bounded logs only when needed.
 - Terrain textures up close were fixed by Kristian (commit add35f4, `SyncResolveMarkedRange`). Do not touch that.
-- Smoke/dust flicker is fixed (D530 ring copy in NXR renderer.cpp). Leave it.
+- Smoke/dust/sand/snow flicker: the cause is the particle light table's memory order, see "22 Dec, 21:15" at the end. (The D530
+  ring copy is no longer used for BC2.)
 - Never share or print console.key. Qoder data in C:\Users\krist\.qoder is read-only, never `.auth`.
 
 ## Paths
@@ -540,3 +541,104 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
   not the movies' clips: a kill row takes 24 movie frames and the next waits for it. The kill still comes from the server's message.
 - `extern.gameTip` draws a new tip at every read (sub_82D6B338): read once for each death.
 - Kill marker: always in multiplayer; in the campaign only with `bfbc2_hitmarker_kills_campaign` (off; Options > Crosshair).
+- 22 Dec, 20:45, menus. The plugin's browser in the main menu has no Back button: `CloseBrowser` (bfbc2_game_ui.cpp) calls its own script
+  (`onKeypress('buttonright')` on the main menu's page; in a level `psrToggle` of action 4). The servers' page stays until it is closed.
+  A page that ours does not have yet stays covered for 20 s (`UiBridge::hidden`: only Back goes to the game). Backups: VM `~/bak/oldui`.
+- Vietnam's music goes with the game's "mod" (`changeMod`; sub_82D90D10 starts the music again at every change). `UiBridge::menu_mod` follows
+  our heading; MenuHandlerHook (bfbc2_online.cpp) drops the game's own changes meanwhile.
+- Options: R / "DEFAULT (THIS PAGE)" = `ResetPage` (the Controls page asks once more). The game's own options: `kGameDefaults`, from
+  Settings/GameSettings.dbx on the disc.
+- Loading page: `bfbc2_level_movie.*` plays the level's own Bink movie (`levels/<id>/loader-00.fbrb`, the entry that starts with "BIK"); the id
+  comes from a hook of sub_82D85470 (`pages::LoadingLevel`). Round results have a "next" line: the picture awards/images/levels/<id>.
+
+## 22 Dec, 21:15: sand, snow, mist, smoke and fire flicker (Claude; syntax-checked, NOT built or run)
+Kristian: flicker on every map, on the first join too, also with the game at 30 FPS. So not the frame rate.
+- The game (TU6): `EmitterQuadWPR`, vtable 0x82A4C250. Three slots of 116 bytes from +424, slot = frame number % 3
+  (sub_82F79730 the light pass, sub_82F7E708 the build, created in sub_82F7D4F0): +520 the 256x32 light target, +524 a
+  vertex buffer over its memory, +528 particle positions, +532 each particle's index in the frame before (9000 or more:
+  new), +536 a **linear** texture (0x1A22AAA6) made at the light target's own address (82F7E398).
+- Pixel shader 5FAA7A041DB0CA2C (psDrawParticleVertexShadowsCascadedBoxMethod): light = 0.8 x last + 0.2 x shadow now;
+  last = the slot before's +536 at (index % 256, index / 256), point sampled.
+- Resolves always write tiled. A linear texture over that memory gives the texels in memory order. NXR bound the host image
+  as it was, so 8188 of 8192 lookups gave another particle's light. Same fault, same proof as in
+  docs/Implementation/KnownIssues.md ("ReGPU SP_02 snow-atmosphere lighting"; there
+  regpu-zzzz-resolve-fetch-layout.patch). BF1943 reads its table as vertices, so Reborn has no fix for it.
+- Fix: after each such resolve `Blitter::WriteLinearOrder` puts the texels in memory order into a 256x32 texture
+  (`ResolvedTexture::LinearTexture`, at the guest's size at every render scale); `Textures::FindView` gives it to fetches
+  that are not tiled (`ReadsLinearOrder`). Log once: "[nxr-particles] last light read in memory order". D530's ring copy is
+  skipped for this table: the game already goes from slot to slot.
+- draw.cpp: the pass's weights (c250.w 0.8, c247.y 0.025, per frame at 30 FPS) follow the time since the last pass.
+- "Turbo speed": the effect clock ran in all three joins of log 009 (33.3 ms steps) and every other per-frame effect update
+  in sub_82CE92D8 uses elapsed time. The light changed at every rendered frame, which is the likely cause of that look.
+
+## 22 Dec, 21:40: buildings and trees missing for a moment (Claude; syntax-checked, NOT built or run)
+- Cause (log 009): a scene draw whose shaders or pipeline are not ready is left out (D28). 2735 draws were, in 24 periods of play;
+  1734 of them about 20:42:37. The two installs had made 1333 pipelines that src/454108A8.pipelines.list did not have. No GPU
+  occlusion queries in the whole session, so not those.
+- Each level's Shaders/Single.res ends with a table of every vertex + pixel shader pair of that level: after the last container
+  12 bytes, a count, then 48 bytes each (16 key, state code, mask, hash, 0, vertex index, pixel index, ?, ?). About 2500
+  distinct pairs a level.
+- The list was made again: 4831 pipelines seen in play + the 5000 likeliest for the multiplayer maps of DLC 454108A800000003 (pairs
+  from the tables; vertex layouts and states learned from play). Test: made from the old list only, 5000 guesses had 60 % of
+  the new pipelines of that evening.
+- 22:10: plus 4000 for the 13 campaign levels (files/dist/xenon, sp_*): 13832 in all, all 10316 shaders rebuild from the game's
+  files. Less certain: half of the campaign's vertex shaders were never seen drawn. To make it exact: play the campaign, then make
+  the list again from userdata/cache/native_x_renderer/454108A8.pipelines.
+- shaders.cpp, device.cpp: 4 translation and 6 compile threads with 16 hardware threads or more (Reborn's D128; were 2 and 4).
+- It goes into an existing storage at the next start (another list id) and is compiled in the menu ("COMPILING SHADERS").
+- draw.cpp/renderer.cpp: Reborn's D266, `native_x_renderer.scene_pipeline_wait_ms` (4): scene draws wait up to 4 ms a frame.
+
+## 23 Dec, 00:00: Kristian's list of 22:37 (Claude; syntax-checked, not built or run)
+Read from the test install's logs 010-015 and its profile run (log 015, 185 fps, 5.43 ms).
+- **Rename = locked out.** PS Restored knows a player by name + profile id + console.key together. Each name now has its
+  own id and key: `install::UsePlayer` (`players.txt`; `userdata/plugins/454108A8/keys/player <name>.key`), the newest
+  save goes along (old one in `save-backups`). My profile: names on this PC, "Bring this name's console.key". A refused
+  login says why (`bfbc2_page_view.cpp` DrawDialog, keys DIALOG_LOGIN_FAILED*).
+- **"Kicked to the old menu"** was the client waiting for a server that never answered: client_phase 2 (state is not
+  FrontEnd) with the old main menu behind, for up to 90 s (Client.LoadingTimeout). Now covered the whole time, ESC leaves,
+  20 s limit for a chosen server (45 s from an online page), left with `_root.fscommandProxy('doExitLevel')`, then the server page with a note.
+  A main menu without its keys gets them again (`menuMC.defaultAllMapping`). UiBridge: joining, online_page, level_known,
+  give_up, loading_level. In a level the pages are polled at every step while it loads and 8 s after (Onslaught flash).
+- **Controls:** a cross behind each key removes it. **Sliders:** the game's own had 16 places (6.7 %), now 1 %; ours that act at once go by
+  the smallest number they show.
+- **Kill marker:** the kill message comes behind the server's others. `KillWatch` (`bfbc2_game_hud.cpp`): an enemy whose
+  soldier dies within 120 ms of our "uCHit" is ours; the later message is then swallowed.
+- **Scoreboard key:** native input keeps the pad's Back from the movies, so it is opened directly (`mcMenu.gotoPageMenu
+  ('lightboard')`, `g_score_key`). **Kit/deploy page:** prompts "Match menu" (Tab) and "Options".
+- **Popups:** fades run with the picture (`SmoothFades`, `bfbc2_hud_view.cpp`).
+- **Far ground:** `VisualTerrain.OccludedEnable false` (main.cpp): ground pieces beyond OccludedMinDistance were left out
+  by the coarse occlusion picture.
+- **FPS:** `NoteRecordedDraw` had one lock for all five recording threads (8-10 % of each): now one for each 64 KB of
+  command memory (NXR state.cpp). `sub_83004DD0` (job scheduler) is native as a whole (`bfbc2_job_scan.cpp`).
+  The main thread waits 36 % of its time in sub_82D1E8B8 for the frame's jobs: the jobs are the limit now.
+- **Open:** shadows "move too aggressively" (nothing found: which shadows, when?). Vietnam's minimap: frame `mmFrame`
+  (x 94-264, y 471-670) with a strip at y 490-530, and textures nam_MiniMapOverlayCircle / nam_MinimapCompass, so probably round;
+  where the engine puts it is not known (UIMinimapConfig not found in the packages): needs a screenshot.
+- Tools in the VM: `raw.py` (true addresses; xr.py's are off behind jump tables), `sym4.py` (profile addresses of the
+  TESTED GameDlc.dll to function names), `nxd.py` (same for native_x_renderer.dll).
+
+## 23 Dec: Kristian's list of 23:10 (Claude; syntax-checked, NOT built or run)
+- **console.key**: `MakeKey` in `bfbc2_install.cpp` writes 128 random bits (BCryptGenRandom) as 32 hex digits + newline for a name without a
+  key. The plugin's own key depended on the time base alone (XeCryptRandom gives 0xFD bytes). 454108A8 is the title id, the same for all.
+- **Particles flicker on the second map**: cause NOT proven. Same map (MP_006CQ) was fine as a session's first and flickered as its second, with
+  the same renderer counters. Two things differ from a first map: the memory is not zero, and old light tables are still there. So: (1)
+  `kLinearOrderShader` turns NaN/Inf into 0, or they would live on in "0.8 x last"; (2) `Textures::FindView` gives the last-light fetch
+  (`ReadsParticleLight`) the newest table (`ResolvedTextures::ParticleLight`) when it leads to none of the last 4 frames. Log, once per
+  address: "[nxr-particles] last light asked for at ...: the newest table | not a table of the last frames ...". That line tells which it was.
+  Also `bfbc2_precipitation.cpp`: emitters are looked at again each time, their addresses are used again by the next level.
+- **Freeze in the campaign (log 016)**: no frame after 22:52:03, the moment the pipeline cache (1.38 GB) began to be saved. Not proven either.
+  The save now waits for the menu (`native_x_renderer::HoldPipelineCache`, set in `icons::Update` from client_phase). The hang watch also
+  watches levels (25 s without a client frame, up to 3 reports) -> bfbc2_hang_report.txt beside the log.
+- **Icon letters and name tags** (TU6): sub_82D98BA0 draws the marks (240 bytes each; layout above `IsPlayerTag` in `bfbc2_game_hud.cpp`).
+  Words go through sub_82D7D420 / sub_82D7D510, whose object has the pixel-to-screen matrix at +48: `ScaledWords` changes it for one text.
+  82E99D50 = icons with a letter on the map. `bfbc2_name_size` (names + health bars), icon size from 0.3.
+- **Onslaught kills**: names KILL_KIT0-4 are texts of the game (`SoldierName`). **"the text"** rows of the first credits are left out.
+- **Vietnam**: round map and its head are the game's own again (`own_map`); its words get brighter colours (`BrightVietnam`).
+- **Names**: the starter is `BFBC2Remastered.exe` (CMake OUTPUT_NAME, Make-Release.bat; it deletes an old bfbc2_recomp.exe beside it and renews the
+  shortcut). The game under data\Games\bfbc2\app stays bfbc2_recomp.exe (Launcher/lib/games.js and the starter look for it). Window title: ui.title, locked in main.cpp.
+- **Boats in slow motion (open)**: the campaign steps Havok once a frame with the real frame time (832D5E18 -> 832CDE60; only the debris world
+  gets the smoothed time, 832CDC90). Not found: what in the hull's water forces (HullFloatPhysics) counts frames.
+- **23:47, login refused** (log 019): SettleInstallation locked user_profile_xuid to "" for a name from player.txt, so the real id could not be set
+  ("is locked") and the game signed in as B13EBABEBABEBABE. The id is now locked once. The key was never changed.
+- **23:50, crash on joining** (log 020, read of 0x4 in the sub_82D98BA0 hook): `WatchKills` asked players for their side by the soldier's
+  interface (+60, function 4). A player has it as a number at +0x30 (sub_82D59958). Every multiplayer match would have crashed.

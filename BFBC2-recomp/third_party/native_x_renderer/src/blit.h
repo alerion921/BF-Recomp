@@ -127,6 +127,12 @@ class Blitter {
   bool WriteToMirror(Diligent::IDeviceContext* context, Diligent::ITextureView* source_array,
                      Diligent::IBuffer* mirror, Diligent::IBufferView* mirror_uav, const MirrorWrite& write);
 
+  // BC2's particle light: a tiled resolve's texels as a linear fetch of the same memory finds them. Texel (x, y) of
+  // `dest` (a 2D array of the guest's size, RGBA32F) is the one the tiling keeps at y * pitch + x. A compute pass,
+  // queued in order with the draws; `dest` is left readable.
+  bool WriteLinearOrder(Diligent::IDeviceContext* context, Diligent::ITextureView* source_array,
+                        Diligent::ITexture* dest, const MirrorWrite& write);
+
  private:
   struct Pipeline {
     Diligent::RefCntAutoPtr<Diligent::IPipelineState> pso;
@@ -146,6 +152,10 @@ class Blitter {
   bool mirror_tried_ = false;
   Pipeline mirror_;
   Diligent::RefCntAutoPtr<Diligent::IBuffer> mirror_constants_;
+  // WriteLinearOrder's, made on first use.
+  bool linear_tried_ = false;
+  Pipeline linear_;
+  Diligent::RefCntAutoPtr<Diligent::IBuffer> linear_constants_;
 };
 
 }  // namespace native_x_renderer

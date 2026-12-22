@@ -19,6 +19,7 @@
 //   credit y  left  right            prompt  code  text
 //   dialog title  text  busy         button  code  text
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "bfbc2_apt.h"
@@ -63,6 +64,9 @@ bool BrowserUp(apt::Apt& apt, bool in_level);
 uint32_t MainMenuType(apt::Apt& apt);
 // The own team and what it has to do, as text keys: hud (hudFaction) or a level that loads (loadingFaction).
 void TeamKeys(apt::Apt& apt, bool loading, std::string& team, std::string& objective);
+// The level that loads, or that loaded last, as its folder is called ("mp_006cq"). Any thread.
+std::string LoadingLevel();
+void SetLoadingLevel(std::string_view path);
 // The dialog on top; empty: none. raw: one that is shown as the game has it.
 std::string Dialog(apt::Apt& apt, bool& raw);
 // The page; empty: not one of the known ones.

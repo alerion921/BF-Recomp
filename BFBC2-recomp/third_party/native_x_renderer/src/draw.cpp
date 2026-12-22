@@ -882,7 +882,17 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
     return now - wait_start;
   };
   bool waited = false;
-  while (translating && wait_for_pipelines_ && waited_for() < kPipelineWaitLimit) {
+  auto may_wait = [&] {
+    const auto elapsed = waited_for();
+    if (elapsed >= kPipelineWaitLimit) return false;
+    if (wait_budget_ms_ <= 0.0) return true;
+    if (waited_frame_ != device_->frames_expected()) {
+      waited_frame_ = device_->frames_expected();
+      frame_waited_ms_ = 0.0;
+    }
+    return frame_waited_ms_ + std::chrono::duration<double, std::milli>(elapsed).count() < wait_budget_ms_;
+  };
+  while (translating && wait_for_pipelines_ && may_wait()) {
     waited = true;
     std::this_thread::sleep_for(std::chrono::microseconds(200));
     translating = false;
@@ -904,6 +914,9 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
     }
   }
   if (translating) {
+    if (waited && wait_budget_ms_ > 0.0) {
+      frame_waited_ms_ += std::chrono::duration<double, std::milli>(waited_for()).count();
+    }
     ++stats_.translating;
     if (steady_pass_) ++stats_.steady_skipped;
     return false;
@@ -1092,13 +1105,13 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
     return false;
   }
   // D101: a draw into an offscreen target waits for its pipeline (DiligentCore's threads compile it).
-  while (wait_for_pipelines_ && !pipeline->failed && !pipelines_->Ready(*pipeline) &&
-         waited_for() < kPipelineWaitLimit) {
+  while (wait_for_pipelines_ && !pipeline->failed && !pipelines_->Ready(*pipeline) && may_wait()) {
     waited = true;
     std::this_thread::sleep_for(std::chrono::microseconds(200));
   }
   if (waited) {
     double ms = std::chrono::duration<double, std::milli>(waited_for()).count();
+    if (wait_budget_ms_ > 0.0) frame_waited_ms_ += ms;
     ++stats_.waited;
     stats_.waited_ms += ms;
     stats_.max_waited_ms = std::max(stats_.max_waited_ms, ms);
@@ -1289,6 +1302,26 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
   // BC2's composite samples a single-channel noise texture at tf2. Only
   // the final MAD uses c4.rgb, to add (noise - 0.5) * c4 to the graded image.
   const bool bc2_composite = pixel_shader && pixel_shader->GetUcodeDataHash() == 0x1944D8806C47E5B2ull;
+  // BC2's particle light pass (psDrawParticleVertexShadowsCascadedBoxMethod): each frame a particle's light is
+  // 0.8 x its last + 0.2 x the shadow found now (0.025 for each of the 8 samples), set for the console's 30 frames a
+  // second. At 300 it settled ten times as fast and followed every step of the shadow. The same settling time at any
+  // frame rate: the weight of the last light for the time since the last pass.
+  const bool bc2_particle_light = pixel_shader && pixel_shader->GetUcodeDataHash() == 0x5FAA7A041DB0CA2Cull;
+  float light_kept = 0.8f;
+  if (bc2_particle_light) {
+    static auto last = std::chrono::steady_clock::time_point{};
+    static double seconds = 1.0 / 30.0;
+    static uint64_t last_frame = 0;
+    const uint64_t light_frame = device_->frames_expected();
+    if (light_frame != last_frame) {
+      last_frame = light_frame;
+      const auto now = std::chrono::steady_clock::now();
+      const double passed = std::chrono::duration<double>(now - last).count();
+      last = now;
+      seconds = passed > 0.0 && passed < 0.25 ? seconds + (std::min(passed, 1.0 / 30.0) - seconds) / 8.0 : 1.0 / 30.0;
+    }
+    light_kept = float(std::pow(0.8, std::clamp(seconds * 30.0, 0.03, 1.0)));
+  }
   const float grain = bc2_composite ? float(std::clamp(GetSettings().film_grain.Get(), 0.0, 1.0)) : 1.0f;
   if (GetSettings().dump_resolves.Get()) {
     uint64_t fr = device_->frames_presented();
@@ -1663,6 +1696,21 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
           std::memcpy(amplitude, &regs[first + 4 * 4], sizeof(amplitude));
           for (float& channel : amplitude) channel *= grain;
           std::memcpy(out + (4 - first_register) * 16, amplitude, sizeof(amplitude));
+        }
+        if (stage && bc2_particle_light) {
+          // c250.w, the last light's weight, and c247.y, one sample's: only when they are the shader's own.
+          float kept_weight, sample_weight;
+          std::memcpy(&kept_weight, &regs[first + 250 * 4 + 3], sizeof(float));
+          std::memcpy(&sample_weight, &regs[first + 247 * 4 + 1], sizeof(float));
+          if (kept_weight == 0.8f && sample_weight == 0.025f) {
+            const float now_weight = (1.0f - light_kept) / 8.0f;
+            if (first_register <= 250 && first_register + count > 250) {
+              std::memcpy(out + (250 - first_register) * 16 + 12, &light_kept, sizeof(float));
+            }
+            if (first_register <= 247 && first_register + count > 247) {
+              std::memcpy(out + (247 - first_register) * 16 + 4, &now_weight, sizeof(float));
+            }
+          }
         }
         if (keep) {
           // From the register file, not from `out`: the mapped buffer is write-combined memory, slow to read back
@@ -2496,7 +2544,8 @@ void DrawPath::EndFrame(bool view_continues) {
     frames_since_saved_ = UINT32_MAX / 2;
   }
   ++frames_since_saved_;
-  if (pipelines_unsaved_ && ++frames_since_created_ >= 600 && frames_since_saved_ >= 18000 && stored_.empty()) {
+  if (pipelines_unsaved_ && ++frames_since_created_ >= 600 && frames_since_saved_ >= 18000 && stored_.empty() &&
+      !renderer::PipelineCacheHeld()) {
     SavePipelineCache();
     frames_since_saved_ = 0;
   }

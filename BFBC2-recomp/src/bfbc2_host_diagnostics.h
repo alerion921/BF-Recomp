@@ -51,8 +51,13 @@ void SetHangReportKey(int key, bool ctrl, bool shift, bool alt);
 // function (sub_XXXXXXXX). It goes to the log and to bfbc2_hang_report.txt beside it.
 void StartHangReporter();
 
-// Watches for a freeze: beat is asked once a second, and when it has given the same number (not 0) for 6 s, each
-// thread's CPU use and stack are written once to bfbc2_hang_report.txt beside the log. Does nothing else.
-void StartHangWatch(std::function<uint32_t()> beat);
+// Watches for a freeze: beat is asked once a second, and when its count has been the same (not 0) for as many seconds as
+// it says, each thread's CPU use and stack are written to bfbc2_hang_report.txt beside the log, once for each of the
+// first three freezes. Does nothing else.
+struct Beat {
+  uint32_t count = 0;
+  int seconds = 0;
+};
+void StartHangWatch(std::function<Beat()> beat);
 
 }  // namespace bfbc2

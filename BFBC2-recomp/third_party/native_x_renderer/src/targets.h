@@ -212,6 +212,12 @@ struct ResolvedTexture {
   uint32_t pending_vertex_pitch = 0;
   uint32_t vertex_endian = 0;
   bool vertex_tiled = false;
+  // BC2's particle light (a 256x32 k_32_32_32_32_FLOAT resolve): the game makes a linear texture over the tiled memory
+  // of the resolve and takes each particle's last value from it, by the particle's place in memory. `linear_written`:
+  // the newest resolve's texels are in LinearView in that order, at the guest's size, whatever the render scale.
+  bool linear_written = false;
+  Diligent::ITextureView* LinearView() const { return linear_view_; }
+  Diligent::ITexture* LinearTexture(Diligent::IRenderDevice* device);  // created on first use
   // The guest's data in the memory it covers, as of the resolve that started watching it (D74).
   uint64_t guest_hash = 0;
 
@@ -242,6 +248,8 @@ struct ResolvedTexture {
   Diligent::RefCntAutoPtr<Diligent::ITexture> packed_;
   Diligent::ITextureView* packed_array_view_ = nullptr;
   std::vector<Diligent::RefCntAutoPtr<Diligent::ITextureView>> packed_slice_views_;
+  Diligent::RefCntAutoPtr<Diligent::ITexture> linear_;
+  Diligent::ITextureView* linear_view_ = nullptr;
 };
 
 class ResolvedTextures {
@@ -294,6 +302,11 @@ class ResolvedTextures {
   // (D70) or freed (D52) since, the draw reads the guest's memory, which no resolve wrote. Counted, and the first
   // such addresses logged: the diagnosis of a texture the game resolved once and still samples.
   void NoteGuestRead(uint32_t address);
+  // BC2's particle light: the table resolved last, in the memory's order (LinearView), if that was in one of the last
+  // frames. Each frame's pass goes on from it.
+  void NoteParticleLight(const ResolvedTexture& table) { particle_light_ = table.address; }
+  ResolvedTexture* ParticleLight();
+  bool Recent(const ResolvedTexture& texture) const { return frame_ - texture.last_resolve_frame <= 4; }
   // The k_32_32_32_32_FLOAT 2D texture, valid and resolved this frame or the last, whose guest memory overlaps
   // [start, start + length) (a draw's vertex fetch range, D140); nullptr if none.
   ResolvedTexture* VertexSource(uint32_t start, uint32_t length);
@@ -379,6 +392,7 @@ class ResolvedTextures {
   std::map<uint32_t, Gone> gone_;
   uint32_t gone_reads_ = 0, logged_gone_reads_ = 0;
   // VertexSource's candidates (the float 2D textures), rebuilt when the generation changes.
+  uint32_t particle_light_ = 0;
   std::vector<ResolvedTexture*> vertex_index_;
   uint64_t vertex_index_generation_ = 0;
   void NoteGone(const ResolvedTexture& texture, bool freed);
