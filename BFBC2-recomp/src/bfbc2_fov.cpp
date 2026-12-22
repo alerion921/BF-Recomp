@@ -6,7 +6,7 @@
 // it adds the camera's base field of view in degrees (the camera's own, or an override's) to an offset, and turns
 // the sum into radians:
 //   0x82DE5C74 (TU6) / 0x82DE4CFC (Multiplayer Update 3): fadds f0, f0, f1
-// Bfbc2CameraFov, after it, adds the chosen number of degrees. A scope's absolute field of view goes through
+// Bfbc2CameraFov, after it, adds the chosen number of degrees, less of them when the view is zoomed in. A scope's absolute field of view goes through
 // another call of the same function (0x82DE5CD0, the degrees in f0 at 0x82DE5CCC / 0x82DE4D54), which keeps its
 // zoom; the first-person weapon has a projection of its own (bfbc2_smooth_view.cpp). Only this client's view
 // changes: the game's state, the server and other players are not affected. PS Restored's own field-of-view option
@@ -21,6 +21,7 @@
 // place is (bfbc2_smooth_view.cpp), the value between the last two ticks' by how much of the tick has passed.
 #include "bfbc2_recomp_init.h"
 
+#include <algorithm>
 #include <array>
 
 #include "bfbc2_aim_motion.h"
@@ -65,7 +66,12 @@ void Bfbc2CameraFov(PPCRegister& degrees) {
   double value = degrees.f64;
   const double extra = bfbc2::ReadSetting<double>(
       bfbc2::g_aim_motion.mounted.load(std::memory_order_relaxed) ? "bfbc2.bfbc2_vehicle_fov" : "bfbc2.bfbc2_fov", 0.0);
-  if (extra > 0.0 && extra <= 40.0 && value > 1.0 && value < 120.0) value += extra;
+  // The offset that the game adds is its zoom (55 and about -40 for a rifle's scope), so the setting counts in full for
+  // the plain view only and less the further it is zoomed in, down to nothing: a scope shows what it does on the console.
+  constexpr double kPlain = 55.0, kScope = 25.0;
+  if (extra > 0.0 && extra <= 55.0 && value > 1.0 && value < 120.0) {
+    value = std::min(value + extra * std::clamp((value - kScope) / (kPlain - kScope), 0.0, 1.0), 130.0);
+  }
   degrees.f64 = Bfbc2SmoothFov(0, value);
 }
 
