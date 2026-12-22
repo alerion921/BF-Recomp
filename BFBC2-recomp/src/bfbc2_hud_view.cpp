@@ -4,16 +4,24 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <rex/cvar.h>
 
+#include "bfbc2_crosshair.h"
 #include "bfbc2_game_font.h"
+#include "bfbc2_game_images.h"
 #include "bfbc2_icons.h"
+#include "bfbc2_keybinds.h"
 #include "bfbc2_menu_stage.h"
 #include "bfbc2_ui_bridge.h"
 
 REXCVAR_DEFINE_BOOL(bfbc2_hud, true, "BFBC2",
-                    "Ammunition, squad, map and all icons in a match in the look of the PC menus; off: as the game draws them");
+                    "Crosshairs, ammunition, squad, map and all icons in a match in the look of the PC menus; off: as the game draws them");
+
+REXCVAR_DEFINE_DOUBLE(bfbc2_prompt_size, 1.0, "BFBC2",
+                      "Size of what a match says on the screen: prompts, tips, points and who killed whom; 1 is the game's own");
 
 namespace bfbc2 {
 namespace {
@@ -29,6 +37,31 @@ struct Pen : look::Ink {
         foe(Of(palette.enemy)), mate(Of(palette.squad)) {}
   ImU32 Of(icons::Rgb c, int alpha = 255) const { return s.Color(c.r, c.g, c.b, alpha); }
 };
+
+// The stage at another size around a place of it that stays where it is.
+Stage Around(Stage s, float x, float y, float size) {
+  s.left += x * s.scale * (1 - size);
+  s.top += y * s.scale * (1 - size);
+  s.scale *= size;
+  return s;
+}
+
+// Words with nothing behind them: a soft dark edge keeps them apart from the picture.
+void Edged(const Stage& s, float x, float y, const std::string& text, float size, ImU32 color) {
+  const ImU32 dark = s.Color(0, 0, 0, 90);
+  for (const auto& [dx, dy] : {ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1), ImVec2(0.8f, 0.8f)}) s.Write(x + dx, y + dy, text, size, dark);
+  s.Write(x, y, text, size, color);
+}
+
+bool Picture(const Stage& s, const char* name, float x, float y, float w, float h) {
+  const game_images::Picture* picture = name[0] ? game_images::Find(name, false) : nullptr;
+  if (!picture) return false;
+  const float scale = std::min(w / picture->width, h / picture->height), pw = picture->width * scale, ph = picture->height * scale;
+  x += (w - pw) * 0.5f;
+  y += (h - ph) * 0.5f;
+  s.list->AddImage(picture->texture->GetTexRef(), s.At(x, y), s.At(x + pw, y + ph), ImVec2(0, 0), ImVec2(1, 1), s.Color(255, 255, 255));
+  return true;
+}
 
 void Ammunition(const Pen& p, const Hud& hud) {
   // The game's box.
@@ -68,7 +101,8 @@ void Ammunition(const Pen& p, const Hud& hud) {
 
 void Squad(const Pen& p, const Hud& hud) {
   // The game's rows: the first one at the bottom.
-  constexpr float x = 268, bottom = 648, row = 20;
+  constexpr float bottom = 648, row = 20;
+  const float x = hud.killed ? 104.f : 268.f;
   const Stage& s = p.s;
   if (hud.looking) {
     const std::string text = FieldText("@PC_LOOKING_FOR_SQUAD");
@@ -98,14 +132,17 @@ void Squad(const Pen& p, const Hud& hud) {
 
 void Map(const Pen& p, const Hud& hud) {
   // The game's map with its frame; its picture is the game's.
-  constexpr float x = 96, y = 473, w = 166, head = 32, bottom = 668, edge = 3;
+  constexpr float x = 96, w = 166, head = 32, bottom = 668, edge = 3;  // the map's picture is from 502 on
+  const float y = hud.map ? 473.f : bottom - head;  // hardcore has no map, only its head
   const Stage& s = p.s;
   const ImU32 frame = s.Color(10, 10, 10, 255);
-  s.Box(x, y + head, edge, bottom - y - head, frame);
-  s.Box(x + w - edge, y + head, edge, bottom - y - head, frame);
-  s.Box(x, bottom - edge, w, edge, frame);
-  if (!hud.conquest) {
-    s.Box(x, y - 2, w, 2, p.orange);
+  const bool headed = hud.conquest || hud.rush;
+  const float side = headed ? y + head : 502;
+  if (hud.map) s.Box(x, side, edge, bottom - side, frame);
+  if (hud.map) s.Box(x + w - edge, side, edge, bottom - side, frame);
+  if (hud.map) s.Box(x, bottom - edge, w, edge, frame);
+  if (!headed) {
+    s.Box(x, 500, w, 2, p.orange);
     return;
   }
   s.Box(x, y, w, head, frame);
@@ -116,9 +153,35 @@ void Map(const Pen& p, const Hud& hud) {
     const ImU32 color = side ? p.foe : p.own;
     const auto place = [&](const std::string& text, float size) { return side ? x + w - 7 - s.Width(text, size) : x + 7; };
     s.Write(place(team, 13), y + 3, team, 13, color);
+    if (hud.rush && (side == 0) != hud.attacking) continue;  // who defends has no count
     s.Write(place(tickets, 16), y + 14, tickets, 16, hud.tickets[side] < 10 ? s.Color(236, 84, 58, 120 + int(135 * blink)) : p.white);
   }
   const float middle = x + w * 0.5f;
+  if (hud.rush) {
+    // The crates: a diamond to attack, a square to defend, as their marks in the world.
+    const auto color = p.colors.bomb_attack, own = p.colors.bomb_defend;
+    const int count = (hud.crate[0] >= 0) + (hud.crate[1] >= 0);
+    int at = 0;
+    for (int i = 0; i < 2; ++i) {
+      if (hud.crate[i] < 0) continue;
+      const float cx = middle + (float(at++) - float(count - 1) * 0.5f) * 26, cy = y + 16;
+      const bool gone = hud.crate[i] == 2, armed = hud.crate[i] == 1;
+      const int alpha = gone ? 70 : armed ? 90 + int(165 * blink) : 255;
+      const ImU32 line = p.Of(hud.attacking ? color : own, alpha), fill = p.Of(hud.attacking ? color : own, armed ? alpha * 2 / 3 : alpha / 5);
+      if (hud.attacking) {
+        const ImVec2 a = s.At(cx, cy - 11), b = s.At(cx + 11, cy), c = s.At(cx, cy + 11), d = s.At(cx - 11, cy);
+        s.list->AddQuadFilled(a, b, c, d, fill);
+        s.list->AddQuad(a, b, c, d, line, 1.6f * s.scale);
+      } else {
+        s.Box(cx - 8.5f, cy - 8.5f, 17, 17, fill);
+        s.list->AddRect(s.At(cx - 8.5f, cy - 8.5f), s.At(cx + 8.5f, cy + 8.5f), line, 0, 0, 1.6f * s.scale);
+      }
+      const std::string letter(1, char('A' + i));
+      s.Write(cx - s.Width(letter, 13) * 0.5f, cy - 8.5f, letter, 13, s.Color(255, 255, 255, gone ? 90 : 255));
+      if (gone) s.list->AddLine(s.At(cx - 9, cy + 9), s.At(cx + 9, cy - 9), s.Color(255, 255, 255, 150), 1.6f * s.scale);
+    }
+    return;
+  }
   const auto of = [&](int team, int alpha) { return p.Of(team == 2 ? p.colors.flag_own : team == 1 ? p.colors.flag_enemy : p.colors.flag_free, alpha); };
   constexpr float gap = 15;
   for (int i = 0; i < hud.flags; ++i) {
@@ -136,21 +199,641 @@ void Map(const Pen& p, const Hud& hud) {
   }
 }
 
+// One line of who killed whom, from x to the right or around it.
+void KillRow(const Pen& p, Stage s, const Hud::Kill& kill, float x, float y, float size, bool middle) {
+  s.fade = kill.fade;
+  const auto side = [&](int team) {
+    const icons::Rgb c = team == 1 ? p.colors.squad : team == 2 ? p.colors.friendly : p.colors.enemy;
+    return team ? s.Color(c.r, c.g, c.b) : s.Color(240, 240, 236);
+  };
+  const std::string who = kill.who, by = FieldText(kill.by), whom = kill.whom;
+  constexpr float gap = 7, pad = 8;
+  const float a = s.Width(who, size), b = s.Width(by, size), c = whom.empty() ? 0 : gap + s.Width(whom, size);
+  const float w = a + gap + b + c + 2 * pad, h = size + 7;
+  if (middle) x -= w * 0.5f;
+  s.Box(x, y, w, h, s.Color(10, 10, 10, 150));
+  s.Box(x, y, 3, h, side(kill.who_side));
+  y += 2;
+  s.Write(x + pad, y, who, size, side(kill.who_side));
+  s.Write(x + pad + a + gap, y, by, size, s.Color(214, 214, 210));
+  if (c > 0) s.Write(x + pad + a + gap + b + gap, y, whom, size, side(kill.whom_side));
+}
+
+void Kills(const Pen& p, const Hud& hud, float size) {
+  const float top = hud.killed && hud.killer.shown ? 146.f : 48.f;
+  const Stage feed = Around(p.s, 96, top, size), own = Around(p.s, 640, 546, size);
+  for (int i = 0; i < hud.feed_count; ++i) KillRow(p, feed, hud.feed[i], 96, top + hud.feed[i].y, 14, false);
+  for (int i = 0; i < hud.own_count; ++i) KillRow(p, own, hud.own[i], 640, 560 + hud.own[i].y, 15, true);
+}
+
+void Points(const Pen& p, const Hud& hud, float size) {
+  Stage s = Around(p.s, 640, 546, size);
+  s.fade = hud.score_fade;
+  const std::string text = Upper(FieldText(hud.score));
+  const float w = s.Width(text, 19);
+  Edged(s, 640 - w * 0.5f, 505, text, 19, s.Color(240, 240, 236));
+  if (hud.total <= 0) return;
+  Edged(s, 640 + w * 0.5f + 14, 498, "+" + std::to_string(hud.total), 27, s.Color(236, 140, 22));
+}
+
+// Who it was, along the top; the game's tip at the bottom right.
+void Killer(const Pen& p, const Hud& hud) {
+  const Stage& s = p.s;
+  const Hud::Killer& k = hud.killer;
+  constexpr float x = 66, y = 40, h = 92, first = 280, top = y + 24, pictures = 40;
+  const ImU32 plate = s.Color(10, 10, 10, 205), line = s.Color(255, 255, 255, 34);
+  if (k.suicide) {
+    s.Box(x, y, 300, 46, plate);
+    s.Box(x, y, 4, 46, p.orange);
+    s.Write(x + 18, y + 6, Upper(FieldText("HUD_KILL_CAM_SUICIDE_MSG")), 26, p.white, true);
+  } else if (k.shown) {
+    struct Cell {
+      const char* title;
+      float w;
+    };
+    const bool specials = k.special[0][0] || k.special[1][0];
+    const Cell cells[] = {{"HUD_KILL_CAM_RANK", 118}, {"HUD_KILL_CAM_HEALTH", 96}, {"HUD_KILL_CAM_KIT", 104}, {"HUD_KILL_CAM_WEAPON", 158},
+                          {"HUD_KILL_CAM_SPEC", specials ? 250.f : 0.f}};
+    float w = first;
+    for (const Cell& cell : cells) w += cell.w;
+    s.Box(x, y, w, h, plate);
+    s.Box(x, y, w, 2, p.orange);
+    s.Box(x, y, 4, h, k.nemesis ? p.red : p.orange);
+    look::Fit(s, x + 18, y + 13, first - 30, Upper(FieldText(k.nemesis ? "HUD_KILL_CAM_NEMESIS" : "HUD_KILL_CAM_KILLER")), 15, k.nemesis ? p.red : p.orange);
+    look::Fit(s, x + 18, y + 37, first - 30, k.name, 27, p.white);
+    float at = x + first;
+    for (int i = 0; i < 5; ++i) {
+      const float cw = cells[i].w, middle = at + cw * 0.5f, words = y + h - 24;
+      if (cw <= 0) continue;
+      s.Box(at, y + 10, 1, h - 20, line);
+      std::string title = Upper(FieldText(cells[i].title));
+      if (title.ends_with(':')) title.pop_back();
+      look::Fit(s, at + 6, y + 6, cw - 12, title, 11.5f, p.grey, 'c');
+      const auto under = [&](const std::string& text, float from, float room) { look::Fit(s, from + 6, words, room - 12, Upper(text), 14, p.white, 'c'); };
+      if (i == 0) {
+        Picture(s, k.rank_picture, at + 8, top, cw - 16, pictures);
+        under(FieldText(k.rank), at, cw);
+      } else if (i == 1) {
+        const int part = int(std::lround(k.health * 100));
+        const std::string text = std::to_string(part) + "%";
+        const ImU32 color = part > 60 ? p.white : part > 25 ? p.orange : p.red;
+        s.Write(middle - s.Width(text, 24) * 0.5f, y + 28, text, 24, color);
+        s.Box(at + 14, words + 6, cw - 28, 5, s.Color(255, 255, 255, 46));
+        s.Box(at + 14, words + 6, (cw - 28) * k.health, 5, color);
+      } else if (i == 2) {
+        if (k.kit == 0 || k.kit == 1 || k.kit == 2 || k.kit == 4) {
+          look::KitSign(s, middle, top + pictures * 0.5f, k.kit, p.white, 2.3f);
+          under(MenuText(k.kit == 0 ? "KIT_ASSAULT" : k.kit == 1 ? "KIT_ENGINEER" : k.kit == 2 ? "KIT_RECON" : "KIT_MEDIC"), at, cw);
+        }
+      } else if (i == 3) {
+        Picture(s, k.weapon_picture, at + 10, top, cw - 20, pictures);
+        under(FieldText(k.weapon), at, cw);
+      } else {
+        const int count = (k.special[0][0] != 0) + (k.special[1][0] != 0);
+        const float room = cw / float(std::max(count, 1));
+        float from = at;
+        for (int j = 0; j < 2; ++j) {
+          if (!k.special[j][0]) continue;
+          Picture(s, k.special_picture[j], from + 10, top, room - 20, pictures);
+          under(FieldText(k.special[j]), from, room);
+          from += room;
+        }
+      }
+      at += cw;
+    }
+  }
+  if (!k.tip[1][0]) return;
+  constexpr float right = look::kRight, w = look::kSide, pad = 14;
+  const std::string words = FieldText(k.tip[1]);
+  const float tall = Stage::Font(false)->CalcTextSizeA(16 * s.scale, FLT_MAX, (w - 2 * pad - 4) * s.scale, words.c_str()).y / s.scale + 42, ty = 662 - tall;
+  s.Box(right - w, ty, w, tall, plate);
+  s.Box(right - w, ty, 4, tall, p.orange);
+  look::Fit(s, right - w + pad + 4, ty + 8, w - 2 * pad, Upper(FieldText(k.tip[0])), 14, p.orange);
+  s.WriteWrapped(right - w + pad + 4, ty + 29, w - 2 * pad - 4, words, 16, p.white);
+}
+
+// What the use key does here, where the game writes it; under it how far a charge is armed or disarmed.
+void Prompt(const Pen& pen, const Hud& hud, float dt, float bigger) {
+  static float shown = 0;
+  static bool worked = false;
+  constexpr float middle = 640, y = 409, h = 30, size = 17, pad = 14;
+  Stage s = Around(pen.s, middle, y + h * 0.5f, bigger);
+  s.fade = hud.prompt_fade;
+  const look::Ink ink = look::InkOf(s);
+  const bool reload = std::string_view(hud.prompt) == "HUD_CTX_RELOAD";
+  std::string text = Upper(FieldText(hud.prompt));
+  const std::string key = hud.prompt_plain ? std::string() : Upper(keybinds::DisplayName(keybinds::FirstKey(
+      hud.place <= 0 || hud.place > 8 ? reload ? "keybind_x" : "keybind_b" : reload ? "bfbc2_vkey_reload" : "bfbc2_vkey_exit")));
+  const bool pictures = hud.item[0].picture[0] || hud.item[1].picture[0];
+  if (hud.item[0].name[0] && !pictures) text += "  " + Upper(FieldText(hud.item[0].name));
+  const float cap = key.empty() ? 0 : look::KeyWidth(s, key) + 9, w = std::max(cap + s.Width(text, size) + 2 * pad, hud.work ? 220.f : 0.f);
+  const float x = middle - w * 0.5f, in = middle - (cap + s.Width(text, size)) * 0.5f;
+  s.Box(x, y, w, h, s.Color(10, 10, 10, 190));
+  s.Box(x, y, w, 2, ink.orange);
+  if (cap > 0) look::KeyCap(s, in, y + 4, key);
+  s.Write(in + cap, y + 6, text, size, ink.white);
+  if (hud.item_kit >= 0) {
+    s.Box(middle - 22, y + h + 3, 44, 36, s.Color(10, 10, 10, 190));
+    look::KitSign(s, middle, y + h + 21, hud.item_kit, ink.white, 2);
+  } else if (pictures) {
+    const int count = hud.item[1].name[0] ? 2 : 1;
+    constexpr float each = 150, gap = 3;
+    float at = middle - (each * float(count) + gap * float(count - 1)) * 0.5f;
+    for (int i = 0; i < count; ++i, at += each + gap) {
+      s.Box(at, y + h + 3, each, 58, s.Color(10, 10, 10, 190));
+      Picture(s, hud.item[i].picture, at + 10, y + h + 6, each - 20, 34);
+      look::Fit(s, at + 6, y + h + 41, each - 12, Upper(FieldText(hud.item[i].name)), 13, ink.white, 'c');
+    }
+  }
+  if (!worked || !hud.work || hud.work_part < shown - 0.2f) shown = hud.work_part;
+  worked = hud.work;
+  if (!hud.work) return;
+  shown += (hud.work_part - shown) * std::min(1.f, dt * 16);
+  const bool disarm = std::string_view(hud.prompt).find("DISARM") != std::string_view::npos;
+  const icons::Rgb c = disarm ? pen.colors.bomb_defend : pen.colors.bomb_attack;
+  s.Box(x, y + h + 3, w, 14, s.Color(10, 10, 10, 190));
+  s.Box(x + 3, y + h + 6, w - 6, 8, s.Color(255, 255, 255, 40));
+  s.Box(x + 3, y + h + 6, (w - 6) * shown, 8, s.Color(c.r, c.g, c.b));
+}
+
+// The vehicle: what it is, how much of it is left, who sits where. Over the ammunition, as wide as its box.
+void Vehicle(const Pen& p, const Hud& hud) {
+  const Stage& s = p.s;
+  const Hud::Vehicle& v = hud.vehicle;
+  constexpr float x = 1024, w = 155, h = 46, row = 19;
+  const float y = (hud.ammo ? 612.f - 5 : 668.f) - h;
+  const float blink = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 9);
+  s.Box(x, y, w, h, p.plate);
+  s.Box(x, y, w, 2, p.orange);
+  const bool low = v.health < 33;
+  const ImU32 color = v.repair ? p.mate : low ? s.Color(236, 84, 58, 120 + int(135 * blink)) : p.white;
+  const std::string part = std::to_string(v.health) + "%";
+  const float room = s.Width(part, 21);
+  // The name as large as it fits beside the number.
+  std::string name = Upper(v.name);
+  const float place = w - 24 - room;
+  if (const size_t word = name.find(' '); word != std::string::npos && s.Width(name, 10.5f) > place) name.resize(word);  // "UH-60"
+  const float wide = s.Width(name, 13), letters = wide > place ? std::max(9.f, 13 * place / wide) : 13.f;
+  look::Fit(s, x + 9, y + 11 + (13 - letters) * 0.6f, place + 2, name, letters, p.grey);
+  s.Write(x + w - 9 - room, y + 6, part, 21, color);
+  s.Box(x + 9, y + 34, w - 18, 5, s.Color(255, 255, 255, 46));
+  s.Box(x + 9, y + 34, (w - 18) * float(v.health) / 100, 5, color);
+  for (int i = 0; i < v.seats; ++i) {
+    const auto& seat = v.seat[i];
+    const float top = y - 3 - float(v.seats - i) * row;
+    const bool free = !seat.name[0];
+    const ImU32 ink = free ? s.Color(200, 200, 196, 110) : seat.side == 1 ? p.mate : p.own;
+    s.Box(x, top, w, row - 1, p.plate);
+    s.Box(x, top, 3, row - 1, free ? s.Color(120, 120, 118, 160) : ink);
+    const float cx = x + 15, cy = top + 9;
+    const float unit = s.scale;
+    if (seat.kind == 1) {  // a wheel
+      s.list->AddCircle(s.At(cx, cy), 5.2f * unit, ink, 0, 1.5f * unit);
+      s.list->AddCircleFilled(s.At(cx, cy), 1.5f * unit, ink);
+      for (const auto& [dx, dy] : {ImVec2(-5, 0), ImVec2(5, 0), ImVec2(0, 5)}) s.list->AddLine(s.At(cx, cy), s.At(cx + dx, cy + dy), ink, 1.3f * unit);
+    } else if (seat.kind == 2) {  // a gun
+      s.Box(cx - 5.5f, cy - 0.5f, 6, 4.5f, ink);
+      s.Box(cx, cy + 0.4f, 6.5f, 2, ink);
+      s.Box(cx - 4.2f, cy - 3.5f, 3, 2.4f, ink);
+    } else {  // a head and shoulders
+      s.list->AddCircleFilled(s.At(cx, cy - 2.8f), 2.4f * unit, ink);
+      s.list->PathArcTo(s.At(cx, cy + 5), 4.6f * unit, 3.1416f, 6.2832f);
+      s.list->PathFillConvex(ink);
+    }
+    const std::string name = free ? seat.locked ? "-" : FieldText("@PC_SEAT_FREE") : seat.name;
+    look::Fit(s, x + 27, top + 1, w - 34, name, 14, free ? ink : p.white);
+  }
+}
+
+// Squad deathmatch: the squads by their kills, over the map.
+void Deathmatch(const Pen& p, const Hud& hud) {
+  const Stage& s = p.s;
+  constexpr float x = 96, w = 166, row = 20, head = 21;
+  const float y = (hud.map ? 495.f : 668.f) - head - 4 * row;
+  s.Box(x, y, w, head + 4 * row, p.plate);
+  s.Box(x, y, w, 2, p.orange);
+  s.Write(x + 9, y + 4, Upper(FieldText("@PC_KILLS_TO_WIN")), 12, p.grey);
+  const std::string most = std::to_string(hud.kills_to_win);
+  s.Write(x + w - 9 - s.Width(most, 13), y + 3.5f, most, 13, p.white);
+  int order[4] = {0, 1, 2, 3};
+  std::ranges::stable_sort(order, [&](int a, int b) { return hud.kills[a] > hud.kills[b]; });
+  for (int i = 0; i < 4; ++i) {
+    const int squad = order[i];
+    const bool own = squad == hud.own_squad;
+    const float top = y + head + float(i) * row;
+    if (own) s.Box(x, top, w, row - 1, s.Color(255, 255, 255, 26));
+    s.Box(x, top, 3, row - 1, own ? p.mate : p.foe);
+    s.Write(x + 9, top + 1, std::to_string(i + 1), 14, p.grey);
+    look::Fit(s, x + 24, top + 1, 98, Upper(MenuText("MP_LOADING_TEAM_TDM_" + std::to_string(squad))), 14, own ? p.mate : p.white);
+    const std::string kills = std::to_string(hud.kills[squad]);
+    s.Write(x + w - 9 - s.Width(kills, 15), top + 0.5f, kills, 15, own ? p.mate : p.white);
+  }
+}
+
+// The first keys of these actions, side by side: "WASD", or the words when they are not single letters.
+std::string KeysOf(std::initializer_list<const char*> rows) {
+  std::string keys;
+  for (const char* row : rows) keys += Upper(keybinds::FirstKey(row));
+  return keys.size() == rows.size() ? keys : FieldText("@PC_MOVE_KEYS");
+}
+
+// The keys that change the seat: the one for the next seat when it has one, else "1 - 5".
+std::string SeatKeys() {
+  if (const std::string next = keybinds::FirstKey("bfbc2_vkey_next_seat"); !next.empty()) return Upper(keybinds::DisplayName(next));
+  const std::string first = keybinds::FirstKey("bfbc2_vkey_seat_1"), last = keybinds::FirstKey("bfbc2_vkey_seat_5");
+  return first.empty() || last.empty() ? Upper(keybinds::DisplayName(first + last))
+                                       : Upper(keybinds::DisplayName(first)) + " - " + Upper(keybinds::DisplayName(last));
+}
+
+// The key of what the game explains or asks for, from the Controls page: by what the words are about, else by the pad's
+// input that the game means (its InputNodeType), which is another action on foot, at a wheel and at a gun (hud.place).
+std::string KeyOf(const char* text, int input, int place) {
+  const auto key = [](const char* row) { return Upper(keybinds::DisplayName(keybinds::FirstKey(row))); };
+  const bool pilot = place == int(keybinds::kPilot), uav = place == int(keybinds::kUav), gunner = place == 8;
+  const bool drives = pilot || uav || place == int(keybinds::kGround), own_hands = !drives && !gunner;
+  struct Means {
+    std::string_view words;
+    const char* foot;
+    const char* wheel;  // null: the same
+  };
+  static constexpr Means kMeans[] = {
+      {"VEHICLE_HINT_ACCELERATE", "bfbc2_vkey_forward", nullptr},
+      {"VEHICLE_HINT_BRAKE", "bfbc2_vkey_back", nullptr},
+      {"VEHICLE_HINT_FIRE", "bfbc2_vkey_fire", nullptr},
+      {"VEHICLE_HINT_ZOOM", "bfbc2_vkey_secondary", "bfbc2_vkey_zoom"},
+      {"VEHICLE_HINT_FLY_UP", "bfbc2_vkey_climb", nullptr},
+      {"VEHICLE_HINT_FLY_DOWN", "bfbc2_vkey_descend", nullptr},
+      {"TOOLTIP_SP_01_FIREWEAPON", "keybind_right_trigger", "bfbc2_vkey_fire"},
+      {"TOOLTIP_SP_01_ZOOMWEAPON", "keybind_left_trigger", "bfbc2_vkey_zoom"},
+      {"TOOLTIP_SP_01_THROWGRENADE", "keybind_left_shoulder", nullptr},
+      {"TOOLTIP_SP_01_PLACETNT", "keybind_right_trigger", nullptr},
+      {"TOOLTIP_SP_01_DETONATETNT", "keybind_left_trigger", nullptr},
+      {"TOOLTIP_SP_01_USEKNIFE", "keybind_right_shoulder", nullptr},
+      {"TOOLTIP_SP003B_KNIFE", "keybind_right_shoulder", nullptr},
+      {"TOOLTIP_SP_01_CROUCH", "keybind_rstick_press", nullptr},
+      {"TOOLTIP_SP_01_EXITVEHICLE", "bfbc2_vkey_exit", nullptr},
+      {"TOOLTIP_SP_02_TANK_BINOCS", "bfbc2_fkey_special", "bfbc2_vkey_scoreboard"},
+      {"TOOLTIP_SP_02_SWITCH_PRIMARY", "bfbc2_fkey_primary", nullptr},
+  };
+  const std::string_view words = text;
+  // The text's name, or its words where the game had looked them up already.
+  const auto is = [&](std::string_view name) {
+    return words == name || (words.find('_') == std::string_view::npos && (place || !name.starts_with("VEHICLE_")) && words == FieldText(name));
+  };
+  if (is("VEHICLE_HINT_CHANGE_POSITION")) return SeatKeys();
+  if (is("TOOLTIP_SP_01_LOOK")) return FieldText("@PC_MOUSE");
+  // Climbing and diving by the throttle's words: the pilot's keys for it.
+  if (pilot && is("VEHICLE_HINT_ACCELERATE")) return key("bfbc2_vkey_climb");
+  if (pilot && is("VEHICLE_HINT_BRAKE")) return key("bfbc2_vkey_descend");
+  for (const Means& m : kMeans) {
+    if (is(m.words)) return key(!own_hands && !gunner && m.wheel ? m.wheel : m.foot);
+  }
+  if (input < 0) return {};
+  if (input > 19 && input < 26) return FieldText("@PC_MOUSE");
+  if (input > 33) return FieldText("@PC_MOUSE");
+  if (input >= 16) {
+    return pilot ? KeysOf({"bfbc2_vkey_yaw_left", "bfbc2_vkey_yaw_right"})
+           : own_hands || gunner ? KeysOf({"keybind_lstick_up", "keybind_lstick_left", "keybind_lstick_down", "keybind_lstick_right"})
+                                 : KeysOf({"bfbc2_vkey_forward", "bfbc2_vkey_left", "bfbc2_vkey_back", "bfbc2_vkey_right"});
+  }
+  // On foot and with his own weapon in a seat; at a gun; at a wheel. By the InputNodeType: Start, Back, Y, A, X, B, the
+  // d-pad (up, down, left, right), LT, LB, RT, RB, the sticks pressed.
+  static constexpr const char* kFoot[16] = {
+      "keybind_start", "bfbc2_fkey_spot", "bfbc2_fkey_next_weapon", "keybind_a", "keybind_x", "keybind_b", "keybind_dpad_up",
+      "keybind_dpad_down", "keybind_dpad_left", "keybind_dpad_right", "keybind_left_trigger", "keybind_left_shoulder",
+      "keybind_right_trigger", "keybind_right_shoulder", "keybind_lstick_press", "keybind_rstick_press"};
+  static constexpr const char* kGun[16] = {
+      "bfbc2_vkey_menu", "bfbc2_vkey_spot", "bfbc2_vkey_switch_weapon", nullptr, "bfbc2_vkey_reload", "bfbc2_vkey_exit",
+      "bfbc2_vkey_camera", "bfbc2_vkey_countermeasure", "bfbc2_vkey_countermeasure", "bfbc2_vkey_countermeasure",
+      "bfbc2_vkey_secondary", "bfbc2_vkey_alt_fire", "bfbc2_vkey_fire", "bfbc2_vkey_alt_fire", "bfbc2_vkey_look_back", "bfbc2_vkey_look_back"};
+  static constexpr const char* kWheel[16] = {
+      "bfbc2_vkey_menu", "bfbc2_vkey_spot", "bfbc2_vkey_switch_weapon", nullptr, "bfbc2_vkey_reload", "bfbc2_vkey_exit",
+      "bfbc2_vkey_camera", "bfbc2_vkey_countermeasure", "bfbc2_vkey_countermeasure", "bfbc2_vkey_countermeasure",
+      "bfbc2_vkey_back", "bfbc2_vkey_fire", "bfbc2_vkey_forward", "bfbc2_vkey_secondary", "bfbc2_vkey_look_back", "bfbc2_vkey_look_back"};
+  if (own_hands) {
+    if (place && input == 3) return SeatKeys();
+    return key(kFoot[input]);
+  }
+  if (input == 3) return SeatKeys();
+  if (pilot && (input == 10 || input == 12)) return key(input == 12 ? "bfbc2_vkey_climb" : "bfbc2_vkey_descend");
+  if (uav && (input == 10 || input == 11 || input == 12)) {
+    return key(input == 10 ? "bfbc2_vkey_uav_up" : input == 11 ? "bfbc2_vkey_uav_down" : "bfbc2_vkey_fire");
+  }
+  return key(gunner ? kGun[input] : kWheel[input]);
+}
+
+// What the game explains, at the right side; beside a vehicle's seats.
+void Hints(const Pen& p, const Hud& hud, float size) {
+  const float right = hud.vehicle.shown ? 1012.f : 1179.f;
+  Stage s = Around(p.s, right, 504, size);
+  s.fade = hud.hint_fade;
+  const look::Ink ink = look::InkOf(s);
+  constexpr float row = 30, pad = 12, most = 470;
+  float w = 0;
+  int count = 0;
+  for (const auto& hint : hud.hint) {
+    if (!hint.text[0]) continue;
+    const std::string key = KeyOf(hint.text, hint.input, hud.place);
+    w = std::max(w, std::min(most, s.Width(FieldText(hint.text), 16)) + (key.empty() ? 0 : look::KeyWidth(s, key) + 9));
+    ++count;
+  }
+  if (!count) return;
+  w += 2 * pad;
+  float y = 504 - float(count) * row * 0.5f;
+  s.Box(right - w, y - 5, w, float(count) * row + 10, s.Color(10, 10, 10, 190));
+  s.Box(right - w, y - 5, 4, float(count) * row + 10, ink.orange);
+  for (const auto& hint : hud.hint) {
+    if (!hint.text[0]) continue;
+    const std::string key = KeyOf(hint.text, hint.input, hud.place);
+    float at = right - w + pad + 2;
+    if (!key.empty()) at += look::KeyCap(s, at, y + 4, key) + 9;
+    look::Fit(s, at, y + 5, right - pad - at + 4, FieldText(hint.text), 16, ink.white);
+    y += row;
+  }
+}
+
+// A line in the middle on a plate.
+void Line(const Stage& s, float y, const std::string& text, float size, ImU32 color, ImU32 mark) {
+  const float w = std::min(s.Width(text, size), 900.f) + 32, h = size + 14;
+  s.Box(640 - w * 0.5f, y, w, h, s.Color(10, 10, 10, 190));
+  s.Box(640 - w * 0.5f, y, w, 2, mark);
+  look::Fit(s, 640 - w * 0.5f + 16, y + 5, w - 32, text, size, color, 'c');
+}
+
+// What the server, the round or the campaign says in the middle.
+void Messages(const Pen& p, const Hud& hud, float size) {
+  Stage s = Around(p.s, 640, 200, size);
+  const auto ink = [&](float fade) {
+    s.fade = fade;
+    return look::InkOf(s);
+  };
+  if (hud.last_man) {
+    const look::Ink i = ink(1);
+    Line(s, 60, Upper(FieldText("HUD_LAST_MAN_STANDING")), 18, i.red, i.red);
+  }
+  if (hud.order && hud.order_fade > 0.02f) {
+    const look::Ink i = ink(hud.order_fade);
+    const std::string title = Upper(FieldText(hud.order == 1 ? "SPAWN_HINT_ATTACKER" : "SPAWN_HINT_DEFENDER"));
+    const std::string text = Upper(FieldText(hud.order == 1 ? "SPAWN_HINT_ATTACKER_SUB" : "SPAWN_HINT_DEFENDER_SUB"));
+    const float w = std::max(s.Width(title, 46, true), s.Width(text, 20)) + 60;
+    s.Box(640 - w * 0.5f, 98, w, 92, s.Color(10, 10, 10, 190));
+    s.Box(640 - w * 0.5f, 98, w, 3, i.orange);
+    s.Write(640 - s.Width(title, 46, true) * 0.5f, 106, title, 46, i.white, true);
+    s.Write(640 - s.Width(text, 20) * 0.5f, 157, text, 20, i.orange);
+  }
+  if (hud.award[0] && hud.award_fade > 0.02f) {
+    const look::Ink i = ink(hud.award_fade);
+    const std::string name = Upper(FieldText(hud.award)), rank = hud.award_rank;
+    const float w = std::max(s.Width(name, 19), 120.f) + 44;
+    s.Box(640 - w * 0.5f, 92, w, 104, s.Color(10, 10, 10, 190));
+    s.Box(640 - w * 0.5f, 92, w, 2, i.orange);
+    Picture(s, hud.award_picture, 640 - 70, 98, 140, 66);
+    if (!rank.empty()) s.Write(640 + 46, 140, rank, 19, i.orange);
+    look::Fit(s, 640 - w * 0.5f + 10, 168, w - 20, name, 19, i.white, 'c');
+  }
+  float y = 206;
+  if (hud.notice[0] && hud.notice_fade > 0.02f) {
+    const look::Ink i = ink(hud.notice_fade);
+    Line(s, y, FieldText(hud.notice), 19, i.white, i.orange);
+    y += 38;
+  }
+  if (hud.revived[0] && hud.revived_fade > 0.02f) {
+    const look::Ink i = ink(hud.revived_fade);
+    Line(s, y, Upper(FieldText(hud.revived)), 18, i.white, p.mate);
+    y += 38;
+  }
+  if (hud.counter[0]) {
+    const look::Ink i = ink(1);
+    Line(s, y, Upper(FieldText(hud.counter)) + "  " + hud.counter_left, 20, i.white, i.orange);
+    y += 40;
+  }
+  if (hud.mission[0] && hud.mission_fade > 0.02f) {
+    const look::Ink i = ink(hud.mission_fade);
+    if (hud.mission_done) {
+      Line(s, y, Upper(FieldText("HUD_OBJECTIVE_COMPLETED")), 15, i.orange, i.orange);
+      Line(s, y + 32, FieldText(hud.mission), 20, i.white, s.Color(0, 0, 0, 0));
+    } else {
+      Line(s, y, FieldText(hud.mission), 20, i.white, i.orange);
+      float at = y + 37;
+      for (const auto& more : hud.mission_more) {
+        if (!more[0] || std::string_view(more) == hud.mission) continue;
+        Line(s, at, FieldText(more), 16, i.grey, s.Color(0, 0, 0, 0));
+        at += 32;
+      }
+    }
+  }
+  if (hud.mission_death) {
+    const look::Ink i = ink(1);
+    Line(s, 340, Upper(FieldText("SP_YOU_WERE_KILLED")), 34, i.red, i.red);
+  }
+  if (hud.outcome) {
+    const look::Ink i = ink(1);
+    const std::string title = Upper(FieldText(hud.outcome == 1 ? "@PC_VICTORY" : "@PC_DEFEAT"));
+    const float w = s.Width(title, 64, true) + 90;
+    s.Box(640 - w * 0.5f, 268, w, 96, s.Color(10, 10, 10, 200));
+    s.Box(640 - w * 0.5f, 268, w, 3, hud.outcome == 1 ? i.orange : i.red);
+    s.Write(640 - s.Width(title, 64, true) * 0.5f, 281, title, 64, hud.outcome == 1 ? i.white : i.red, true);
+    if (hud.outcome_text[0]) Line(s, 372, Upper(FieldText(hud.outcome_text)), 20, i.white, s.Color(0, 0, 0, 0));
+  }
+}
+
+// A missile's lock on what is aimed at.
+void Lock(const Pen& p, const Hud& hud, float size) {
+  const Stage s = Around(p.s, 640, 600, size);
+  const bool done = hud.lock > 0.995f;
+  const float blink = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 14);
+  const std::string text = Upper(FieldText(done ? "HUD_CTX_MISSILE_LOCK" : "@PC_LOCKING"));
+  constexpr float w = 200, x = 640 - w * 0.5f, y = 596;
+  const ImU32 color = done ? s.Color(236, 84, 58, 130 + int(125 * blink)) : p.white;
+  s.Box(x, y, w, 40, p.plate);
+  s.Box(x, y, w, 2, done ? p.red : p.orange);
+  s.Write(640 - s.Width(text, 16) * 0.5f, y + 6, text, 16, color);
+  s.Box(x + 10, y + 29, w - 20, 5, s.Color(255, 255, 255, 46));
+  s.Box(x + 10, y + 29, (w - 20) * hud.lock, 5, done ? p.red : p.orange);
+}
+
+// The round's time in co-op, and the best one before.
+void Timer(const Pen& p, const Hud& hud) {
+  const Stage& s = p.s;
+  constexpr float x = 96, w = 166, h = 46, y = 495 - h;
+  s.Box(x, y, w, h, p.plate);
+  s.Box(x, y, w, 2, p.orange);
+  s.Write(x + 9, y + 6, FieldText(hud.timer), 21, p.white);
+  if (hud.best[0]) s.Write(x + 9, y + 29, Upper(FieldText("HUD_BEST_TIME")) + "  " + FieldText(hud.best), 12, p.grey);
+}
+
+// Text in lines no longer than `width`.
+std::vector<std::string> Wrapped(const Stage& s, const std::string& text, float size, float width) {
+  std::vector<std::string> lines;
+  std::string line;
+  for (size_t at = 0; at < text.size();) {
+    size_t end = text.find_first_of(" \n", at);
+    if (end == std::string::npos) end = text.size();
+    const std::string word = text.substr(at, end - at), longer = line.empty() ? word : line + ' ' + word;
+    if (!line.empty() && s.Width(longer, size) > width) {
+      lines.push_back(std::move(line));
+      line = word;
+    } else {
+      line = longer;
+    }
+    if (end < text.size() && text[end] == '\n') {
+      lines.push_back(std::move(line));
+      line.clear();
+    }
+    at = end + 1;
+  }
+  if (!line.empty()) lines.push_back(std::move(line));
+  return lines;
+}
+
+// What is said, at the bottom in the middle; it grows upwards.
+void Subtitles(const Pen& p, const UiBridge::Extra& extra) {
+  Stage s = p.s;
+  s.fade = extra.subtitle_fade;
+  constexpr float size = 20, row = 27, bottom = 640;
+  std::vector<std::string> lines;
+  for (const auto& text : extra.subtitle) {
+    if (!text[0]) continue;
+    for (std::string& line : Wrapped(s, FieldText(text), size, 820)) lines.push_back(std::move(line));
+  }
+  float y = bottom - row * float(lines.size());
+  for (const std::string& line : lines) {
+    const float w = s.Width(line, size);
+    s.Box(640 - w * 0.5f - 12, y, w + 24, row, s.Color(10, 10, 10, 165));
+    s.Write(640 - w * 0.5f, y + 3, line, size, s.Color(240, 240, 236));
+    y += row;
+  }
+}
+
+// Who made the game, while the campaign begins.
+void Names(const Pen& p, const UiBridge::Extra& extra) {
+  for (int side = 0; side < 2; ++side) {
+    if (extra.credits_fade[side] < 0.01f) continue;
+    Stage s = p.s;
+    s.fade = extra.credits_fade[side];
+    float y = 336;
+    for (const auto& name : extra.credits[side]) {
+      if (name[0]) {
+        const std::string text = FieldText(name);
+        Edged(s, side ? 1184 - s.Width(text, 18) : 96, y, text, 18, s.Color(240, 240, 236));
+      }
+      y += 23;
+    }
+  }
+}
+
+// A mission's bar or number.
+void Meter(const Pen& p, const UiBridge::Extra& extra) {
+  Stage s = p.s;
+  s.fade = extra.meter_fade;
+  const look::Ink ink = look::InkOf(s);
+  constexpr float w = 260, x = 640 - w * 0.5f, y = 452;
+  const std::string text = std::to_string(int(std::lround(extra.meter * 100)));
+  if (extra.meter_number) {
+    const float wide = s.Width(text, 30) + 36;
+    s.Box(640 - wide * 0.5f, y - 10, wide, 44, s.Color(10, 10, 10, 190));
+    s.Box(640 - wide * 0.5f, y - 10, wide, 2, ink.orange);
+    s.Write(640 - s.Width(text, 30) * 0.5f, y - 4, text, 30, ink.white);
+    return;
+  }
+  s.Box(x, y, w, 22, s.Color(10, 10, 10, 190));
+  s.Box(x, y, w, 2, ink.orange);
+  s.Box(x + 8, y + 9, w - 16, 6, s.Color(255, 255, 255, 46));
+  s.Box(x + 8, y + 9, (w - 16) * extra.meter, 6, ink.orange);
+}
+
+// The gadgets that the soldier has, while one is chosen.
+void Gadgets(const Pen& p, const UiBridge::Extra& extra) {
+  Stage s = p.s;
+  s.fade = extra.gadgets_fade;
+  const look::Ink ink = look::InkOf(s);
+  constexpr float w = 150, h = 74, gap = 4, y = 594;
+  float x = 640 - (w * float(extra.gadgets) + gap * float(extra.gadgets - 1)) * 0.5f;
+  for (int i = 0; i < extra.gadgets; ++i, x += w + gap) {
+    const auto& gadget = extra.gadget[i];
+    s.Box(x, y, w, h, s.Color(10, 10, 10, 190));
+    s.Box(x, y, w, 2, ink.orange);
+    Picture(s, gadget.picture, x + 10, y + 7, w - 20, 38);
+    look::Fit(s, x + 6, y + 47, w - 12, Upper(FieldText(gadget.name)), 13, ink.white, 'c');
+    s.Box(x + 10, y + h - 9, w - 20, 4, s.Color(255, 255, 255, 46));
+    s.Box(x + 10, y + h - 9, (w - 20) * float(gadget.part) / 100, 4, gadget.part > 25 ? ink.orange : ink.red);
+  }
+}
+
+// The game saves, or a picture was taken: at the right, under the frame rate.
+void Note(Stage s, const UiBridge::Extra& extra) {
+  s.fade = extra.note_fade;
+  const look::Ink ink = look::InkOf(s);
+  const std::string text = Upper(FieldText(extra.note));
+  constexpr float right = look::kRight, y = 150, h = 32;
+  const float lead = extra.turning ? 26.f : 0.f, w = s.Width(text, 16) + 28 + lead;
+  s.Box(right - w, y, w, h, s.Color(10, 10, 10, 200));
+  s.Box(right - w, y, 4, h, ink.orange);
+  s.Write(right - w + 14 + lead, y + 6.5f, text, 16, ink.white);
+  if (!extra.turning) return;
+  const ImVec2 middle = s.At(right - w + 24, y + h * 0.5f);
+  const float from = float(std::fmod(ImGui::GetTime() * 5, 6.2831853));
+  s.list->AddCircle(middle, 7 * s.scale, s.Color(255, 255, 255, 50), 0, 2 * s.scale);
+  s.list->PathArcTo(middle, 7 * s.scale, from, from + 1.9f);
+  s.list->PathStroke(ink.orange, 0, 2 * s.scale);
+}
+
+void Paused(Stage s, float part, const ImVec2& size) {
+  s.fade = part;
+  s.list->AddRectFilled(ImVec2(0, 0), size, s.Color(8, 8, 8, 150));
+  const std::string text = Upper(FieldText("GAME_PAUSED"));
+  const look::Ink ink = look::InkOf(s);
+  const float w = s.Width(text, 46, true) + 80;
+  s.Box(640 - w * 0.5f, 316, w, 78, s.Color(10, 10, 10, 200));
+  s.Box(640 - w * 0.5f, 316, w, 3, ink.orange);
+  s.Write(640 - s.Width(text, 46, true) * 0.5f, 329, text, 46, ink.white, true);
+}
+
 }  // namespace
 
 void DrawHud(ImGuiIO& io, bool menus) {
   UiBridge& bridge = GetUiBridge();
   bridge.hud_on = REXCVAR_GET(bfbc2_hud);
-  icons::Update(bridge.hud_on, bridge.conquest);
-  if (!bridge.hud_up.load() || menus || !bridge.hud_on.load() || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return;
+  const float size = float(std::clamp(REXCVAR_GET(bfbc2_prompt_size), 0.6, 1.6));
+  bridge.prompt_size = size;
+  bridge.sight_color = crosshair::SightColor();
+  icons::Update(bridge.hud_on, bridge.conquest, bridge.sight_color);
+  if (!bridge.hud_on.load() || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return;
   while (bridge.hud_lock.test_and_set(std::memory_order_acquire)) {}
-  const Hud hud = bridge.hud;
+  const bool match = bridge.hud_up.load() && !menus, more = bridge.extra_up.load();
+  static Hud hud;
+  static UiBridge::Extra extra;
+  if (match) hud = bridge.hud;
+  if (more) extra = bridge.extra;
+  const UiBridge::Sight sight = bridge.sight;
   bridge.hud_lock.clear(std::memory_order_release);
   game_font::Update(*io.Fonts);
   const Pen pen(StageOf(ImGui::GetBackgroundDrawList(), io.DisplaySize, 1), icons::Colors());
-  if (hud.map) Map(pen, hud);
-  if (hud.mate_count || hud.looking) Squad(pen, hud);
-  if (hud.ammo) Ammunition(pen, hud);
+  if (!menus) crosshair::Draw(pen.s, sight, bridge.sight_hits, bridge.sight_kills);
+  if (match) {
+    if (hud.map || (hud.hardcore && (hud.conquest || hud.rush))) Map(pen, hud);
+    if (hud.deathmatch) Deathmatch(pen, hud);
+    if (hud.timer[0]) Timer(pen, hud);
+    if (hud.vehicle.shown) Vehicle(pen, hud);
+    if (hud.mate_count || hud.looking) Squad(pen, hud);
+    if (hud.ammo) Ammunition(pen, hud);
+    if (hud.killed) Killer(pen, hud);
+    if (hud.hint_fade > 0.02f) Hints(pen, hud, size);
+    if (hud.lock > 0) Lock(pen, hud, size);
+    Messages(pen, hud, size);
+    if (hud.feed_count || hud.own_count) Kills(pen, hud, size);
+    if (hud.score[0] && hud.score_fade > 0.02f) Points(pen, hud, size);
+    if (hud.prompt[0] && hud.prompt_fade > 0.02f) Prompt(pen, hud, io.DeltaTime, size);
+  }
+  if (!more) return;
+  if (!menus) {
+    if (extra.meter_fade > 0.02f) Meter(pen, extra);
+    if (extra.gadgets && extra.gadgets_fade > 0.02f) Gadgets(pen, extra);
+    Names(pen, extra);
+    if (extra.subtitle_fade > 0.02f) Subtitles(pen, extra);
+    if (extra.paused > 0.01f) Paused(pen.s, extra.paused, io.DisplaySize);
+  }
+  if (extra.note[0] && extra.note_fade > 0.02f) Note(StageOf(ImGui::GetForegroundDrawList(), io.DisplaySize, 1), extra);
 }
 
 }  // namespace bfbc2

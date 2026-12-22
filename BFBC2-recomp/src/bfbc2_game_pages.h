@@ -30,13 +30,17 @@ struct NavList {
   int selected = 0;
   bool enters = true;           // one click chooses; else the first click only selects
   const char* state = nullptr;  // the page's own name for being in it (goToState)
+  uint32_t menu = 0;            // the dice.Menu whose rows these are, for selectItem; 0: only the steps reach a row
 };
 struct Nav {
   std::vector<NavList> lists;
   int focus = 0;
   uint32_t page = 0;  // the page's object, for goToState
   uint32_t grid = 0;  // the object with gridData and moveCursor
+  uint32_t slots = 0;  // the kit page's object: a click goes to its place in one step
   int tab = -1, tabs = 0;
+  uint32_t tab_owner = 0;  // what has the chosen tab's number, by the name tab_name
+  const char* tab_name = nullptr;
   bool every_frame = false;  // it moves by itself
   std::string players;       // the names on the scoreboard, \n after each
   int settle = 0;            // ms that the page's selection moves before it takes a button
@@ -46,6 +50,8 @@ struct Place {
   uint32_t menu = 0;       // menuCommon.currentMenu, or 0
   bool in_level = false;
   std::string level_page;  // _root's _page_menu or _page_hud; "loading": the movie that loads a level
+  int squad = 1;           // while a level loads: whether to look for a squad there (1) or not (0)
+  int tab_goal = -1;       // the tab that is on its way after a click
   bool browser = false;    // PS Restored's server browser is in the main menu's or the in-game menu's rows
 };
 

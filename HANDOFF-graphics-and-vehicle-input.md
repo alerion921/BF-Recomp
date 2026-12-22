@@ -415,6 +415,57 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
 - Main menu: Vietnam is a heading of its own (the game only has it when it is installed); Game files opens its page.
 - Extras: `PcPages::DrawCredits` (BFBC2 Remastered by Alerion, BFBC2-Recomp by Tzeentchnet, Battlefield 1943 Reborn by TekRantGaming; the buttons open their GitHub pages).
 
+### Round 11 (Claude, 22 Dec, 15:52 messages; syntax-checked and previewed, unbuilt)
+- **Crosshairs on foot, hit marker, damage arrows** are ours: `bfbc2_crosshair.*` draws, `PollSight` (bfbc2_game_hud.cpp, at each
+  visit to the scripts, about 80 times a second) reads. The hud_crosshair movie keeps an object per id in `crossHairs`;
+  `TakeCrosshairs` sets `frameId` to 'none' (the knife's frame, without a clip) and `useDot` to 0 for those in `kCrosshairs`, marks
+  the list with `pcLook` and calls `changeWeapon`. The scripts go on. Spread: extern.chScale * 0.3 from the middle, as the movie's;
+  aimed: chZA; `ReadSight` follows the class dice.CrossHair. With `bfbc2_hud` off all of it is given back.
+- Hits: the frame of the movie's `hit` clip (uCHit). Kills: a new first row in `deathLocalMessage` with an enemy in it
+  (multiplayer only). Damage: extern.dmg and vdmg, [turn, percent, frame] for each.
+- **Options > Crosshair** with a live picture: style, shotguns' circle, colour, opacity, length, thickness, edge, dot, spread; red
+  dot's colour; hit marker's style, colours, size, time (`bfbc2_crosshair*`, `bfbc2_hitmarker*`).
+- **Scopes and vehicles** keep the game's sights; their atlas (menu/hud_crosshair_textures, two versions by hash, same layout) is
+  drawn anew at 4 times the size by `bfbc2_sight_atlas.*`. The .inl was measured from the atlas; each part stays at its place.
+  `bfbc2_sight_own_color`, `bfbc2_sight_color`: the movie's `properties.color` and `glowColor`.
+- **Subtitles, the campaign's opening names, saving and screenshot notes, "paused", a mission's bar, the gadget overlay**:
+  `UiBridge::Extra` (`PollExtra`), drawn whatever the HUD's layer is. The tip with the detonator (HUD_CTX_NO_C4 has no text in the
+  game): "No charge placed".
+- New sources in CMakeLists.txt: bfbc2_crosshair.cpp, bfbc2_sight_atlas.cpp.
+- To look at in the game: crosshair gone with an unknown weapon id (it then keeps the game's), both hit markers at once, subtitles
+  in cutscenes. Later (16:19): cruise, heal and laserbomb are ours too. The black bars are the game's: plain black boxes.
+
+### Round 10 (Claude, 22 Dec, 15:32 message; syntax-checked and previewed, unbuilt)
+- **The rest of the HUD is ours** (bfbc2_game_hud.cpp reads, bfbc2_hud_view.cpp draws, the game's clips are hidden): vehicles
+  (extern.vMapId, vehHealth, vehEntries; names in `VehicleName`), Squad Deathmatch (tdmScore), hints (`_root.hintData`: text and
+  InputNodeType), things to pick up, weapon notices (`types.ctxtip`), missile lock (`locka`), awards and finds, server and
+  mission messages, last man, revived, counters, rush's opening words, co-op's time, victory and defeat, hardcore's head without
+  a map, the campaign's objectives, death and map frame.
+- **Vietnam** has the same clips, frames and names (compared: hudlayer_shared, goldrush, tdm, flagcapture of Update 3 and of
+  dlc/454108A800000003); its own heads are hidden, its vehicles and weapons named, its icon atlas was drawn in round 8.
+- **Keys on foot**: the pad's Back and Y have several actions each; now every one has a key (`bfbc2_fkey_*`): Q spot, Tab
+  scoreboard, 5 special equipment, 1 primary, 2 sidearm, wheel next. 1 and 2 press EiaSwitchPrimaryWeapon until extern.sw (the
+  weapon's place, 0 and 1; `g_weapon_slot`) is the one asked for: the server simulates input bits, so a weapon cannot be set.
+  `keybind_back` and `keybind_y` get all of their keys (`ShareKeys`) for prompts, menus and the pad.
+- **Menus**: rows of dice.Menu are chosen with `selectItem`, other lists by all steps at once, a tab by its number and one RB.
+- A level's page that has just come up is hidden until ours is read (it showed the game's own for a moment).
+- Still the game's: reticles, damage arrows, subtitles, credits, the tip about a charge to detonate.
+
+### Round 9 (Claude, 22 Dec, 15:11 to 15:20 messages; syntax-checked and previewed, unbuilt)
+- **Jagged distance numbers and other text of the game's**: with `native_x_renderer.sharpness` set (1.0 in the user's config) NIS
+  sharpened the finished picture at native size, HUD text included. For BC2 it now sharpens the finished scene's copy, right after
+  the antialiasing and before the HUD (`g_scene_sharpening`, NXR renderer.cpp); presenting needs no pass of its own then. Log:
+  `scaling of the 3D picture, before the HUD: 2560x1440 into 2560x1440 with NVIDIA Image Scaling: NVSharpen`. With another
+  scaling filter, no antialiasing, or a window of another size it is as before.
+- **Killer screen**: `extern.killScreenInfo`, `extern.gameTip` -> `UiBridge::Hud::Killer`, drawn by `Killer` (bfbc2_hud_view.cpp).
+  The game's is a clip without a name in mcS: `Apt::ChildWith` walks a clip's display list and finds it by what is in it.
+- **Who killed whom, the own kills, the points**: ours (`Kills`, `Points`), the game's clips hidden.
+- **Rush head, arm and disarm prompt with its bar**: ours. **Key caps** (bfbc2_pc_ui.cpp): the menus' light caps at 3 times the size.
+- **`bfbc2_prompt_size`** (Video, Match display): ours, and the game's own hint, interaction pictures, award, pickup and player
+  messages through their clips' scale (`Resize`, bfbc2_game_hud.cpp).
+- **Loadout page**: a click sets the slot and the weapon at once (`Nav::slots`, ClickPage), no steps of the d-pad.
+- **End of round**: its tabs came twice (`Tabs` now leaves a page that gave its own).
+
 ### Round 8 (Claude, 22 Dec, 12:34 to 15:05 messages; syntax-checked and previewed, unbuilt)
 - **Icons of the map and the world**: the game's atlas `menu/minimap/icons0` (three versions: disc, Update 3, Vietnam's
   `icons_nam0`; known by the XXH3 of their data, `icons::Hash`) is drawn anew by `bfbc2_icon_atlas.cpp` (shapes as distance
@@ -436,3 +487,39 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
 - **Program keys** (`keybinds::kProgramActions`, `bfbc2_key_*`): F1 options, Shift+F1 old window, F2 frame rate, F9 matches,
   F8 profiler for 20 s (`profiler::Now`), Ctrl+F12 hang report; all in options > Controls. No fixed F key is left.
 - Every setting of the launcher (recomplauncher.json) was compared with the options screen: all are there.
+
+## Round 12 (22 Dec, 17:07-17:27 requests; unbuilt, syntax-checked, backups `$HOME/bak/round12`)
+- **Seats.** Every gunner and passenger entry has the soldier's input layout (DefaultSoldierInput), so the layout alone does
+  not say what a seat is. `ReadSeat` (bfbc2_vehicle_input.cpp, TU6) reads it from the player as sub_82D5EC18 does: players =
+  [0x8368C070+44], player [+180]; +2920 what he controls, [+2900]-4 his soldier (other = wheel or mounted gun), +2912/+2916
+  vehicle/seat with his own weapon, +2924 seat at a wheel or gun; vehicle +124/+128 its entries, entry +440 who sits there.
+  Mounted: the mouse is the right stick for yaw, pitch and roll; RMB = zoom for gunners. Own weapon: as on foot plus seat keys.
+- **Helicopter:** A/D also wrote EiaStrafe, which the pad reads from the pitch's stick: they pitched as well. Fixed by node.
+- **Looking about where nothing aims** (campaign intro): mouse as right stick, keys stay the pad's.
+- **bfbc2_vehicle_fov** (0 = the game's): the +30 of bfbc2_fov also widened tank interiors, so their sight got small.
+- **Controls page** after strategywiki's PC list: sidearm 1, primary 2, seats 1-5 (`bfbc2_vkey_seat_1..5`, replace the role
+  keys), sections per kind of vehicle, fixed mouse rows. `bfbc2_pc_layout_v3` gives back gadget keys 3/4/6 once.
+- **Hints and prompts** take their keys from that page: `KeyOf(text, input, place)` in bfbc2_hud_view.cpp, `Hud::place`.
+- **Joining:** "Starting game" stays away while the map's page is up; the squad answer is a choice, Enter enters
+  (`LoadingKey`, bfbc2_game_ui.cpp); at 1 s left the chosen answer is sent.
+- **Campaign pause menu:** igm_sp's page also has a clip `menu_main` (no entries); the menu is `spmenu`. That is why only
+  Options (ours) and Resume did anything. Confirmations say Yes/No.
+- **Text fields:** caret, selection, copy/cut/paste (`TypeInto`, `look::LineEdit`). `look::Busy`: box while a page loads.
+- HUD: seats that the vehicle does not have are left out, long names fit, Onslaught's old map frame (tick marks) hidden.
+- **Profile (log 263):** Main XThread 97-98 % busy in a match, 42 % of it sub_83004DD0, the job search it polls while
+  it waits for the frame's jobs; JobManager3 78-88 % busy, flat (draw submission). New `bfbc2_job_scan.cpp`: that search
+  native, the game's own function only when there is a job. Next target if needed: cost per draw on JobManager3.
+
+## Giving the game to others (22 Dec, 17:35)
+- `src/bfbc2_starter.cpp` (CMake target bfbc2_starter -> `out/build/win-amd64-release/starter/bfbc2_recomp.exe`): the program that others
+  get. Win32 + D3D11 + ImGui with our Stage/Form look, static runtime, no generated code. Game files page: disc, updates/DLC, "Make the
+  game ready" runs `data\Setup\node.exe setup.js <data> --pipe` (its lines: top of the .cpp) in a job object; when `app\version.txt` equals
+  `data\Setup\version.txt` it starts the built game at once (Shift or `--files`: page anyway). A long or OneDrive path: works in
+  `<drive>:\BFBC2-Remastered`. It sets BFBC2_STARTER for the game, whose Game files page then has "Add them to the game" (install::OpenStarter).
+- `Launcher\setup.js`: the launcher's recipe without the launcher. Drops locks of a stopped run, gives new or changed source files
+  the present time (zip times are another PC's; Ninja goes by them), skips packages that are in already, writes `app\version.txt`.
+- `Make-Release.bat` (untested on Windows) -> `Ship\Release` + `Ship\BFBC2-Remastered.zip`: starter, READ ME, `data\` with the source by an
+  allow list, node.exe (nodejs.org, signature checked, kept in Tools\node), files.txt/version.txt; checks for game files and translated
+  code, neutral icon. Never ship `Games\bfbc2\app`: Game/GameDlc/Splash DLLs and the exe hold translated EA code.
+- `ensureDiligent` (Launcher\lib\games.js) downloads the pinned DiligentCore; before, a clean PC could not build.
+- Later: ship our own parts prebuilt, so that only the game's code is compiled on the player's PC. No full build on a clean PC was tried yet.

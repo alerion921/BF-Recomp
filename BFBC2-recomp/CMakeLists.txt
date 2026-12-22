@@ -65,6 +65,8 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_psrestored_hooks.cpp)
     # Particles stepped with the ticks (BF1943 Reborn's bf_effects_tick): Title Update 6's addresses.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effects_tick.cpp)
+    # The search for the next job, which the game asks for all the time.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_job_scan.cpp)
     target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)
     # The game's menus with the keyboard and mouse, and what the PC menus read of them.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp src/bfbc2_game_hud.cpp)
@@ -128,6 +130,7 @@ set_source_files_properties(src/bfbc2_gzip.cpp PROPERTIES INCLUDE_DIRECTORIES "$
 # separate port. None are used by the normal guest renderer.
 set(BFBC2_RECOMP_SOURCES
     src/bfbc2_bink.cpp
+    src/bfbc2_crosshair.cpp
     src/bfbc2_form.cpp
     src/bfbc2_fps_view.cpp
     src/bfbc2_frontend_settings.cpp
@@ -153,6 +156,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_pc_ui.cpp
     src/bfbc2_regpu_settings.cpp
     src/bfbc2_sharp_text.cpp
+    src/bfbc2_sight_atlas.cpp
     src/bfbc2_profiler.cpp
     src/bfbc2_settings_dialog.cpp
     src/bfbc2_shader_archives.cpp
@@ -322,6 +326,37 @@ if(WIN32)
         shell32
     )
     target_compile_definitions(bfbc2_launcher PRIVATE UNICODE _UNICODE)
+
+    # starter/bfbc2_recomp.exe: what others get in place of the game (src/bfbc2_starter.cpp, Make-Release.bat). Nothing
+    # that is generated from the game's programs may be linked into it. It runs on its own: a static C++ runtime.
+    set(_bc2_imgui "${REXSDK_DIR}/thirdparty/imgui")
+    if(EXISTS "${_bc2_imgui}/backends/imgui_impl_dx11.cpp")
+        set(BC2_STARTER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/src/bfbc2.ico")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../Launcher/icon.ico")
+            set(BC2_STARTER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../Launcher/icon.ico")
+        endif()
+        configure_file(src/bfbc2_starter.rc.in "${CMAKE_CURRENT_BINARY_DIR}/bfbc2_starter.rc" @ONLY)
+        add_executable(bfbc2_starter WIN32
+            src/bfbc2_starter.cpp
+            src/bfbc2_form.cpp
+            src/bfbc2_menu_stage.cpp
+            "${_bc2_imgui}/imgui.cpp"
+            "${_bc2_imgui}/imgui_draw.cpp"
+            "${_bc2_imgui}/imgui_tables.cpp"
+            "${_bc2_imgui}/imgui_widgets.cpp"
+            "${_bc2_imgui}/backends/imgui_impl_win32.cpp"
+            "${_bc2_imgui}/backends/imgui_impl_dx11.cpp"
+            "${CMAKE_CURRENT_BINARY_DIR}/bfbc2_starter.rc"
+        )
+        target_include_directories(bfbc2_starter PRIVATE src "${_bc2_imgui}" "${_bc2_imgui}/backends")
+        target_compile_definitions(bfbc2_starter PRIVATE UNICODE _UNICODE NDEBUG)
+        target_link_libraries(bfbc2_starter PRIVATE d3d11 d3dcompiler dxgi dwmapi gdi32 ole32 shell32 user32 uuid)
+        set_target_properties(bfbc2_starter PROPERTIES
+            OUTPUT_NAME bfbc2_recomp
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/starter"
+            MSVC_RUNTIME_LIBRARY MultiThreaded
+        )
+    endif()
 endif()
 
 if(WIN32 AND TARGET xxHash::xxhash)

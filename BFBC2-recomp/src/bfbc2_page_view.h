@@ -20,7 +20,7 @@ class PageView {
   bool page_up() const { return !page_.lines.empty(); }
   // A form of the game's is up, with text to type.
   bool form_up() const { return dialog_up() && dialog_.lines.front().front() == "form"; }
-  bool dialog_up() const { return !dialog_.lines.empty() && !quiet_; }
+  bool dialog_up() const { return !dialog_.lines.empty() && !quiet_ && !behind_; }
   // Once a frame, before the menus are drawn: takes over what the game's thread wrote. covered: the start menu is over
   // the game's screen; then the game's word that it loads or saves needs no box of its own.
   void Update(bool covered);
@@ -76,6 +76,7 @@ class PageView {
 
   Doc page_, dialog_;
   bool quiet_ = false;
+  bool behind_ = false;  // a box that only says to wait, while the map's own loading page is up
   // The screen while a level loads: its sheet, kept for the moment in which one movie goes and the next comes.
   Doc cover_;
   double cover_at_ = -100, loads_since_ = -1;
@@ -88,6 +89,9 @@ class PageView {
   std::map<int, float> slides_;  // which row each of the kit page's columns has in the middle: on its way to the chosen one
   std::string shown_;  // the page's title: a new page starts at its top
   double known_ = -100, updated_ = -100;
+  // While one page goes and the next comes: since when, for the box that says that something loads.
+  double gone_ = -1, back_at_ = -1;
+  uint32_t back_seen_ = 0;
   uint32_t updates_ = 0;
   float fade_ = 0, dialog_fade_ = 0, dialog_mx_ = -1, dialog_my_ = -1;
   Form form_;

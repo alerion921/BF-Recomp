@@ -111,6 +111,10 @@ DisplayGamma g_gamma;  // the guest's display gamma ramp, applied when presentin
 bool g_nis_upscale_only = false;
 Scaling g_scaling;     // the image scaled into the window by FSR 1 or NIS, and sharpened (D115)
 Antialiasing g_aa;     // on the finished scene (D41)
+// BC2: at the window's own size NIS sharpens the finished scene's copy, right after its antialiasing, and not the
+// picture presented: the HUD and its text are drawn later and keep their smooth edges. Presenting tells the size.
+Scaling g_scene_sharpening;
+std::atomic<bool> g_scene_sharpen_size{false};
 bool g_scene_antialiased = false;  // this frame's scene copy antialiased already (Profile::scene_resolve_once, D94)
 // Copies of the scene's size left without antialiasing since the last log: in the middle of the scene (the profile's
 // skipped outer callers, D185) and after the frame's first (scene_resolve_once, D94).
@@ -2550,6 +2554,14 @@ void ExecuteResolve(const Command& c) {
         g_aa.Apply(context, texture, view);
       });
       g_scene_antialiased = true;
+      if (g_scene_sharpening.active() && g_scene_sharpen_size.load(std::memory_order_relaxed) && target->srv) {
+        Record([srv = target->srv, view = target_view, width = target->texture->GetDesc().Width,
+                height = target->texture->GetDesc().Height](IDeviceContext* context) {
+          g_scene_sharpening.Apply(context, g_blit, srv, width, height, view, {0, 0, width, height});
+          // Sampled next: not left bound as the render target.
+          context->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+        });
+      }
     }
   }
   if (g_draw) g_draw->TargetsChanged();
@@ -3101,6 +3113,7 @@ void ComposePicture(ITextureView* srv, uint32_t width, uint32_t height, uint32_t
   auto* context = g_device->context();
   // D163: of the window's size with nothing to scale or sharpen it, the ramp straight into the target.
   const auto& window = g_device->swap_chain()->GetDesc();
+  if (srv) g_scene_sharpen_size.store(width == window.Width && height == window.Height, std::memory_order_relaxed);
   if (srv && width == window.Width && height == window.Height && (!g_scaling.active() || g_nis_upscale_only) &&
       GetSettings().present_one_pass.Get() &&
       g_gamma.ApplyInto(context, g_blit, srv, width, height, format, swizzle, target)) {
@@ -4301,10 +4314,15 @@ bool Initialize(const Profile& profile, GpuHooks* graphics, void* native_window,
   // The filter that scales the image into the window, and sharpens it (D115). With the 3D view scaled up on its own
   // (D174) the filter and the sharpening are the view's: the image is presented as it is.
   // At native size NVSharpen amplifies BC2's film grain. Keep NIS for
-  // upscaling, and honour an explicit sharpness even at native size.
+  // upscaling, and honour an explicit sharpness even at native size: on the scene, before the HUD, where the
+  // antialiasing marks it (g_scene_sharpening); else on the whole picture, as before.
   g_nis_upscale_only = profile.title_id == 0x454108A8 && !g_spatial &&
                        Scaling::ParseFilter(GetSettings().scaling.Get()) == Scaling::Filter::kNis &&
-                       GetSettings().sharpness.Get() < 0.0;
+                       (GetSettings().sharpness.Get() < 0.0 || g_aa.mode() != Antialiasing::Mode::kOff);
+  if (g_nis_upscale_only && GetSettings().sharpness.Get() > 0.0) {
+    g_scene_sharpening.Initialize(device->device(), Scaling::Filter::kNis, float(GetSettings().sharpness.Get()),
+                                  "of the 3D picture, before the HUD");
+  }
   if (g_spatial) {
     g_scaling.Initialize(device->device(), Scaling::Filter::kBilinear, 0.0f);
   } else {

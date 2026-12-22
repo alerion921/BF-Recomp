@@ -165,6 +165,22 @@ class Apt {
   }
   double Number(uint32_t object, std::string_view name, double fallback) { return Number(Member(object, name), fallback); }
 
+  // The movie clip in a clip that has something of this name in it: for one that has no name itself. A clip's list of
+  // what is in it: its instance (+0x20) has it at +0x20, the first one in its first word; each has the next at +0x18.
+  uint32_t ChildWith(uint32_t clip, std::string_view name) {
+    const auto list = [this](uint32_t of) -> uint32_t {
+      if (!of || TypeOf(of) != kTypeClip) return 0;
+      const uint32_t instance = Word(of + 0x20), kind = instance ? Word(instance + 8) >> 26 : 0;
+      return kind == 5 || kind == 9 ? Word(instance + 0x20) : 0;  // a sprite or a movie
+    };
+    const uint32_t mine = Defined(clip) ? list(clip) : 0;
+    uint32_t child = mine ? Word(mine) : 0;
+    for (int i = 0; i < 64 && child; ++i, child = Word(child + 0x18)) {
+      if (list(child) && Defined(child) && Defined(Member(child, name))) return child;
+    }
+    return 0;
+  }
+
   // Where the clip's own origin is on the stage (MovieClip.localToGlobal's chain).
   bool Origin(uint32_t clip, float& x, float& y) const {
     double px = 0, py = 0;

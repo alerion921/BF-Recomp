@@ -13,6 +13,7 @@
 
 #include <rex/cvar.h>
 
+#include "bfbc2_sight_atlas.h"
 #include "bfbc2_ui_bridge.h"
 
 #if defined(_WIN32) && defined(BFBC2_HAS_NATIVE_X_RENDERER)
@@ -38,9 +39,8 @@ REXCVAR_DEFINE_STRING(bfbc2_color_bomb_defend, "60BEFF", "BFBC2", "Colour of the
 REXCVAR_DEFINE_DOUBLE(bfbc2_icon_size, 1.0, "BFBC2", "Size of the icons on the small map and in the world; 1 is the game's own");
 
 namespace bfbc2::icons {
-namespace {
 
-Rgb Parse(const std::string& text, Rgb fallback) {
+Rgb ColorOf(const std::string& text, Rgb fallback) {
   const size_t at = text.starts_with('#') ? 1 : 0;
   if (text.size() != at + 6) return fallback;
   char* end = nullptr;
@@ -49,18 +49,16 @@ Rgb Parse(const std::string& text, Rgb fallback) {
   return {uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)};
 }
 
-}  // namespace
-
 Palette Colors() {
   Palette p;
-  p.friendly = Parse(REXCVAR_GET(bfbc2_color_friendly), p.friendly);
-  p.squad = Parse(REXCVAR_GET(bfbc2_color_squad), p.squad);
-  p.enemy = Parse(REXCVAR_GET(bfbc2_color_enemy), p.enemy);
-  p.flag_own = Parse(REXCVAR_GET(bfbc2_color_flag_own), p.flag_own);
-  p.flag_enemy = Parse(REXCVAR_GET(bfbc2_color_flag_enemy), p.flag_enemy);
-  p.flag_free = Parse(REXCVAR_GET(bfbc2_color_flag_free), p.flag_free);
-  p.bomb_attack = Parse(REXCVAR_GET(bfbc2_color_bomb_attack), p.bomb_attack);
-  p.bomb_defend = Parse(REXCVAR_GET(bfbc2_color_bomb_defend), p.bomb_defend);
+  p.friendly = ColorOf(REXCVAR_GET(bfbc2_color_friendly), p.friendly);
+  p.squad = ColorOf(REXCVAR_GET(bfbc2_color_squad), p.squad);
+  p.enemy = ColorOf(REXCVAR_GET(bfbc2_color_enemy), p.enemy);
+  p.flag_own = ColorOf(REXCVAR_GET(bfbc2_color_flag_own), p.flag_own);
+  p.flag_enemy = ColorOf(REXCVAR_GET(bfbc2_color_flag_enemy), p.flag_enemy);
+  p.flag_free = ColorOf(REXCVAR_GET(bfbc2_color_flag_free), p.flag_free);
+  p.bomb_attack = ColorOf(REXCVAR_GET(bfbc2_color_bomb_attack), p.bomb_attack);
+  p.bomb_defend = ColorOf(REXCVAR_GET(bfbc2_color_bomb_defend), p.bomb_defend);
   return p;
 }
 
@@ -71,6 +69,7 @@ namespace {
 struct Look {
   Palette palette;
   bool on = false, conquest = false;
+  uint32_t sights = 0;
   bool operator==(const Look&) const = default;
 };
 
@@ -87,6 +86,8 @@ struct Worker {
 
   void Run() {
     const int scale = Scale();
+    bool sights_on = false;
+    uint32_t sights_color = 0;
     for (;;) {
       Look look;
       {
@@ -104,22 +105,35 @@ struct Worker {
         native_x_renderer::ReplaceTexture(Hash(atlas), std::string("the match's icons"), picture.width, picture.height,
                                           std::move(picture.pixels));
       }
+      if (look.on == sights_on && (!look.on || look.sights == sights_color)) continue;
+      sights_on = look.on;
+      sights_color = look.sights;
+      if (!look.on) {
+        for (const uint64_t hash : sights::kHashes) native_x_renderer::ReplaceTexture(hash, std::filesystem::path(), 1.0f);
+        continue;
+      }
+      const Rgb color{uint8_t(look.sights >> 16), uint8_t(look.sights >> 8), uint8_t(look.sights)};
+      // Their lines are one pixel of the atlas wide.
+      Picture picture = sights::Draw(4, look.sights ? &color : nullptr);
+      for (const uint64_t hash : sights::kHashes) {
+        native_x_renderer::ReplaceTexture(hash, std::string("the sights"), picture.width, picture.height, picture.pixels);
+      }
     }
   }
 };
 
 }  // namespace
 
-void Update(bool on, bool conquest) {
+void Update(bool on, bool conquest, uint32_t sights) {
   static double last = 0;
   UiBridge& bridge = GetUiBridge();
   bridge.icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.5, 2.5));
   static Look shown;  // at the start: the game's own
   // The settings are texts: read ten times a second.
   const double now = double(GetTickCount64());
-  if (now - last < 100 && on == shown.on && (on && conquest) == shown.conquest) return;
+  if (now - last < 100 && on == shown.on && (on && conquest) == shown.conquest && sights == shown.sights) return;
   last = now;
-  const Look look{on ? Colors() : Palette{}, on, on && conquest};
+  const Look look{on ? Colors() : Palette{}, on, on && conquest, sights};
   if (look == shown) return;
   shown = look;
   static Worker* const worker = [] {
@@ -139,7 +153,7 @@ void Update(bool on, bool conquest) {
 
 #else
 
-void Update(bool, bool) { GetUiBridge().icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.5, 2.5)); }
+void Update(bool, bool, uint32_t) { GetUiBridge().icon_size = float(std::clamp(REXCVAR_GET(bfbc2_icon_size), 0.5, 2.5)); }
 
 #endif
 

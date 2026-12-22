@@ -33,6 +33,8 @@ void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
   const uint32_t zoom = *zoom_value;
   bc2::Publish("bfbc2.zoomed", zoom != 0);
   auto* controls = REX_INPUT();
+  // At a vehicle's gun or wheel the mouse is that one's (bfbc2_vehicle_input.cpp).
+  if (aim.mounted.load(std::memory_order_relaxed)) return;
   if (!controls || !controls->GetSettings().mnk_mode.Get() ||
       !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true)) return;
   const auto motion = controls->TakeMotion();

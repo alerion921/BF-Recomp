@@ -8,6 +8,17 @@ namespace bfbc2 {
 // soldier's and vehicles' controls rest. Defined in bfbc2_frame_timing.cpp, false where the menu layer is not built.
 extern std::atomic<bool> g_game_menu;
 
+// The weapon in the soldier's hands: its place among his weapons (0 the primary one, 1 the sidearm, gadgets after them),
+// some 30 times a second from the game's interface; -1: not known. Defined in bfbc2_vehicle_input.cpp.
+extern std::atomic<int> g_weapon_slot;
+
+// Where the player's controls are: 0 on foot, a driver's keybinds::VehicleContext, or one of these. For the keys that
+// the HUD shows. Defined in bfbc2_vehicle_input.cpp.
+inline constexpr int kPlaceGunner = 8, kPlaceOwnWeapon = 16;
+extern std::atomic<int> g_place;
+// How many seats the vehicle he is in shows (its list has more for some); 0: not known.
+extern std::atomic<int> g_seats;
+
 // The menus read the keys themselves: the keyboard is kept off the pad (bfbc2_vehicle_input.cpp).
 void SetMenuKeys(bool on);
 

@@ -52,13 +52,19 @@ class ShaderCache {
   bool Initialize(Diligent::IRenderDevice* device, const RenderScale& scale, bool scale_in_constants,
                   unsigned worker_count = 0);
 
-  // D139 applies only to BC2's two depth-faded particle programs. A shared
-  // pixel shader used with other geometry must still pass the original color.
+  // D139 applies only to BC2's depth-faded particle pairs. The variants
+  // bind scene depth at tf0, tf1 or tf2. Keep the exact vertex match so
+  // other geometry using the same pixel shader retains its original color.
   uint64_t ParticleVertexForPixel(uint64_t ps) const {
     if (!bc2_) return 0;
     switch (ps) {
       case 0xE20CB2628975A77Dull: return 0x5A744AC88C442DFCull;
       case 0x8F0953D08BC9C3CFull: return 0x6CCD4BEE1095C6AFull;
+      case 0xDB1AA2CCEA838EA0ull: return 0x1EB0EB73CB697518ull;
+      case 0xDE60E17F72CE8181ull: return 0xBE22F9BF5E2F24DCull;
+      case 0xC622EFD5F8FA5835ull: return 0x2E33856DEC778A43ull;
+      case 0x56764E04420DC7EFull: return 0xFDE973A2825F1988ull;
+      case 0x2787E655836200FEull: return 0xA0C92A3E56FFC472ull;
       default: return 0;
     }
   }

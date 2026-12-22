@@ -121,10 +121,8 @@ void AddSplashReplacement(Replacements& replacements, const char* old_text,
 
 Replacements BuildReplacements() {
   const std::string start = BoundKeyText("keybind_start", "MENU");
-  const std::string back = BoundKeyText("keybind_back", "BACK");
-  const auto back_keys = bfbc2::keybinds::BoundKeys("keybind_back");
-  const std::string scoreboard = std::find(back_keys.begin(), back_keys.end(), "Tab") != back_keys.end()
-                                     ? "TAB" : back;
+  const std::string back = BoundKeyText("bfbc2_fkey_spot", "BACK");
+  const std::string scoreboard = BoundKeyText("bfbc2_fkey_scoreboard", "TAB");
   const std::string use = BoundKeyText("keybind_b", "USE");
   const std::string zoom = BoundKeyText("keybind_left_trigger", "ZOOM");
   const std::string melee = BoundKeyText("keybind_right_shoulder", "MELEE");

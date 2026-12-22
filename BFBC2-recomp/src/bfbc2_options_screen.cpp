@@ -15,6 +15,7 @@
 #include <rex/gpu/graphics_system.h>
 #include <rex/settings_registry.h>
 
+#include "bfbc2_crosshair.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_live_settings.h"
@@ -53,12 +54,14 @@ std::vector<std::string> MasterNames() {
 }
 
 // The page, in stage units (1280 x 720, as the game's movies).
-constexpr float kLeft = look::kLeft, kRight = look::kRight, kTabsY = look::kTop - 6, kRowsY = look::kTop + 42,
+constexpr float kLeft = look::kLeft, kRight = look::kRight, kTabsY = look::kTop - 6, kRowsTop = look::kTop + 42,
                 kRowHeight = look::kRow, kValueX = 700;
-constexpr int kRowsShown = 13;
-constexpr float kRowsEnd = kRowsY + kRowsShown * kRowHeight;
+constexpr int kRowsMost = 13;
+constexpr float kRowsEnd = kRowsTop + kRowsMost * kRowHeight;
+// The crosshairs' page has a picture of them over its rows, in the room of some of these.
+constexpr int kCrosshairTab = 6, kPictureRows = 5;
 constexpr float kText = look::kText, kSmall = 14;
-constexpr std::array<const char*, 6> kTabs = {"CONTROLS", "GAMEPLAY", "SOUND", "VIDEO", "GRAPHICS", "EFFECTS"};
+constexpr std::array<const char*, 7> kTabs = {"CONTROLS", "GAMEPLAY", "SOUND", "VIDEO", "GRAPHICS", "EFFECTS", "CROSSHAIR"};
 
 std::string Format(const char* format, double value) {
   char text[64];
@@ -93,6 +96,10 @@ void Sound(UiSound sound) { GetUiBridge().sound = sound; }
 // The colours of the match's marks: a bar with white at its left end, then every hue. 0..1 along it, and back.
 constexpr const char* kMarkColors[] = {"bfbc2_color_friendly", "bfbc2_color_squad", "bfbc2_color_enemy", "bfbc2_color_flag_own",
                                        "bfbc2_color_flag_enemy", "bfbc2_color_flag_free", "bfbc2_color_bomb_attack", "bfbc2_color_bomb_defend"};
+constexpr const char* kCrosshairSettings[] = {
+    "bfbc2_crosshair", "bfbc2_crosshair_shotgun", "bfbc2_crosshair_color", "bfbc2_crosshair_opacity", "bfbc2_crosshair_size", "bfbc2_crosshair_width",
+    "bfbc2_crosshair_outline", "bfbc2_crosshair_dot", "bfbc2_crosshair_moves", "bfbc2_crosshair_reddot_color", "bfbc2_hitmarker", "bfbc2_hitmarker_color",
+    "bfbc2_hitmarker_kills", "bfbc2_hitmarker_kill_color", "bfbc2_hitmarker_size", "bfbc2_hitmarker_time", "bfbc2_sight_own_color", "bfbc2_sight_color"};
 constexpr float kWhitePart = 0.08f;
 
 ImVec4 ColorAt(float part) {
@@ -121,6 +128,9 @@ std::string ColorText(float part) {
 }
 
 }  // namespace
+
+float OptionsScreen::RowsY() const { return kRowsTop + (tab_ == kCrosshairTab ? kPictureRows * kRowHeight : 0); }
+int OptionsScreen::RowsShown() const { return kRowsMost - (tab_ == kCrosshairTab ? kPictureRows : 0); }
 
 // ---- What is on the pages
 
@@ -228,6 +238,16 @@ void OptionsScreen::Action(const char* name, const char* label, const char* hint
   rows_.push_back(std::move(row));
 }
 
+void OptionsScreen::Fixed(const char* label, const char* hint, std::vector<std::string> keys) {
+  Row row;
+  row.kind = Kind::kFixed;
+  row.label = label;
+  row.hint = hint;
+  std::erase(keys, std::string());
+  row.names = std::move(keys);
+  rows_.push_back(std::move(row));
+}
+
 void OptionsScreen::BuildControls() {
   Header("Mouse");
   Toggle("mnk_mode", "Keyboard and mouse", "Off: the game is played with a controller only.");
@@ -258,21 +278,29 @@ void OptionsScreen::BuildControls() {
     rows_.push_back(std::move(row));
   };
   Header("Keys on foot");
+  Fixed("Look around", "The mouse turns the soldier.", {"Mouse"});
   for (size_t i = 0; i < keybinds::kActions.size(); ++i) keys(i, false);
   Action("reset_foot", "Reset the keys on foot", "Gives every action on foot its standard key again.");
-  Header("Keys in vehicles");
-  for (size_t i = 0; i < keybinds::kVehicleActions.size(); ++i) {
-    if (keybinds::kVehicleActions[i].contexts & keybinds::kGround) keys(i, true);
-  }
+  // What a kind of vehicle has of its own, then what they all have.
+  const auto section = [&keys](auto&& belongs) {
+    for (size_t i = 0; i < keybinds::kVehicleActions.size(); ++i) {
+      if (belongs(keybinds::kVehicleActions[i].contexts)) keys(i, true);
+    }
+  };
+  Header("Keys in tanks, cars and boats");
+  Fixed("Turret and camera", "The mouse turns the turret or the gun, and the view.", {"Mouse"});
+  section([](unsigned c) { return (c & keybinds::kGround) && !(c & keybinds::kPilot); });
   Header("Keys in helicopters");
-  for (size_t i = 0; i < keybinds::kVehicleActions.size(); ++i) {
-    const unsigned contexts = keybinds::kVehicleActions[i].contexts;
-    if ((contexts & keybinds::kPilot) && !(contexts & keybinds::kGround)) keys(i, true);
-  }
+  Fixed("Roll and pitch", "The mouse to the sides rolls, forward and back pitches.", {"Mouse"});
+  section([](unsigned c) { return c == keybinds::kPilot; });
   Header("Keys for the UAV");
-  for (size_t i = 0; i < keybinds::kVehicleActions.size(); ++i) {
-    if (keybinds::kVehicleActions[i].contexts == keybinds::kUav) keys(i, true);
-  }
+  Fixed("Aim", "The mouse turns the view.", {"Mouse"});
+  Fixed("Fly", "The keys for accelerate, brake and turn above.",
+        {keybinds::DisplayName(keybinds::FirstKey("bfbc2_vkey_forward")), keybinds::DisplayName(keybinds::FirstKey("bfbc2_vkey_left")),
+         keybinds::DisplayName(keybinds::FirstKey("bfbc2_vkey_back")), keybinds::DisplayName(keybinds::FirstKey("bfbc2_vkey_right"))});
+  section([](unsigned c) { return c == keybinds::kUav; });
+  Header("Keys in every vehicle");
+  section([](unsigned c) { return (c & keybinds::kGround) && (c & keybinds::kPilot); });
   Action("reset_vehicle", "Reset the vehicle keys", "Gives every vehicle, helicopter and UAV action its standard key again.");
 
   Header("Keys of the program");
@@ -309,6 +337,9 @@ void OptionsScreen::BuildGameplay() {
   GameToggle(kOptAimAssist, "Aim assist", "Slows the aim near an enemy. For the controller.");
   Header("View");
   Slider("bfbc2_fov", "Field of view", "Degrees added to the game's own view. Aiming and scopes keep their zoom.",
+         Save::kLive, 0, 30, 1, "+%.0f", "Game");
+  Slider("bfbc2_vehicle_fov", "Field of view in vehicles",
+         "While driving or at a vehicle's gun. A tank's sight fills the screen at the game's own view; wider makes it smaller.",
          Save::kLive, 0, 30, 1, "+%.0f", "Game");
   Slider("bfbc2_camera_shake", "Camera shake", "From blasts and hits. 1.00 is the game's own.", Save::kLive, 0, 2, 0.05,
          "%.2f", "Off");
@@ -378,9 +409,13 @@ void OptionsScreen::BuildVideo() {
            Save::kLive, {"minimal", "simple", "advanced"}, {"Minimal", "Simple", "Advanced"});
   }
   Header("Match display");
-  Toggle("bfbc2_hud", "New look in the match", "Ammunition, squad, map and icons in the style of these menus. Off: as the game draws them.");
+  Toggle("bfbc2_hud", "New look in the match", "Crosshairs, ammunition, squad, map and icons in the style of these menus. Off: as the game draws them.");
   Slider("bfbc2_icon_size", "Icon size", "Flags, bombs, players and vehicles, on the map and in the world. 1.00 is the game's own.", Save::kLive,
          0.6, 2, 0.05, "%.2f");
+  if (rex::cvar::Query<bool>("bfbc2_hud")) {
+    Slider("bfbc2_prompt_size", "Prompt size", "What a match says on the screen: prompts, the bomb's bar, tips, points, awards and who killed whom.",
+           Save::kLive, 0.6, 1.6, 0.05, "%.2f");
+  }
   if (NativeRenderer() && rex::cvar::Query<bool>("bfbc2_hud")) {
     Colour("bfbc2_color_friendly", "Your team", "Players and vehicles of your team.");
     Colour("bfbc2_color_squad", "Your squad", "The players of your squad, their classes and vehicles.");
@@ -498,6 +533,43 @@ void OptionsScreen::BuildGraphics() {
   Toggle("native_x_renderer.pipeline_storage", "Keep the shader cache", "Fewer pauses after the first run.", Save::kNative);
 }
 
+void OptionsScreen::BuildCrosshair() {
+  if (!rex::cvar::Query<bool>("bfbc2_hud")) {
+    Header("Crosshair");
+    Toggle("bfbc2_hud", "New look in the match", "Crosshairs and hit markers can be chosen with it. Off: as the game draws them.");
+    return;
+  }
+  const bool ring = rex::cvar::GetFlagByName("bfbc2_crosshair_shotgun") == "circle";
+  Header("Crosshair");
+  Choice("bfbc2_crosshair", "Crosshair", "On foot, when you do not aim. Scopes and vehicles have their own sights.", Save::kLive,
+         {"classic", "t", "angled", "circle", "corners", "chevron", "dot"}, {"Classic", "T", "Angled", "Circle", "Corners", "Chevron", "Dot"});
+  Choice("bfbc2_crosshair_shotgun", "Shotguns", ring ? "Their pellets land in the circle." : "The same one as other weapons have.", Save::kLive,
+         {"circle", "same"}, {"Circle", "As other weapons"});
+  Colour("bfbc2_crosshair_color", "Colour", "Of every crosshair on foot, tools and launchers too.");
+  Slider("bfbc2_crosshair_opacity", "Opacity", "Lower lets more of the picture through.", Save::kLive, 0.2, 1, 0.05, "%.2f");
+  Slider("bfbc2_crosshair_size", "Length", "Of the lines. How far they open is the weapon's. 1.00 is the game's own.", Save::kLive, 0.4, 2.5, 0.1, "%.2f");
+  Slider("bfbc2_crosshair_width", "Thickness", "Of the lines.", Save::kLive, 1, 5, 0.5, "%.1f");
+  Toggle("bfbc2_crosshair_outline", "Dark edge", "Around the lines, so they can be seen on snow and sky. For the hit marker too.");
+  Toggle("bfbc2_crosshair_dot", "Dot in the middle", "Together with any crosshair.");
+  Toggle("bfbc2_crosshair_moves", "Opens with the spread", "Shows how far shots can stray while you move and fire. Off: it stands still.");
+  Colour("bfbc2_crosshair_reddot_color", "Red dot sights", "The dot in the glass of a red dot sight.");
+  Header("Hit marker");
+  Choice("bfbc2_hitmarker", "Hit marker", "Shown when you hit somebody.", Save::kLive, {"cross", "slim", "arrows", "circle", "dot", "off"},
+         {"Cross", "Slim", "Arrows", "Circle", "Dot", "Off"});
+  if (rex::cvar::GetFlagByName("bfbc2_hitmarker") != "off") {
+    Colour("bfbc2_hitmarker_color", "Hit", "The marker's colour for a hit.");
+    Toggle("bfbc2_hitmarker_kills", "Mark kills", "The marker is larger, stays longer and has a colour of its own for a kill. In multiplayer.");
+    if (rex::cvar::Query<bool>("bfbc2_hitmarker_kills")) Colour("bfbc2_hitmarker_kill_color", "Kill", "The marker's colour for a kill.");
+    Slider("bfbc2_hitmarker_size", "Size", "Of the hit marker. 1.00 is the game's own.", Save::kLive, 0.5, 2.5, 0.1, "%.2f");
+    Slider("bfbc2_hitmarker_time", "Time", "How long it stays, in seconds.", Save::kLive, 0.1, 1, 0.05, "%.2f s");
+  }
+  Header("Vehicles");
+  Toggle("bfbc2_sight_own_color", "Own colour for their sights", "Off: each vehicle has the game's colour.");
+  if (rex::cvar::Query<bool>("bfbc2_sight_own_color")) Colour("bfbc2_sight_color", "Vehicle sights", "Tanks, helicopters, guns and the UAV.");
+  Header("All of these");
+  Action("reset_crosshair", "Reset the crosshair", "Gives everything on this page its standard again.");
+}
+
 void OptionsScreen::BuildEffects() {
   const std::vector<std::string> states = {"game", "on", "off"}, names = {"Game", "On", "Off"};
   Header("Weather");
@@ -520,6 +592,7 @@ void OptionsScreen::Build() {
     case 2: BuildSound(); break;
     case 3: BuildVideo(); break;
     case 4: BuildGraphics(); break;
+    case kCrosshairTab: BuildCrosshair(); break;
     default: BuildEffects(); break;
   }
   // What a restart is needed for, here to do it.
@@ -649,6 +722,12 @@ void OptionsScreen::Accept(const Row& row) {
       for (const keybinds::Action& action : keybinds::kProgramActions) store_.Apply(action.cvar, action.keys);
       return;
     }
+    if (row.key == "reset_crosshair") {
+      for (const char* key : kCrosshairSettings) {
+        if (const auto* setting = rex::cvar::Find(key)) store_.Apply(key, setting->GetDefaultText());
+      }
+      return;
+    }
     if (row.key == "reset_colors") {
       for (const char* key : kMarkColors) {
         if (const auto* setting = rex::cvar::Find(key)) store_.Apply(key, setting->GetDefaultText());
@@ -660,7 +739,7 @@ void OptionsScreen::Accept(const Row& row) {
 }
 
 void OptionsScreen::Reset(const Row& row) {
-  if (row.save == Save::kGame || row.kind == Kind::kHeader || row.kind == Kind::kAction) return;
+  if (row.save == Save::kGame || row.kind == Kind::kHeader || row.kind == Kind::kAction || row.kind == Kind::kFixed) return;
   Sound(kSoundChange);
   if (row.kind == Kind::kKeys) {
     const keybinds::Action& action =
@@ -747,7 +826,7 @@ void OptionsScreen::DrawRow(const Row& row, float y, bool selected, ImGuiIO& io,
   }
   const int index = int(&row - rows_.data());
   const bool pressed = interactive && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-  const bool over = interactive && capture_ < 0 && Over(kLeft, y, kRight - kLeft, kRowHeight - 2) && mouse_y_ >= kRowsY && mouse_y_ < kRowsEnd;
+  const bool over = interactive && capture_ < 0 && Over(kLeft, y, kRight - kLeft, kRowHeight - 2) && mouse_y_ >= RowsY() && mouse_y_ < kRowsEnd;
   // The chosen row as in the game's pages: an orange plate, dark letters.
   const Stage stage = OnStage();
   look::Plate(stage, kLeft, y, kRight - kLeft, look::kPlate, selected, true, over);
@@ -836,9 +915,28 @@ void OptionsScreen::DrawRow(const Row& row, float y, bool selected, ImGuiIO& io,
     list_->AddCircleFilled(At(cx, middle), 11.5f * scale_, Color(10, 10, 10, 220));
     if (row.key.find("_flag_") != std::string::npos || row.key.find("_bomb_") != std::string::npos) {
       list_->AddQuad(At(cx, middle - 7), At(cx + 7, middle), At(cx, middle + 7), At(cx - 7, middle), color, 2.4f * scale_);
+    } else if (row.key == "bfbc2_crosshair_reddot_color") {
+      list_->AddCircleFilled(At(cx, middle), 4 * scale_, color);
+    } else if (row.key.find("_hitmarker_") != std::string::npos) {
+      for (const float x1 : {-1.f, 1.f}) {
+        for (const float y1 : {-1.f, 1.f}) list_->AddLine(At(cx + x1 * 2.5f, middle + y1 * 2.5f), At(cx + x1 * 6.5f, middle + y1 * 6.5f), color, 2 * scale_);
+      }
+    } else if (row.key.find("_crosshair_") != std::string::npos || row.key.find("_sight_") != std::string::npos) {
+      Box(cx - 8, middle - 1, 5, 2, color);
+      Box(cx + 3, middle - 1, 5, 2, color);
+      Box(cx - 1, middle - 8, 2, 5, color);
+      Box(cx - 1, middle + 3, 2, 5, color);
     } else {
       list_->AddTriangleFilled(At(cx, middle - 7), At(cx, middle + 2.6f), At(cx - 5.5f, middle + 5.5f), color);
       list_->AddTriangleFilled(At(cx, middle - 7), At(cx + 5.5f, middle + 5.5f), At(cx, middle + 2.6f), color);
+    }
+    return;
+  }
+  if (row.kind == Kind::kFixed) {
+    float x = kValueX;
+    for (const std::string& name : row.names) {
+      KeyCap(x, y + 5, name, false);
+      x += std::max(24.0f, Width(Upper(name), kSmall) + 14) + 8;
     }
     return;
   }
@@ -932,7 +1030,7 @@ void OptionsScreen::Move(int direction) {
   // The row and, going up, the header over it stay on the page.
   const int top = selected_ > 0 && rows_[size_t(selected_ - 1)].kind == Kind::kHeader ? selected_ - 1 : selected_;
   scroll_ = std::min(scroll_, float(top));
-  scroll_ = std::max(scroll_, float(selected_ - kRowsShown + 1));
+  scroll_ = std::max(scroll_, float(selected_ - RowsShown() + 1));
 }
 
 void OptionsScreen::Capture(ImGuiIO& io) {
@@ -1020,7 +1118,7 @@ void OptionsScreen::Input(ImGuiIO& io) {
   if (pressed({ImGuiKey_UpArrow, ImGuiKey_W}, true)) Move(-1);
   if (pressed({ImGuiKey_DownArrow, ImGuiKey_S}, true)) Move(1);
   if (io.MouseWheel != 0.0f) {
-    const float most = std::max(0.0f, float(int(rows_.size()) - kRowsShown));
+    const float most = std::max(0.0f, float(int(rows_.size()) - RowsShown()));
     scroll_ = std::clamp(scroll_ - std::round(io.MouseWheel * 3), 0.0f, most);
   }
   if (rows_.empty()) return;
@@ -1101,27 +1199,28 @@ void OptionsScreen::Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop) 
   KeyCap(x + 4, kTabsY + 4, "E", false);
 
   // The rows: the list glides to where it was scrolled.
-  const float most = std::max(0.0f, float(int(rows_.size()) - kRowsShown));
+  const float most = std::max(0.0f, float(int(rows_.size()) - RowsShown()));
   scroll_ = std::clamp(scroll_, 0.0f, most);
   scroll_shown_ += (scroll_ - scroll_shown_) * std::min(1.0f, io.DeltaTime * 18);
   if (std::abs(scroll_ - scroll_shown_) < 0.01f) scroll_shown_ = scroll_;
   const bool moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0 || io.MouseWheel != 0;
-  if (interactive && capture_ < 0 && drag_ < 0 && moved && Over(kLeft, kRowsY, kRight - kLeft, kRowsEnd - kRowsY)) {
-    const int row = int(std::floor((mouse_y_ - kRowsY) / kRowHeight + scroll_shown_));
+  if (interactive && capture_ < 0 && drag_ < 0 && moved && Over(kLeft, RowsY(), kRight - kLeft, kRowsEnd - RowsY())) {
+    const int row = int(std::floor((mouse_y_ - RowsY()) / kRowHeight + scroll_shown_));
     if (row >= 0 && row < int(rows_.size()) && row != selected_ && rows_[size_t(row)].kind != Kind::kHeader) {
       selected_ = row;
       store_.ClearStatus();
     }
   }
-  list_->PushClipRect(At(kLeft - 20, kRowsY), At(kRight + 4, kRowsEnd), true);
-  for (int i = std::max(0, int(scroll_shown_) - 1); i < int(rows_.size()) && i < int(scroll_shown_) + kRowsShown + 2; ++i) {
-    DrawRow(rows_[size_t(i)], kRowsY + (float(i) - scroll_shown_) * kRowHeight, i == selected_, io, interactive);
+  if (tab_ == kCrosshairTab) crosshair::Preview(OnStage(), kLeft, kRowsTop, kRight - kLeft, kPictureRows * kRowHeight - 8);
+  list_->PushClipRect(At(kLeft - 20, RowsY()), At(kRight + 4, kRowsEnd), true);
+  for (int i = std::max(0, int(scroll_shown_) - 1); i < int(rows_.size()) && i < int(scroll_shown_) + RowsShown() + 2; ++i) {
+    DrawRow(rows_[size_t(i)], RowsY() + (float(i) - scroll_shown_) * kRowHeight, i == selected_, io, interactive);
   }
   list_->PopClipRect();
   if (most > 0) {
-    const float height = kRowsEnd - kRowsY, thumb = height * kRowsShown / float(rows_.size());
-    Box(kRight + 10, kRowsY, 4, height, Color(255, 255, 255, 24));
-    Box(kRight + 10, kRowsY + (height - thumb) * scroll_shown_ / most, 4, thumb, Color(236, 140, 22));
+    const float height = kRowsEnd - RowsY(), thumb = height * RowsShown() / float(rows_.size());
+    Box(kRight + 10, RowsY(), 4, height, Color(255, 255, 255, 24));
+    Box(kRight + 10, RowsY() + (height - thumb) * scroll_shown_ / most, 4, thumb, Color(236, 140, 22));
   }
 
   // The prompts, which can be clicked too.
@@ -1141,7 +1240,7 @@ void OptionsScreen::Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop) 
   if (interactive && capture_ < 0 && visible_) {
     // A right click that took a key off a row is not Back as well.
     const bool on_key = !rows_.empty() && rows_[size_t(selected_)].kind == Kind::kKeys && mouse_x_ >= kValueX &&
-                        Over(kLeft, kRowsY, kRight - kLeft, kRowsEnd - kRowsY);
+                        Over(kLeft, RowsY(), kRight - kLeft, kRowsEnd - RowsY());
     if (back || (ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !on_key)) Close();
     else if (clicked_tab >= 0 && clicked_tab != tab_) Tab(clicked_tab);
     else if (change && !rows_.empty()) Accept(rows_[size_t(selected_)]);

@@ -416,6 +416,7 @@ void PageView::DrawPanel(const Canvas& c, const Panel& panel, float x, float w, 
     const std::string text = FieldText(Field(*item, 1));
     if (kind == "button") {
       // A choice in a text: its key, its words.
+      if (item != panel.items.front() && Field(**(std::ranges::find(panel.items, item) - 1), 0) == "choice") y += 8;
       const uint32_t code = uint32_t(Int(Field(*item, 1)));
       const bool over = c.Over(in, y, iw, look::kPlate + 4), here = Field(*item, 3) == "1";
       const std::string key = KeyOf(code);
@@ -425,6 +426,20 @@ void PageView::DrawPanel(const Canvas& c, const Panel& panel, float x, float w, 
       look::KeyCap(s, in + iw - cap - 10, y + 7, key);
       c.Take(in, y, iw, look::kPlate + 4, MakeAction(UiAction::kPrompt, 0, code));
       y += look::kPlate + 8;
+      continue;
+    }
+    if (kind == "choice") {
+      // One of several: a mark, its words. The key that enters takes the marked one along.
+      const uint32_t code = uint32_t(Int(Field(*item, 1)));
+      const bool over = c.Over(in, y, iw, look::kPlate), here = Field(*item, 3) == "1";
+      s.Box(in, y, iw, look::kPlate, s.Color(255, 255, 255, over ? 40 : here ? 28 : 14));
+      if (here) s.Box(in, y, 3, look::kPlate, c.orange);
+      const float cy = y + look::kPlate * 0.5f;
+      s.list->AddCircle(s.At(in + 19, cy), 6.5f * s.scale, here ? c.orange : c.grey, 0, 1.6f * s.scale);
+      if (here) s.list->AddCircleFilled(s.At(in + 19, cy), 3.4f * s.scale, c.orange);
+      look::Words(s, in + 36, y, iw - 46, look::kPlate, Upper(FieldText(Field(*item, 2))), here ? c.white : c.grey);
+      c.Take(in, y, iw, look::kPlate, MakeAction(UiAction::kPrompt, 0, code));
+      y += look::kPlate + 4;
       continue;
     }
     if (text.empty()) continue;
@@ -524,6 +539,9 @@ void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool
   UiBridge& bridge = GetUiBridge();
   const double now = ImGui::GetTime();
   const bool raw = bridge.raw.load();
+  // "Starting the game, please wait" says no more than the map's page: that one stands alone.
+  behind_ = !frontend && !bridge.level_there.load() && !dialog_.lines.empty() && dialog_.lines.front()[0] == "dialog" &&
+            Field(dialog_.lines.front(), 3) == "1";
   if (page_up() || dialog_up() || menus_up) known_ = now;
   // A level that loads: the game's screen for it does not show, nor does the moment before and after it.
   const bool loads = !frontend && !bridge.level_there.load();
@@ -553,8 +571,14 @@ void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool
   }
   const Doc& doc = keep ? cover_ : page_;
   const bool page = !doc.lines.empty() && !menus_up;
-  // Between two pages, too, the game's own do not show.
-  const bool between = now - known_ < 1.5 && now - updated_ < 0.5;
+  // Between two pages, too, the game's own do not show; also while the game stands still because it reads something.
+  if (frontend && now - updated_ > 0.2 && gone_ >= 0 && now - gone_ < 20) known_ += ImGui::GetIO().DeltaTime;
+  const bool between = now - known_ < 1.5 && (now - updated_ < 0.5 || (gone_ >= 0 && now - gone_ < 20));
+  if (page || menus_up || !frontend || !between) gone_ = -1;
+  else if (gone_ < 0) gone_ = now;
+  // Back was pressed and the page is still the same.
+  if (const uint32_t on = bridge.back_sheet.load(); on != back_seen_) back_seen_ = on, back_at_ = now;
+  if (!page || !frontend || !back_seen_ || page_.version != back_seen_ || dialog_up() || now - back_at_ > 8) back_at_ = -1;
   if (raw || (!page && !(frontend && !menus_up && between)) || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) {
     fade_ = 0;
     if (!page) shown_.clear();
@@ -596,6 +620,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(8, 8, 8, page ? cover ? 150 : 176 : 90));
   }
   if (!page || !title) {
+    if (gone_ >= 0 && ImGui::GetTime() - gone_ > 0.2) look::Busy(StageOf(list, io.DisplaySize, 1), FieldText("@PC_LOADING"));
     ImGui::End();
     return;
   }
@@ -644,7 +669,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
       lists.back().rows.push_back(std::move(row));
     } else if (kind == "panel") {
       panels.push_back({Field(line, 1), std::max(0.1f, Real(Field(line, 2), 1)), {}});
-    } else if (kind == "head" || kind == "text" || kind == "pair" || kind == "bar" || kind == "note" || kind == "image" || kind == "button") {
+    } else if (kind == "head" || kind == "text" || kind == "pair" || kind == "bar" || kind == "note" || kind == "image" || kind == "button" || kind == "choice") {
       if (!panels.empty()) panels.back().items.push_back(&line);
       else if (kind == "button") buttons.push_back(&line);
       else notes.push_back(&line);
@@ -770,6 +795,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     c.Take(areas[i].x, areas[i].y, areas[i].z, areas[i].w, MakeAction(UiAction::kPrompt, 0, uint32_t(Int(Field(*prompts[i], 1)))));
   }
   if (!cover) look::Hint(s, FieldText(about), hint);
+  if (back_at_ >= 0 && ImGui::GetTime() - back_at_ > 0.3) look::Busy(s, FieldText("@PC_LOADING"));
   ImGui::End();
 }
 

@@ -80,6 +80,9 @@ REXCVAR_DEFINE_BOOL(bfbc2_effects_tick, true, "BFBC2",
 REXCVAR_DEFINE_DOUBLE(bfbc2_fov, 0.0, "BFBC2",
                       "Degrees added to the camera's field of view (0 the game's own; aiming and scopes keep their zoom)")
     .range(0.0, 30.0);
+REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_fov, 0.0, "BFBC2",
+                      "Degrees added to the field of view while driving or at a vehicle's gun (0 the game's own)")
+    .range(0.0, 30.0);
 REXCVAR_DEFINE_DOUBLE(bfbc2_camera_shake, 1.0, "BFBC2",
                       "Camera shake strength from hits and blasts (1 the game's own, 0 none)")
     .range(0.0, 2.0);
@@ -125,6 +128,11 @@ REXCVAR_DEFINE_BOOL(bfbc2_vehicle_invert_y, false, "BFBC2", "Invert the mouse's 
 // Register the same defaults that the DLLs and the in-game reset buttons use.
 static const bool vehicle_keys_registered = [] {
   for (const auto& action : bfbc2::keybinds::kVehicleActions) {
+    rex::cvar::Registered<std::string> setting{
+        rex::cvar::Definition<std::string>(action.cvar, action.keys, action.label)};
+  }
+  for (const auto& action : bfbc2::keybinds::kActions) {
+    if (!std::string_view(action.cvar).starts_with("bfbc2_")) continue;  // the others are the input system's
     rex::cvar::Registered<std::string> setting{
         rex::cvar::Definition<std::string>(action.cvar, action.keys, action.label)};
   }

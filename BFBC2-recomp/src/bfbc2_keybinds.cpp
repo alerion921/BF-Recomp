@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <tuple>
 #include <utility>
 
 #include <rex/cvar.h>
@@ -16,6 +17,8 @@ REXCVAR_DEFINE_STRING(bfbc2_key_matches, "F9", "BFBC2", "Key: host or join a mat
 REXCVAR_DEFINE_STRING(bfbc2_key_profile, "F8", "BFBC2", "Key: measure for 20 seconds where the time of a frame goes, into the log");
 REXCVAR_DEFINE_STRING(bfbc2_key_report, "Ctrl+F12", "BFBC2", "Key: write what every thread does into the log, after a freeze");
 REXCVAR_DEFINE_BOOL(bfbc2_pc_layout_v2, false, "BFBC2", "PC binding migration completed");
+
+REXCVAR_DEFINE_BOOL(bfbc2_pc_layout_v3, false, "BFBC2", "The PC version's own keys given to actions that the player left alone");
 
 namespace bfbc2::keybinds {
 namespace {
@@ -196,13 +199,8 @@ static void MigratePcLayout() {
     restore("keybind_left_shoulder");
     restore("keybind_right_shoulder");
   }
-  if (matches("keybind_dpad_down", "Down,5") && matches("keybind_back", "Tab,Q") &&
-      !taken("5", "keybind_dpad_down")) {
-    restore("keybind_dpad_down");
-    restore("keybind_back");
-  }
+  if (matches("keybind_dpad_down", "Down,5") && !taken("5", "keybind_dpad_down")) restore("keybind_dpad_down");
   for (const auto& [row, legacy] : {std::pair{"keybind_a", "Return,Space"},
-                                   std::pair{"keybind_y", "1,2,WheelUp,WheelDown"},
                                    std::pair{"keybind_rstick_press", "C,Control"},
                                    std::pair{"keybind_dpad_left", "Left,3"},
                                    std::pair{"keybind_dpad_right", "Right,4"}}) {
@@ -225,8 +223,88 @@ static void MigratePcLayout() {
   rex::cvar::SetFlagByName("bfbc2_pc_layout_v2", "true");
 }
 
+// Rows as an earlier version of this program had written them get the PC version's keys, once. A row that the player
+// changed stays, and so does a key that he gave to something else.
+static void MigrateGadgetKeys() {
+  const auto saved = [](const char* row) {
+    const auto* setting = rex::cvar::Find(row);
+    return setting && setting->GetLayer() >= rex::SettingLayer::kFile;
+  };
+  const auto taken = [&](std::string_view key) {
+    return std::ranges::any_of(kActions, [&](const Action& a) {
+      const auto keys = saved(a.cvar) ? BoundKeys(a.cvar) : std::vector<std::string>();
+      return std::ranges::find(keys, key) != keys.end();
+    });
+  };
+  // The gadgets without a key of their own.
+  for (const auto& [row, left, key] : {std::tuple{"keybind_dpad_left", "Left", "3"}, std::tuple{"keybind_dpad_right", "Right", "4"},
+                                       std::tuple{"keybind_dpad_down", "Down", "6"}}) {
+    if (saved(row) && BoundKeys(row) == ParseKeys(left) && !taken(key)) rex::cvar::SetFlagByName(row, std::string(key) + "," + left);
+  }
+  // 1 was the primary weapon's and 2 the sidearm's.
+  if (saved("bfbc2_fkey_primary") && saved("bfbc2_fkey_sidearm") && BoundKeys("bfbc2_fkey_primary") == ParseKeys("1") &&
+      BoundKeys("bfbc2_fkey_sidearm") == ParseKeys("2")) {
+    rex::cvar::SetFlagByName("bfbc2_fkey_primary", "2");
+    rex::cvar::SetFlagByName("bfbc2_fkey_sidearm", "1");
+  }
+  rex::cvar::SetFlagByName("bfbc2_pc_layout_v3", "true");
+}
+
+constexpr const char* kBackKeys[] = {"bfbc2_fkey_spot", "bfbc2_fkey_scoreboard", "bfbc2_fkey_special"};
+constexpr const char* kSwitchKeys[] = {"bfbc2_fkey_next_weapon", "bfbc2_fkey_primary", "bfbc2_fkey_sidearm"};
+
+// Keys that the player gave the pad's shared buttons before each action had its own.
+static void SplitSharedKeys() {
+  const auto own = [](const auto& rows) {
+    return std::ranges::any_of(rows, [](const char* row) {
+      const auto* setting = rex::cvar::Find(row);
+      return setting && setting->GetLayer() >= rex::SettingLayer::kFile;
+    });
+  };
+  const auto given = [](const char* row, const char* standard) {
+    const auto* setting = rex::cvar::Find(row);
+    auto keys = setting && setting->GetLayer() >= rex::SettingLayer::kFile ? BoundKeys(row) : std::vector<std::string>();
+    auto sorted = keys, usual = ParseKeys(standard);
+    std::ranges::sort(sorted);
+    std::ranges::sort(usual);
+    return sorted == usual ? std::vector<std::string>() : keys;
+  };
+  if (auto keys = given("keybind_back", "Q,Tab,5"); !keys.empty() && !own(kBackKeys)) {
+    if (std::erase(keys, "Tab")) rex::cvar::SetFlagByName("bfbc2_fkey_scoreboard", "Tab");
+    if (!keys.empty()) {
+      const auto spot = std::ranges::find(keys, "Q");
+      const size_t at = spot == keys.end() ? 0 : size_t(spot - keys.begin());
+      rex::cvar::SetFlagByName("bfbc2_fkey_spot", keys[at]);
+      keys.erase(keys.begin() + std::ptrdiff_t(at));
+      if (!keys.empty()) rex::cvar::SetFlagByName("bfbc2_fkey_special", JoinKeys(keys));
+    }
+  }
+  if (auto keys = given("keybind_y", "WheelUp,WheelDown,1,2"); !keys.empty() && !own(kSwitchKeys)) {
+    if (std::erase(keys, "1")) rex::cvar::SetFlagByName("bfbc2_fkey_sidearm", "1");
+    if (std::erase(keys, "2")) rex::cvar::SetFlagByName("bfbc2_fkey_primary", "2");
+    if (!keys.empty()) rex::cvar::SetFlagByName("bfbc2_fkey_next_weapon", JoinKeys(keys));
+  }
+}
+
+void ShareKeys() {
+  const auto share = [](const char* row, const auto& actions) {
+    if (!rex::cvar::Find(row)) return;
+    std::vector<std::string> keys;
+    for (const char* action : actions) {
+      for (std::string& key : BoundKeys(action)) {
+        if (std::ranges::find(keys, key) == keys.end()) keys.push_back(std::move(key));
+      }
+    }
+    if (const std::string text = JoinKeys(keys); text != rex::cvar::GetFlagByName(row)) rex::cvar::SetFlagByName(row, text);
+  };
+  share("keybind_back", kBackKeys);
+  share("keybind_y", kSwitchKeys);
+}
+
 void ApplyDefaults() {
   if (!rex::cvar::Query<bool>("bfbc2_pc_layout_v2")) MigratePcLayout();
+  SplitSharedKeys();
+  if (!rex::cvar::Query<bool>("bfbc2_pc_layout_v3")) MigrateGadgetKeys();
   auto apply_defaults = [](const auto& actions) {
     for (const auto& action : actions) {
       const auto* setting = rex::cvar::Find(action.cvar);
@@ -261,6 +339,7 @@ void ApplyDefaults() {
 }
 
 void ReleaseLookKeys() {
+  ShareKeys();
   constexpr const char* kLook[] = {"keybind_rstick_up", "keybind_rstick_down", "keybind_rstick_left",
                                    "keybind_rstick_right"};
   std::vector<std::string> taken;

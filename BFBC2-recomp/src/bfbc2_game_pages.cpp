@@ -102,6 +102,7 @@ struct Builder {
     if (count < 1) return 0;
     NavList& list = Nav_(size_t(id));
     list.selected = selected;
+    list.menu = menu;
     list.off.assign(size_t(count), false);
     out.List(id, title, focus, weight, {});
     std::string hint;
@@ -155,6 +156,7 @@ struct Builder {
   }
 
   void Tabs() {
+    if (nav.tabs) return;  // the page gave its own (the results between two rounds)
     for (uint32_t at : {page, owner}) {
       for (int up = 0; up < 3 && apt.Defined(at); ++up) {
         at = apt.Member(at, "_parent");
@@ -164,8 +166,11 @@ struct Builder {
         if (!Shown(apt, tabs)) return;
         nav.tab = int(apt.Number(tabs, "currentTab", 0));
         nav.tabs = count;
+        nav.tab_owner = tabs;
+        nav.tab_name = "currentTab";
+        const int shown = place.tab_goal >= 0 ? place.tab_goal : nav.tab;
         for (int i = 0; i < count; ++i) {
-          out.Line({"tab", apt.String(apt.Member(apt.At(names, i), "txt")), i == nav.tab ? "1" : "0"});
+          out.Line({"tab", apt.String(apt.Member(apt.At(names, i), "txt")), i == shown ? "1" : "0"});
         }
         return;
       }
@@ -272,7 +277,7 @@ struct Builder {
       out.Line({"head", "@PC_FINISHED"});
       constexpr std::pair<const char*, int> kLevels[] = {
           {"@MENU_DIFFICULTY_EASY", 11}, {"@MENU_DIFFICULTY_NORMAL", 5}, {"@MENU_DIFFICULTY_HARD", 6}};
-      for (const auto& [name, at] : kLevels) out.Pair(name, Value(apt, found, at) != 0 ? "@PC_YES" : "@PC_NO");
+      for (const auto& [name, at] : kLevels) out.Pair(name, Value(apt, found, at) != 0 ? "PC_YES" : "@PC_NO");
     }
     return true;
   }
@@ -740,6 +745,7 @@ struct Builder {
     const uint32_t entries = apt.Member(menu, "_entries");
     NavList& list = Nav_(0);
     list.selected = int(apt.Number(menu, "_cur_sel", 0));
+    list.menu = menu;
     list.off.assign(size_t(apt.Length(entries)), false);
     out.List(0, "", !members, 1, {});
     for (int i = 0; i < apt.Length(entries); ++i) {
@@ -843,6 +849,7 @@ struct Builder {
     Title(crate ? "@VERTICAL_SINGLEPLAYER" : Mode(), crate ? "@PC_WEAPON_CRATE" : "@MP_KIT_SELECTION");
     const uint32_t heads = apt.Member(owner, "slotsHeaders");
     if (!crate) out.Line({"loadout"});
+    if (!crate) nav.slots = owner;
     if (!crate) out.Line({"figure", apt.String(Game("kitImage$" + Text(apt, Chosen(apt.At(slots, 0)), 0)))});
     nav.focus = int(apt.Number(owner, "curSlot", 0));
     std::string chosen;
@@ -945,7 +952,10 @@ struct Builder {
     if (count > 1) {
       nav.tabs = count;
       nav.tab = current;
-      for (int i = 0; i < count; ++i) out.Line({"tab", apt.String(apt.Member(apt.At(tabs, i), "txt")), i == current ? "1" : "0"});
+      nav.tab_owner = place.root;
+      nav.tab_name = "curNav";
+      const int shown = place.tab_goal >= 0 ? place.tab_goal : current;
+      for (int i = 0; i < count; ++i) out.Line({"tab", apt.String(apt.Member(apt.At(tabs, i), "txt")), i == shown ? "1" : "0"});
     }
     std::string name;
     if (apt.TypeOf(place.menu) == apt::kTypeArray) name = Text(apt, place.menu, 1);
@@ -956,7 +966,7 @@ struct Builder {
     const bool ready = apt.Number(place.root, "gameIsReady", 0) != 0;
     const uint32_t decision = apt.Member(place.root, "squadDecision");
     const double left = apt.Number(Game("autoJoinTimer"), 0);
-    if (ready && apt.Defined(decision)) out.Line({"wait", "1", "@PC_JOINING"});
+    if (ready && (apt.Defined(decision) || apt.Defined(apt.Member(place.root, "sentEnterInGame")))) out.Line({"wait", "1", "@PC_JOINING"});
     else if (ready && left > 0) out.Line({"wait", "1", "@PC_AUTOJOIN\x1f" + Whole(left)});
     else out.Line({"wait", ready ? "1" : "-1", ready ? "@PC_MAP_READY" : "@PC_LOADING_MAP"});
     return true;
@@ -968,14 +978,16 @@ struct Builder {
     TeamKeys(apt, true, team, objective);
     out.Panel(team);
     out.Line({"text", objective});
+    // The game took the answer about a squad for Enter; here it is chosen first, then the match is entered.
     if (apt.Number(place.root, "showSquadQuestion", 0) != 0) {
       const uint32_t decision = apt.Member(place.root, "squadDecision");
+      const int chosen = apt.Defined(decision) ? int(apt.Number(decision, 1)) : place.squad;
       out.Line({"head", "@MP_LOADING_JOIN_SQUAD_QUESTION"});
       out.Line({"note", "@MP_LOADING_JOIN_SQUAD_TIP"});
-      const int took = apt.Defined(decision) ? int(apt.Number(decision, -1)) : -1;
-      out.Line({"button", std::to_string(apt::kA), "@MP_LOADING_SQUAD_YESJOIN", took != 0 ? "1" : "0"});
-      out.Line({"button", std::to_string(apt::kB), "@MP_LOADING_SQUAD_NODONT", took == 0 ? "1" : "0"});
-    } else {
+      out.Line({"choice", std::to_string(apt::kUp), "@MP_LOADING_SQUAD_YESJOIN", chosen != 0 ? "1" : "0"});
+      out.Line({"choice", std::to_string(apt::kDown), "@MP_LOADING_SQUAD_NODONT", chosen == 0 ? "1" : "0"});
+    }
+    if (apt.Number(place.root, "gameIsReady", 0) != 0 && !apt.Defined(apt.Member(place.root, "sentEnterInGame"))) {
       out.Line({"button", std::to_string(apt::kA), "@BUTTON_SPAWN", "1"});
     }
   }
@@ -1235,7 +1247,10 @@ std::string Dialog(Apt& apt, bool& raw) {
       const uint32_t button = apt.At(buttons, i);
       const std::string which = apt.String(apt.Member(button, "which"));
       const uint32_t code = which == "a" ? apt::kA : which == "b" ? apt::kB : which == "y" ? apt::kY : apt::kX;
-      out.Line({"button", std::to_string(code), Key(apt.String(apt.Member(button, "txt")))});
+      std::string label = apt.String(apt.Member(button, "txt"));
+      // "Are you sure" is answered with yes or no.
+      if (title == "DIALOG_TITLE_CONFIRM") label = label == "BUTTON_OK" ? "PC_YES" : label == "BUTTON_CANCEL" ? "PC_NO" : label;
+      out.Line({"button", std::to_string(code), Key(label)});
     }
   }
   return out.Take();

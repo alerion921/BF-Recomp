@@ -66,6 +66,14 @@ namespace look {
 // From the left edge; a menu's width; a row with its gap; the size of a row's words.
 inline constexpr float kLeft = 66, kRight = 1214, kMenu = 420, kRow = 34, kPlate = 32, kText = 18, kTop = 130, kPromptY = 648;
 
+// The place in a line that is typed: the caret and the other end of what is selected, in bytes, and the first one shown.
+struct LineEdit {
+  std::string id;
+  size_t at = 0, mark = 0, first = 0;
+  bool drag = false;
+  double moved = 0;  // the caret does not blink right after a step
+};
+
 struct Ink {
   ImU32 orange, white, grey, dark, faint, red, note;
 };
@@ -85,9 +93,12 @@ float KeyWidth(const Stage& s, const std::string& key);
 void Arrow(const Stage& s, float x, float y, bool right, ImU32 color);
 // A kit's sign around its middle, 12 units high at size 1: 0 assault, 1 engineer, 2 recon, 4 medic, below 0 a cross for dead.
 void KitSign(const Stage& s, float x, float y, int kit, ImU32 color, float size = 1);
-// A line to type into, with its name above it. hint: shown while it is empty.
-void Field(const Stage& s, float x, float y, float w, const std::string& name, const std::string& text, bool here, bool over,
-           const std::string& hint = {});
+// A line to type into, with its name above it. hint: shown while it is empty. edit: where in it one is, while it has the
+// keys.
+void Field(const Stage& s, float x, float y, float w, const std::string& name, const std::string& text, const LineEdit* edit,
+           bool over, const std::string& hint = {});
+// A box in the middle of the screen while something loads.
+void Busy(const Stage& s, const std::string& text);
 // A bar that fills, or runs when part is below 0.
 void Progress(const Stage& s, float x, float y, float w, float part);
 // A tick box's square.
@@ -106,9 +117,12 @@ void HalfSheet(const Stage& s, const ImVec2& size);
 
 }  // namespace look
 
-// What is typed goes to the end of text: letters, Backspace, Ctrl+Backspace, Ctrl+V. most: its longest, in bytes.
-// allowed: which characters, all of them without it. True when it changed.
-bool TypeInto(ImGuiIO& io, std::string& text, size_t most, bool (*allowed)(char) = nullptr);
+// A line as in every PC program: the caret with a click, the arrows, Home and End; selecting with the mouse, Shift, a
+// double click and Ctrl+A; Ctrl+C, X and V. x and w: the line's box, mx: the pointer; press: it was clicked in this
+// frame. most: its longest, in bytes. allowed: which characters, all of them without it. secret: shown as stars and not
+// copied. True when it changed.
+bool TypeInto(const Stage& s, ImGuiIO& io, look::LineEdit& edit, float x, float w, float mx, bool press, std::string& text,
+              size_t most, bool (*allowed)(char) = nullptr, bool secret = false);
 
 // A window over the whole screen that the menus draw on; End() follows in any case. mouse: it takes the mouse for
 // itself. Without it the mouse goes on to the game's side: the game's pages and questions are clicked there

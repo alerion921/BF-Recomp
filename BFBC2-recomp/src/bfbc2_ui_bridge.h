@@ -180,6 +180,77 @@ struct UiBridge {
     bool flag_blinks[8];
     bool capture, capture_own;
     float capture_part;
+    bool rush, attacking;    // the head has the attackers' tickets (their side's) and the crates
+    int8_t crate[2];         // -1 not there, 0 whole, 1 armed, 2 destroyed
+    char prompt[48];         // what the use key does here (a text key), under the crosshair; empty: nothing
+    float prompt_fade;       // 0 to 1
+    bool work;               // it takes time (a charge is armed or disarmed), and how much of it is done
+    float work_part;
+    // Who killed whom: all of the match's at the top, the player's own in the middle. side: 0 nobody's, 1 the squad,
+    // 2 the own team, 3 the enemy.
+    struct Kill {
+      char who[36], whom[36], by[52];  // by: a text key with what goes into it
+      int8_t who_side, whom_side;
+      float y, fade;                   // from the first row's place, in stage units; 0 to 1
+    };
+    int feed_count, own_count;
+    Kill feed[4], own[3];
+    char score[72];          // what the last points were for (a text key with what goes into it)
+    float score_fade;
+    int total;               // the points of several in a row; 0: not shown
+    // After a death: who it was, and the game's tip.
+    struct Killer {
+      bool shown, suicide, nemesis;
+      char name[36], rank[48], rank_picture[96];
+      float health;          // 0 to 1
+      int8_t kit;            // as a mate's; -1: not known
+      char weapon[52], weapon_picture[96];
+      char special[2][52], special_picture[2][96];
+      char tip[2][600];      // its heading, its words
+    } killer;
+    bool killed;             // the screen after a death is up; the squad is at another place on it
+    // Under what the use key does: up to two things that lie there, or the kit (a mate's number; -1: none).
+    struct Item {
+      char name[52], picture[96];
+    } item[2];
+    int8_t item_kit;
+    bool prompt_plain;       // it only says something: no key does it
+    struct Vehicle {
+      bool shown, repair;
+      char name[40], picture[96];
+      int health, seats;     // percent
+      struct Seat {
+        char name[36];       // empty: free
+        int8_t side, kind;   // as Kill's; 1 driver, 2 gunner, 3 passenger
+        bool locked;
+      } seat[5];
+    } vehicle;
+    bool deathmatch;         // four squads: their kills, how many win, which is the own one
+    int kills[4], kills_to_win, own_squad;
+    bool hardcore;           // no map: its head alone, at the bottom
+    int8_t place;            // where the player's controls are (bfbc2::g_place): which keys count
+    struct Hint {
+      char text[72];
+      int8_t input;          // the pad's input that the game means (InputNodeType); -1: none
+    } hint[2];
+    float hint_fade;
+    char notice[240];        // the server's or a mission's words, in the middle at the top
+    float notice_fade;
+    char counter[96], counter_left[24];
+    bool last_man;
+    char revived[72];
+    float revived_fade;
+    float lock;              // a missile's lock, 0 to 1
+    char award[128], award_picture[96], award_rank[12];
+    float award_fade;
+    int8_t order;            // a rush round begins: 1 attack, 2 defend
+    float order_fade;
+    char timer[24], best[24];  // the round's time in co-op
+    int8_t outcome;          // the round is over: 1 won, 2 lost
+    char outcome_text[64];
+    char mission[96], mission_more[4][96];  // the campaign's messages
+    bool mission_done, mission_death;
+    float mission_fade;
   };
   std::atomic_flag hud_lock = ATOMIC_FLAG_INIT;
   Hud hud{};
@@ -187,12 +258,59 @@ struct UiBridge {
   std::atomic<bool> hud_on{false};          // the setting (bfbc2_hud): the game's own parts are hidden
   std::atomic<bool> conquest{false};        // the match is about flags (else bombs, or the campaign's objectives)
   std::atomic<float> icon_size{1};          // of the icons on the small map and in the world (bfbc2_icon_size)
+  std::atomic<float> prompt_size{1};        // of what the match says on the screen (bfbc2_prompt_size)
+
+  // What the soldier aims with, read more often than the rest (hud::PollSight), for bfbc2_crosshair.cpp.
+  struct Sight {
+    enum Kind : int8_t { kNone, kCross, kRing, kSmall, kLadder, kBrackets, kRocket, kTool, kMedkit, kMortar, kCruise, kBomb };
+    bool up;                 // the game shows its crosshairs
+    int8_t kind;             // kNone: the game's own sight is up, or none
+    int8_t aim;              // on 0 nobody, 1 a friend, 2 an enemy, 3 a friend where it does not fire
+    bool dot, red_dot, friendly;  // a dot in the middle; the dot of a red dot sight; the sign for a friend
+    float spread;            // from the middle to the middle of the lines, in stage units
+    float alpha, dot_alpha;
+    float arc, arc_alpha;    // what a tool mends or heals: how whole it is, 0 to 1
+    int8_t arc_change;       // 1 it gets more, -1 less
+    float load;              // the mortar's, 0 to 1; below 0: it cannot fire there
+    // Where hits on the soldier or the vehicle came from: turned from straight ahead, clockwise, in degrees.
+    struct Blow {
+      float turn, size, fade;
+      bool vehicle;
+    } blow[6];
+    int blow_count;
+  };
+  Sight sight{};                            // under hud_lock
+  std::atomic<uint32_t> sight_hits{0}, sight_kills{0};  // counted: the soldier hit somebody, killed an enemy
+  std::atomic<uint32_t> sight_color{0};     // of the vehicles' sights, 0x1RRGGBB; 0: the game's own
+
+  // What is on the screen whatever the match does: what is said, the names at the campaign's start, "saving".
+  struct Extra {
+    char subtitle[2][256];   // text keys, or the words
+    float subtitle_fade;
+    char credits[2][10][48];
+    float credits_fade[2];
+    char note[48];           // the game saves, or a picture was taken
+    float note_fade;
+    bool turning;            // it goes on
+    float paused;            // the console's own menu is over the game: 0 to 1
+    struct Gadget {
+      char name[52], picture[96];
+      int part, slot;        // percent; the game's number of its place
+    } gadget[4];
+    int gadgets;
+    float gadgets_fade;
+    float meter, meter_fade;  // a mission's bar, 0 to 1
+    bool meter_number;        // it is a number
+  };
+  Extra extra{};                            // under hud_lock
+  std::atomic<bool> extra_up{false};
 
   // Where the pointer is on the stage while the game's menus have it.
   std::atomic<float> pointer_x{-1}, pointer_y{-1};
   // Where the program's own menus see it, on the same stage: known before it moves on a page that just opened.
   std::atomic<float> mouse_x{-1}, mouse_y{-1};
   // Counted at each update of the game's interface.
+  std::atomic<uint32_t> back_sheet{0};  // the page's sheet that Back was pressed on: until another one comes it loads
   std::atomic<uint32_t> updates{0};
   // What the pointer is over in the game's menu, in stage units (1280 x 720).
   std::atomic<bool> hover{false};

@@ -18,6 +18,7 @@ void Form::Reset(std::string_view first) {
   scrolls_.clear();
   items_.clear();
   typing_ = was_typing_ = false;
+  edit_ = {};
 }
 
 void Form::Begin(const Stage& stage, ImGuiIO& io, bool on) {
@@ -142,11 +143,18 @@ bool Form::Text(std::string_view id, float x, float y, float w, const std::strin
                 const std::string& hint, bool (*allowed)(char), bool secret, bool* done) {
   const float h = name.empty() ? 36.f : 58.f;
   const bool over = Add(id, x, y, w, h, true, false), here = here_ == id;
-  look::Field(s_, x, y, w, name, secret ? std::string(text.size(), '*') : text, here && on_, over, hint);
-  if (!here || !on_) return false;
-  typing_ = true;
-  if (done) *done = accept_;
-  return TypeInto(*io_, text, most, allowed);
+  const bool types = here && on_;
+  bool changed = false;
+  if (types) {
+    typing_ = true;
+    if (done) *done = accept_;
+    if (edit_.id != id) edit_ = {std::string(id), text.size(), text.size()};
+    changed = TypeInto(s_, *io_, edit_, x, w, mx_, over && click_, text, most, allowed, secret);
+  } else if (edit_.id == id && on_) {
+    edit_ = {};
+  }
+  look::Field(s_, x, y, w, name, secret ? std::string(text.size(), '*') : text, types ? &edit_ : nullptr, over, hint);
+  return changed;
 }
 
 bool Form::Tick(std::string_view id, float x, float y, float w, const std::string& name, bool& on) {

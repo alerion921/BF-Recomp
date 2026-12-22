@@ -1109,6 +1109,12 @@ void PcPages::DrawFiles(const Shown& c) {
     c.s.WriteWrapped(px, 470, pw, only_files_ ? "The game can start now." : "What was installed is used after a restart.", 18, c.note);
     if (missing >= 0 && form_.Button("restart", px, 514, pw, only_files_ ? "Start the game" : "Restart the game now", false, 'c', 42)) rex::app::RequestRestart();
   }
+  // Given away without the game's code (bfbc2_starter.cpp): an update with a program of its own goes through the starter,
+  // which builds it in.
+  if (install::HasStarter() && !progress.running && !progress.restart) {
+    c.s.WriteWrapped(px, 470, pw, "Title Update 6, Multiplayer Update 3 and the plugin have to be built into the game. The game closes for that.", 16, c.grey);
+    if (form_.Button("starter", px, 520, pw, "Add them to the game", progress.picking, 'c', 42) && install::OpenStarter()) rex::app::RequestShutdown(0);
+  }
   const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_Escape, "ESC", only_files_ ? "QUIT" : "BACK"}});
   if (key == 1) Back();
 }

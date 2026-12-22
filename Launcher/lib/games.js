@@ -133,7 +133,8 @@ function xenonGame(o) {
     const st = loadState(root, o.id);
     const exe = path.join(L.app, o.exe);
     return {
-      source: rec.trees.every((t) => exists(path.join(root, t))),
+      // A copy for Bad Company 2 alone has only a tool of bf1943-recomp's.
+      source: rec.trees.every((t) => exists(path.join(root, t)) && (t !== 'bf1943-recomp' || exists(path.join(root, t, 'CMakeLists.txt')))),
       data: st.data || null,
       dataOk: !!st.data && exists(path.join(st.data, 'default.xex')),
       installed: exists(exe),
@@ -354,7 +355,7 @@ const bfbc2 = (() => {
     };
   };
 
-  const git = (job, root, args, cwd, okCodes) => run(job, toolchain.paths(root).git, args, { cwd, env: toolchain.buildEnv(root), okCodes },
+  const git = (job, root, args, cwd, okCodes) => run(job, toolchain.paths(root).git, ['-c', 'core.longpaths=true', ...args], { cwd, env: toolchain.buildEnv(root), okCodes },
     (l) => job.quiet(l));
   async function tryGit(job, root, args, cwd) {
     try { await git(job, root, args, cwd); return true; } catch (e) { if (e.cancelled) throw e; return false; }
@@ -460,6 +461,39 @@ const bfbc2 = (() => {
     await git(job, root, ['checkout', '--force', '--detach', REX.imgui.commit], imgui);
     if (exists(path.join(P, REX.imgui.patch))) await applyPatch(job, root, imgui, path.join(P, REX.imgui.patch));
     writeJson(stampFile, { hash: want, commit: REX.commit, at: new Date().toISOString() });
+    return null;
+  }
+
+  // NativeXRenderer's DiligentCore, which Git does not keep with this project. CMake applies NativeXRenderer's
+  // changes to it (third_party/native_x_renderer/cmake/apply_diligent_patches.cmake). One that is there is left alone.
+  const DILIGENT = { repo: 'https://github.com/DiligentGraphics/DiligentCore.git', commit: '074060cfd1db73064d7a18cf40df86af6531520c' };
+  async function ensureDiligent(job, root) {
+    const D = path.join(tree(root), 'third_party', 'native_x_renderer', 'thirdparty', 'diligent-core');
+    const libs = ['SPIRV-Cross', 'SPIRV-Headers', 'SPIRV-Tools', 'Vulkan-Headers', 'glslang', 'googletest', 'volk', 'xxHash'];
+    const filled = (dir) => { try { return fs.readdirSync(dir).some((n) => n !== '.git'); } catch { return false; } };
+    const missing = () => libs.filter((n) => !filled(path.join(D, 'ThirdParty', n)));
+    if (exists(path.join(D, '.git')) && exists(path.join(D, 'CMakeLists.txt')) && !missing().length) return 'skip';
+    job.log(`Downloading DiligentCore for the renderer (${DILIGENT.repo})…`);
+    job.progress(null, 'Downloading DiligentCore…');
+    if (!exists(path.join(D, '.git')) || !(await tryGit(job, root, ['cat-file', '-e', `${DILIGENT.commit}^{commit}`], D))) {
+      rmrf(D);
+      fs.mkdirSync(path.dirname(D), { recursive: true });
+      // Line ends as in the repository: the changes are applied to them.
+      await git(job, root, ['clone', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', '--no-checkout', DILIGENT.repo, D], root);
+    }
+    await git(job, root, ['checkout', '--force', '--detach', DILIGENT.commit], D);
+    let n = 0;
+    const left = missing();
+    for (const name of left) {
+      job.check();
+      job.progress(n++ / left.length, `DiligentCore's library ${n} of ${left.length}: ${name}`);
+      const update = ['submodule', 'update', '--init', '--depth', '1', '--', `ThirdParty/${name}`];
+      if (await tryGit(job, root, update, D)) continue;
+      // An interrupted download: that library starts over.
+      rmrf(path.join(D, 'ThirdParty', name));
+      rmrf(path.join(D, '.git', 'modules', 'ThirdParty', name));
+      await git(job, root, update, D);
+    }
     return null;
   }
 
@@ -645,7 +679,9 @@ const bfbc2 = (() => {
     const data = await step('files', () => prepareFiles(job, root, rec, opts.source));
     await step('sdk', async () => {
       await waitForNinja(job, B);
-      return ensureSdk(job, root, Math.min(jobs, 8));
+      const sdkDone = await ensureSdk(job, root, Math.min(jobs, 8));
+      const diligentDone = await ensureDiligent(job, root);
+      return sdkDone === 'skip' && diligentDone === 'skip' ? 'skip' : null;
     });
     // The SDK Vulkan renderer's BC2 shaders are compiled by CMake when it needs them
     // (cmake/bc2_graphics.cmake); NativeXRenderer does not use them.

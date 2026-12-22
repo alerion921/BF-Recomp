@@ -13,6 +13,8 @@ struct AimMotion {
   std::atomic<double> yaw_total{0}, pitch_total{0};
   // Radians per mouse count at the last update, 0 without raw mouse aim.
   std::atomic<double> yaw_scale{0}, pitch_scale{0};
+  // The player drives or fires a vehicle's gun: the mouse is not the soldier's (bfbc2_vehicle_input.cpp).
+  std::atomic<bool> mounted{false};
 };
 
 extern AimMotion g_aim_motion;

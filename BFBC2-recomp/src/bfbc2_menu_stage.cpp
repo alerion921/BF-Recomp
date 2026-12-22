@@ -56,6 +56,16 @@ constexpr std::pair<std::string_view, const char*> kNames[] = {
     {"PC_KIT", "Kit"},
     {"PC_LOCKED", "Locked"},
     {"PC_LOOKING_FOR_SQUAD", "Looking for a squad..."},
+    {"PC_SEAT_FREE", "Free"},
+    {"PC_KILLS_TO_WIN", "Kills to win"},
+    {"PC_MOVE_KEYS", "Movement keys"},
+    {"PC_MOUSE", "Mouse"},
+    {"VEHICLE_HINT_CHANGE_POSITION", "Change seat"},
+    {"TOOLTIP_SP_01_CROUCH", "Crouch"},
+    {"PC_LOCKING", "Locking on"},
+    {"PC_NO_CHARGE", "No charge placed"},
+    {"PC_VICTORY", "Victory"},
+    {"PC_DEFEAT", "Defeat"},
     {"PC_MATCH", "Match"},
     {"PC_MISSION", "Mission"},
     {"PC_MY_STATS", "My stats"},
@@ -418,23 +428,46 @@ void Arrow(const Stage& s, float x, float y, bool right, ImU32 color) {
   s.list->AddTriangleFilled(s.At(x + d, y), s.At(x - d, y - 6), s.At(x - d, y + 6), color);
 }
 
-void Field(const Stage& s, float x, float y, float w, const std::string& name, const std::string& text, bool here, bool over,
-           const std::string& hint) {
+void Field(const Stage& s, float x, float y, float w, const std::string& name, const std::string& text, const LineEdit* edit,
+           bool over, const std::string& hint) {
   const Ink ink = InkOf(s);
-  if (!name.empty()) Fit(s, x, y, w, Upper(name), 15, here ? ink.orange : ink.grey);
+  if (!name.empty()) Fit(s, x, y, w, Upper(name), 15, edit ? ink.orange : ink.grey);
   y += name.empty() ? 0 : 22;
   s.Box(x, y, w, 36, s.Color(0, 0, 0, 150));
   s.Box(x, y, w, 36, s.Color(255, 255, 255, over ? 34 : 14));
-  s.Box(x, y + 34, w, 2, here || over ? ink.orange : s.Color(255, 255, 255, 70));
-  if (text.empty() && !here) {
+  s.Box(x, y + 34, w, 2, edit || over ? ink.orange : s.Color(255, 255, 255, 70));
+  if (text.empty() && !edit) {
     Words(s, x + 12, y, w - 24, 34, hint, ink.faint);
     return;
   }
-  // The end stays in sight.
-  std::string shown = text;
-  while (!shown.empty() && s.Width(shown, kText) > w - 30) shown.erase(0, 1);
+  const size_t first = edit ? std::min(edit->first, text.size()) : 0;
+  std::string shown = text.substr(first);
+  while (!shown.empty() && s.Width(shown, kText) > w - 26) shown.pop_back();
+  const auto place = [&](size_t at) {
+    return x + 12 + s.Width(shown.substr(0, std::min(at > first ? at - first : 0, shown.size())), kText);
+  };
+  const bool some = edit && edit->at != edit->mark;
+  if (some) {
+    const float from = place(std::min(edit->at, edit->mark)), to = place(std::max(edit->at, edit->mark));
+    s.Box(from, y + 5, to - from, 25, ink.orange);
+  }
   s.Write(x + 12, y + 7, shown, kText, ink.white);
-  if (here && std::fmod(ImGui::GetTime(), 1.0) < 0.55) s.Box(x + 14 + s.Width(shown, kText), y + 7, 2, 20, ink.white);
+  if (some) {
+    // The selected letters are dark, as on every chosen plate.
+    const size_t from = std::max(std::min(edit->at, edit->mark), first) - first, to = std::max(edit->at, edit->mark) - first;
+    if (from < shown.size()) s.Write(place(first + from), y + 7, shown.substr(from, to - from), kText, ink.dark);
+  }
+  if (edit && !some && std::fmod(ImGui::GetTime() - edit->moved, 1.0) < 0.55) s.Box(place(edit->at) + 0.5f, y + 7, 2, 20, ink.white);
+}
+
+void Busy(const Stage& s, const std::string& text) {
+  const Ink ink = InkOf(s);
+  const std::string words = Upper(text);
+  const float w = std::clamp(s.Width(words, 20) + 60, 320.0f, 700.0f), h = 92, x = 640 - w * 0.5f, y = 360 - h * 0.5f;
+  s.Box(x, y, w, h, s.Color(10, 10, 10, 236));
+  s.Box(x, y, w, 3, ink.orange);
+  Fit(s, x + 24, y + 22, w - 48, words, 20, ink.white, 'c');
+  Progress(s, x + 24, y + 62, w - 48, -1);
 }
 
 void Progress(const Stage& s, float x, float y, float w, float part) {
@@ -504,25 +537,107 @@ void HalfSheet(const Stage& s, const ImVec2& size) {
 
 }  // namespace look
 
-bool TypeInto(ImGuiIO& io, std::string& text, size_t most, bool (*allowed)(char)) {
-  bool changed = false;
+bool TypeInto(const Stage& s, ImGuiIO& io, look::LineEdit& edit, float x, float w, float mx, bool press, std::string& text,
+              size_t most, bool (*allowed)(char), bool secret) {
   // The window gives characters only while somebody asks for them.
   ImGui::GetCurrentContext()->PlatformImeData.WantTextInput = true;
+  const float room = w - 26;
+  const auto width = [&](size_t from, size_t to) {
+    return s.Width(secret ? std::string(to - from, '*') : text.substr(from, to - from), look::kText);
+  };
+  size_t &at = edit.at, &mark = edit.mark;
+  at = std::min(at, text.size());
+  mark = std::min(mark, text.size());
+  edit.first = std::min(edit.first, text.size());
+  const size_t was = at;
+  bool changed = false;
+
+  // The pointer.
+  const auto under = [&] {
+    size_t to = edit.first;
+    while (to < text.size() && x + 12 + (width(edit.first, to) + width(edit.first, to + 1)) * 0.5f < mx) ++to;
+    return to;
+  };
+  if (press) {
+    at = under();
+    if (!io.KeyShift) mark = at;
+    edit.drag = true;
+    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) mark = 0, at = text.size(), edit.drag = false;
+  } else if (edit.drag) {
+    if (!io.MouseDown[0]) {
+      edit.drag = false;
+    } else if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
+      at = under();
+      if (mx < x + 6 && at > 0) --at;
+    }
+  }
+
+  const bool control = io.KeyCtrl && !io.KeyAlt;  // AltGr is both
+  const auto cut = [&] {
+    if (at == mark) return false;
+    const size_t from = std::min(at, mark);
+    text.erase(from, std::max(at, mark) - from);
+    at = mark = from;
+    return changed = true;
+  };
   const auto add = [&](unsigned c) {
-    if (c < 32 || c > 126 || text.size() >= most || (allowed && !allowed(char(c)))) return;
-    text += char(c);
+    if (c < 32 || c > 126 || (allowed && !allowed(char(c)))) return;
+    (void)cut();
+    if (text.size() >= most) return;
+    text.insert(at, 1, char(c));
+    mark = ++at;
     changed = true;
   };
-  const bool control = io.KeyCtrl && !io.KeyAlt;  // AltGr is both
-  if (!control) for (int i = 0; i < io.InputQueueCharacters.Size; ++i) add(unsigned(io.InputQueueCharacters[i]));
-  if (control && ImGui::IsKeyPressed(ImGuiKey_V, false)) {
-    if (const char* paste = ImGui::GetClipboardText()) for (; *paste; ++paste) add(static_cast<unsigned char>(*paste));
+  const auto word = [&](bool right) {
+    size_t to = at;
+    if (right) {
+      while (to < text.size() && text[to] != ' ') ++to;
+      while (to < text.size() && text[to] == ' ') ++to;
+    } else {
+      while (to > 0 && text[to - 1] == ' ') --to;
+      while (to > 0 && text[to - 1] != ' ') --to;
+    }
+    return to;
+  };
+  const auto go = [&](size_t to) {
+    at = to;
+    if (!io.KeyShift) mark = at;
+    edit.moved = ImGui::GetTime();
+  };
+  if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) go(at != mark && !io.KeyShift ? std::min(at, mark) : control ? word(false) : at ? at - 1 : 0);
+  if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) go(at != mark && !io.KeyShift ? std::max(at, mark) : control ? word(true) : std::min(at + 1, text.size()));
+  if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) go(0);
+  if (ImGui::IsKeyPressed(ImGuiKey_End, false)) go(text.size());
+  if (control) {
+    if (ImGui::IsKeyPressed(ImGuiKey_A, false)) mark = 0, at = text.size();
+    const bool takes = ImGui::IsKeyPressed(ImGuiKey_X, false);
+    if ((takes || ImGui::IsKeyPressed(ImGuiKey_C, false)) && at != mark && !secret) {
+      ImGui::SetClipboardText(text.substr(std::min(at, mark), std::max(at, mark) - std::min(at, mark)).c_str());
+      if (takes) (void)cut();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_V, false)) {
+      if (const char* paste = ImGui::GetClipboardText()) for (; *paste; ++paste) add(static_cast<unsigned char>(*paste));
+    }
+  } else {
+    for (int i = 0; i < io.InputQueueCharacters.Size; ++i) add(unsigned(io.InputQueueCharacters[i]));
   }
-  if (!text.empty() && (ImGui::IsKeyPressed(ImGuiKey_Backspace, true) || ImGui::IsKeyPressed(ImGuiKey_Delete, true))) {
-    if (control) text.clear();
-    else text.pop_back();
+  if (ImGui::IsKeyPressed(ImGuiKey_Backspace, true) && !cut() && at > 0) {
+    const size_t from = control ? word(false) : at - 1;
+    text.erase(from, at - from);
+    at = mark = from;
     changed = true;
   }
+  if (ImGui::IsKeyPressed(ImGuiKey_Delete, true) && !cut() && at < text.size()) {
+    text.erase(at, (control ? word(true) : at + 1) - at);
+    mark = at;
+    changed = true;
+  }
+  if (at != was || changed) edit.moved = ImGui::GetTime();
+
+  // The caret stays in sight, and no room is left empty at the end.
+  if (at < edit.first) edit.first = at;
+  while (edit.first < at && width(edit.first, at) > room) ++edit.first;
+  while (edit.first > 0 && width(edit.first - 1, text.size()) <= room) --edit.first;
   return changed;
 }
 

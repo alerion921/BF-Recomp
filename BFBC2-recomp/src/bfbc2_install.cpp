@@ -1241,6 +1241,37 @@ std::string ChosenName(const std::string& given) {
   return given.empty() || given == before || given == name ? CleanPlayerName(name) : std::string();
 }
 
+#ifdef _WIN32
+static std::wstring StarterPath() {
+  std::wstring path(32768, L'\0');
+  path.resize(std::min<size_t>(GetEnvironmentVariableW(L"BFBC2_STARTER", path.data(), DWORD(path.size())), path.size()));
+  std::error_code ec;
+  return !path.empty() && fs::is_regular_file(path, ec) ? path : std::wstring();
+}
+
+bool HasStarter() {
+  static const bool there = !StarterPath().empty();
+  return there;
+}
+
+bool OpenStarter() {
+  const std::wstring path = StarterPath();
+  if (path.empty()) return false;
+  std::wstring line = L"\"" + path + L"\" --files";
+  STARTUPINFOW start{};
+  start.cb = sizeof(start);
+  PROCESS_INFORMATION process{};
+  if (!CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, fs::path(path).parent_path().c_str(), &start, &process)) return false;
+  AllowSetForegroundWindow(process.dwProcessId);
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  return true;
+}
+#else
+bool HasStarter() { return false; }
+bool OpenStarter() { return false; }
+#endif
+
 bool ChooseName(const std::string& name, const std::string& given) {
   std::error_code ec;
   fs::create_directories(g_layout.root, ec);

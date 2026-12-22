@@ -12,6 +12,10 @@
 // changes: the game's state, the server and other players are not affected. PS Restored's own field-of-view option
 // patches the same instruction, which this port does not reproduce (bfbc2_psrestored_hooks.cpp).
 //
+// At a vehicle's wheel or gun it is a setting of its own (bfbc2_vehicle_fov, the game's own view to begin with): the
+// inside of a tank is a model whose sight fills the screen at the game's field of view only. With 30 degrees more it was
+// a small picture in the middle, black around it and the world beside that.
+//
 // Aiming in narrows these once a simulation tick (30 a second): at a higher frame rate the view and the weapon
 // zoomed in steps, the weapon seemingly shaking in the aim-in animation. So each of them is given, as the camera's
 // place is (bfbc2_smooth_view.cpp), the value between the last two ticks' by how much of the tick has passed.
@@ -19,6 +23,7 @@
 
 #include <array>
 
+#include "bfbc2_aim_motion.h"
 #include "bfbc2_settings_access.h"
 #include "bfbc2_tick_frame.h"
 
@@ -58,7 +63,8 @@ double Bfbc2SmoothFov(int slot, double value) {
 // f0: the camera's field of view in degrees, its base and offset added.
 void Bfbc2CameraFov(PPCRegister& degrees) {
   double value = degrees.f64;
-  const double extra = bfbc2::ReadSetting<double>("bfbc2.bfbc2_fov", 0.0);
+  const double extra = bfbc2::ReadSetting<double>(
+      bfbc2::g_aim_motion.mounted.load(std::memory_order_relaxed) ? "bfbc2.bfbc2_vehicle_fov" : "bfbc2.bfbc2_fov", 0.0);
   if (extra > 0.0 && extra <= 40.0 && value > 1.0 && value < 120.0) value += extra;
   degrees.f64 = Bfbc2SmoothFov(0, value);
 }

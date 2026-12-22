@@ -33,6 +33,13 @@ BF Recomp\
 
 Deleting `Tools` or `SDK` is safe; the launcher downloads them again. The **Build tools** page shows what is installed and can install everything up front. Every download is checked against a pinned SHA-256 (`Launcher\toolchain.json`).
 
+## Giving Bad Company 2 to others
+
+Build the game in the launcher, then run `Make-Release.bat`: it makes `Ship\BFBC2-Remastered.zip` with a `bfbc2_recomp.exe` that has
+nothing of the game in it. The other player starts it, chooses their own disc image, updates and DLC on its Game files page, and it
+builds the game on their PC once. From then on it starts the game at once; the launcher is not needed. Never pass on
+`Games\<game>\app`: the built game is translated from the game's own programs.
+
 ## Developing the launcher
 
 ```

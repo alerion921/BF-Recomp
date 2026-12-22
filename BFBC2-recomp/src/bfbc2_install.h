@@ -56,6 +56,11 @@ struct Progress {
 };
 Progress GetProgress();
 
+// The program that built this game on the player's PC (bfbc2_starter.cpp) and started it, if one did. OpenStarter
+// shows its page, to build updates in.
+bool HasStarter();
+bool OpenStarter();
+
 // The licences and links that the launcher makes before each start.
 void PrepareUserData();
 

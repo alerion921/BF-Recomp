@@ -581,7 +581,7 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
   DrawShaders(s);
 
   // What the game does meanwhile.
-  const double elapsed = Seconds() - started_;
+  std::string loads;  // the page that it opens
   if (!ready_) {
     const float graphics = GraphicsProgress();
     float progress = 0.04f + 0.72f * graphics;
@@ -601,8 +601,7 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
     if (click && on == 0) play_anyway_ = true;
     if (click && on == 1) Back();
   } else if (waiting) {
-    const int dots = 1 + int(elapsed * 3) % 3;
-    s.Write(look::kLeft, 650, "OPENING " + Upper(MenuText(wait_name_)) + std::string(size_t(dots), '.'), 19, ink.note);
+    if (sent_ && Seconds() - sent_ > 0.15) loads = MenuText(wait_name_);
   } else {
     std::vector<look::Prompt> prompts = {{"ENTER", "SELECT"}};
     if (entry_ >= 0) prompts.push_back({"ESC", "BACK"});
@@ -625,6 +624,7 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
       look::Hint(s, EntryText(entry), hint);
     }
   }
+  if (!loads.empty()) look::Busy(s, FieldText("@PC_LOADING") + "  " + loads);
   ImGui::End();
   return choice;
 }

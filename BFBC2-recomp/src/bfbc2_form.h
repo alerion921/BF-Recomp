@@ -71,6 +71,7 @@ class Form {
     int first = 0, seen = -1;
   };
   std::vector<Scroll> scrolls_;
+  look::LineEdit edit_;
   float mx_ = -1, my_ = -1, wheel_ = 0;
   bool on_ = false, moved_ = false, click_ = false, accept_ = false, back_ = false, typing_ = false, was_typing_ = false;
   bool fresh_ = true, edge_ = false;

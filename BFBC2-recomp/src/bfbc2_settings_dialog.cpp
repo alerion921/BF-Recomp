@@ -491,10 +491,16 @@ void RuntimeSettingsView::DrawKeybinds(unsigned vehicle_context) {
       const auto& action = actions[i];
       if (!(action.contexts & mask) || !IsLiveSetting(action.cvar)) continue;
       const auto keys = keybinds::BoundKeys(action.cvar);
-      if (!vehicle && (i == 0 || i == 3 || i == 10 || i == 16)) {
+      const std::string_view row = action.cvar;
+      if (const char* group = vehicle                            ? nullptr
+                              : row == "keybind_start"           ? "COMMON"
+                              : row == "keybind_lstick_up"       ? "MOVEMENT"
+                              : row == "keybind_right_trigger"   ? "COMBAT"
+                              : row == "keybind_dpad_left"       ? "EQUIPMENT"
+                                                                 : nullptr) {
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
-        ImGui::TextDisabled("%s", i == 0 ? "COMMON" : i == 3 ? "MOVEMENT" : i == 10 ? "COMBAT" : "EQUIPMENT");
+        ImGui::TextDisabled("%s", group);
       }
       ImGui::PushID(static_cast<int>(i));
       ImGui::TableNextRow();
@@ -1067,6 +1073,12 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         Apply(kFov, std::to_string(std::round(fov)));
       }
       ImGui::TextDisabled("Live. Wider than the game's own view; aiming and scopes keep their zoom.");
+      float seat_fov = static_cast<float>(rex::cvar::Query<double>("bfbc2_vehicle_fov"));
+      if (ImGui::SliderFloat("Field of view in vehicles", &seat_fov, 0.f, 30.f, seat_fov < 0.5f ? "Game" : "+%.0f degrees",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+        Apply("bfbc2_vehicle_fov", std::to_string(std::round(seat_fov)));
+      }
+      ImGui::TextDisabled("While driving or at a vehicle's gun. A tank's sight fills the screen at the game's own.");
       const auto* picture_driver = REX_GRAPHICS();
       if (picture_driver && picture_driver->GetDriverName() == "native") {
         ImGui::Separator();
@@ -1431,7 +1443,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
             ImGui::TextWrapped("On UAV layouts with separate climb and descend controls, these replace reload and alternate fire.");
           else
             ImGui::TextWrapped("Move the mouse to aim the turret. Secondary fire uses the seat's specialization when available.");
-          ImGui::TextWrapped("Common vehicle bindings are shared. Seat shortcuts cycle available seats to find a role.");
+          ImGui::TextWrapped("Common vehicle bindings are shared. The seat keys go to that seat when it is free.");
           DrawKeybinds(context);
           ImGui::EndTabItem();
         }

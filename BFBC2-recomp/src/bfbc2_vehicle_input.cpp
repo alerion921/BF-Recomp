@@ -20,15 +20,21 @@
 //     Reborn's plane and turret mouse): the mouse's speed is the turn's speed, a still mouse leaves it still.
 //     The turning parts are physics driven and the server steps them too, so a stick is what reaches them;
 //   - the buttons from the Vehicle keys (bfbc2_vkey_*, F1 > Controls), each written where the seat has it;
-//   - 4 and 5 cycle seats. Keys 1 (driver), 2 (passenger), 3 (gunner) press Change seat until the seat's
-//     layout is that role: the game has no "seat N" action, and which free seat comes next is its own.
-// In a seat where the soldier aims his own weapon (the soldier aim hook has run this second), the keys and
-// mouse stay as on foot; only the seat keys are added.
+//   - 1 to 5 are the seats, as the HUD lists them. The game has no "seat N" action: Change seat is pressed until
+//     the player sits there (ReadSeat), and which free seat comes next is its own.
+// Gunners and passengers have the soldier's layout (DefaultSoldierInput), whether they fire a mounted gun or their
+// own weapon, so which of the two it is comes from the player himself (ReadSeat): a mounted gun turns with the mouse
+// as the driver's turret does, and in a seat where the soldier aims his own weapon the keys and mouse stay as on foot,
+// but for the seat keys.
+// Where the soldier's layout is there and nothing aims (a place in the story where he can only look about), the mouse
+// is written as its right stick and the keys stay the pad's.
 //
 // On foot (bfbc2.bfbc2_native_keys) the keys of the PC layout (the keybind_* rows, F1 > Controls) are written the
 // same way: each concept gets the keys of the pad input the game's on-foot layout reads it from (Space jumps
 // because the layout jumps on the pad's A), so the bindings and the HUD's key prompts stay one; the movement keys
-// give exactly +1 or -1 (no stick curve or dead zone), the wheel's notches press their action for a tick.
+// give exactly +1 or -1 (no stick curve or dead zone), the wheel's notches press their action for a tick. Where the
+// pad has one button for several actions (Back: spot, scoreboard, special equipment; Y: the two weapons in turn) each
+// has a key of its own (bfbc2_fkey_*): 1 and 2 press Switch weapon until that weapon is in the hands.
 //
 // While the player is in the world with these (alive on foot, the soldier's aim running, or in a vehicle seat),
 // the keyboard and mouse stop feeding the SDK's pad (IInputSystem::SetKeyboardPadFeed, our SDK patch
@@ -48,6 +54,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <rex/hid/input_system.h>
@@ -69,7 +76,7 @@ namespace keybinds = bfbc2::keybinds;
 enum Concept : uint32_t {
   kThrottle = 0, kStrafe = 1, kBrake = 2, kHandBrake = 3, kYaw = 4, kPitch = 5, kRoll = 6, kFire = 7,
   kCountermeasure = 8, kAltFire = 9, kZoom = 11, kChangeVehicle = 13, kChangeEntry = 14, kReload = 18,
-  kToggleCamera = 19, kIngameMenu = 21, kScoreboard = 22, kSwitchWeapon = 23, kOrder = 30, kSnapView = 31,
+  kToggleCamera = 19, kStaticGadget = 25, kIngameMenu = 21, kScoreboard = 22, kSwitchWeapon = 23, kOrder = 30, kSnapView = 31,
 };
 constexpr uint32_t kConcepts = 32;
 // InputNodeType (from 0x83D50508): 0 Start ... 16 LeftThumbX, 17 LeftThumbY, 20 RightThumbX, 21 RightThumbY,
@@ -100,9 +107,9 @@ Node NodeOf(uint8_t n) {
 
 // The vehicle actions, in keybinds::kVehicleActions' order.
 enum Action : size_t {
-  aForward, aBack, aLeft, aRight, aFire, aZoom, aAltFire, aCountermeasure, aHandBrake, aExit, aNextSeat,
-  aSeatDriver, aSeatPassenger, aSeatGunner, aCamera, aLookBack, aReload, aSwitchWeapon, aScoreboard, aSpot,
-  aMenu, aSecondary, aClimb, aDescend, aYawLeft, aYawRight, aUavUp, aUavDown, aActionCount,
+  aForward, aBack, aLeft, aRight, aHandBrake, aClimb, aDescend, aYawLeft, aYawRight, aUavUp, aUavDown,
+  aFire, aSecondary, aZoom, aAltFire, aCountermeasure, aReload, aSwitchWeapon, aExit,
+  aSeat1, aSeat2, aSeat3, aSeat4, aSeat5, aNextSeat, aCamera, aLookBack, aSpot, aScoreboard, aMenu, aActionCount,
 };
 static_assert(aActionCount == keybinds::kVehicleActions.size());
 
@@ -127,12 +134,19 @@ struct State {
   Clock::time_point last_layout{};
   bool in_seat = false, awaiting_aim = false;
   unsigned exit_logs = 0;
-  // Seat keys: the role wanted, Change seat presses so far, ticks to wait for the seat to change.
-  int seek = -1, presses = 0, wait = 0;
+  // Seat keys: the seat wanted, Change seat presses so far, ticks to wait for the seat to change.
+  int seek = -1, seek_from = -1, presses = 0, wait = 0;
   bool pulse = false;
   // On foot: the keybind_* rows' keys, by their text, and whether each was held last tick.
   std::array<std::string, 16> pad_text{};
   std::array<std::vector<rex::InputSource>, 16> pad_sources{};
+  // The actions on foot with a key of their own, in kFootRows' order.
+  std::array<std::string, 6> foot_text{};
+  std::array<std::vector<rex::InputSource>, 6> foot_sources{};
+  // The weapon asked for by its key: 0 or 1, -1 none; the one that was there at the last press of Switch weapon.
+  int weapon = -1, weapon_from = -1, weapon_presses = 0;
+  bool weapon_pressed = false, primary_was = false, sidearm_was = false;
+  Clock::time_point weapon_at{};
   // Give consecutive wheel detents separate rising edges.
   int wheel_up = 0, wheel_down = 0;
   int pending_wheel = 0;
@@ -222,6 +236,56 @@ bool PadRowHeld(rex::hid::IInputSystem& in, uint8_t n) {
   return std::ranges::any_of(g.pad_sources[n], [&](const auto& s) { return SourceHeld(in, s); });
 }
 
+enum Foot : size_t { fSpot, fScoreboard, fSpecial, fNextWeapon, fPrimary, fSidearm };
+bool FootHeld(rex::hid::IInputSystem& in, Foot action) {
+  static constexpr const char* kRows[6][2] = {
+      {"bfbc2.bfbc2_fkey_spot", "Q"},        {"bfbc2.bfbc2_fkey_scoreboard", "Tab"},
+      {"bfbc2.bfbc2_fkey_special", "5"},     {"bfbc2.bfbc2_fkey_next_weapon", "WheelUp,WheelDown"},
+      {"bfbc2.bfbc2_fkey_primary", "2"},     {"bfbc2.bfbc2_fkey_sidearm", "1"}};
+  std::string text = bfbc2::ReadSetting<std::string>(kRows[action][0], std::string(kRows[action][1]));
+  if (text != g.foot_text[action]) {
+    g.foot_sources[action].clear();
+    for (const std::string& key : SplitKeys(text)) {
+      if (auto parsed = rex::ParseInputSource(key)) g.foot_sources[action].push_back(*parsed);
+    }
+    g.foot_text[action] = std::move(text);
+  }
+  return std::ranges::any_of(g.foot_sources[action], [&](const auto& s) { return SourceHeld(in, s); });
+}
+
+// Whether Switch weapon is pressed in this tick. The game has only that one action: it goes from the primary weapon to
+// the sidearm and back, and from a gadget to the one of the two that was used last.
+bool SwitchWeapon(rex::hid::IInputSystem& in, bool numbers, Clock::time_point now) {
+  const bool primary = numbers && FootHeld(in, fPrimary), sidearm = numbers && FootHeld(in, fSidearm);
+  const int slot = bfbc2::g_weapon_slot.load(std::memory_order_relaxed);
+  const bool asked = (primary && !g.primary_was) || (sidearm && !g.sidearm_was);
+  if (asked) {
+    g.weapon = primary && !g.primary_was ? 0 : 1;
+    g.weapon_presses = 0;
+    g.weapon_from = -1;
+  }
+  g.primary_was = primary;
+  g.sidearm_was = sidearm;
+  if (FootHeld(in, fNextWeapon)) {
+    g.weapon = -1;
+    g.weapon_pressed = true;
+    return true;
+  }
+  const bool released = !std::exchange(g.weapon_pressed, false);
+  if (g.weapon < 0) return false;
+  if (slot == g.weapon || g.weapon_presses >= 3 || (slot < 0 && g.weapon_presses)) {
+    g.weapon = -1;
+    return false;
+  }
+  // The next press once the last one did something, or did nothing for a while.
+  if (!released || (g.weapon_presses && slot == g.weapon_from && now - g.weapon_at < std::chrono::milliseconds(450))) return false;
+  g.weapon_from = slot;
+  g.weapon_at = now;
+  ++g.weapon_presses;
+  g.weapon_pressed = true;
+  return true;
+}
+
 bool RowHeld(rex::hid::IInputSystem& in, const char* row) {
   for (uint8_t n = 0; n < 16; ++n) {
     if (std::string_view(PadRow(n)) == row) return PadRowHeld(in, n);
@@ -303,6 +367,52 @@ Role RoleOf(bool soldier_aims) {
   return g.node[kFire] != kUndefined && turns ? kGunner : kPassenger;
 }
 
+// Where the local player sits, from the player himself (Title Update 6): the game's own test for its HUD
+// (sub_82D5EC18: sub_82CE95B0, sub_82CF4708) and its list of a vehicle's seats (sub_82DAA7F0, sub_82DAA7D8).
+struct Seat {
+  uint32_t vehicle = 0;
+  bool mounted = false;  // he drives or fires the vehicle's gun; else he sits there with his own weapon
+  int index = -1, count = 0;
+};
+
+template <typename Memory>
+Seat ReadSeat(Memory& memory) {
+  Seat seat;
+#ifdef BFBC2_TU6_EFFECTS
+  const auto at = [&](uint32_t address) -> uint32_t {
+    if (address < 0x10000) return 0;
+    const auto value = memory.template Load<rex::be_u32>(address);
+    return value ? static_cast<uint32_t>(*value) : 0;
+  };
+  const uint32_t players = at(0x8368C070u + 44), player = players ? at(players + 180) : 0;
+  if (!player) return seat;
+  const uint32_t holder = at(player + 2900), body = holder ? at(holder) : 0, soldier = body ? body - 4 : 0;
+  const uint32_t moves = at(player + 2920);  // what his controls move: the soldier or the vehicle
+  if (!moves || !soldier) return seat;
+  seat.mounted = moves != soldier;
+  seat.vehicle = seat.mounted ? moves : at(player + 2912);
+  if (!seat.vehicle) return seat;
+  const uint32_t begin = at(seat.vehicle + 124), end = at(seat.vehicle + 128);
+  const uint32_t index = at(player + (seat.mounted ? 2924 : 2916));
+  if (begin && end > begin && (end - begin) % 4 == 0 && end - begin <= 4 * 16) seat.count = int((end - begin) / 4);
+  if (index < uint32_t(seat.count)) seat.index = int(index);
+#else
+  (void)memory;
+#endif
+  return seat;
+}
+
+// Whether somebody sits in seat n (sub_82D8BE98's vehEntries: the player at the entry's +440).
+template <typename Memory>
+bool SeatTaken(Memory& memory, const Seat& seat, int n) {
+  const auto begin = memory.template Load<rex::be_u32>(seat.vehicle + 124);
+  if (!begin || !static_cast<uint32_t>(*begin)) return true;
+  const auto entry = memory.template Load<rex::be_u32>(static_cast<uint32_t>(*begin) + 4 * uint32_t(n));
+  if (!entry || !static_cast<uint32_t>(*entry)) return true;
+  const auto player = memory.template Load<rex::be_u32>(static_cast<uint32_t>(*entry) + 440);
+  return player && static_cast<uint32_t>(*player) != 0;
+}
+
 template <typename Memory>
 void StoreF(Memory& m, uint32_t a, double v) {
   const rex::be_u32 bits = std::bit_cast<uint32_t>(static_cast<float>(v));
@@ -349,6 +459,10 @@ void Bfbc2InputNode(PPCRegister& node, PPCRegister& concept_index, PPCRegister& 
   g.node[c] = stick != kUndefined ? stick : first;
 }
 
+std::atomic<int> bfbc2::g_weapon_slot{-1};
+std::atomic<int> bfbc2::g_place{0};
+std::atomic<int> bfbc2::g_seats{0};
+
 void bfbc2::SetMenuKeys(bool on) {
   if (g_menu_keys.exchange(on) == on) return;
   if (auto* in = REX_INPUT()) ApplyFeed(*in);
@@ -365,6 +479,8 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   if (!memory || !in || !state || !g.node_reset) return;
   if (!in->GetSettings().mnk_mode.Get()) {
     g.in_seat = g.awaiting_aim = false;
+    bfbc2::g_aim_motion.mounted.store(false, std::memory_order_relaxed);
+    bfbc2::g_place.store(0, std::memory_order_relaxed);
     SetFeed(*in, true);
     return;
   }
@@ -380,11 +496,20 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.aim_seen = now;
   }
   const bool recent_aim = now - g.aim_seen < std::chrono::milliseconds(400);
-  const Role role = RoleOf(recent_aim);
-  const bool soldier_aims = recent_aim && role != kDriver;
+  const Seat seat = ReadSeat(*memory);
+  bfbc2::g_aim_motion.mounted.store(seat.mounted, std::memory_order_relaxed);
+  Role role = RoleOf(recent_aim && !seat.mounted);
+  // The soldier's layout in a seat: a mounted gun, or his own weapon.
+  if (role == kOnFoot && seat.vehicle) role = seat.mounted ? kGunner : kPassenger;
+  const bool own_weapon = seat.vehicle && !seat.mounted && role == kPassenger;
+  const bool soldier_aims = !seat.mounted && (recent_aim || own_weapon) && role != kDriver;
   const bool flies = role == kDriver && Reads(kRoll, kLeftX);
   const bool uav = role == kDriver && !flies && UavLayout();
   const unsigned context = flies ? keybinds::kPilot : uav ? keybinds::kUav : keybinds::kGround;
+  if (role != kUnknown) {
+    bfbc2::g_place.store(role == kOnFoot ? 0 : soldier_aims ? bfbc2::kPlaceOwnWeapon
+                         : role == kDriver ? int(context) : bfbc2::kPlaceGunner, std::memory_order_relaxed);
+  }
   {
     // Each new seat layout once (at most 24 in a session): the pad input of each concept, 2e = none.
     static std::vector<uint64_t> seen;
@@ -450,6 +575,34 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.wheel_up = g.wheel_down = g.pending_wheel = 0;
     SetFeed(*in, true);
   };
+  // The mouse as the right stick of the layout: a stick that the mouse moves and that springs back to the centre.
+  auto mouse_stick = [&](double gain, bool invert) {
+    const auto motion = in->TakeMotion();
+    const double spring = std::max(0.0, 1.0 - 10.0 * dt);
+    g.stick_x = std::clamp(g.stick_x * spring + motion.dx * gain, -1.0, 1.0);
+    g.stick_y = std::clamp(g.stick_y * spring - motion.dy * gain * (invert ? -1.0 : 1.0), -1.0, 1.0);
+  };
+  // An analog concept: the keys' or mouse's value where it is stronger than the controller's.
+  auto analog = [&](uint32_t c, double v) {
+    if (g.node[c] == kUndefined) return;
+    if (c == kBrake || c == kHandBrake || c == kFire) v = std::clamp(v, 0.0, 1.0);
+    v = std::clamp(v, -1.0, 1.0);
+    const auto old = memory->Load<rex::be_u32>(state + 8 + 4 * c);
+    const float pad = old ? std::bit_cast<float>(static_cast<uint32_t>(*old)) : 0.0f;
+    if (std::abs(v) > std::abs(pad)) StoreF(*memory, state + 8 + 4 * c, v);
+  };
+  // Looking about where nothing aims: a place in the story, or a seat whose camera alone turns.
+  auto look = [&]() {
+    if (recent_aim || just_exited || in->GetPointerModeToApply() != rex::PointerMode::kLocked) return false;
+    mouse_stick(0.02 * in->GetSettings().mnk_sensitivity.Get(), bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false));
+    for (uint32_t c : {kYaw, kPitch, kRoll}) {
+      const Node node = NodeOf(g.node[c]);
+      if (node.family != kRightX && node.family != kRightY) continue;
+      const double v = node.family == kRightX ? g.stick_x : g.stick_y;
+      analog(c, node.half ? std::max(0.0, v * node.half) : v);
+    }
+    return true;
+  };
   // One of the game's menus is up: its keys are its own (bfbc2_game_ui.cpp). The key that closes it does not open it again.
   if (bfbc2::g_game_menu.load(std::memory_order_acquire)) {
     g.menu = false;
@@ -457,6 +610,15 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.menu_key_was = true;
     g.move_held = 0;
     return leave();
+  }
+  if (on_foot && !native && !blocked && bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true) &&
+      bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true)) {
+    const double x = g.stick_x, y = g.stick_y;
+    leave();
+    g.stick_x = x;
+    g.stick_y = y;
+    if (!look()) g.stick_x = g.stick_y = 0;
+    return;
   }
   if (role == kUnknown || !native || blocked ||
       ((on_foot || soldier_aims) && !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true))) return leave();
@@ -522,34 +684,23 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     }
     return false;
   };
-  // An analog concept: the keys' or mouse's value where it is stronger than the controller's.
-  auto analog = [&](uint32_t c, double v) {
-    if (g.node[c] == kUndefined) return;
-    if (c == kBrake || c == kHandBrake || c == kFire) v = std::clamp(v, 0.0, 1.0);
-    v = std::clamp(v, -1.0, 1.0);
-    const auto old = memory->Load<rex::be_u32>(state + 8 + 4 * c);
-    const float pad = old ? std::bit_cast<float>(static_cast<uint32_t>(*old)) : 0.0f;
-    if (std::abs(v) > std::abs(pad)) StoreF(*memory, state + 8 + 4 * c, v);
+  // The soldier's own actions: Back and Y have several, each with its key (InputNodeType 1 and 2).
+  const auto foot = [&](uint32_t c) {
+    if (HasButton(c, 1)) {
+      if (c == kScoreboard) return FootHeld(*in, fScoreboard);
+      if (c == kOrder) return FootHeld(*in, fSpot);
+      if (c == kStaticGadget) return FootHeld(*in, fSpot) || FootHeld(*in, fSpecial);
+    }
+    if (c == kSwitchWeapon && HasButton(c, 2)) return SwitchWeapon(*in, on_foot, now);
+    return buttons(c);
   };
-
   if (on_foot) {
     g.seek = -1;
     g.pulse = false;
-    g.stick_x = g.stick_y = 0;
     g.was_held.fill(false);
-    // Let the raw hook have the first tick. If it hasn't resumed by the
-    // next mapping, feed actual mouse motion to the soldier's yaw/pitch
-    // inputs until it does. Use the SDK keyboard pad's 200 units/count.
-    // TakeMotion drains these counts exactly once. Never synthesize fire.
-    if (g.awaiting_aim && !just_exited &&
-        in->GetPointerModeToApply() == rex::PointerMode::kLocked &&
-        Reads(kYaw, kRightX) && Reads(kPitch, kRightY)) {
-      const auto motion = in->TakeMotion();
-      const double scale = in->GetSettings().mnk_sensitivity.Get() * (200.0 / 32767.0);
-      const double y_sign = bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false) ? 1.0 : -1.0;
-      analog(kYaw, motion.dx * scale);
-      analog(kPitch, motion.dy * scale * y_sign);
-    }
+    // Let the raw hook have the first tick after a seat. If it hasn't resumed by the next mapping, the mouse is the
+    // stick until it does (TakeMotion drains the counts once). Never synthesize fire.
+    if (!look()) g.stick_x = g.stick_y = 0;
     // The PC layout's rows, by the pad input this layout reads each concept from.
     const double forward = RowHeld(*in, "keybind_lstick_up"), back = RowHeld(*in, "keybind_lstick_down");
     const double steer = double(RowHeld(*in, "keybind_lstick_right")) - double(RowHeld(*in, "keybind_lstick_left"));
@@ -566,40 +717,42 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
         if (node.half) v = std::max(0.0, v * node.half);
         analog(c, v);
       } else {
-        press(c, buttons(c));
+        press(c, foot(c));
       }
     }
     (void)memory->Store(state + 0x68, rex::be_u64(bits));
     return;
   }
 
-  const bool seat_key = held[aSeatDriver] || held[aSeatPassenger] || held[aSeatGunner] || held[aNextSeat];
-  auto pressed = [&](size_t a) { return held[a] && !g.was_held[a]; };
+  const bool seat_key = held[aSeat1] || held[aSeat2] || held[aSeat3] || held[aSeat4] || held[aSeat5] || held[aNextSeat];
 
-  // Seat keys: Change seat until the seat is the role asked for (at most six presses).
-  for (const auto& [action, want] : {std::pair{aSeatDriver, kDriver}, std::pair{aSeatPassenger, kPassenger},
-                                     std::pair{aSeatGunner, kGunner}}) {
-    if (pressed(action)) {
-      g.pulse = false;
-      g.seek = role == want ? -1 : static_cast<int>(want);
-      g.presses = 0;
-      g.wait = 0;
-    }
+  // Seat keys: Change seat until the player sits there (at most once round the seats). A taken seat, his own or one
+  // that the vehicle does not have: nothing. Where the seats are not known, one press.
+  bool change_seat = false;
+  const int shown = bfbc2::g_seats.load(std::memory_order_relaxed), seats = shown > 0 ? std::min(shown, seat.count) : seat.count;
+  for (int n = 0; n < 5; ++n) {
+    if (!held[aSeat1 + n] || g.was_held[aSeat1 + n]) continue;
+    g.pulse = false;
+    g.seek = -1;
+    g.presses = g.wait = 0;
+    if (seat.index < 0) change_seat = true;
+    else if (n < seats && n != seat.index && !SeatTaken(*memory, seat, n)) g.seek = n;
   }
   if (held[aNextSeat] || held[aExit]) {
     g.seek = -1;
     g.pulse = false;
   }
-  bool change_seat = false;
   if (g.seek >= 0) {
     if (g.pulse) {
       g.pulse = false;  // released this tick: the game sees one press
       g.wait = 12;      // about 0.4 s for the move
-    } else if (role == g.seek || g.presses >= 6) {
+      g.seek_from = seat.index;
+    } else if (seat.index == g.seek || g.presses > seat.count || seat.index < 0) {
       g.seek = -1;
-    } else if (g.wait > 0) {
+    } else if (g.wait > 0 && seat.index == g.seek_from) {
       --g.wait;
     } else {
+      g.wait = 0;
       change_seat = g.pulse = true;
       ++g.presses;
     }
@@ -607,26 +760,27 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
 
   if (!soldier_aims) {
     // The mouse's stick for what the seat reads from the right stick.
-    const auto motion = in->TakeMotion();
-    const double gain = 0.02 * bfbc2::ReadSetting<double>("bfbc2.bfbc2_vehicle_mouse_sensitivity", 1.0);
-    const double invert = bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_invert_y", false) ? -1.0 : 1.0;
-    const double spring = std::max(0.0, 1.0 - 10.0 * dt);
-    g.stick_x = std::clamp(g.stick_x * spring + motion.dx * gain, -1.0, 1.0);
-    g.stick_y = std::clamp(g.stick_y * spring - motion.dy * gain * invert, -1.0, 1.0);
+    mouse_stick(0.02 * bfbc2::ReadSetting<double>("bfbc2.bfbc2_vehicle_mouse_sensitivity", 1.0),
+                bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_invert_y", false));
 
     const double forward = flies ? held[aClimb] : uav ? held[aUavUp] : held[aForward];
     const double back = flies ? held[aDescend] : uav ? held[aUavDown] : held[aBack];
     const double steer = flies ? double(held[aYawRight]) - double(held[aYawLeft])
                                : double(held[aRight]) - double(held[aLeft]);
     // A helicopter's pilot: the pad rolls it with the left stick (yaw and pitch on the right, climb and descend on
-    // the triggers). On the PC the mouse is its cyclic, pitch and roll; W and S climb and descend, A and D yaw.
+    // the triggers). On the PC the mouse is its cyclic, pitch and roll; W and S climb and descend, A and D yaw. What
+    // else the pilot's layout reads from one of these axes (it strafes with the pitch's) goes with that axis.
     for (uint32_t c = 0; c < 8; ++c) {
       if (g.node[c] == kUndefined) continue;
       const Node node = NodeOf(g.node[c]);
+      // The soldier's layout at a mounted gun: nothing there walks.
+      if (role == kGunner && seat.mounted && node.family != kRightX && node.family != kRightY && c != kFire) continue;
       double v = 0;
       switch (c) {
         case kThrottle: v = forward - (g.node[kBrake] != kUndefined ? 0.0 : back); break;
-        case kStrafe: v = steer; break;
+        case kStrafe:
+          v = !flies ? steer : node.family == kRightY ? g.stick_y : node.family == kLeftX ? g.stick_x : steer;
+          break;
         case kBrake: v = back; break;
         case kHandBrake: v = held[aHandBrake]; break;
         case kFire: v = held[aFire]; break;
@@ -648,11 +802,12 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   // A seat where the soldier aims his own weapon: his keys are the on-foot ones (the keyboard pad is off here, so
   // they are written as on foot), the mouse stays his aim's.
   if (soldier_aims) {
+    if (!look()) g.stick_x = g.stick_y = 0;
     for (uint32_t c = 8; c < kConcepts; ++c) {
       // Number keys belong to seats here, even when firing a personal weapon.
       if (c == kChangeEntry || c == kChangeVehicle) continue;
       if (seat_key && (c == kSwitchWeapon || HasButton(c, 8) || HasButton(c, 9) || HasButton(c, 1))) continue;
-      if (g.node[c] != kUndefined) press(c, buttons(c));
+      if (g.node[c] != kUndefined) press(c, foot(c));
     }
     if (g.node[kFire] != kUndefined && NodeOf(g.node[kFire]).family == kOther) analog(kFire, buttons(kFire));
   } else {
@@ -661,7 +816,10 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     press(kZoom, held[aZoom]);
     // The secondary mouse button follows the seat's RB specialization.
     // If RB is unassigned, use the available alternate action or zoom.
-    if (held[aSecondary]) {
+    // A gunner looks through his sight with it, as the soldier's layout has it on the left trigger.
+    if (held[aSecondary] && role == kGunner && g.node[kZoom] != kUndefined) {
+      press(kZoom, true);
+    } else if (held[aSecondary]) {
       uint32_t secondary = kUndefined;
       for (uint32_t c : {kAltFire, kCountermeasure, kZoom}) {
         if (g.node[c] == kUndefined) continue;

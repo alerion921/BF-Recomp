@@ -30,7 +30,7 @@ class OptionsScreen {
   void Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop);
 
  private:
-  enum class Kind { kHeader, kToggle, kChoice, kSlider, kColor, kKeys, kAction };
+  enum class Kind { kHeader, kToggle, kChoice, kSlider, kColor, kKeys, kFixed, kAction };
   enum class Save { kLive, kRestart, kNative, kGame };
   struct Row {
     Kind kind = Kind::kHeader;
@@ -38,7 +38,7 @@ class OptionsScreen {
     std::string key;                     // the setting, or a name of an action's
     Save save = Save::kLive;
     std::vector<std::string> values;     // of a choice
-    std::vector<std::string> names;
+    std::vector<std::string> names;      // of a kFixed row: what it shows as keys
     double low = 0, high = 1, step = 0.05;
     const char* format = "%.2f";
     const char* low_name = nullptr;      // shown for the lowest value
@@ -55,6 +55,10 @@ class OptionsScreen {
   void BuildVideo();
   void BuildGraphics();
   void BuildEffects();
+  void BuildCrosshair();
+  // Where the rows begin and how many are seen.
+  float RowsY() const;
+  int RowsShown() const;
   void Header(const char* label);
   void Toggle(const char* key, const char* label, const char* hint, Save save = Save::kLive);
   void Choice(const char* key, const char* label, const char* hint, Save save, std::vector<std::string> values,
@@ -65,6 +69,7 @@ class OptionsScreen {
   void GameToggle(size_t option, const char* label, const char* hint);
   void GameSlider(size_t option, const char* label, const char* hint);
   void GameChoice(size_t option, const char* label, const char* hint, std::vector<std::string> names);
+  void Fixed(const char* label, const char* hint, std::vector<std::string> keys);
   void Action(const char* name, const char* label, const char* hint);
 
   std::string Value(const Row& row) const;

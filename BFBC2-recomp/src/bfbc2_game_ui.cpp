@@ -376,6 +376,7 @@ struct State {
     int list = 0, row = 0;
     uint32_t code = 0;
     Clock::time_point since{}, step{}, there{};
+    int from = -1;  // the row that was chosen when the steps were sent: they are waited for
   } click;
   int tab = -1;  // the tab to go to
   Clock::time_point tab_since{}, tab_step{};
@@ -385,6 +386,8 @@ struct State {
   std::string level_page;  // as the last poll found them (pages::Place)
   bool browser = false;
   uint32_t version = 0;
+  int squad = 1;               // the answer about a squad while a level loads, until the match is entered
+  bool squad_sent = false;
 } g;
 
 // What can have closed a menu.
@@ -949,7 +952,17 @@ void StepClick(Apt& apt, uint32_t ui, const bfbc2::pages::Place& place, Clock::t
     g.click.step = now + milliseconds(110);
     return;
   }
+  // The steps of the last look are still on their way.
+  if (list.selected != g.click.row && list.selected == g.click.from && now - g.click.there < milliseconds(140)) return;
   int steps = 0;
+  if (list.selected != g.click.row && list.menu) {
+    // A menu goes to any of its rows at once.
+    apt.InvokeOn(list.menu, "selectItem", {apt.Int(g.click.row)});
+    PlaySound(apt, ui, bfbc2::kSoundMove);
+    if (g.click.code) apt.Press(ui, g.click.code);
+    g.click.on = false;
+    return;
+  }
   if (list.selected != g.click.row) g.click.there = {};
   for (int i = list.selected; i != g.click.row;) {
     i += g.click.row > list.selected ? 1 : -1;
@@ -957,9 +970,17 @@ void StepClick(Apt& apt, uint32_t ui, const bfbc2::pages::Place& place, Clock::t
     if (i >= int(list.off.size()) || !list.off[size_t(i)]) ++steps;
   }
   if (steps) {
-    for (int i = 0; i < std::min(steps, 6); ++i) apt.Press(ui, g.click.row > list.selected ? kDown : kUp);
-    g.click.step = now + milliseconds(70);
+    // All of them together, and a look at once whether they have arrived.
+    for (int i = 0; i < std::min(steps, 12); ++i) apt.Press(ui, g.click.row > list.selected ? kDown : kUp);
+    g.click.from = list.selected;
+    g.click.there = now;
+    g.click.step = now + milliseconds(12);
     return;
+  }
+  if (g.click.from >= 0) {
+    // There by the steps: from now on it settles.
+    g.click.from = -1;
+    g.click.there = now;
   }
   if (nav.settle && g.click.code) {
     if (g.click.there == Clock::time_point{}) g.click.there = now;
@@ -980,8 +1001,39 @@ void StepTab(Apt& apt, uint32_t ui, const bfbc2::pages::Place& place, Clock::tim
     g.tab = -1;
     return;
   }
+  if (nav.tab_owner && nav.tab_name) {
+    // Straight there: the page goes to the tab after the one whose number this is (tabs.nextPage, _root.curNav).
+    apt.Set(nav.tab_owner, nav.tab_name, apt.Int((g.tab + nav.tabs - 1) % nav.tabs));
+    apt.Press(ui, kRB);
+    g.tab_step = now + milliseconds(900);
+    return;
+  }
   apt.Press(ui, g.tab > nav.tab ? kRB : kLB);
   g.tab_step = now + milliseconds(260);
+}
+
+// The page of a multiplayer level that loads (loading_mp). Its keys answer the question about a squad, and that enters
+// the match as soon as the map is there. Here the answer is only chosen, Enter takes it along: true when the key is done.
+bool LoadingKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t root, uint32_t code) {
+  if (g.level_page != "loading" || !apt.Defined(apt.Member(root, "jsquestion"))) return false;
+  const bool asks = apt.Number(apt.Member(root, "showSquadQuestion"), 0) != 0 && !apt.Defined(apt.Member(root, "squadDecision"));
+  if (code == kA) {
+    if (apt.Number(apt.Member(root, "gameIsReady"), 0) == 0 || g.squad_sent) return true;
+    g.squad_sent = true;
+    PlaySound(apt, ui, bfbc2::kSoundSelect);
+    apt.Press(ui, asks && !g.squad ? kB : kA);
+    return true;
+  }
+  if (code == kB) return true;
+  if (!asks || (code != kUp && code != kDown)) return false;
+  // Between two rounds the other pages have lists to go through.
+  if (g.page_text.find("\nchoice\t") == std::string::npos) return false;
+  if (const int now = code == kUp ? 1 : 0; now != g.squad) {
+    g.squad = now;
+    PlaySound(apt, ui, bfbc2::kSoundMove);
+  }
+  (void)bridge;
+  return true;
 }
 
 // A click on a page or question of ours.
@@ -1001,7 +1053,10 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
   switch (kind) {
     case UiAction::kPrompt:
       if (bridge.dialog_sheet.version.load()) Answer(apt, ui, uint32_t(b));
-      else apt.Press(ui, uint32_t(b));
+      else if (!LoadingKey(apt, ui, bridge, place.root, uint32_t(b))) {
+        if (b == int(kB) && !place.in_level) bridge.back_sheet = bridge.page_sheet.version.load();
+        apt.Press(ui, uint32_t(b));
+      }
       break;
     case UiAction::kTab:
       g.tab = b;
@@ -1015,8 +1070,33 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
       const auto& list = nav.lists[size_t(a)];
       if (b < int(list.off.size()) && list.off[size_t(b)]) return;
       const bool chosen = nav.focus == a && list.selected == b;
+      if (nav.slots && kind == UiAction::kRow) {
+        // The kit page: what its own steps do (prevSlot, nextWpn), for any distance at once. The chosen one stays
+        // chosen: the loadout is taken with its own button.
+        if (chosen) return;
+        const uint32_t slot = apt.At(apt.Member(nav.slots, "slots"), a);
+        if (!apt.Defined(slot)) return;
+        if (nav.focus != a) {
+          apt.Set(nav.slots, "curSlot", apt.Int(a));
+          apt.InvokeOn(nav.slots, "onSlotChanged", {});
+        }
+        if (list.selected != b) {
+          if (a == 0) apt.InvokeOn(nav.slots, "storeSelectionForKit", {});
+          apt.InvokeOn(slot, "selectItem", {apt.Int(b)});
+          if (a == 0) {
+            apt.InvokeOn(nav.slots, "onKitChange", {});
+          } else {
+            apt.InvokeOn(nav.slots, "storeSelectionForKit", {});
+            apt.InvokeOn(nav.slots, "onSlotChanged", {});
+          }
+        }
+        apt.InvokeOn(nav.slots, "showArrows", {});
+        PlaySound(apt, ui, bfbc2::kSoundMove);
+        g.click.on = false;
+        return;
+      }
       g.click = {true, a, b, kind == UiAction::kLess ? uint32_t(kLeft) : kind == UiAction::kMore ? uint32_t(kRight)
-                             : list.enters || chosen ? uint32_t(kA) : 0u, now, now, {}};
+                             : list.enters || chosen ? uint32_t(kA) : 0u, now, now, {}, -1};
       break;
     }
     case UiAction::kTile: {
@@ -1078,7 +1158,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
 
   const uint32_t root = apt.Variable("_root");
   const uint32_t common = apt.Member(root, "menuCommon");
-  bfbc2::pages::Place place{root, common, 0, in_level, {}, false};
+  bfbc2::pages::Place place{root, common, 0, in_level, {}, g.tab, false};
   if (poll) {
     g.polled = now;
     const uint32_t menu = apt.Member(common, "currentMenu");
@@ -1107,6 +1187,13 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       }
     } else if (loading) {
       place.level_page = "loading";
+      if (g.level_page != "loading") g.squad = 1, g.squad_sent = false;
+      place.squad = g.squad;
+      // The match is about to be entered by itself: with the answer that is chosen.
+      const double left = apt.Number(apt.Member(Extern(apt), "autoJoinTimer"), 0);
+      if (g.level_page == "loading" && !g.squad_sent && left > 0 && left <= 1 && apt.Number(apt.Member(root, "showSquadQuestion"), 0) != 0) {
+        LoadingKey(apt, ui, *bridge, root, kA);
+      }
     }
     // Any dialog, also one without buttons ("please wait").
     uint32_t dice = apt.Variable("dice");
@@ -1119,13 +1206,20 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     const bool main_up = main != 0 && !place.browser;
     if (!main_up) bridge->main_menu = 0;
     else if (!bridge->main_menu.load() && ReadEntries(apt, *bridge, main)) bridge->main_menu = 1;
+    if (place.level_page != g.level_page) {
+      // A page that has just come up has nothing to read yet: the game's own stays hidden until ours is there.
+      g.known_at = g.unknown_since = now;
+    }
     g.level_page = place.level_page;
     g.browser = place.browser;
     bridge->browser_up = place.browser;
     if (place.browser) ReadServers(apt, *bridge);
     // The question on top and the page under it, for the PC ones.
     bool raw = false;
-    if (std::string question = dialog ? bfbc2::pages::Dialog(apt, raw) : std::string(); question != g.dialog_text) {
+    std::string question = dialog ? bfbc2::pages::Dialog(apt, raw) : std::string();
+    // While a level loads its page stands alone, without "Starting the game, please wait" over it.
+    if (in_level && !level_there && question.starts_with("dialog") && question.find("\nbutton\t") == std::string::npos) question.clear();
+    if (question != g.dialog_text) {
       Publish(bridge->dialog_sheet, g.dialog_text, std::move(question));
       const std::vector<uint32_t> codes = DialogCodes();
       const auto accept = std::ranges::find(codes, uint32_t(kA));
@@ -1155,9 +1249,11 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       }
       Publish(bridge->page_sheet, g.page_text, std::move(text));
     }
+    bfbc2::hud::PollSight(apt, *bridge, root, in_level && level_there);
     if (now - g.hud_at >= milliseconds(33)) {
       g.hud_at = now;
       bfbc2::hud::Poll(apt, *bridge, root, in_level && level_there);
+      bfbc2::g_weapon_slot = in_level && level_there && !g.active ? int(apt.Number(Extern(apt), "sw", -1)) : -1;
     }
     PausePoll(apt, *bridge, root, common, start, up, in_level && level_there && !place.level_page.empty(), now);
     if (!up) {
@@ -1195,7 +1291,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     if (const int join = bridge->browse_join.exchange(0); join > 0 && join <= int(apt.Word(kPsrCount))) {
       // Its page from this server on: the server is the first of the four, under the row that leads back.
       apt.Put(kPsrFirst, uint32_t(join - 1));
-      g.click = {true, 0, 1, uint32_t(kA), now, now, {}};
+      g.click = {true, 0, 1, uint32_t(kA), now, now, {}, -1};
     }
     if (g.click.on) {
       place.menu = apt.Member(common, "currentMenu");
@@ -1227,8 +1323,9 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   } else if (row > 1 && g.covered) {
     // As the page does it for the A button, without the way through the keys (see Answer).
     const uint32_t owner = apt.Member(common, "dpadVObj");
-    uint32_t menu = apt.Member(owner, "menu_main");
-    if (!apt.Defined(menu)) menu = apt.Member(owner, "spmenu");
+    // The campaign's page has a clip named menu_main as well, without entries: its menu is spmenu (as ReadPause has it).
+    uint32_t menu = apt.Member(owner, "spmenu");
+    if (apt.Length(apt.Member(menu, "_entries")) < 1) menu = apt.Member(owner, "menu_main");
     if (row <= apt.Length(apt.Member(menu, "_entries"))) {
       apt.InvokeOn(menu, "selectItem", {apt.Int(row - 1)});
       apt.InvokeOn(common, "buttondown", {});
@@ -1238,6 +1335,9 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   const bool covered = bridge->covered.load();
   // Ours are drawn over the game's page: then a click means what is drawn.
   const bool ours = bridge->page_sheet.version.load() || bridge->dialog_sheet.version.load();
+  const auto leaves = [&] {
+    if (!in_level && !bridge->dialog_sheet.version.load()) bridge->back_sheet = bridge->page_sheet.version.load();
+  };
   if (!g.active || screen || covered) {
     if (!g.browser) g.click.on = false;  // the join of a server goes on
     g.tab = -1;
@@ -1324,6 +1424,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       DialogKey(apt, ui, *bridge, code);
       continue;
     }
+    if (LoadingKey(apt, ui, *bridge, root, code)) continue;
     if (code == kA) {
       // A page that only shows Start takes it for Enter.
       Page prompts;
@@ -1331,6 +1432,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       const Page& seen = look && !ours ? page : prompts;
       if (seen.start && !seen.accept) code = kStart;
     }
+    if (code == kB) leaves();
     apt.Press(ui, code);
   }
   g.held = held;
@@ -1346,7 +1448,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     g.going = g.click.on = false;
     g.built = {};
     if (bridge->dialog_sheet.version.load()) DialogKey(apt, ui, *bridge, kB);
-    else apt.Press(ui, kB);
+    else if (!LoadingKey(apt, ui, *bridge, root, kB)) leaves(), apt.Press(ui, kB);
   }
   if (clicked && !FormUp()) {
     g.used = now;

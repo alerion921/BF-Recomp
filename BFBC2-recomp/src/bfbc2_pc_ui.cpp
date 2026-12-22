@@ -1,6 +1,7 @@
 // PC button prompts for the console UI, ported from bf1943-reborn's runtime/pc_ui.cpp.
 // The Xbox 360 glyphs in BFBC2's 256x256 button atlas (C4114997E792AF94) are redrawn
-// as key caps showing the current PC bindings; no game assets are shipped.
+// as key caps showing the current PC bindings; no game assets are shipped. The caps are the PC menus' own (look::KeyCap):
+// light, with dark letters. The new atlas is kDetail times as large, for a screen with more lines than the game's 720.
 #include "bfbc2_pc_ui.h"
 
 #include "bfbc2_keybinds.h"
@@ -13,9 +14,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -39,6 +38,7 @@ namespace {
 
 constexpr uint32_t kAtlasWidth = 256;
 constexpr uint32_t kAtlasHeight = 256;
+constexpr int kDetail = 3;
 constexpr uint64_t kAtlasHash = 0xC4114997E792AF94ull;
 
 // Inclusive pixel boxes of the Xbox 360 glyphs in the atlas.
@@ -57,7 +57,7 @@ constexpr Icon kIcons[] = {
     {173, 1, 202, 30, "keybind_left_trigger"},
     {145, 74, 174, 103, "keybind_right_trigger"},
     {69, 1, 114, 42, "@LS"},  // left stick: move + click (sprint)
-    {1, 38, 46, 79, "@RS"},   // right stick: look + click (crouch)
+    {1, 38, 46, 79, "@RS"},   // right stick: look
     {181, 33, 214, 58, "keybind_start"},
     {1, 194, 34, 219, "keybind_back"},
     {1, 126, 38, 163, "@DPAD"},
@@ -218,7 +218,7 @@ uint64_t Signature() {
 // them cut the lower part off single letters.
 std::vector<uint8_t> RenderLabel(const wchar_t* text, int w, int h) {
   std::vector<uint8_t> cover(size_t(w) * h, 0);
-  const int canvas_w = w * 4, canvas_h = h * 4;
+  const int canvas_w = w * 4, canvas_h = h * 2;
   HDC dc = CreateCompatibleDC(nullptr);
   BITMAPINFO bi{};
   bi.bmiHeader = {sizeof(BITMAPINFOHEADER), canvas_w, -canvas_h, 1, 32, BI_RGB};
@@ -232,7 +232,7 @@ std::vector<uint8_t> RenderLabel(const wchar_t* text, int w, int h) {
   const int len = int(wcslen(text));
   const int room_w = std::max(4, w - std::max(4, w / 5));
   const int room_h = std::max(4, int(h * (len > 1 ? 0.5 : 0.62)));
-  for (int size = int(h * 1.1); size >= 6; --size) {
+  for (int size = int(h * 1.1); size >= 6; size -= size > 40 ? 2 : 1) {
     HFONT font = CreateFontW(-size, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
                              len > 1 ? L"Bahnschrift SemiBold Condensed" : L"Segoe UI Symbol");
@@ -348,32 +348,15 @@ std::vector<uint8_t> RenderDpad(const std::vector<std::wstring>& parts, int w, i
   return cover;
 }
 
-// Mouse pictogram beside the crouch key (the right stick glyph serves as both).
-std::vector<uint8_t> RenderMouseKey(const std::wstring& label, int w, int h) {
-  const int mouse_w = std::max(8, int(w * 0.55f));
-  const std::vector<uint8_t> mouse = RenderMouse(L'M', mouse_w, h);
-  const std::vector<uint8_t> key = RenderLabel(label.c_str(), w - mouse_w, h);
-  std::vector<uint8_t> cover(size_t(w) * h, 0);
-  for (int y = 0; y < h; ++y) {
-    for (int x = 0; x < w; ++x) {
-      const uint8_t first = x < mouse_w ? mouse[size_t(y) * mouse_w + x] : 0;
-      const uint8_t second =
-          x >= mouse_w ? key[size_t(y) * (w - mouse_w) + (x - mouse_w)] : 0;
-      cover[size_t(y) * w + x] = std::max(first, second);
-    }
-  }
-  return cover;
-}
-
-// Dark key cap with a light rim and the label, written over the icon's box in an
-// untiled RGBA8 image.
+// A light key cap with the label in dark, and a thin dark edge that keeps it apart from a bright picture, over the
+// icon's box in an untiled RGBA8 image (kDetail times the atlas' size).
 void DrawKeyCap(std::vector<uint8_t>& rgba, uint32_t width, const Icon& icon) {
-  const int w = icon.x1 - icon.x0 + 1, h = icon.y1 - icon.y0 + 1;
+  const int w = (icon.x1 - icon.x0 + 1) * kDetail, h = (icon.y1 - icon.y0 + 1) * kDetail;
   std::vector<uint8_t> text;
   if (std::strcmp(icon.binding, "@LS") == 0) {
     text = RenderStack(MovementLabel(), BoundLabel("keybind_lstick_press"), w, h);
   } else if (std::strcmp(icon.binding, "@RS") == 0) {
-    text = RenderMouseKey(BoundLabel("keybind_rstick_press"), w, h);
+    text = RenderMouse(L'M', w, h);  // to look about; crouching has its own key
   } else if (std::strcmp(icon.binding, "@DPAD") == 0) {
     text = RenderDpad(DpadParts(), w, h);
   } else {
@@ -381,89 +364,42 @@ void DrawKeyCap(std::vector<uint8_t>& rgba, uint32_t width, const Icon& icon) {
     text = label.size() == 2 && label[0] == L'@' ? RenderMouse(label[1], w, h)
                                                  : RenderLabel(label.c_str(), w, h);
   }
-  const float r = std::min(w, h) * 0.28f;
+  const float r = std::min(w, h) * 0.15f, edge = 0.9f * kDetail;
   for (int y = 0; y < h; ++y) {
     for (int x = 0; x < w; ++x) {
       const float px = x + 0.5f - w * 0.5f, py = y + 0.5f - h * 0.5f;
       const float qx = std::abs(px) - (w * 0.5f - 0.5f - r), qy = std::abs(py) - (h * 0.5f - 0.5f - r);
       const float d = std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - r;
       const float shape = std::clamp(0.5f - d, 0.f, 1.f);
-      const float rim = std::clamp(1.0f - std::abs(d + 1.0f), 0.f, 1.f);
-      const float t = text[size_t(y) * w + x] / 255.f;
-      float gray = 28 + (200 - 28) * rim;
-      gray = gray + (255 - gray) * t;
-      uint8_t* p = rgba.data() + (size_t(icon.y0) + y) * width * 4 + (size_t(icon.x0) + x) * 4;
-      p[0] = p[1] = p[2] = uint8_t(std::lround(gray));
-      p[3] = uint8_t(std::lround(shape * 235));
+      const float rim = std::clamp(d + edge + 0.5f, 0.f, 1.f);
+      const float ink = std::max(rim, text[size_t(y) * w + x] / 255.f);
+      uint8_t* p = rgba.data() + (size_t(icon.y0) * kDetail + y) * width * 4 + (size_t(icon.x0) * kDetail + x) * 4;
+      p[0] = p[1] = p[2] = uint8_t(std::lround(226 + (26 - 226) * ink));
+      p[3] = uint8_t(std::lround(shape * 255));
     }
   }
 }
 
-bool WriteTga(const std::filesystem::path& path, const std::vector<uint8_t>& rgba,
-              uint32_t width, uint32_t height) {
-  if (rgba.size() != size_t(width) * height * 4) return false;
-  std::vector<uint8_t> file(18 + rgba.size(), 0);
-  file[2] = 2;  // uncompressed true-color
-  file[12] = uint8_t(width);
-  file[13] = uint8_t(width >> 8);
-  file[14] = uint8_t(height);
-  file[15] = uint8_t(height >> 8);
-  file[16] = 32;
-  file[17] = 0x28;  // top-left origin, 8 alpha bits
-  for (size_t i = 0; i < rgba.size(); i += 4) {
-    file[18 + i + 0] = rgba[i + 2];
-    file[18 + i + 1] = rgba[i + 1];
-    file[18 + i + 2] = rgba[i + 0];
-    file[18 + i + 3] = rgba[i + 3];
-  }
-  std::ofstream out(path, std::ios::binary);
-  if (!out) return false;
-  out.write(reinterpret_cast<const char*>(file.data()), std::streamsize(file.size()));
-  return bool(out);
-}
-
 std::mutex g_mutex;
-std::filesystem::path g_dir;
 uint64_t g_signature = 0;
 bool g_registered = false;
-unsigned g_generation = 0;
 
 void RedrawLocked(bool force) {
-  if (g_dir.empty()) return;
   const uint64_t signature = Signature();
   if (!force && g_registered && signature == g_signature) return;
-  std::error_code error;
-  std::filesystem::create_directories(g_dir, error);
-  if (error) {
-    REXLOG_WARN("[bfbc2_pc_ui] cannot create prompt directory {}: {}", g_dir.string(), error.message());
-    return;
-  }
-  std::vector<uint8_t> rgba(size_t(kAtlasWidth) * kAtlasHeight * 4, 0);
-  for (const Icon& icon : kIcons) {
-    DrawKeyCap(rgba, kAtlasWidth, icon);
-  }
-  char name[96];
-  std::snprintf(name, sizeof(name), "pc_buttons_%016llX_%u.tga", (unsigned long long)signature,
-                ++g_generation);
-  const auto path = g_dir / name;
-  if (!WriteTga(path, rgba, kAtlasWidth, kAtlasHeight)) {
-    REXLOG_WARN("[bfbc2_pc_ui] cannot write {}", path.string());
-    return;
-  }
-  native_x_renderer::ReplaceTexture(kAtlasHash, path, 1.0f);
-  REXLOG_INFO("[bfbc2_pc_ui] PC button prompts -> {}", path.string());
+  constexpr uint32_t kWidth = kAtlasWidth * kDetail, kHeight = kAtlasHeight * kDetail;
+  std::vector<uint8_t> rgba(size_t(kWidth) * kHeight * 4, 0);
+  for (const Icon& icon : kIcons) DrawKeyCap(rgba, kWidth, icon);
+  native_x_renderer::ReplaceTexture(kAtlasHash, "the keys' prompts", kWidth, kHeight, std::move(rgba));
+  REXLOG_INFO("[bfbc2_pc_ui] the button prompts are drawn as keys ({}x{})", kWidth, kHeight);
   g_signature = signature;
   g_registered = true;
 }
 
 }  // namespace
 
-void Install(std::filesystem::path cache_root) {
+void Install(std::filesystem::path) {
   std::lock_guard lock(g_mutex);
-  std::error_code error;
-  g_dir = std::filesystem::absolute(std::move(cache_root) / "pc_button_prompts", error);
-  if (error) g_dir = std::move(cache_root) / "pc_button_prompts";
-  g_registered = false;
   RedrawLocked(true);
 }
 
