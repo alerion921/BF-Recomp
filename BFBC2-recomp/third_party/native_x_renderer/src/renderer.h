@@ -31,6 +31,18 @@ void DetachTitle();
 // The SDK's ImGui overlays of the frame (the driver's RenderOverlays, on the SDK's present thread): recorded, and drawn
 // over the renderer's next presented frame.
 void RecordOverlays(ImDrawData& draw_data);
+// While the renderer's thread is busy before the game's first pictures (the stored shaders and pipelines): the SDK's
+// overlays on black, at most every 25 ms, so that the window answers and the game's start screen shows how far it is.
+// `progress` 0 to 1 (native_x_renderer::LoadingProgress). On the renderer's thread, with no frame's targets bound.
+void LoadingFrame(float progress);
+// The same number without a picture.
+void SetLoadingProgress(float progress);
+float LoadingProgress();
+// native_x_renderer::GetShaderWork and SetShaderRush.
+void SetShaderWork(const ShaderWork& work);
+ShaderWork GetShaderWork();
+void SetShaderRush(bool on);
+bool ShaderRush();
 
 // See native_x_renderer::AspectFactor and native_x_renderer::SetGameAspectBox.
 double AspectFactor();

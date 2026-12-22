@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "bfbc2_aim_motion.h"
+#include "bfbc2_game_ui.h"
 #include "bfbc2_settings_access.h"
 #include <rex/gpu/graphics_system.h>
 #include <rex/hid/input_system.h>
@@ -27,6 +28,7 @@
 #endif
 
 std::atomic<uint32_t> bfbc2::g_client_game{0};
+std::atomic<bool> bfbc2::g_game_menu{false};
 
 namespace {
 
@@ -154,7 +156,8 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   if (auto* input = REX_INPUT()) {
     auto& hid = input->GetSettings();
     const bool keyboard = hid.mnk_mode.Get();
-    const bool capture = keyboard && !frontend &&
+    // The pause, deploy and kit menus have a free pointer, as the main menu has.
+    const bool capture = keyboard && !frontend && !bfbc2::g_game_menu.load(std::memory_order_acquire) &&
         bfbc2::ReadSetting<bool>("bfbc2.mnk_capture_mouse", true);
     const bool raw = bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true);
     static thread_local int previous = -1;

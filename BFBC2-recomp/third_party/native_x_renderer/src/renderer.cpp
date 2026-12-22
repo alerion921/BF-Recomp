@@ -26,6 +26,7 @@
 #include "blit.h"
 #include "commands.h"
 #include "device.h"
+#include "pipeline_list.h"
 #include "draw.h"
 #include "gamma.h"
 #include "overlay.h"
@@ -43,6 +44,8 @@
 #include <rex/ppc/context.h>
 #include "gpu_hooks.h"
 #include <rex/ui/window.h>
+#include <rex/overlay_renderer.h>
+#include <rex/ui/ui_system.h>
 
 #include "GraphicsAccessories.hpp"
 #include "Query.h"
@@ -269,6 +272,7 @@ uint32_t g_jittered_after_view = 0;
 // The reduced targets drawn or cleared in this view (D49), with their surfaces.
 std::vector<std::pair<GuestSurface, HostTarget*>> g_reduced_used;
 std::filesystem::path g_cache_root;  // the runtime's cache directory (D42)
+const Profile* g_list_profile = nullptr;  // outlives the run (SetProfile)
 std::unique_ptr<DrawPath> g_draw;  // created on the first draw (it needs the tracker's register file)
 bool g_draw_failed = false;
 bool g_tiling = false;  // between BeginTiling and EndTiling
@@ -1134,7 +1138,22 @@ void ExecuteDraw(const Command& c) {
   RendererTime time;
   if (!g_draw) {
     if (g_draw_failed) return;
+    // The list inside the executable goes into a new player's storage first, with the window alive meanwhile.
+    bool imported = false;
+    if (const std::filesystem::path storage = StoragePath(internal::Guest().title_id); !storage.empty() && g_list_profile) {
+      std::atomic<bool> done{false};
+      std::thread importer([&] {
+        imported = ImportPipelineList(*g_list_profile, storage);
+        done.store(true, std::memory_order_release);
+      });
+      while (!done.load(std::memory_order_acquire)) {
+        LoadingFrame(0.01f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+      importer.join();
+    }
     auto draw = std::make_unique<DrawPath>();
+    draw->SetNewList(imported);
     if (!internal::Guest().memory ||
         !draw->Initialize(*g_device, *g_registers, g_resolved, g_scale, StoragePath(internal::Guest().title_id))) {
       REXLOG_ERROR("[native_x_renderer] could not set up the draw path; draws are skipped");
@@ -3841,10 +3860,62 @@ void RecordOverlays(ImDrawData& draw_data) {
   g_overlay.Record(draw_data, desc.Width, desc.Height);
 }
 
+namespace {
+std::atomic<float> g_loading_progress{0.0f};
+}  // namespace
+
+void SetLoadingProgress(float progress) { g_loading_progress.store(progress, std::memory_order_relaxed); }
+
+float LoadingProgress() { return g_loading_progress.load(std::memory_order_relaxed); }
+
+namespace {
+std::atomic<uint64_t> g_shader_counts{0};  // done, total
+std::atomic<uint32_t> g_shader_state{0};   // 1 first, 2 busy
+std::atomic<bool> g_shader_rush{false};
+}  // namespace
+
+void SetShaderWork(const ShaderWork& work) {
+  g_shader_counts.store(uint64_t(work.done) << 32 | work.total, std::memory_order_relaxed);
+  g_shader_state.store((work.first ? 1u : 0u) | (work.busy ? 2u : 0u), std::memory_order_relaxed);
+}
+ShaderWork GetShaderWork() {
+  const uint64_t counts = g_shader_counts.load(std::memory_order_relaxed);
+  const uint32_t state = g_shader_state.load(std::memory_order_relaxed);
+  return {uint32_t(counts >> 32), uint32_t(counts), (state & 1) != 0, (state & 2) != 0};
+}
+void SetShaderRush(bool on) { g_shader_rush.store(on, std::memory_order_relaxed); }
+bool ShaderRush() { return g_shader_rush.load(std::memory_order_relaxed); }
+
+void LoadingFrame(float progress) {
+  SetLoadingProgress(progress);
+  static std::chrono::steady_clock::time_point last;
+  const auto now = std::chrono::steady_clock::now();
+  if (!g_device || !g_device->swap_chain() || now - last < std::chrono::milliseconds(25)) return;
+  auto* ui = REX_INTERFACE(rex::ui::IUISystem);
+  if (!ui) return;
+  struct Painter final : rex::IOverlayRenderer {
+    void RenderOverlays(ImDrawData& draw_data) override { RecordOverlays(draw_data); }
+  } painter;
+  ui->DrawOverlays(painter);
+  // As ShowPendingFrame, with no picture of the game's.
+  g_device->queue().Sync([](IDeviceContext* context) {
+    if (!g_device->UpdateSize()) return;
+    const auto& desc = g_device->swap_chain()->GetDesc();
+    ITextureView* target = g_device->swap_chain()->GetCurrentBackBufferRTV();
+    const float black[4] = {0, 0, 0, 1};
+    context->SetRenderTargets(1, &target, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    context->ClearRenderTarget(target, black, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    g_overlay.Present(context, target, desc.Width, desc.Height);
+    FinishPresent();
+  });
+  last = std::chrono::steady_clock::now();
+}
+
 bool Initialize(const Profile& profile, GpuHooks* graphics, void* native_window,
                 const std::filesystem::path& cache_root) {
   g_profile = &profile;
   g_cache_root = cache_root;
+  g_list_profile = profile.pipeline_list ? &profile : nullptr;
   // Before taking the window's swap chain: if the profile is incomplete, the Xenos path draws.
   if (!DeviceLayoutComplete(profile.device, "renderer")) {
     return false;

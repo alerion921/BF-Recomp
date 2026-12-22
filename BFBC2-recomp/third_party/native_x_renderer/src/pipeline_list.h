@@ -88,6 +88,7 @@ struct PipelineList {
   std::vector<PipelineStorage::PipelineRecord> pipelines;
 
   bool Read(const std::filesystem::path& path, std::string& error);
+  bool Parse(const std::vector<uint8_t>& data, std::string& error);
   bool Write(const std::filesystem::path& path) const;
 };
 
@@ -116,5 +117,9 @@ struct ResolveReport {
 void ResolvePipelineList(const PipelineList& list, GameShaders& game, std::vector<PipelineStorage::Shader>& shaders,
                          std::vector<PipelineStorage::Translation>& translations,
                          std::vector<PipelineStorage::PipelineRecord>& pipelines, ResolveReport& report);
+
+// The profile's own list (Profile::pipeline_list) into the player's storage `base`.pipelines, once for each list; the
+// shaders come from the player's files. True if the storage got records it did not have.
+bool ImportPipelineList(const Profile& profile, const std::filesystem::path& base);
 
 }  // namespace native_x_renderer

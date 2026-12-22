@@ -1,0 +1,1183 @@
+#include "bfbc2_game_pages.h"
+
+#include <cstdio>
+#include <utility>
+
+namespace bfbc2::pages {
+namespace {
+
+using apt::Apt;
+
+std::string Key(std::string_view key) { return key.empty() ? std::string() : "@" + std::string(key); }
+
+class Sheet {
+ public:
+  void Line(std::initializer_list<std::string_view> fields) {
+    bool first = true;
+    for (std::string_view field : fields) {
+      if (!first) text_ += '\t';
+      first = false;
+      for (const char c : field) text_ += c == '\t' ? ' ' : c == '\r' || c == '\n' ? '\x1e' : c;
+    }
+    text_ += '\n';
+  }
+  void List(int id, std::string_view title, bool focus, float weight, std::initializer_list<std::string_view> columns) {
+    char head[48];
+    std::snprintf(head, sizeof(head), "%.2f", weight);
+    text_ += "list\t" + std::to_string(id) + '\t' + std::string(title) + (focus ? "\t1\t" : "\t0\t") + head;
+    for (std::string_view c : columns) text_ += '\t' + std::string(c);
+    text_ += '\n';
+  }
+  void Row(int index, std::string_view flags, std::initializer_list<std::string_view> cells) {
+    text_ += "row\t" + std::to_string(index) + '\t' + std::string(flags);
+    for (std::string_view cell : cells) {
+      text_ += '\t';
+      for (const char c : cell) text_ += c == '\t' || c == '\r' || c == '\n' ? ' ' : c;
+    }
+    text_ += '\n';
+  }
+  void Panel(std::string_view title, float weight = 1) {
+    char number[24];
+    std::snprintf(number, sizeof(number), "%.2f", weight);
+    Line({"panel", title, number});
+  }
+  void Image(std::string_view picture, int height) {
+    if (!picture.empty()) Line({"image", picture, std::to_string(height)});
+  }
+  void Pair(std::string_view label, std::string_view value) { Line({"pair", label, value}); }
+  void Bar(std::string_view label, double value) {
+    char number[24];
+    std::snprintf(number, sizeof(number), "%.4f", value);
+    Line({"bar", label, number});
+  }
+  std::string Take() { return std::move(text_); }
+
+ private:
+  std::string text_;
+};
+
+bool Shown(Apt& apt, uint32_t clip) {
+  return apt.Defined(clip) && apt.Number(clip, "_visible", 1) != 0 && apt.Number(clip, "_alpha", 100) > 1;
+}
+std::string Text(Apt& apt, uint32_t array, int index) { return apt.String(apt.At(array, index)); }
+double Value(Apt& apt, uint32_t array, int index, double fallback = 0) { return apt.Number(apt.At(array, index), fallback); }
+std::string Whole(double value) { return std::to_string(static_cast<long long>(value)); }
+std::string Of(double part, double all) { return Whole(part) + " / " + Whole(all); }
+std::string Hours(double seconds) {
+  const long long s = seconds > 0 ? static_cast<long long>(seconds) : 0;
+  char text[32];
+  std::snprintf(text, sizeof(text), "%lld:%02lld:%02lld", s / 3600, s / 60 % 60, s % 60);
+  return text;
+}
+std::string KitName(int kit) {
+  constexpr const char* kNames[] = {"@KIT_ASSAULT", "@KIT_ENGINEER", "@KIT_MEDIC", "@KIT_RECON"};
+  return kit >= 0 && kit < 4 ? kNames[kit] : "@MP_KIT_UNKNOWN";
+}
+
+struct Builder {
+  Apt& apt;
+  const Place& place;
+  Nav& nav;
+  Sheet out;
+  uint32_t game = 0, owner = 0, page = 0;  // extern; what has the d-pad; the page's object (what goes back)
+  std::string back;                        // the name of the function that goes back
+
+  uint32_t Game(const std::string& name) { return apt.Member(game, name); }
+
+  NavList& Nav_(size_t list) {
+    if (nav.lists.size() <= list) nav.lists.resize(list + 1);
+    return nav.lists[list];
+  }
+
+  void Title(std::string_view section, std::string_view title) { out.Line({"page", section, title}); }
+
+  // dice.Menu and dice.MenuLogic: rows by their entries; a row with several values has arrows.
+  int MenuRows(int id, uint32_t menu, std::string_view title, bool focus, float weight = 1) {
+    const uint32_t entries = apt.Member(menu, "_entries");
+    const int count = apt.Length(entries), selected = int(apt.Number(menu, "_cur_sel", 0));
+    if (count < 1) return 0;
+    NavList& list = Nav_(size_t(id));
+    list.selected = selected;
+    list.off.assign(size_t(count), false);
+    out.List(id, title, focus, weight, {});
+    std::string hint;
+    int known = 0;
+    for (int i = 0; i < count; ++i) {
+      const uint32_t entry = apt.At(entries, i), clip = apt.Member(entry, "clip");
+      const bool off = apt.Number(entry, "disabled", 0) != 0;
+      list.off[size_t(i)] = off;
+      const std::string named = Key(apt.String(apt.Member(entry, "desc")));
+      std::string label = apt.Length(apt.Member(clip, "contentArray")) > 0 ? named : apt.Caption(clip);
+      if (label.empty()) label = named;
+      std::string flags;
+      if (i == selected) flags += 's';
+      if (off) flags += 'd';
+      if (i == selected) hint = apt.String(apt.Member(entry, "hint"));
+      const uint32_t values = apt.Member(clip, "contentArray");
+      if (const int all = apt.Length(values); all > 0) {
+        const int at = int(apt.Number(clip, "contentNum", 0));
+        const uint32_t value = apt.At(values, at);
+        std::string shown = apt.String(apt.Member(value, "disp"));
+        if (shown.empty()) shown = apt.String(value);
+        flags += 'v';
+        out.Row(i, flags, {label, shown, at > 0 ? "1" : "0", at + 1 < all ? "1" : "0"});
+      } else if (label.empty()) {
+        out.Row(i, "h", {""});  // a line between the rows
+        continue;
+      } else {
+        out.Row(i, flags, {label});
+      }
+      ++known;
+    }
+    if (!hint.empty()) out.Line({"hint", Key(hint)});
+    return known;
+  }
+
+  void Prompts() {
+    const uint32_t actions = apt.Member(place.common, "actions");
+    constexpr uint32_t kCodes[13] = {0, apt::kA, apt::kB, apt::kX, apt::kY, apt::kStart, apt::kSelect, apt::kRT, apt::kLT,
+                                     0, 0, apt::kLB, apt::kRB};
+    for (int i = 1; i < 13; ++i) {
+      const uint32_t action = apt.At(actions, i);
+      if (!kCodes[i] || !action || apt.Number(action, "isShown", 0) == 0 || apt.Number(action, "isEnabled", 0) == 0) continue;
+      std::string text = apt.Caption(apt.Member(action, "textClip"));
+      // The console's own pages (gamer cards, parties, achievements) are not on a PC.
+      // The server browser is a page and a row of ours.
+      for (const char* gone : {"SERVER BROWSER", "BACK TO PAUSE", "GAMERCARD", "GAMER_CARD", "PARTY", "ACHIEVEMENT", "DUMMY", "MESSAGES", "MUTE"}) {
+        if (text.find(gone) != std::string::npos) text.clear();
+      }
+      if (!text.empty()) out.Line({"prompt", std::to_string(kCodes[i]), Key(text)});
+    }
+  }
+
+  void Tabs() {
+    for (uint32_t at : {page, owner}) {
+      for (int up = 0; up < 3 && apt.Defined(at); ++up) {
+        at = apt.Member(at, "_parent");
+        const uint32_t tabs = apt.Member(at, "tabs"), names = apt.Member(tabs, "tArray");
+        const int count = apt.Length(names);
+        if (count < 2) continue;
+        if (!Shown(apt, tabs)) return;
+        nav.tab = int(apt.Number(tabs, "currentTab", 0));
+        nav.tabs = count;
+        for (int i = 0; i < count; ++i) {
+          out.Line({"tab", apt.String(apt.Member(apt.At(names, i), "txt")), i == nav.tab ? "1" : "0"});
+        }
+        return;
+      }
+    }
+  }
+
+  // Texts, bars and counts.
+  uint32_t WeaponData(const std::string& id) {
+    if (id.empty()) return 0;
+    const uint32_t data = Game("unlockWeaponData$" + id);
+    if (apt.Length(data) > 0) return data;
+    return Game("weaponData$" + id);
+  }
+  std::string WeaponName(const std::string& id) {
+    const uint32_t data = WeaponData(id);
+    const std::string name = Text(apt, data, 10);
+    return name.empty() ? Text(apt, data, 0) : name;
+  }
+  std::string WeaponPicture(const std::string& id) { return Text(apt, WeaponData(id), 3); }
+  void Weapon(const std::string& id, bool text = true, float weight = 1, int words = 12) {
+    const uint32_t data = WeaponData(id);
+    if (apt.Length(data) < 8) return;
+    out.Panel(WeaponName(id), weight);
+    out.Image(Text(apt, data, 3), 96);
+    const double damage = Value(apt, data, 7), accuracy = Value(apt, data, 4), rate = Value(apt, data, 5);
+    if (damage > 0 || accuracy > 0 || rate > 0) {
+      out.Bar("@STAT_DAMAGE", damage);
+      out.Bar("@STAT_ACCURACY", accuracy);
+      out.Bar("@STAT_RATE_OF_FIRE", rate);
+    }
+    if (const std::string about = text ? Text(apt, data, words) : std::string(); !about.empty()) out.Line({"text", about});
+  }
+  void Stats(uint32_t stats, int most) {
+    for (int i = 0; i < std::min(apt.Length(stats), most); ++i) {
+      const uint32_t stat = apt.At(stats, i);
+      out.Pair(Text(apt, stat, 0),
+               Text(apt, stat, 1) + '\x1f' + Text(apt, stat, 2) + '\x1f' + Text(apt, stat, 3) + '\x1f' + Text(apt, stat, 4));
+    }
+  }
+  std::string RankName(int rank) { return rank < 0 ? std::string() : Text(apt, apt.At(Game("rankData"), rank), 1); }
+
+  std::string RankPicture(int rank) { return rank < 0 ? std::string() : Text(apt, apt.At(Game("rankData"), rank), 2); }
+
+  // ---- Campaign
+
+  void NewCampaign() {
+    Title("@VERTICAL_SINGLEPLAYER", "@MENU_SP_NEW_GAME");
+    const int selected = int(apt.Number(apt.Member(owner, "menu_sp"), "_cur_sel", 1));
+    NavList& list = Nav_(0);
+    list.selected = selected;
+    list.off.assign(3, false);
+    out.List(0, "", true, 1, {});
+    constexpr const char* kNames[] = {"@MENU_DIFFICULTY_EASY", "@MENU_DIFFICULTY_NORMAL", "@MENU_DIFFICULTY_HARD"};
+    for (int i = 0; i < 3; ++i) out.Row(i, i == selected ? "s" : "", {kNames[i]});
+    if (selected >= 0 && selected < 3) {
+      out.Panel(kNames[selected]);
+      out.Line({"text", "@HINT_DIFFICULTY_LEVEL_" + std::to_string(selected)});
+    }
+  }
+
+  bool Campaign() {
+    const uint32_t list = apt.Member(owner, "levelList"), data = apt.Member(list, "_data");
+    const int count = apt.Length(data), selected = int(apt.Number(list, "_cur_sel", 0));
+    if (count < 1) return false;
+    Title("@VERTICAL_SINGLEPLAYER", "@MENU_SP_MY_CAMPAIGN");
+    NavList& rows = Nav_(0);
+    rows.selected = selected;
+    rows.off.assign(size_t(count), false);
+    out.List(0, "", true, 1, {});
+    for (int i = 0; i < count; ++i) {
+      const uint32_t row = apt.At(data, i);
+      const bool heading = Text(apt, row, 0) == "DIVIDER";
+      rows.off[size_t(i)] = heading;
+      out.Row(i, heading ? "h" : i == selected ? "s" : "", {Text(apt, row, 1)});
+    }
+    uint32_t level = apt.At(data, selected);
+    const std::string kind = Text(apt, level, 2);
+    if (kind == "$resume") level = apt.At(data, count - 1);  // the latest one
+    if (kind == "$newgame") level = apt.At(Game("levelList$singleplayer"), 0);
+    out.Panel(Text(apt, level, 1));
+    out.Image(Text(apt, level, 4), 200);
+    const uint32_t found = Game("mapCompletion$" + Text(apt, level, 3));
+    if (kind != "$newgame" && apt.Length(found) > 8) {
+      out.Pair("@PC_STATIONS", Of(Value(apt, found, 7), Value(apt, found, 8)));
+      int weapons = 0, all = 0;
+      for (int i = 14; i + 1 < apt.Length(found); i += 2, ++all) weapons += Value(apt, found, i + 1) != 0;
+      if (all) out.Pair("@PC_WEAPONS", Of(weapons, all));
+      out.Line({"head", "@PC_FINISHED"});
+      constexpr std::pair<const char*, int> kLevels[] = {
+          {"@MENU_DIFFICULTY_EASY", 11}, {"@MENU_DIFFICULTY_NORMAL", 5}, {"@MENU_DIFFICULTY_HARD", 6}};
+      for (const auto& [name, at] : kLevels) out.Pair(name, Value(apt, found, at) != 0 ? "@PC_YES" : "@PC_NO");
+    }
+    return true;
+  }
+
+  bool Collectables() {
+    const uint32_t from = apt.Defined(apt.Member(owner, "gridData")) ? owner : page;
+    const uint32_t items = Game("collectiblesGrid");
+    if (apt.Length(items) < 1) return false;
+    const int cx = int(apt.Number(from, "curX", 0)), cy = int(apt.Number(from, "curY", 0));
+    Title("@VERTICAL_SINGLEPLAYER", "@MENU_SP_COLLECTIBLES");
+    uint32_t chosen = 0;
+    int columns = 1, rows = 1, got = 0;
+    for (int i = 0; i < apt.Length(items); ++i) {
+      const uint32_t item = apt.At(items, i);
+      columns = std::max(columns, int(Value(apt, item, 3)) + 1);
+      rows = std::max(rows, int(Value(apt, item, 4)) + 1);
+      got += Value(apt, item, 5) != 0;
+      if (int(Value(apt, item, 3)) == cx && int(Value(apt, item, 4)) == cy) chosen = item;
+    }
+    if (back != "ret") {
+      nav.grid = from;
+      out.Line({"grid", std::to_string(columns), std::to_string(rows)});
+      for (int i = 0; i < apt.Length(items); ++i) {
+        const uint32_t item = apt.At(items, i);
+        std::string flags = Value(apt, item, 5) != 0 ? "o" : "l";
+        if (item == chosen) flags += 's';
+        out.Line({"tile", Text(apt, item, 3), Text(apt, item, 4), flags, WeaponName(Text(apt, item, 1)), WeaponPicture(Text(apt, item, 1))});
+      }
+    }
+    if (chosen) {
+      const std::string id = Text(apt, chosen, 1);
+      Weapon(id, true, 0.55f, 1);
+      const std::string level = Text(apt, chosen, 6);
+      out.Pair("@PC_FOUND_IN", level.empty() ? "@SP_COLLECTIBLES_ALL_LEVELS" : level);
+      out.Pair("@PC_FOUND", Of(got, apt.Length(items)));
+    }
+    return true;
+  }
+
+  // ---- Matches
+
+  // The pages with a game mode, a map and so on, and what the chosen ones are.
+  bool Match(std::string_view section, std::string_view title) {
+    Title(section, title);
+    const uint32_t menu = apt.Member(owner, "cmenu");
+    const bool coop = section == "@VERTICAL_COOP";
+    if (MenuRows(0, menu, "", true) < 1) return false;
+    Nav_(0).enters = true;
+    const auto chosen = [&](const char* name) {
+      const uint32_t clip = apt.Member(owner, name);
+      return apt.At(apt.Member(clip, "contentArray"), int(apt.Number(clip, "contentNum", 0)));
+    };
+    out.Panel("");
+    out.Image(apt.String(apt.Member(chosen("toggle_level"), "img")), 190);
+    if (coop) {
+      out.Line({"head", "@MP_GAMEMODE_ONSLAUGHT_NAME"});
+      out.Line({"text", "@MP_GAMEMODE_DESCRIPTION_ONSLAUGHT"});
+    } else if (const uint32_t mode = chosen("toggle_gamemode")) {
+      std::string id = apt.String(apt.Member(mode, "id"));
+      for (char& c : id) c = c >= 'a' && c <= 'z' ? char(c - 32) : c;
+      out.Line({"head", apt.String(apt.Member(mode, "disp"))});
+      out.Line({"text", "@MP_GAMEMODE_DESCRIPTION_" + id});
+    }
+    if (const uint32_t level = chosen("toggle_level")) {
+      out.Line({"head", apt.String(apt.Member(level, "disp"))});
+      out.Line({"text", apt.String(apt.Member(level, "longdesc"))});
+    }
+    return true;
+  }
+
+  void Friends(int id, uint32_t list, bool focus, float weight, std::string_view title) {
+    const uint32_t data = Game("onlineFriends");
+    const int count = apt.Length(data), selected = int(apt.Number(list, "_cur_sel", 0));
+    NavList& rows = Nav_(size_t(id));
+    rows.selected = selected;
+    rows.off.assign(size_t(count), false);
+    rows.enters = false;
+    out.List(id, title, focus, weight, {"::", ":0.5:r"});
+    for (int i = 0; i < count; ++i) {
+      const uint32_t row = apt.At(data, i);
+      out.Row(i, focus && i == selected ? "s" : "", {Text(apt, row, 0), Value(apt, row, 3) != 0 ? "@PC_CAN_JOIN" : ""});
+    }
+    if (!count) out.Row(0, "d", {"@PC_NO_FRIENDS"});
+  }
+
+  bool WithFriends() {
+    const uint32_t from = apt.Defined(apt.Member(page, "playgroup")) ? page : owner;
+    if (!apt.Defined(apt.Member(from, "playgroup"))) return false;
+    Title("@VERTICAL_MULTIPLAYER", "@MENU_MP_PLAY_WITH_FRIEND");
+    nav.page = from;
+    const int focus = int(apt.Number(from, "focus", 1));  // 1 menu, 2 squad, 3 the match, 4 friends
+    constexpr int kList[5] = {0, 0, 1, 3, 2};
+    nav.focus = focus >= 1 && focus <= 4 ? kList[focus] : 0;
+    NavList& menu = Nav_(0);
+    menu.off.assign(1, false);
+    menu.state = "menu";
+    out.List(0, "@PC_SQUAD_OPTIONS", nav.focus == 0, 1, {});
+    out.Row(0, nav.focus == 0 ? "s" : "", {apt.Caption(apt.Member(from, "mainOptText"))});
+    const uint32_t squad = apt.Path(from, {"playgroup", "squad", "squadList"}), members = Game("onlineCouch");
+    NavList& mates = Nav_(1);
+    mates.selected = int(apt.Number(squad, "_cur_sel", 0));
+    mates.off.assign(size_t(apt.Length(members)), false);
+    mates.enters = false;
+    mates.state = "squad";
+    if (apt.Length(members) > 0) {
+      out.List(1, "@MENU_TITLE_SQUAD", nav.focus == 1, 1, {});
+      for (int i = 0; i < apt.Length(members); ++i) {
+        out.Row(i, nav.focus == 1 && i == mates.selected ? "s" : "", {Text(apt, apt.At(members, i), 0)});
+      }
+    }
+    if (const uint32_t setup = apt.Member(from, "gameMenu"); Shown(apt, setup) && Shown(apt, apt.Member(from, "gameSetup"))) {
+      MenuRows(3, setup, "@PC_MATCH", nav.focus == 3);
+      Nav_(3).state = "gameSetup";
+    }
+    Friends(2, apt.Path(from, {"friendsList", "friendlist"}), nav.focus == 2, 1, "@MP_FRIENDS");
+    Nav_(2).state = "friends";
+    return true;
+  }
+
+  bool TeamMatch() {
+    uint32_t from = page;
+    if (!apt.Defined(apt.Member(from, "teamData"))) from = apt.Member(page, "_parent");
+    if (!apt.Defined(apt.Member(from, "teamData"))) return false;
+    Title("@VERTICAL_MULTIPLAYER", "@MENU_PRIVATE_TEAM_MATCH");
+    const int focus = int(apt.Number(from, "focus", 2));  // 1 teams, 2 menu, 3 invite
+    if (focus == 3) {
+      Friends(0, apt.Path(from, {"invitePopup", "friendsList", "friendlist"}), true, 1, "@MP_INVITE_FRIEND");
+    } else {
+      MenuRows(0, apt.Path(from, {"gameMenu", "gameList"}), "", focus == 2, 1.1f);
+    }
+    const uint32_t active = apt.Member(from, "activeList");
+    for (int team = 0; team < 2; ++team) {
+      const uint32_t clip = apt.Path(from, {"teams", team ? "teamTwo" : "teamOne"}), data = apt.At(apt.Member(from, "teamData"), team);
+      NavList& rows = Nav_(size_t(team + 1));
+      rows.selected = int(apt.Number(apt.Member(clip, "teamList"), "_cur_sel", 0));
+      rows.off.assign(size_t(apt.Length(data)), focus != 1);
+      const bool here = focus == 1 && apt.Defined(active) && active == clip;
+      if (here) nav.focus = team + 1;
+      out.List(team + 1, team ? "@TAB_TEAM_TWO" : "@TAB_TEAM_ONE", here, 1, {});
+      for (int i = 0; i < apt.Length(data); ++i) {
+        const uint32_t row = apt.At(data, i);
+        const int kind = int(Value(apt, row, 2));
+        out.Row(i, std::string(here && i == rows.selected ? "s" : "") + (kind ? "d" : ""),
+                {kind == 2 ? "@MP_EMPTY_SLOT" : kind == 1 ? "@MP_REQUIRED_SLOT" : Text(apt, row, 1)});
+      }
+    }
+    const uint32_t limits = apt.Member(from, "limits");
+    if (apt.Number(from, "okToStart", 1) == 0) {
+      const double missing = apt.Number(limits, "numPlayersTxtVal", 0);
+      out.Line({"note", missing > 0 ? "@PC_PLAYERS_NEEDED\x1f" + Whole(missing) : std::string("@PC_TEAMS_UNEVEN")});
+    }
+    return true;
+  }
+
+  // ---- The player
+
+  bool Unlocks() {
+    const uint32_t items = Game("unlockGrid");
+    if (!apt.Defined(apt.Member(owner, "gridData")) && !apt.Defined(apt.Member(page, "gridData"))) {
+      return ZoomedUnlock();
+    }
+    const uint32_t from = apt.Defined(apt.Member(owner, "gridData")) ? owner : page;
+    const uint32_t range = apt.At(Game("unlockHeaders"), int(apt.Number(from, "virtualPage", 0)));
+    if (apt.Length(items) < 1 || apt.Length(range) < 3) return false;
+    Title("@VERTICAL_MULTIPLAYER", "@MENU_MP_WNG");
+    const int first = int(Value(apt, range, 1)), last = int(Value(apt, range, 2));
+    const int cx = int(apt.Number(from, "curX", 0)), cy = int(apt.Number(from, "curY", 0));
+    int columns = 1, rows = 1;
+    std::vector<uint32_t> shown;
+    uint32_t chosen = 0;
+    for (int i = 0; i < apt.Length(items); ++i) {
+      const uint32_t item = apt.At(items, i);
+      const int x = int(Value(apt, item, 7)), y = int(Value(apt, item, 8));
+      if (x < first || x >= last) continue;
+      shown.push_back(item);
+      columns = std::max(columns, x - first + 1);
+      rows = std::max(rows, y + 1);
+      if (x - first == cx && y == cy) chosen = item;
+    }
+    if (apt.Number(from, "zoomMode", 0) == 0) {
+      nav.grid = from;
+      out.Line({"grid", std::to_string(columns), std::to_string(rows), "1"});
+      for (int kit = 0; kit < 5 && kit * 2 < rows; ++kit) {
+        out.Line({"group", std::to_string(kit * 2), std::to_string(kit < 4 ? 2 : rows - 8), kit < 4 ? KitName(kit) : "@PC_ALL_KITS"});
+      }
+      for (const uint32_t item : shown) {
+        std::string name = Text(apt, item, 10);
+        if (name.empty()) name = WeaponName(Text(apt, item, 0));
+        std::string flags = Value(apt, item, 3) != 0 ? "o" : "l";
+        if (item == chosen) flags += 's';
+        out.Line({"tile", Whole(Value(apt, item, 7) - first), Text(apt, item, 8), flags, name, WeaponPicture(Text(apt, item, 0))});
+      }
+    }
+    if (chosen) UnlockDetails(chosen, apt.Number(from, "zoomMode", 0) != 0);
+    return true;
+  }
+  bool ZoomedUnlock() {
+    // In the details the d-pad belongs to biginfo; the grid's object is where Back leads.
+    return false;
+  }
+  void UnlockDetails(uint32_t item, bool zoomed) {
+    const std::string id = Text(apt, item, 0);
+    Weapon(id, true, 0.5f);
+    if (Value(apt, item, 3) == 0) {
+      out.Line({"head", "@PC_LOCKED"});
+      if (const int rank = int(Value(apt, item, 13, -1)); rank >= 0) {
+        out.Pair("@PC_NEEDS_RANK", RankName(rank));
+        out.Image(RankPicture(rank), 84);
+      } else if (const int bucket = int(Value(apt, item, 14, -1)); bucket >= 0) {
+        out.Pair("@MP_SCOREBUCKET_" + std::to_string(bucket), Text(apt, item, 15));
+      }
+    }
+    if (const double skill = Value(apt, item, 6); skill > 0) out.Pair("@PC_PROFICIENCY", Whole(skill));
+    if (zoomed) {
+      out.Panel("@PC_MY_STATS", 0.5f);
+      Stats(Game("statsFromPesistenceWeapon$" + id), 8);
+    }
+  }
+
+  bool Vehicles() {
+    const uint32_t items = Game("vehicleGrid");
+    const uint32_t from = apt.Defined(apt.Member(owner, "gridData")) ? owner : page;
+    if (apt.Length(items) < 1 || !apt.Defined(apt.Member(from, "gridData"))) return false;
+    Title("@VERTICAL_MULTIPLAYER", "@TAB_MP_VEHICLES");
+    const bool zoomed = apt.Number(from, "zoomMode", 0) != 0;
+    const int cx = int(apt.Number(from, "curX", 0)), cy = int(apt.Number(from, "curY", 0));
+    int columns = 1, rows = 1;
+    uint32_t chosen = 0;
+    for (int i = 0; i < apt.Length(items); ++i) {
+      const uint32_t item = apt.At(items, i);
+      const int x = int(Value(apt, item, 1)), y = int(Value(apt, item, 2));
+      columns = std::max(columns, x + 1);
+      rows = std::max(rows, y + 1);
+      if (x == cx && y == cy) chosen = item;
+    }
+    if (!zoomed) {
+      nav.grid = from;
+      out.Line({"grid", std::to_string(columns), std::to_string(rows)});
+      for (int i = 0; i < apt.Length(items); ++i) {
+        const uint32_t item = apt.At(items, i);
+        out.Line({"tile", Text(apt, item, 1), Text(apt, item, 2), item == chosen ? "os" : "o", Text(apt, item, 8), Text(apt, item, 4)});
+      }
+    }
+    if (chosen) {
+      out.Panel(Text(apt, chosen, 8), 0.5f);
+      out.Image(Text(apt, chosen, 4), 96);
+      out.Line({"note", Text(apt, chosen, 7)});
+      if (const double skill = Value(apt, chosen, 5); skill > 0) out.Pair("@PC_PROFICIENCY", Whole(skill));
+      Stats(Game("statsFromPesistenceVehicle$" + Text(apt, chosen, 0)), 6);
+      out.Line({"text", Text(apt, chosen, 3)});
+    }
+    return true;
+  }
+
+  bool Awards() {
+    const uint32_t items = Game("awardGrid");
+    const uint32_t from = apt.Defined(apt.Member(owner, "gridData")) ? owner : page;
+    if (apt.Length(items) < 1 || !apt.Defined(apt.Member(from, "gridData"))) return false;
+    Title("@VERTICAL_MULTIPLAYER", "@TAB_MP_AWARDS");
+    const int cx = int(apt.Number(from, "curX", 0)), cy = int(apt.Number(from, "curY", 0));
+    int columns = 1, rows = 1, taken = 0;
+    uint32_t chosen = 0;
+    for (int i = 0; i < apt.Length(items); ++i) {
+      const uint32_t item = apt.At(items, i);
+      const int x = int(Value(apt, item, 4)), y = int(Value(apt, item, 5));
+      columns = std::max(columns, x + 1);
+      rows = std::max(rows, y + 1);
+      taken += Value(apt, item, 7) > 0;
+      if (x == cx && y == cy) chosen = item;
+    }
+    if (apt.Number(from, "bIsZoomed", 0) == 0) {
+      nav.grid = from;
+      out.Line({"grid", std::to_string(columns), std::to_string(rows)});
+      for (int i = 0; i < apt.Length(items); ++i) {
+        const uint32_t item = apt.At(items, i);
+        const double count = Value(apt, item, 7);
+        std::string flags = count > 0 ? "o" : "l";
+        if (item == chosen) flags += 's';
+        out.Line({"tile", Text(apt, item, 4), Text(apt, item, 5), flags, count > 0 ? Whole(count) : "", Text(apt, item, 0)});
+      }
+    }
+    if (chosen) {
+      const uint32_t more = Game("awardDetails$" + Text(apt, chosen, 9));
+      out.Panel(Text(apt, chosen, 1) + '\x1f' + Text(apt, more, 10) + '\x1f' + Text(apt, more, 11) + '\x1f' + Text(apt, more, 12), 0.5f);
+      out.Image(Text(apt, chosen, 0), 150);
+      out.Line({"text", Text(apt, chosen, 2)});
+      for (int i = 0; i < 2; ++i) {
+        const std::string what = Text(apt, more, 2 * i + 2);
+        if (!what.empty()) out.Pair(what, Text(apt, more, 2 * i + 3));
+      }
+      out.Pair("@PC_TIMES_WON", Whole(Value(apt, chosen, 7)));
+      out.Pair("@PC_AWARDS_WON", Of(taken, apt.Length(items)));
+    }
+    return true;
+  }
+
+  void DogTags() {
+    Title("@VERTICAL_MULTIPLAYER", "@TAB_MP_DOGTAGS");
+    const uint32_t data = Game("dogTagList"), list = apt.Member(owner, "friendlist");
+    const int count = apt.Length(data), selected = int(apt.Number(list, "_cur_sel", 0));
+    NavList& rows = Nav_(0);
+    rows.selected = selected;
+    rows.off.assign(size_t(count), false);
+    out.List(0, "", true, 1, {"@PC_NAME::", "@TAB_MP_DOGTAGS:0.4:r"});
+    for (int i = 0; i < count; ++i) {
+      const uint32_t row = apt.At(data, i);
+      out.Row(i, i == selected ? "s" : "", {Text(apt, row, 0), Text(apt, row, 2)});
+    }
+    if (!count) out.Row(0, "d", {"@PC_NO_DOGTAGS"});
+    out.Panel("@TAB_MP_DOGTAGS", 0.6f);
+    out.Pair("@PC_TOTAL", apt.String(Game("dogTagTotal")));
+    out.Pair("@PC_DIFFERENT_PLAYERS", apt.String(Game("dogTagUnique")));
+    if (const uint32_t row = apt.At(data, selected)) {
+      out.Line({"head", Text(apt, row, 0)});
+      out.Pair("@PC_TAKEN", Text(apt, row, 2));
+      out.Pair("@PC_WORTH", Text(apt, row, 4));
+      out.Pair("@PC_GOLD", Text(apt, row, 11));
+      out.Pair("@PC_SILVER", Text(apt, row, 12));
+      out.Pair("@PC_BRONZE", Text(apt, row, 13));
+    }
+  }
+
+  void MyStats() {
+    Title("@VERTICAL_MULTIPLAYER", "@TAB_MP_YOURMY_STATS");
+    const uint32_t stats = Game("playerStats"), scores = Game("kitScores"), ranks = Game("rankData");
+    double total = 0;
+    for (int i = 0; i < 6; ++i) total += Value(apt, scores, i);
+    int rank = -1;
+    for (int i = 0; i < apt.Length(ranks) && total >= Value(apt, apt.At(ranks, i), 0); ++i) rank = i;
+    out.Panel("@PC_RANK");
+    if (rank >= 0) out.Line({"head", RankName(rank)});
+    out.Image(RankPicture(rank), 130);
+    const double from = rank >= 0 ? Value(apt, apt.At(ranks, rank), 0) : 0;
+    if (rank + 1 < apt.Length(ranks)) {
+      const double to = Value(apt, apt.At(ranks, rank + 1), 0);
+      out.Bar(RankName(rank + 1), to > from ? (total - from) / (to - from) : 0);
+      out.Pair("@PC_TO_NEXT_RANK", Of(total - from, to - from));
+    }
+    out.Pair("@PC_SCORE", Text(apt, stats, 0));
+    out.Pair("@MP_KILLS", Text(apt, stats, 1));
+    out.Pair("@PC_DEATHS", Text(apt, stats, 2));
+    out.Pair("@PC_KD", apt.String(Game("kdRatio$" + Text(apt, stats, 1) + "," + Text(apt, stats, 2))));
+    out.Panel("@PC_SCORES");
+    for (int kit = 0; kit < 4; ++kit) out.Pair(KitName(kit), Whole(Value(apt, scores, kit)));
+    out.Pair("@TAB_MP_VEHICLES", Whole(Value(apt, scores, 4)));
+    out.Pair("@TAB_MP_AWARDS", Whole(Value(apt, scores, 5)));
+    out.Pair("@PC_TOTAL", Whole(total));
+    out.Panel("@PC_FAVOURITES");
+    if (const std::string weapon = Text(apt, stats, 12); !weapon.empty()) {
+      out.Line({"head", WeaponName(weapon)});
+      out.Image(WeaponPicture(weapon), 74);
+      Stats(Game("statsFromPesistenceWeapon$" + weapon), 3);
+    }
+    if (const std::string vehicle = Text(apt, stats, 16); !vehicle.empty()) {
+      out.Line({"head", vehicle});
+      Stats(Game("statsFromPesistenceVehicle$" + vehicle), 3);
+    }
+  }
+
+  bool Leaderboards() {
+    const uint32_t list = apt.Member(owner, "flist");
+    if (!apt.Defined(list)) return false;
+    const uint32_t order = apt.Member(owner, "sortArray");
+    const bool coop = Text(apt, order, 2) == "c";
+    Title(coop ? "@VERTICAL_COOP" : "@VERTICAL_MULTIPLAYER", "@MENU_MP_LEADERBOARDS");
+    const uint32_t data = Game("leaderboardList"), own = Game("leaderboardLocalUserInfo");
+    const bool waiting = Shown(apt, apt.Member(owner, "waiting"));
+    const int count = waiting ? 0 : apt.Length(data), selected = int(apt.Number(list, "_cur_sel", 0));
+    const int sorted = int(apt.Number(owner, "currentSort", 1));
+    NavList& rows = Nav_(0);
+    rows.selected = selected;
+    rows.off.assign(size_t(count), false);
+    rows.enters = false;
+    const auto column = [&](int at, const char* name, const char* rest) {
+      return std::string(at == sorted ? "*" : "") + name + rest;
+    };
+    const std::string mine = Text(apt, own, 0);
+    if (coop) {
+      out.List(0, "", true, 1, {"#:0.35:r", "@PC_NAME:1.6:", column(1, "@PC_SCORE", "::r"), column(2, "@MENU_DIFFICULTY_EASY", "::r"),
+                                column(3, "@MENU_DIFFICULTY_NORMAL", "::r"), column(4, "@MENU_DIFFICULTY_HARD", "::r"),
+                                column(5, "@DIFFICULTY_LEVEL_3", "::r")});
+    } else {
+      out.List(0, "", true, 1, {"#:0.35:r", "@PC_NAME:1.6:", column(1, "@PC_SCORE", "::r"), column(2, "@PC_SQUAD_SCORE", "::r"),
+                                column(3, "@MP_KILLS", "::r"), column(4, "@PC_SKILL", "::r"), column(5, "@PC_TIME", "::r")});
+    }
+    const auto row = [&](int index, uint32_t line, const std::string& flags) {
+      if (coop) {
+        out.Row(index, flags, {Text(apt, line, 0), Text(apt, line, 1), Text(apt, line, 3), Text(apt, line, 8), Text(apt, line, 6),
+                               Text(apt, line, 5), Text(apt, line, 9)});
+      } else {
+        out.Row(index, flags, {Text(apt, line, 0), Text(apt, line, 1), Text(apt, line, 3), Text(apt, line, 8), Text(apt, line, 6),
+                               Text(apt, line, 5), Hours(Value(apt, line, 9))});
+      }
+    };
+    bool own_shown = false;
+    for (int i = 0; i < count; ++i) {
+      const uint32_t line = apt.At(data, i);
+      const bool me = !mine.empty() && Text(apt, line, 0) == mine;
+      own_shown = own_shown || me;
+      row(i, line, std::string(i == selected ? "s" : "") + (me ? "m" : ""));
+    }
+    if (waiting) out.Row(0, "d", {"", "@MP_LEADERBOARD_LOADING"});
+    if (!own_shown && !waiting && apt.Length(own) > 9) row(count, own, "mx");
+    out.Line({"hint", "@PC_SORT_HINT"});
+    return true;
+  }
+
+  bool Credits() {
+    const uint32_t rows = apt.Member(page, "c");
+    if (!apt.Defined(rows)) return false;
+    Title("", "@MENU_EXTRAS_CREDITS");
+    const double top = apt.Number(rows, "_y", 0);
+    nav.every_frame = true;
+    for (int i = 0; i < 40; ++i) {
+      const uint32_t row = apt.Member(rows, "c" + std::to_string(i));
+      if (!apt.Defined(row)) break;
+      if (apt.Number(row, "_visible", 0) == 0) continue;
+      char y[24];
+      std::snprintf(y, sizeof(y), "%.1f", top + apt.Number(row, "_y", 0));
+      out.Line({"credit", y, apt.Caption(apt.Member(row, "l")), apt.Number(row, "_currentframe", 1) > 2 ? apt.Caption(apt.Member(row, "r")) : ""});
+    }
+    return true;
+  }
+
+  // ---- In a level
+
+  std::string Mode() {
+    std::string mode = Text(apt, apt.At(Game("mapInfo"), 0), 1);
+    if (place.level_page == "loading") mode = apt.String(Game("gameModeID"));  // there it is the map's description
+    return mode == "squadrush"   ? "@MP_LOADING_GAME_MODE_SQGR"
+           : mode == "goldrush"  ? "@MP_LOADING_GAME_MODE_GR"
+           : mode == "tdm"       ? "@MP_LOADING_GAME_MODE_TDM"
+           : mode == "conquest"  ? "@MP_LOADING_GAME_MODE_CQ"
+           : mode == "onslaught" ? "@MAINMENU_COOP"
+                                 : "@MAINMENU_MP";
+  }
+
+  void Members(int id, uint32_t squad, std::string_view title, int selected, bool focus) {
+    out.List(id, title, focus, 1, {"::", ":0.6:r"});
+    NavList& rows = Nav_(size_t(id));
+    rows.selected = std::max(selected, 0);
+    rows.off.assign(size_t(apt.Length(squad)), false);
+    rows.enters = false;
+    for (int i = 0; i < apt.Length(squad); ++i) {
+      const uint32_t mate = apt.At(squad, i);
+      const std::string kit = Text(apt, mate, 1);
+      out.Row(i, focus && i == selected ? "s" : "",
+              {Text(apt, mate, 0) + (Value(apt, mate, 2) != 0 ? "  *" : ""), kit.empty() ? std::string() : KitName(int(Value(apt, mate, 1)))});
+    }
+    if (!apt.Length(squad)) out.Row(0, "d", {"@PC_NO_SQUAD"});
+  }
+
+  bool Squad() {
+    const uint32_t menu = apt.Member(owner, "squadMenu");
+    if (!apt.Defined(menu)) return false;
+    Title(Mode(), "@MENU_TITLE_SQUAD");
+    out.Line({"half"});
+    const uint32_t popup = apt.Member(owner, "friendsList");
+    if (Shown(apt, popup)) {
+      Friends(0, apt.Path(popup, {"friendsList", "friendlist"}), true, 1, "@MP_INVITE_TO_SQUAD");
+      out.Line({"prompt", std::to_string(apt::kA), "@BUTTON_INVITE"});
+      return true;
+    }
+    const bool members = apt.Number(owner, "navSquad", 0) != 0;
+    const uint32_t entries = apt.Member(menu, "_entries");
+    NavList& list = Nav_(0);
+    list.selected = int(apt.Number(menu, "_cur_sel", 0));
+    list.off.assign(size_t(apt.Length(entries)), false);
+    out.List(0, "", !members, 1, {});
+    for (int i = 0; i < apt.Length(entries); ++i) {
+      const uint32_t entry = apt.At(entries, i);
+      const std::string id = apt.String(apt.Member(entry, "id"));
+      const bool off = apt.Number(entry, "disabled", 0) != 0;
+      list.off[size_t(i)] = off;
+      std::string flags = !members && i == list.selected ? "s" : "";
+      if (off) flags += 'd';
+      if (id == "toggle_filter") {
+        const uint32_t clip = apt.Member(entry, "clip");
+        const int at = int(apt.Number(clip, "contentNum", 0));
+        out.Row(i, flags + "v", {"@MP_SQUAD_FILTER", at ? "@MP_SQUADFILTER_PRIVATE" : "@MP_SQUADFILTER_PUBLIC", at > 0 ? "1" : "0", at < 1 ? "1" : "0"});
+      } else {
+        out.Row(i, flags, {id == "lfsquad" ? "@MP_LOOK_FOR_SQUAD" : id == "invite" ? "@MP_INVITE_TO_SQUAD"
+                           : id == "leavesquad" ? "@MP_LEAVE_SQUAD" : id == "stoplooking" ? "@MP_STOP_LOOKING_FOR_SQUAD" : Key(id)});
+      }
+    }
+    if (apt.Number(Game("lookingForSquad"), 0) != 0) out.Line({"note", "@PC_LOOKING_FOR_SQUAD"});
+    const uint32_t display = apt.Path(owner, {"squadDisplay", "squad"});
+    Members(1, Game("squad"), "@PC_YOUR_SQUAD", int(apt.Number(display, "curSel", 0)), members);
+    nav.focus = members ? 1 : 0;
+    return true;
+  }
+
+  void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus, bool deaths) {
+    if (deaths) out.List(id, title, focus, 1, {"#:0.18:r", "@PC_NAME::", "@MP_KILLS:0.35:r", "@PC_DEATHS:0.35:r", "@PC_SCORE:0.4:r"});
+    else out.List(id, title, focus, 1, {"#:0.18:r", "@PC_NAME::", "@PC_SCORE:0.4:r"});
+    NavList& rows = Nav_(size_t(id));
+    rows.selected = int(apt.Number(list, "_cur_sel", 0));
+    rows.off.assign(size_t(apt.Length(scores)), false);
+    rows.enters = false;
+    for (int i = 0; i < apt.Length(scores); ++i) {
+      const uint32_t row = apt.At(scores, i);
+      std::string flags = focus && i == rows.selected ? "s" : "";
+      if (Value(apt, row, 7) == 1) flags += 'm';
+      else if (Value(apt, row, 6) == 1) flags += 'q';
+      const std::string at = std::to_string(i + 1);
+      if (deaths) out.Row(i, flags, {at, Text(apt, row, 0), Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
+      else out.Row(i, flags, {at, Text(apt, row, 0), Text(apt, row, 2)});
+    }
+  }
+
+  // round: the results between two rounds, which have fewer numbers and other places for them.
+  void RoundTeam(int id, uint32_t scores, std::string_view title) {
+    out.List(id, title, false, 1, {"#:0.18:r", "@PC_NAME::", "@PC_SCORE:0.4:r"});
+    Nav_(size_t(id)).enters = false;
+    for (int i = 0; i < apt.Length(scores); ++i) {
+      const uint32_t row = apt.At(scores, i);
+      const bool me = Value(apt, row, 6) == 1 || Value(apt, row, 7) == 1;
+      out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x", {std::to_string(i + 1), Text(apt, row, 0), Text(apt, row, 1)});
+    }
+  }
+
+  void Scoreboard(bool pointer, bool round = false) {
+    const std::string mode = apt.String(Game("gameModeID"));
+    if (round) Title("@PC_ROUND_OVER", "@MENU_EOR_SCOREBOARD");
+    else Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
+    if (mode == "tdm") {
+      const uint32_t squads = Game("eorSquads"), players = Game("eorSquadPlayers");
+      for (int i = apt.Length(squads) - 1, id = 0; i >= 0 && id < 4; --i, ++id) {
+        const uint32_t squad = apt.At(squads, i);
+        const int number = int(Value(apt, squad, 2));
+        out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_SCORE:0.5:r"});
+        Nav_(size_t(id));
+        out.Row(0, "h", {"@EOR_SQUAD_KILLS", Text(apt, squad, 3)});
+        for (int p = 0; p < apt.Length(players); ++p) {
+          const uint32_t player = apt.At(players, p);
+          if (int(Value(apt, player, 3)) == number) out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {Text(apt, player, 0), Text(apt, player, 1)});
+        }
+      }
+      return;
+    }
+    if (round) {
+      RoundTeam(0, Game("statsFriendlyTeamScores"), "@PC_YOUR_TEAM");
+      RoundTeam(1, Game("statsEnemyTeamScores"), "@PC_ENEMY_TEAM");
+      return;
+    }
+    const uint32_t friends = apt.Member(owner, "friends_scoreBoardList"), enemies = apt.Member(owner, "enemies_scoreBoardList");
+    const bool right = apt.Defined(enemies) && apt.Number(enemies, "_has_focus", 0) != 0;
+    const bool rush = mode == "goldrush" || mode == "squadrush", attack = apt.Number(Game("isAttacker"), 0) == 1;
+    nav.focus = right ? 1 : 0;
+    Team(0, Game("friendlyTeamScores"), friends, rush ? attack ? "@MP_LOADING_TEAM_GR_1" : "@MP_LOADING_TEAM_GR_2" : "@PC_YOUR_TEAM",
+         pointer && !right, mode == "onslaught");
+    if (mode != "onslaught") {
+      Team(1, Game("enemyTeamScores"), enemies, rush ? attack ? "@MP_LOADING_TEAM_GR_2" : "@MP_LOADING_TEAM_GR_1" : "@PC_ENEMY_TEAM",
+           pointer && right, false);
+    }
+  }
+
+  uint32_t Chosen(uint32_t list) { return apt.At(apt.Member(list, "_data"), int(apt.Number(list, "_cur_sel", 0))); }
+
+  // The kit page and the campaign's weapon crate: a column for each slot.
+  bool Slots() {
+    const uint32_t slots = apt.Member(owner, "slots");
+    const int columns = apt.Length(slots);
+    if (columns < 2) return false;
+    const bool crate = columns == 2;
+    Title(crate ? "@VERTICAL_SINGLEPLAYER" : Mode(), crate ? "@PC_WEAPON_CRATE" : "@MP_KIT_SELECTION");
+    const uint32_t heads = apt.Member(owner, "slotsHeaders");
+    if (!crate) out.Line({"figure", apt.String(Game("kitImage$" + Text(apt, Chosen(apt.At(slots, 0)), 0)))});
+    nav.focus = int(apt.Number(owner, "curSlot", 0));
+    std::string chosen;
+    for (int c = 0; c < columns; ++c) {
+      const uint32_t slot = apt.At(slots, c), data = apt.Member(slot, "_data");
+      const int selected = int(apt.Number(slot, "_cur_sel", 0));
+      NavList& rows = Nav_(size_t(c));
+      rows.selected = selected;
+      rows.enters = false;
+      rows.off.assign(size_t(apt.Length(data)), false);
+      if (apt.Length(data) < 1) continue;
+      std::string title = crate ? apt.Caption(apt.Member(owner, c ? "rheader" : "lheader")) : c ? apt.Caption(apt.At(heads, c)) : "@PC_KIT";
+      out.List(c, title, c == nav.focus, c || crate ? 1.f : 1.15f, {});
+      if (const uint32_t row = apt.At(data, selected)) {
+        const std::string id = crate ? Text(apt, row, 0) : c ? Text(apt, row, 4) : std::string();
+        if (crate || c) out.Line({"top", WeaponPicture(id), WeaponName(id)});
+        else out.Line({"top", "", Text(apt, row, 0)});
+      }
+      for (int i = 0; i < apt.Length(data); ++i) {
+        const uint32_t row = apt.At(data, i);
+        const std::string id = crate ? Text(apt, row, 0) : c ? Text(apt, row, 4) : std::string();
+        const bool off = !crate && c && Value(apt, row, 2, 1) == 0;
+        rows.off[size_t(i)] = off;
+        std::string name = crate ? Text(apt, row, 2) : c ? WeaponName(id) : Text(apt, row, 0);
+        if (name.empty()) name = id;
+        if (c == nav.focus && i == selected) chosen = id;
+        out.Row(i, std::string(i == selected ? "s" : "") + (off ? "d" : ""), {name});
+      }
+    }
+    if (chosen.empty() && !crate && columns > 1) chosen = Text(apt, Chosen(apt.At(slots, 1)), 4);
+    if (!chosen.empty()) {
+      out.Line({"below"});
+      Weapon(chosen);
+    }
+    return true;
+  }
+
+  // PS Restored's servers, in the rows of the main menu's Multiplayer or of the in-game menu.
+  bool Browser() {
+    Title("@VERTICAL_MULTIPLAYER", "@PC_SERVER_BROWSER");
+    NavList& rows = Nav_(0);
+    if (place.in_level) {
+      out.Line({"half"});
+      rows.selected = int(apt.Number(apt.Member(owner, "menu_main"), "_cur_sel", 0));
+    } else {
+      const uint32_t type = MainMenuType(apt);
+      rows.selected = int(apt.Number(apt.At(apt.Member(type, "currSub"), int(apt.Number(type, "currMenu", 0))), 1)) - 1;
+      nav.settle = 420;
+    }
+    rows.off.assign(6, false);
+    out.List(0, "", true, 1, {});
+    for (int i = 0; i < 6; ++i) {
+      const std::string text = apt.String(Game("psr_r" + std::to_string(i)));
+      std::string flags = i == rows.selected ? "s" : "";
+      if (text.empty() || text == "-") out.Row(i, "x" + flags, {""});
+      else out.Row(i, flags, {text});
+    }
+    out.Line({"prompt", std::to_string(apt::kA), "@BUTTON_SELECT"});
+    out.Line({"prompt", std::to_string(apt::kB), "@BUTTON_BACK"});
+    return true;
+  }
+
+  // ---- The movie that loads a level: the briefing, and between two rounds their results.
+
+  bool Loading() {
+    const uint32_t map = Game("mapInfo"), names = apt.At(map, 0);
+    const std::string picture = Text(apt, apt.At(map, 1), 0);
+    out.Line({"cover", picture});
+    if (apt.Defined(apt.Member(place.root, "levelInfo"))) {
+      // A mission: its name, what it is about, what there is to find.
+      Title("@VERTICAL_SINGLEPLAYER", Text(apt, names, 0));
+      out.Line({"half"});
+      out.Panel("");
+      out.Line({"text", Text(apt, names, 1)});
+      const uint32_t found = Game("mapCompletion");
+      if (Value(apt, found, 8) > 0) out.Pair("@PC_STATIONS", Of(Value(apt, found, 7), Value(apt, found, 8)));
+      if (Value(apt, found, 13) > 0) out.Pair("@PC_WEAPONS", Of(Value(apt, found, 12), Value(apt, found, 13)));
+      out.Line({"wait", "-1", "@PC_LOADING_MAP"});
+      return true;
+    }
+    const uint32_t tabs = apt.Member(place.root, "tabData");
+    const int count = apt.Length(tabs), current = int(apt.Number(place.root, "curNav", 0));
+    if (count > 1) {
+      nav.tabs = count;
+      nav.tab = current;
+      for (int i = 0; i < count; ++i) out.Line({"tab", apt.String(apt.Member(apt.At(tabs, i), "txt")), i == current ? "1" : "0"});
+    }
+    std::string name;
+    if (apt.TypeOf(place.menu) == apt::kTypeArray) name = Text(apt, place.menu, 1);
+    if (name == "MENU_EOR_STATS") RoundStats();
+    else if (name == "MENU_EOR_UNLOCKS") RoundUnlocks();
+    else if (name == "MENU_EOR_SCOREBOARD" || name == "MENU_EOR_SQUAD") Scoreboard(false, true);
+    else Briefing(Text(apt, names, 0));
+    const bool ready = apt.Number(place.root, "gameIsReady", 0) != 0;
+    const uint32_t decision = apt.Member(place.root, "squadDecision");
+    const double left = apt.Number(Game("autoJoinTimer"), 0);
+    if (ready && apt.Defined(decision)) out.Line({"wait", "1", "@PC_JOINING"});
+    else if (ready && left > 0) out.Line({"wait", "1", "@PC_AUTOJOIN\x1f" + Whole(left)});
+    else out.Line({"wait", ready ? "1" : "-1", ready ? "@PC_MAP_READY" : "@PC_LOADING_MAP"});
+    return true;
+  }
+  void Briefing(const std::string& map) {
+    Title(Mode(), map);
+    out.Line({"half"});
+    std::string team, objective;
+    TeamKeys(apt, true, team, objective);
+    out.Panel(team);
+    out.Line({"text", objective});
+    if (apt.Number(place.root, "showSquadQuestion", 0) != 0) {
+      const uint32_t decision = apt.Member(place.root, "squadDecision");
+      out.Line({"head", "@MP_LOADING_JOIN_SQUAD_QUESTION"});
+      out.Line({"note", "@MP_LOADING_JOIN_SQUAD_TIP"});
+      const int took = apt.Defined(decision) ? int(apt.Number(decision, -1)) : -1;
+      out.Line({"button", std::to_string(apt::kA), "@MP_LOADING_SQUAD_YESJOIN", took != 0 ? "1" : "0"});
+      out.Line({"button", std::to_string(apt::kB), "@MP_LOADING_SQUAD_NODONT", took == 0 ? "1" : "0"});
+    } else {
+      out.Line({"button", std::to_string(apt::kA), "@BUTTON_SPAWN", "1"});
+    }
+  }
+  void RoundStats() {
+    Title("@PC_ROUND_OVER", "@MENU_EOR_STATS");
+    const uint32_t stats = apt.At(Game("myStats"), 0), ranks = Game("rankData");
+    const double score = Value(apt, stats, 8);
+    int rank = -1;
+    for (int i = 0; i < apt.Length(ranks) && score >= Value(apt, apt.At(ranks, i), 0); ++i) rank = i;
+    out.Panel("@PC_RANK");
+    if (rank >= 0) out.Line({"head", RankName(rank)});
+    out.Image(RankPicture(rank), 130);
+    if (rank >= 0 && rank + 1 < apt.Length(ranks)) {
+      const double from = Value(apt, apt.At(ranks, rank), 0), to = Value(apt, apt.At(ranks, rank + 1), 0);
+      out.Bar(RankName(rank + 1), to > from ? (score - from) / (to - from) : 0);
+      out.Pair("@PC_TO_NEXT_RANK", Of(score - from, to - from));
+    }
+    out.Panel("@PC_ROUND_SCORE");
+    out.Pair("@PC_SCORE", Text(apt, stats, 0));
+    out.Pair("@MP_KILLS", Text(apt, stats, 1));
+    out.Pair("@PC_DEATHS", Text(apt, stats, 2));
+    out.Pair("@PC_KD", apt.String(Game("kdRatio$" + Text(apt, stats, 1) + "," + Text(apt, stats, 2))));
+    constexpr std::pair<int, int> kKits[] = {{9, 0}, {10, 1}, {12, 2}, {11, 3}};
+    for (const auto& [at, kit] : kKits) out.Pair(KitName(kit), Whole(Value(apt, stats, at)));
+    out.Pair("@TAB_MP_VEHICLES", Whole(Value(apt, stats, 13)));
+    out.Pair("@TAB_MP_AWARDS", Whole(Value(apt, stats, 14)));
+    out.Panel("@PC_AWARDS");
+    if (const std::string weapon = Text(apt, stats, 3); !weapon.empty() && Value(apt, stats, 4) != 1) {
+      out.Line({"head", WeaponName(weapon)});
+      out.Image(WeaponPicture(weapon), 70);
+    }
+    const uint32_t awards = Game("roundAwards");
+    for (int i = 0; i < std::min(apt.Length(awards), 4); ++i) {
+      const uint32_t award = apt.At(awards, i);
+      out.Line({"head", Text(apt, award, 1) + '\x1f' + Text(apt, award, 4) + '\x1f' + Text(apt, award, 5) + '\x1f' + Text(apt, award, 6)});
+      out.Image(Text(apt, award, 0), 56);
+    }
+    if (!apt.Length(awards)) out.Line({"note", "@EOR_NO_AWARDS"});
+  }
+  void RoundUnlocks() {
+    Title("@PC_ROUND_OVER", "@MENU_EOR_UNLOCKS");
+    const uint32_t stats = apt.At(Game("myStats"), 0);
+    constexpr struct { int now, all, kit; } kMeters[] = {{9, 15, 0}, {10, 16, 1}, {12, 18, 2}, {11, 17, 3}, {13, 19, -1}};
+    for (const auto& meter : kMeters) {
+      out.Panel(meter.kit < 0 ? std::string("@TAB_MP_VEHICLES") : KitName(meter.kit));
+      out.Pair("@PC_ROUND_SCORE", "+" + Whole(Value(apt, stats, meter.now)));
+      out.Pair("@PC_TOTAL", Whole(Value(apt, stats, meter.all)));
+    }
+  }
+
+  bool Spawn() {
+    const uint32_t list = apt.Member(owner, "splist");
+    if (!apt.Defined(list)) return false;
+    Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
+    out.Line({"half"});
+    const uint32_t points = Game("spawnPoints");
+    const int selected = int(apt.Number(list, "_cur_sel", 0));
+    NavList& rows = Nav_(0);
+    rows.selected = selected;
+    rows.enters = false;
+    rows.off.assign(size_t(apt.Length(points)), false);
+    out.List(0, "@PC_SPAWN_AT", true, 1, {});
+    for (int i = 0; i < apt.Length(points); ++i) {
+      const uint32_t point = apt.At(points, i);
+      const bool heading = Value(apt, point, 1) < 0, off = Value(apt, point, 2, 1) == 0;
+      rows.off[size_t(i)] = heading || off;
+      std::string flags = heading ? "h" : i == selected ? "s" : "";
+      if (off && !heading) flags += 'd';
+      if (Value(apt, point, 3) != 0) flags += 'q';
+      out.Row(i, flags, {Text(apt, point, 0)});
+    }
+    const double players = apt.Number(Game("playersRemaining"), 0), wait = apt.Number(Game("timeToRespawn"), 0);
+    const bool asked = Shown(apt, apt.Member(owner, "waitSpawn"));
+    if (players > 0) out.Line({"note", "@PC_PLAYERS_NEEDED\x1f" + Whole(players)});
+    else if (wait <= 0) out.Line({"note", "@MP_READY"});
+    else out.Line({"note", (asked ? "@MP_JOINING_IN\x1f" : "@MP_READY_TO_JOIN_IN\x1f") + Whole(std::ceil(wait))});
+    return true;
+  }
+
+  // The squad, before the deployment.
+  bool SquadFirst() {
+    const uint32_t squad = apt.Member(page, "squadData");
+    if (!apt.Length(squad)) return false;
+    Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
+    out.Line({"half"});
+    Members(0, squad, "@PC_YOUR_SQUAD", -1, false);
+    return true;
+  }
+
+  // A plain menu whose rows have their texts.
+  bool Plain(std::string_view section, std::string_view title) {
+    for (const uint32_t menu : {owner, apt.Member(owner, "gamemenu"), apt.Member(owner, "menu_game")}) {
+      if (apt.Length(apt.Member(menu, "_entries")) < 1) continue;
+      Title(section, title);
+      if (place.in_level) out.Line({"half"});
+      return MenuRows(0, menu, "", true) > 0;
+    }
+    return false;
+  }
+
+  bool Page() {
+    std::string section, name;
+    if (apt.TypeOf(place.menu) == apt::kTypeArray) {
+      section = Text(apt, place.menu, 0);
+      name = Text(apt, place.menu, 1);
+    } else if (apt.Defined(place.menu)) {
+      name = apt.String(place.menu);
+    }
+    if (place.browser) return Browser();
+    if (place.in_level) {
+      if (place.level_page == "loading") return Loading();
+      if (place.level_page == "scoreboard" || place.level_page == "squadstats" || place.level_page == "lightboard" ||
+          name == "MENU_SCOREBOARD") {
+        Scoreboard(place.level_page != "lightboard");
+        return true;
+      }
+      if (name == "MENU_IGM_SQUAD") return Squad();
+      if (name == "VERTICAL_COLLECTABLES") return Collectables();
+      if (place.level_page == "spawn" || apt.Defined(apt.Member(owner, "splist"))) return Spawn();
+      if (Slots() || SquadFirst()) return true;
+      if (name == "VERTICAL_GAME") return Plain("@MAINMENU_SP", "@PC_MISSION");
+      if (name == "MENU_IGM_GAME") return Plain(Mode(), "@PC_GAME");
+      return false;
+    }
+    if (name == "MENU_SP_NEW_GAME") return NewCampaign(), true;
+    if (name == "MENU_MY_CAMPAIGN") return Campaign();
+    if (name == "VERTICAL_COLLECTABLES") return Collectables();
+    if (name == "MENU_PLAY_NOW") return Match("@VERTICAL_MULTIPLAYER", "@MENU_MP_PLAY_NOW");
+    if (name == "MENU_COOP_FIND" || name == "MENU_COOP_PRIVATE" || name == "MENU_COOP_PUBLIC") {
+      return Match("@VERTICAL_COOP", "@" + name);
+    }
+    if (name == "MENU_PLAY_WITH_FRIENDS") return WithFriends();
+    if (name == "MENU_PRIVATE_TEAM_MATCH") return TeamMatch();
+    if (name == "MENU_WEAPONS_AND_GADGETS") return Unlocks();
+    if (name == "MENU_VEHICLE_STATS") return Vehicles();
+    if (name == "MENU_AWARDS") return Awards();
+    if (name == "MENU_DOGTAGS") return DogTags(), true;
+    if (name == "MENU_YOUR_STATS") return MyStats(), true;
+    if (name == "MENU_LEADERBOARDS") return Leaderboards();
+    if (name == "VERTICAL_CREDITS" || name == "VERTICAL_GAMEOVER" || name == "MENU_EXTRAS_CREDITS_VIETNAM") return Credits();
+    return false;
+  }
+};
+
+}  // namespace
+
+uint32_t Extern(Apt& apt) {
+  const uint32_t object = apt.Variable("extern");
+  return apt.TypeOf(object) == apt::kTypeExtern ? object : apt.Member(apt.root(), "extern");
+}
+
+uint32_t MainMenuType(Apt& apt) {
+  uint32_t river = apt.Variable("river");
+  if (!apt.Defined(river)) river = apt.Member(apt.Variable("_global"), "river");
+  return apt.Path(river, {"rome", "MainMenu"});
+}
+
+bool BrowserUp(Apt& apt, bool in_level) {
+  return apt.String(apt.Member(Extern(apt), in_level ? "psr_paused" : "psr_active")) == "1";
+}
+
+void TeamKeys(Apt& apt, bool loading, std::string& team, std::string& objective) {
+  const uint32_t game = Extern(apt);
+  const std::string mode = apt.String(apt.Member(game, "gameModeID"));
+  const uint32_t faction = apt.Member(game, loading ? "loadingFaction" : "hudFaction");
+  if (mode == "goldrush" || mode == "squadrush") {
+    const bool attack = apt.Number(apt.Member(game, loading ? "loadIsAttacker" : "isAttacker"), 0) == 1;
+    team = attack ? "MP_LOADING_TEAM_GR_1" : "MP_LOADING_TEAM_GR_2";
+    objective = attack ? "MP_LOADING_OBJECTIVE_GR_1" : "MP_LOADING_OBJECTIVE_GR_2";
+  } else if (mode == "tdm") {
+    const double number = loading ? apt.Number(apt.At(faction, 2), 1) : apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 1);
+    team = "MP_LOADING_TEAM_TDM_" + Whole(number - 1);
+    objective = "MP_LOADING_OBJECTIVE_TDM";
+  } else if (mode == "onslaught") {
+    team = "MP_LOADING_OBJECTIVE_HEADER";
+    objective = "MP_LOADING_OBJECTIVE_COOP";
+  } else {
+    const int side = int(apt.Number(apt.At(faction, 0), 1));
+    const bool vietnam = apt.String(apt.Member(game, "mod")) == "VIETNAM";
+    team = side == 2 ? vietnam ? "MP_LOADING_TEAM_NAM_CQ_2" : "MP_LOADING_TEAM_CQ_2"
+           : side == 3 ? "MP_LOADING_TEAM_CQ_3" : "MP_LOADING_TEAM_CQ_1";
+    objective = "MP_LOADING_OBJECTIVE_CQ";
+  }
+}
+
+std::string Dialog(Apt& apt, bool& raw) {
+  raw = false;
+  uint32_t dice = apt.Variable("dice");
+  if (!apt.Defined(dice)) dice = apt.Member(apt.Variable("_global"), "dice");
+  const uint32_t type = apt.Member(dice, "Dialog");
+  const uint32_t stack = apt.Path(type, {"dialogClip", "_dlg_screen"});
+  const int count = apt.Length(stack);
+  if (count < 1) return {};
+  const uint32_t dialog = apt.Path(apt.At(stack, count - 1), {"dlg"});
+  if (!dialog) return {};
+  // Forms and the licence with its own scrolling text.
+  const double kind = apt.Number(dialog, "dialogType", -1);
+  for (const char* name : {"EULA", "CREATE_ACCOUNT", "CONFIRM_ACCOUNT", "VIPCODE"}) {
+    if (apt.Number(type, name, -2) == kind) raw = true;
+  }
+  if (raw) return {};
+  Sheet out;
+  std::string title = apt.String(apt.Member(dialog, "dialogCaption")), text = apt.String(apt.Member(dialog, "dialogText"));
+  if (const std::string weapon = apt.String(apt.Member(dialog, "weaponName")); !weapon.empty()) {
+    if (title.empty()) title = weapon;
+    if (text.empty()) text = apt.String(apt.Member(dialog, "weaponDesc"));
+  }
+  if (text.empty()) text = apt.String(apt.Member(dialog, "imageDescText"));
+  const bool asks = apt.Number(dialog, "hasInputButtons", 0) != 0;
+  out.Line({"dialog", title, text, asks ? "0" : "1"});
+  if (asks) {
+    const uint32_t buttons = apt.Member(dialog, "btns");
+    for (int i = 0; i < apt.Length(buttons); ++i) {
+      const uint32_t button = apt.At(buttons, i);
+      const std::string which = apt.String(apt.Member(button, "which"));
+      const uint32_t code = which == "a" ? apt::kA : which == "b" ? apt::kB : which == "y" ? apt::kY : apt::kX;
+      out.Line({"button", std::to_string(code), Key(apt.String(apt.Member(button, "txt")))});
+    }
+  }
+  return out.Take();
+}
+
+std::string Build(Apt& apt, const Place& place, Nav& nav) {
+  nav = {};
+  Builder b{apt, place, nav, {}, 0, 0, 0, {}};
+  b.game = Extern(apt);
+  b.owner = apt.Member(place.common, "dpadVObj");
+  const uint32_t actions = apt.Member(place.common, "actions");
+  for (const int i : {2, 1, 3, 4}) {
+    const uint32_t action = apt.At(actions, i);
+    if (!action || apt.Number(action, "isShown", 0) == 0) continue;
+    b.page = apt.Member(action, "callbackObj");
+    if (!apt.Defined(b.page)) continue;
+    if (i == 2) b.back = apt.String(apt.Member(action, "callbackMember"));
+    break;
+  }
+  if (!apt.Defined(b.owner)) b.owner = b.page;
+  if (!apt.Defined(b.page)) b.page = b.owner;
+  if (!b.Page()) return {};
+  b.Tabs();
+  b.Prompts();
+  return b.out.Take();
+}
+
+}  // namespace bfbc2::pages

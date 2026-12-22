@@ -1,0 +1,1216 @@
+// The game's own menus with the keyboard and the mouse (Title Update 6's game_03.xex).
+//
+// Bad Company 2's menus are Flash movies (EA's Apt) made for a controller. Their scripts hear only key events:
+// dice.Joystick looks Key.getCode() up in its table (302 A, 303 B, 304 X, 305 Y, 38/40/37/39 the d-pad, ...) and calls
+// the page's handler. There is no mouse code in any of them. So, as BF1943 Reborn's flash_keys.cpp and flash_mouse.cpp
+// do it:
+//  - keys: a key makes the event its button would, posted to the movie player by the game's own call (sub_830F1B80).
+//    The keyboard is kept off the pad meanwhile. Escape goes back.
+//  - mouse: what can be clicked is read from the scripts' own objects, never from measured places on the screen:
+//    _root.menuCommon.actions (the prompts at the bottom of every page), dice.Menu / dice.MenuLogic (_entries,
+//    _cur_sel), dice.List (_clips, _data, _scroll_ofs), the main menu (mainHolder), the kit page (slots) and
+//    dice.Dialog's buttons. A clip's place on the stage is its matrix through its parents. A click moves the selection
+//    there with the page's own steps, then presses A.
+//  - the options pages: with the keyboard or mouse they open bfbc2_options_screen.cpp, which goes over them.
+// A menu is up while menuCommon.currentMenu is set, and in a level only while the in-game menu has a page
+// (_root._page_menu or _page_hud). Everything else (videos, loading, the first screen) keeps the pad's keys.
+#include "bfbc2_recomp_init.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <rex/hid/input_system.h>
+#include <rex/input_keys.h>
+#include <rex/logging/log_category.h>
+
+#include "bfbc2_apt.h"
+#include "bfbc2_game_pages.h"
+#include "bfbc2_game_ui.h"
+#include "bfbc2_settings_access.h"
+#include "bfbc2_ui_bridge.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+using namespace bfbc2::apt;
+
+bfbc2::UiBridge* Bridge() {
+#ifdef _WIN32
+  using GetFn = bfbc2::UiBridge* (*)();
+  static bfbc2::UiBridge* const bridge = [] {
+    const auto get = reinterpret_cast<GetFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(nullptr), "Bfbc2UiBridge")));
+    return get ? get() : nullptr;
+  }();
+  return bridge;
+#else
+  return nullptr;
+#endif
+}
+
+struct Rect {
+  float x = 0, y = 0, w = 0, h = 0;
+  bool Has(float px, float py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+};
+
+// Something on the page that a click means.
+struct Target {
+  enum Kind { kPrompt, kRow, kHeading } kind = kRow;
+  Rect rect;
+  uint32_t code = 0;  // a prompt's button
+  int column = 0, index = 0;
+};
+
+// The page as its scripts have it now.
+struct Page {
+  enum Kind { kNone, kDialog, kMenu, kList, kSlots, kMain } kind = kNone;
+  std::vector<Target> targets;
+  int column = 0, columns = 1;     // the kit page's column or the main menu's heading
+  std::vector<int> selected;       // the selected row of each column
+  std::vector<std::vector<bool>> disabled;  // rows the steps skip
+  bool accept = false, start = false;       // the page shows a prompt for A, for Start
+};
+
+bool Visible(Apt& apt, uint32_t clip) {
+  return apt.Number(clip, "_visible", 1) != 0 && apt.Number(clip, "_alpha", 100) > 1;
+}
+
+// A prompt: its button's picture and its text.
+void AddPrompt(Apt& apt, Page& page, uint32_t button, uint32_t text, uint32_t code) {
+  float bx, by, tx, ty;
+  if (!apt.Origin(button, bx, by)) return;
+  float right = bx + 120, top = by - 16;
+  if (apt.Origin(text, tx, ty) && tx >= bx && tx < bx + 200) {
+    right = tx + float(std::clamp(apt.Number(text, "_width", 90), 20.0, 420.0));
+    top = std::min(top, ty - 2);
+  }
+  page.targets.push_back({Target::kPrompt, {bx - 18, top, right - bx + 26, 32}, code, 0, 0});
+}
+
+bool ReadDialog(Apt& apt, Page& page) {
+  uint32_t dice = apt.Variable("dice");
+  if (!apt.Defined(dice)) dice = apt.Member(apt.Variable("_global"), "dice");
+  const uint32_t stack = apt.Path(dice, {"Dialog", "dialogClip", "_dlg_screen"});
+  const int count = apt.Length(stack);
+  if (count < 1) return false;
+  const uint32_t dialog = apt.Path(apt.At(stack, count - 1), {"dlg"});
+  if (!dialog || apt.Number(dialog, "hasInputButtons", 0) == 0) return false;
+  page.kind = Page::kDialog;
+  page.accept = true;
+  if (const uint32_t buttons = apt.Path(dialog, {"instanceClip", "but"})) {
+    constexpr struct { const char *button, *text; uint32_t code; } kButtons[] = {
+        {"aButton", "aText", kA}, {"bButton", "bText", kB}, {"yButton", "yText", kY}, {"xButton", "xText", kX}};
+    for (const auto& b : kButtons) {
+      const uint32_t clip = apt.Member(buttons, b.button);
+      if (apt.Defined(clip) && Visible(apt, clip)) AddPrompt(apt, page, clip, apt.Member(buttons, b.text), b.code);
+    }
+  }
+  return true;
+}
+
+void ReadPrompts(Apt& apt, Page& page, uint32_t common) {
+  const uint32_t actions = apt.Member(common, "actions");
+  constexpr uint32_t kCodes[13] = {0, kA, kB, kX, kY, kStart, kSelect, kRT, kLT, 0, 0, kLB, kRB};
+  for (int i = 1; i < 13; ++i) {
+    const uint32_t action = apt.At(actions, i);
+    if (!kCodes[i] || !action || apt.Number(action, "isShown", 0) == 0 || apt.Number(action, "isEnabled", 0) == 0) continue;
+    if (i == 1) page.accept = true;
+    if (i == 5) page.start = true;
+    AddPrompt(apt, page, apt.Member(action, "buttonClip"), apt.Member(action, "textClip"), kCodes[i]);
+  }
+}
+
+// dice.Menu and dice.MenuLogic.
+bool ReadMenu(Apt& apt, Page& page, uint32_t menu) {
+  const uint32_t entries = apt.Member(menu, "_entries");
+  const int count = apt.Length(entries);
+  if (count < 1) return false;
+  // MenuLogic's display (river.rome.NormalMenu) puts a row's text 8 under the row's top, 36 a row; dice.Menu's rows
+  // are as far apart as the page has them.
+  const bool normal = apt.Defined(apt.Member(menu, "_disp"));
+  page.kind = Page::kMenu;
+  page.selected = {int(apt.Number(menu, "_cur_sel", 0))};
+  page.disabled.assign(1, std::vector<bool>(size_t(count), false));
+  std::vector<Target> rows;
+  for (int i = 0; i < count; ++i) {
+    const uint32_t entry = apt.At(entries, i);
+    const uint32_t clip = apt.Member(entry, "clip");
+    page.disabled[0][size_t(i)] = apt.Number(entry, "disabled", 0) != 0;
+    float x, y;
+    if (page.disabled[0][size_t(i)] || !clip || !Visible(apt, clip) || !apt.Origin(clip, x, y)) continue;
+    const float width = float(std::clamp(apt.Number(clip, "_width", 380), 260.0, 560.0));
+    rows.push_back({Target::kRow, {x - 12, normal ? y - 8 : y, width + 24, 36}, 0, 0, i});
+  }
+  if (!normal) {
+    float gap = 36;
+    for (size_t i = 1; i < rows.size(); ++i) {
+      const float d = rows[i].rect.y - rows[i - 1].rect.y;
+      if (d > 8) gap = std::min(gap, d);
+    }
+    for (Target& row : rows) row.rect.h = gap;
+  }
+  page.targets.insert(page.targets.end(), rows.begin(), rows.end());
+  return true;
+}
+
+// dice.List: a window of rows over its data.
+bool ReadList(Apt& apt, Page& page, uint32_t list) {
+  const uint32_t clips = apt.Member(list, "_clips");
+  const int rows = apt.Length(clips), count = apt.Length(apt.Member(list, "_data"));
+  if (rows < 1 || count < 1 || apt.Number(list, "_has_focus", 1) == 0) return false;
+  const int scrolled = int(std::floor(apt.Number(list, "_scroll_ofs", 0)));
+  const float height = float(std::clamp(apt.Number(list, "_row_spacing", 24), 10.0, 120.0));
+  page.kind = Page::kList;
+  page.selected = {int(apt.Number(list, "_cur_sel", 0))};
+  page.disabled.assign(1, {});
+  for (int i = 0; i < rows && scrolled + i < count; ++i) {
+    const uint32_t clip = apt.At(clips, i);
+    float x, y;
+    if (!clip || !Visible(apt, clip) || !apt.Origin(clip, x, y)) continue;
+    const float width = float(std::clamp(apt.Number(clip, "_width", 300), 160.0, 760.0));
+    page.targets.push_back({Target::kRow, {x, y, width, height}, 0, 0, scrolled + i});
+  }
+  return true;
+}
+
+// The kit page: a column of kits and one for each weapon or gadget (dice.KitMenu).
+bool ReadSlots(Apt& apt, Page& page, uint32_t owner) {
+  const uint32_t slots = apt.Member(owner, "slots");
+  const int columns = apt.Length(slots);
+  if (columns < 2) return false;
+  page.kind = Page::kSlots;
+  page.column = int(apt.Number(owner, "curSlot", 0));
+  page.columns = columns;
+  page.disabled.assign(size_t(columns), {});
+  for (int c = 0; c < columns; ++c) {
+    const uint32_t slot = apt.At(slots, c), entries = apt.Member(slot, "_entries");
+    const int count = std::min(apt.Length(entries), apt.Length(apt.Member(slot, "_data")));
+    page.selected.push_back(int(apt.Number(slot, "_cur_sel", 0)));
+    for (int i = 0; i < count; ++i) {
+      const uint32_t entry = apt.At(entries, i), clip = apt.Member(entry, "clip");
+      float x, y;
+      if (!clip || !Visible(apt, clip) || !apt.Origin(clip, x, y)) continue;
+      float height = float(apt.Number(entry, "_yh", 40));
+      if (i == page.selected.back()) height += float(apt.Number(entry, "_yhexp", 0));
+      page.targets.push_back(
+          {Target::kRow, {x, y, c == 0 ? 185.f : 144.f, std::clamp(height, 16.f, 160.f)}, 0, c, i});
+    }
+  }
+  return true;
+}
+
+// The page that has the d-pad's main menu: the menu gives itself to the navigation movie as its page.
+uint32_t MainOf(Apt& apt, uint32_t owner) {
+  if (!apt.Defined(owner)) return 0;
+  for (const char* name : {"page", "mainmenu"}) {
+    const uint32_t menu = apt.Member(owner, name);
+    if (apt.Defined(menu) && apt.Length(apt.Member(menu, "mmTexts")) > 1) return menu;
+  }
+  return 0;
+}
+
+// The main menu: headings in a row that turns, the chosen heading's items under it.
+bool ReadMain(Apt& apt, Page& page, uint32_t menu) {
+  const uint32_t holders = apt.Member(menu, "mainHolder");
+  const int count = apt.Defined(holders) ? apt.Length(apt.Member(menu, "mmTexts")) : 0;
+  if (count < 2) return false;
+  const uint32_t main = bfbc2::pages::MainMenuType(apt);
+  if (!main) return false;
+  page.kind = Page::kMain;
+  page.column = int(apt.Number(main, "currMenu", 0));
+  page.columns = count;
+  const uint32_t current = apt.Member(main, "currSub");
+  page.disabled.assign(size_t(count), {});
+  for (int i = 0; i < count; ++i) {
+    page.selected.push_back(int(apt.Number(apt.At(current, i), 1)) - 1);
+    const uint32_t holder = apt.Item(holders, i), clip = apt.Member(holder, "ref");
+    float x, y;
+    if (!holder || !clip || !Visible(apt, clip) || !apt.Origin(clip, x, y)) continue;
+    const float width = float(std::clamp(apt.Number(holder, "refWidth", 180), 40.0, 700.0));
+    page.targets.push_back({Target::kHeading, {x, y - 2, width - 12, 34}, 0, i, 0});
+    if (i != page.column) continue;
+    const int items = int(apt.Number(holder, "numSub", 0));
+    const uint32_t below = apt.Member(holder, "subBottom");
+    for (int j = 0; j < items; ++j) {
+      const uint32_t item = apt.Member(below, "sm" + std::to_string(j));
+      float ix, iy;
+      // Items above the chosen one have gone behind the headings.
+      if (!apt.Defined(item) || !apt.Origin(item, ix, iy) || iy < y + 30) continue;
+      page.targets.push_back({Target::kRow, {ix, iy, 300, 30}, 0, i, j});
+    }
+  }
+  return true;
+}
+
+void ReadPage(Apt& apt, Page& page, uint32_t common) {
+  if (ReadDialog(apt, page) || !apt.Defined(common)) return;
+  ReadPrompts(apt, page, common);
+  const uint32_t owner = apt.Member(common, "dpadVObj");
+  if (!apt.Defined(owner)) return;
+  if (ReadMain(apt, page, MainOf(apt, owner)) || ReadSlots(apt, page, owner) || ReadMenu(apt, page, owner) ||
+      ReadList(apt, page, owner)) {
+    return;
+  }
+  // The page hands its steps on to a menu or list of its own; these are all the names the movies use.
+  for (const char* name : {"menu_main", "menu_game", "menu_sp", "spmenu", "gamemenu", "squadMenu", "gameMenu",
+                           "extraMenu", "cmenu", "devmenu", "detailmenu"}) {
+    const uint32_t menu = apt.Member(owner, name);
+    if (apt.Defined(menu) && ReadMenu(apt, page, menu)) return;
+  }
+  for (const char* name : {"splist", "friendlist", "flist", "levelList", "gameList", "teamList", "squadList", "clanList",
+                           "playerList", "solist", "activeList"}) {
+    const uint32_t list = apt.Member(owner, name);
+    if (apt.Defined(list) && ReadList(apt, page, list)) return;
+  }
+}
+
+struct KeyBind {
+  uint32_t code;
+  std::array<rex::VirtualKey, 5> keys;
+  const char* row;  // the keybind_* row whose key the game's prompt shows
+  bool repeats;
+};
+constexpr rex::VirtualKey kNoKey = static_cast<rex::VirtualKey>(0);
+constexpr KeyBind kKeys[] = {
+    {kUp, {rex::VirtualKey::kUp, rex::VirtualKey::kW, kNoKey}, nullptr, true},
+    {kDown, {rex::VirtualKey::kDown, rex::VirtualKey::kS, kNoKey}, nullptr, true},
+    {kLeft, {rex::VirtualKey::kLeft, rex::VirtualKey::kA, kNoKey}, nullptr, true},
+    {kRight, {rex::VirtualKey::kRight, rex::VirtualKey::kD, kNoKey}, nullptr, true},
+    {kA, {rex::VirtualKey::kReturn, rex::VirtualKey::kSpace, kNoKey}, "hid.keybind_a", false},
+    {kB, {rex::VirtualKey::kEscape, rex::VirtualKey::kBack, kNoKey}, "hid.keybind_b", false},
+    {kX, {kNoKey}, "hid.keybind_x", false},
+    {kY, {kNoKey}, "hid.keybind_y", false},
+    {kLB, {rex::VirtualKey::kPrior, rex::VirtualKey::kQ, kNoKey}, "hid.keybind_left_shoulder", false},
+    {kRB, {rex::VirtualKey::kNext, rex::VirtualKey::kE, kNoKey}, "hid.keybind_right_shoulder", false},
+    {kLT, {rex::VirtualKey::kHome, kNoKey}, "hid.keybind_left_trigger", false},
+    {kRT, {rex::VirtualKey::kEnd, kNoKey}, "hid.keybind_right_trigger", false},
+    {kSelect, {kNoKey}, "hid.keybind_back", false},
+    {kStart, {rex::VirtualKey::kTab, kNoKey}, "hid.keybind_start", false},
+};
+constexpr size_t kKeyCount = std::size(kKeys);
+
+// The row's keys without the mouse and the keys that every menu has for itself.
+const std::vector<rex::VirtualKey>& RowKeys(size_t bind) {
+  static std::array<std::string, kKeyCount> texts;
+  static std::array<std::vector<rex::VirtualKey>, kKeyCount> keys;
+  const char* row = kKeys[bind].row;
+  if (!row) return keys[bind];
+  std::string text = bfbc2::ReadSetting<std::string>(row, std::string());
+  if (text == texts[bind]) return keys[bind];
+  texts[bind] = text;
+  keys[bind].clear();
+  std::string_view rest = texts[bind];
+  while (!rest.empty()) {
+    const size_t comma = rest.find(',');
+    std::string_view name = rest.substr(0, comma);
+    rest.remove_prefix(comma == std::string_view::npos ? rest.size() : comma + 1);
+    while (!name.empty() && name.front() == ' ') name.remove_prefix(1);
+    while (!name.empty() && name.back() == ' ') name.remove_suffix(1);
+    const auto source = name.empty() ? std::nullopt : [&]() -> std::optional<rex::InputSource> {
+      auto parsed = rex::ParseInputSource(name);
+      if (!parsed) return std::nullopt;
+      return *parsed;
+    }();
+    if (!source || source->type != rex::InputSourceType::kKey || source->code <= 0x06) continue;  // 1 to 6: the mouse
+    const auto key = static_cast<rex::VirtualKey>(source->code);
+    bool taken = false;
+    for (const KeyBind& other : kKeys) taken = taken || std::ranges::find(other.keys, key) != other.keys.end();
+    if (!taken) keys[bind].push_back(key);
+  }
+  return keys[bind];
+}
+
+struct State {
+  bool active = false, seed = true;
+  Clock::time_point polled{}, closed{}, looked{}, opened{};
+  std::array<bool, kKeyCount> held{};
+  std::array<Clock::time_point, kKeyCount> repeat{};
+  bool left = false, right = false;
+  float x = -1, y = -1;
+  // A row or heading that was clicked: the selection is stepped there.
+  bool going = false, enter = false;
+  int pressed = 0;
+  Target goal;
+  Clock::time_point goal_since{}, step_at{};
+  // The last key or click a menu took: only then do the options pages open the options screen.
+  Clock::time_point used{};
+  int page = 0;
+  bool screen_was_open = false;
+  int frames_to_leave = 0;
+  // The in-game menu's page is hidden, since when, and without entries that are known: then it is shown after all.
+  bool covered = false, given_up = false;
+  Clock::time_point unknown_since{};  // a page that ours does not have
+  Clock::time_point cover_since{}, told{};
+  Clock::time_point known_at{};  // a page of ours was there in a level
+  // What was clicked on a page of ours: its list and row are stepped to, then code is pressed (0: only chosen).
+  struct {
+    bool on = false;
+    int list = 0, row = 0;
+    uint32_t code = 0;
+    Clock::time_point since{}, step{}, there{};
+  } click;
+  int tab = -1;  // the tab to go to
+  Clock::time_point tab_since{}, tab_step{};
+  Clock::time_point built{};  // the page's sheet
+  std::string page_text, dialog_text;
+  std::string level_page;  // as the last poll found them (pages::Place)
+  bool browser = false;
+  uint32_t version = 0;
+} g;
+
+// What can have closed a menu.
+bool AnyHeld(rex::hid::IInputSystem& in) {
+  for (size_t i = 0; i < kKeyCount; ++i) {
+    if (kKeys[i].code != kA && kKeys[i].code != kB && kKeys[i].code != kStart) continue;
+    for (rex::VirtualKey key : kKeys[i].keys) {
+      if (key != kNoKey && in.IsKeyDown(key)) return true;
+    }
+    for (rex::VirtualKey key : RowKeys(i)) {
+      if (in.IsKeyDown(key)) return true;
+    }
+  }
+  return in.IsButtonDown(rex::MouseButton::kLeft) || in.IsButtonDown(rex::MouseButton::kRight);
+}
+
+void Hover(bfbc2::UiBridge& bridge, const Rect* rect) {
+  if (rect) {
+    bridge.hover_x = rect->x;
+    bridge.hover_y = rect->y;
+    bridge.hover_w = rect->w;
+    bridge.hover_h = rect->h;
+  }
+  bridge.hover = rect != nullptr;
+}
+
+const Target* Under(const Page& page, float x, float y) {
+  for (const Target& target : page.targets) {
+    if (target.rect.Has(x, y)) return &target;
+  }
+  return nullptr;
+}
+
+using bfbc2::pages::Extern;
+
+// The options as the game has them: extern.settingsAudio and its kin, arrays of [name, value].
+void ReadOptions(Apt& apt, bfbc2::UiBridge& bridge) {
+  const uint32_t settings = Extern(apt);
+  constexpr std::pair<const char*, const char*> kLists[] = {{"GstAudio", "settingsAudio"},
+                                                            {"GstRender", "settingsRender"},
+                                                            {"GstGameplay", "settingsGameplay"},
+                                                            {"GstInput", "settingsInput"}};
+  for (const auto& [category, list_name] : kLists) {
+    const uint32_t list = apt.Member(settings, list_name);
+    for (int i = 0; i < apt.Length(list); ++i) {
+      const uint32_t pair = apt.At(list, i);
+      const std::string name = apt.String(apt.At(pair, 0));
+      for (size_t o = 0; o < bfbc2::kGameOptionCount; ++o) {
+        const bfbc2::GameOption& option = bfbc2::kGameOptions[o];
+        if (name != option.name || std::string_view(category) != option.category) continue;
+        bridge.options[o].value = apt.Number(apt.At(pair, 1), 0);
+        bridge.options[o].known = true;
+      }
+    }
+  }
+  bridge.options_read.fetch_add(1);
+}
+
+// Changes made on the options screen, as the game's own pages send them.
+void WriteOptions(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge) {
+  std::vector<std::string_view> applied;
+  for (size_t o = 0; o < bfbc2::kGameOptionCount; ++o) {
+    auto& option = bridge.options[o];
+    if (!option.changed.exchange(false)) continue;
+    const bfbc2::GameOption& id = bfbc2::kGameOptions[o];
+    char value[32];
+    const double v = option.value.load();
+    if (v == std::floor(v)) std::snprintf(value, sizeof(value), "%d", int(v));
+    else std::snprintf(value, sizeof(value), "%.4f", v);
+    apt.Invoke(ui, "_root.fscommandProxy", {"setSetting", std::string(id.category) + "," + id.name + "," + value});
+    if (std::ranges::find(applied, std::string_view(id.category)) == applied.end()) applied.push_back(id.category);
+  }
+  for (std::string_view category : applied) apt.Invoke(ui, "_root.fscommandProxy", {"applySettings", category});
+}
+
+void PlaySound(Apt& apt, uint32_t ui, int sound) {
+  const char* file = sound == bfbc2::kSoundMove     ? "BC2_Menu_Nav_Up_Down_01.wav"
+                     : sound == bfbc2::kSoundChange ? "BC2_Menu_Change_Value_01.wav"
+                     : sound == bfbc2::kSoundSelect ? "BC2_Menu_Select_01.wav"
+                     : sound == bfbc2::kSoundBack   ? "BC2_Menu_Back_01.wav"
+                     : sound == bfbc2::kSoundTab    ? "BC2_Menu_Tab_Switch_01.wav"
+                                                    : nullptr;
+  if (file) apt.Invoke(ui, "dice.UISound.playByName", {file});
+}
+
+// The options page that currentMenu names: ['VERTICAL_OPTIONS', 'MENU_SOUND'].
+int OptionsPage(Apt& apt, uint32_t menu) {
+  if (apt.TypeOf(menu) != kTypeArray || apt.Length(menu) < 2 || apt.String(apt.At(menu, 0)) != "VERTICAL_OPTIONS") return 0;
+  const std::string name = apt.String(apt.At(menu, 1));
+  return name == "MENU_CONTROLS" ? 1 : name == "MENU_GAMEPLAY" ? 2 : name == "MENU_SOUND" ? 3
+         : name == "MENU_GRAPHICS" ? 4 : 0;
+}
+
+// Steps from the selected row to the wanted one; rows that are switched off are skipped by the page itself.
+int RowSteps(const Page& page, int column, int want) {
+  if (column < 0 || column >= int(page.selected.size())) return 0;
+  const int from = page.selected[size_t(column)];
+  const std::vector<bool>* off = column < int(page.disabled.size()) ? &page.disabled[size_t(column)] : nullptr;
+  int steps = 0;
+  for (int i = from; i != want;) {
+    i += want > from ? 1 : -1;
+    if (i < 0 || i > 1000) break;
+    if (!off || i >= int(off->size()) || !(*off)[size_t(i)]) ++steps;
+  }
+  return want > from ? steps : -steps;
+}
+
+// One look at how far the selection is, and the next steps toward what was clicked.
+void Go(Apt& apt, uint32_t ui, const Page& page, Clock::time_point now) {
+  const milliseconds patience(page.kind == Page::kMain ? 9000 : 3000);
+  const bool wrong = page.kind == Page::kNone || page.kind == Page::kDialog || now - g.goal_since > patience;
+  if (wrong) {
+    g.going = false;
+    return;
+  }
+  if (now < g.step_at) return;
+  if (g.goal.column != page.column && page.columns > 1) {
+    int distance = g.goal.column - page.column;
+    if (page.kind == Page::kMain) {  // the headings go round
+      distance = ((distance % page.columns) + page.columns) % page.columns;
+      if (distance > page.columns / 2) distance -= page.columns;
+    }
+    apt.Press(ui, distance > 0 ? kRight : kLeft);
+    g.step_at = now + milliseconds(page.kind == Page::kMain ? 140 : 80);
+    return;
+  }
+  if (g.goal.kind == Target::kHeading) {
+    g.going = false;
+    return;
+  }
+  const int steps = RowSteps(page, page.columns > 1 ? g.goal.column : 0, g.goal.index);
+  if (steps) {
+    for (int i = 0; i < std::min(std::abs(steps), 6); ++i) apt.Press(ui, steps > 0 ? kDown : kUp);
+    g.step_at = now + milliseconds(100);
+    return;
+  }
+  // PS Restored's server browser opens in the main menu itself: another A would join its first server.
+  if (g.enter && g.pressed && bfbc2::pages::BrowserUp(apt, false)) {
+    g.going = false;
+    return;
+  }
+  if (g.enter) apt.Press(ui, kA);
+  if (g.enter && page.kind == Page::kMain && ++g.pressed < 6) {
+    // The main menu does not hear A while a background still changes (Vietnam's): again until the page leaves.
+    g.step_at = now + milliseconds(700);
+    return;
+  }
+  g.going = false;
+}
+
+void Click(Apt& apt, uint32_t ui, const Page& page, float x, float y, Clock::time_point now) {
+  const Target* target = Under(page, x, y);
+  if (!target) {
+    // A page whose rows are not known: the click confirms, as on the pad.
+    const bool rows = std::ranges::any_of(page.targets, [](const Target& t) { return t.kind != Target::kPrompt; });
+    if (!rows && page.kind == Page::kNone && page.accept) apt.Press(ui, kA);
+    return;
+  }
+  if (target->kind == Target::kPrompt) {
+    apt.Press(ui, target->code);
+    return;
+  }
+  // A menu's row is chosen and entered with one click. In a list, and on the kit page, the first click shows a row
+  // and a click on the shown one takes it.
+  const bool shown = target->column == page.column || page.columns == 1;
+  const size_t column = size_t(page.columns > 1 ? target->column : 0);
+  const bool selected = shown && column < page.selected.size() && page.selected[column] == target->index;
+  g.goal = *target;
+  g.going = true;
+  g.enter = target->kind == Target::kRow && (page.kind == Page::kMenu || page.kind == Page::kMain || selected);
+  g.pressed = 0;
+  g.goal_since = now;
+  g.step_at = now;
+}
+
+void CopyText(char* to, size_t size, const std::string& from) {
+  const size_t n = std::min(size - 1, from.size());
+  std::memcpy(to, from.data(), n);
+  to[n] = 0;
+}
+
+// The main menu's headings (mmTexts) and the entries under each (smTexts), as river.rome.MainMenu made them.
+bool ReadEntries(Apt& apt, bfbc2::UiBridge& bridge, uint32_t menu) {
+  const uint32_t headings = apt.Member(menu, "mmTexts"), lists = apt.Member(menu, "smTexts");
+  int count = 0;
+  for (int column = 0; column < apt.Length(headings); ++column) {
+    const std::string heading = apt.String(apt.Member(apt.At(headings, column), "name"));
+    const uint32_t list = apt.At(lists, column);
+    for (int row = 0; row < apt.Length(list) && count < bfbc2::UiBridge::kMainEntries; ++row) {
+      const uint32_t item = apt.At(list, row);
+      auto& entry = bridge.entries[size_t(count++)];
+      CopyText(entry.heading, sizeof(entry.heading), heading);
+      CopyText(entry.name, sizeof(entry.name), apt.String(apt.Member(item, "name")));
+      CopyText(entry.id, sizeof(entry.id), apt.String(apt.Member(item, "id")));
+      entry.column = uint8_t(column);
+      entry.row = uint8_t(row);
+    }
+  }
+  bridge.entry_count = count;
+  return count > 0;
+}
+
+// The in-game menu's page (igm_sp.swf, igm_mp.swf: 'start') with its entries, by the order in which its script has them.
+struct PauseEntry {
+  const char *text, *hint;
+  bfbc2::UiBridge::PauseRow::Action action;
+};
+using Row = bfbc2::UiBridge::PauseRow;
+constexpr PauseEntry kCampaignRows[] = {{"MENU_TITLE_RESUME", "", Row::kResume},
+                                        {"MENU_TITLE_RESTART_CHECKPOINT", "HINT_RESTART_MISSION", Row::kGame},
+                                        {"MENU_TITLE_RESTART_MISSION", "HINT_RESTART_ENTIRE_LEVEL", Row::kGame},
+                                        {"MENU_TITLE_COLLECTABLES", "HINT_COLLECTABLES", Row::kGame},
+                                        {"MENU_TITLE_OPTIONS", "HINT_OPTIONS", Row::kOptions},
+                                        {"MENU_TITLE_MAIN_QUIT", "HINT_QUIT_GAME", Row::kGame}};
+constexpr PauseEntry kMultiplayerRows[] = {{"MENU_TITLE_RESUME", "", Row::kResume},
+                                           {"MENU_TITLE_SQUAD", "HINT_SQUAD", Row::kGame},
+                                           {"MENU_TITLE_SCOREBOARD", "HINT_SCOREBOARD", Row::kGame},
+                                           {"MENU_TITLE_OPTIONS", "HINT_OPTIONS", Row::kOptions},
+                                           {"MENU_TITLE_SUICIDE", "", Row::kGame},
+                                           {"MENU_TITLE_QUIT_TO_MAIN_MENU", "HINT_QUIT_GAME", Row::kGame}};
+
+constexpr int kPauseBrowser = 100;
+
+bool ReadPause(Apt& apt, uint32_t common, bfbc2::UiBridge::Pause& pause) {
+  const uint32_t owner = apt.Member(common, "dpadVObj");
+  if (!apt.Defined(owner)) return false;
+  const PauseEntry* rows = kCampaignRows;
+  uint32_t entries = apt.Path(owner, {"spmenu", "_entries"});
+  pause.campaign = apt.Defined(entries);
+  if (!pause.campaign) {
+    entries = apt.Path(owner, {"menu_main", "_entries"});
+    rows = kMultiplayerRows;
+  }
+  if (apt.Length(entries) != int(std::size(kCampaignRows))) return false;
+  const auto add = [&pause](const char* text, const char* hint, uint8_t action, int choose, bool disabled) {
+    Row& row = pause.rows[pause.count++];
+    CopyText(row.text, sizeof(row.text), text);
+    CopyText(row.hint, sizeof(row.hint), hint);
+    row.action = action;
+    row.choose = uint8_t(choose);
+    row.disabled = disabled;
+  };
+  // The plugin's server browser is on a button of the page.
+  const uint32_t button = apt.At(apt.Member(common, "actions"), 4);
+  const bool browser = !pause.campaign && apt.Number(button, "isShown", 0) != 0 &&
+                       apt.Caption(apt.Member(button, "textClip")).find("SERVER BROWSER") != std::string::npos;
+  pause.count = 0;
+  for (int i = 0; i < int(std::size(kCampaignRows)); ++i) {
+    if (i == 3 && browser) add("PC_SERVER_BROWSER", "", Row::kBrowser, kPauseBrowser, false);
+    add(rows[i].text, rows[i].hint, rows[i].action, i + 1, apt.Number(apt.At(entries, i), "disabled", 0) != 0);
+  }
+  const uint32_t game = Extern(apt);
+  const uint32_t map = apt.At(apt.Member(game, "mapInfo"), 0);
+  CopyText(pause.map, sizeof(pause.map), apt.String(apt.At(map, 0)));
+  pause.stations = pause.stations_all = pause.weapons = pause.weapons_all = -1;
+  if (!pause.campaign) {
+    const std::string mode = apt.String(apt.At(map, 1));
+    CopyText(pause.mode, sizeof(pause.mode), mode == "squadrush"   ? "MP_LOADING_GAME_MODE_SQGR"
+                                             : mode == "goldrush"  ? "MP_LOADING_GAME_MODE_GR"
+                                             : mode == "tdm"       ? "MP_LOADING_GAME_MODE_TDM"
+                                             : mode == "conquest"  ? "MP_LOADING_GAME_MODE_CQ"
+                                             : mode == "onslaught" ? "MAINMENU_COOP"
+                                                                   : "MAINMENU_MP");
+    std::string team, objective;
+    bfbc2::pages::TeamKeys(apt, false, team, objective);
+    CopyText(pause.title, sizeof(pause.title), team);
+    CopyText(pause.text, sizeof(pause.text), objective);
+    return true;
+  }
+  CopyText(pause.mode, sizeof(pause.mode), "MAINMENU_SP");
+  pause.failed = apt.Number(game, "hudState", 0) == 15;
+  if (pause.failed) {
+    const uint32_t why = apt.Member(game, "hudStateVar");
+    CopyText(pause.title, sizeof(pause.title), apt.String(apt.At(why, 0)));
+    CopyText(pause.text, sizeof(pause.text), apt.String(apt.At(why, 1)));
+  } else {
+    // [title, id, done, text]; the first that is not done, as the page shows it.
+    const uint32_t objectives = apt.Member(game, "activeObjectives");
+    for (int i = 0; i < apt.Length(objectives); ++i) {
+      const uint32_t objective = apt.At(objectives, i);
+      if (apt.Number(apt.At(objective, 2), 0) != 0) continue;
+      CopyText(pause.title, sizeof(pause.title), apt.String(apt.At(objective, 0)));
+      CopyText(pause.text, sizeof(pause.text), apt.String(apt.At(objective, 3)));
+      break;
+    }
+    const uint32_t side = apt.Member(game, "secondaryObjectives");
+    for (int i = 0; i < apt.Length(side) && pause.sides < 4; ++i) {
+      const uint32_t objective = apt.At(side, i);
+      if (apt.Number(apt.At(objective, 2), 0) != 0) continue;
+      CopyText(pause.side[pause.sides++], sizeof(pause.side[0]), apt.String(apt.At(objective, 0)));
+    }
+  }
+  const uint32_t found = apt.Member(game, "mapCompletion");
+  if (apt.Length(found) >= 14) {
+    pause.stations = int(apt.Number(apt.At(found, 7), -1));
+    pause.stations_all = int(apt.Number(apt.At(found, 8), -1));
+    pause.weapons = int(apt.Number(apt.At(found, 12), -1));
+    pause.weapons_all = int(apt.Number(apt.At(found, 13), -1));
+  }
+  return true;
+}
+
+// The page is hidden with the game's own means: _root.setMenuFade is what fades it in and out, and the fader
+// (_root.menuFader) is put at its end at once, as the game does itself between two pages.
+uint32_t Bool(Apt& apt, uint32_t fader, uint32_t level, bool wanted) {
+  for (const uint32_t value : {apt.Member(level, "_visible"), apt.Member(fader, "fadingIn"), apt.Member(fader, "fadingOut"),
+                               apt.Member(fader, "onlyHudMenu"), apt.Member(fader, "nextFadeShow")}) {
+    if (apt.Defined(value) && apt.TypeOf(value) == kTypeBool && (apt.Number(value, -1) != 0) == wanted) return value;
+  }
+  return 0;
+}
+
+void Cover(Apt& apt, uint32_t root) {
+  const uint32_t fader = apt.Member(root, "menuFader"), level = apt.Member(root, "mcMenu");
+  if (apt.Number(fader, "fadingIn", 0) != 0) {
+    apt.InvokeOn(fader, "setFade", {Bool(apt, fader, level, true), apt.Member(fader, "onlyHudMenu")});
+  }
+  apt.InvokeOn(root, "setMenuFade", {apt.Member(root, "MINIMAP_OFF")});  // the scripts' 0
+}
+
+void Uncover(Apt& apt, uint32_t root) {
+  const uint32_t fader = apt.Member(root, "menuFader"), level = apt.Member(root, "mcMenu");
+  if (apt.Number(fader, "fadingOut", 0) != 0) {
+    if (const uint32_t no = Bool(apt, fader, level, false)) {
+      const uint32_t only_hud = apt.Member(fader, "onlyHudMenu");
+      apt.InvokeOn(fader, "setFade", {no, only_hud});
+      apt.InvokeOn(root, "setMenuVisChange", {no, only_hud});
+    }
+  }
+  apt.InvokeOn(fader, "uMenuFade", {});
+}
+
+void Activate(bool on) {
+  if (g.active == on) return;
+  g.active = on;
+  g.seed = true;
+  g.going = false;
+  static int logged = 0;
+  if (logged++ < 8) REXLOG_INFO("[GameUI] the game's menu {} the keyboard and mouse", on ? "has" : "gives back");
+}
+
+// In a level the game's own pages are hidden while ours are there; the in-game menu ('start') is told to its PC one.
+void PausePoll(Apt& apt, bfbc2::UiBridge& bridge, uint32_t root, uint32_t common, bool start, bool up, bool any,
+               Clock::time_point now) {
+  if (!start) g.given_up = false;
+  if ((start && !g.given_up) || (any && !g.page_text.empty())) g.known_at = now;
+  // Between two pages it stays hidden for a moment.
+  const bool cover = any && now - g.known_at < milliseconds(1200) && !(start && g.given_up);
+  if (cover) {
+    if (!g.covered) g.cover_since = now;
+    Cover(apt, root);
+  } else if (g.covered) {
+    Uncover(apt, root);
+  }
+  g.covered = cover;
+  if (!cover || !start || !up) {
+    bridge.pause = false;
+    if (!start || !up) g.cover_since = now;  // its entries leave before the next page comes
+    return;
+  }
+  if (bridge.pause.load() && now - g.told < milliseconds(250)) return;
+  bfbc2::UiBridge::Pause pause{};
+  if (!ReadPause(apt, common, pause)) {
+    bridge.pause = false;
+    if (now - g.cover_since > milliseconds(1200)) {
+      g.given_up = true;
+      REXLOG_WARN("[GameUI] the in-game menu's entries are not the known ones: the game's own menu is shown");
+    }
+    return;
+  }
+  g.told = g.cover_since = now;
+  while (bridge.pause_lock.test_and_set(std::memory_order_acquire)) {}
+  bridge.pause_info = pause;
+  bridge.pause_lock.clear(std::memory_order_release);
+  bridge.pause = true;
+}
+
+void Publish(bfbc2::UiBridge::Sheet& sheet, std::string& last, std::string text) {
+  if (text == last) return;
+  last = std::move(text);
+  if (last.empty()) {
+    sheet.version = 0;
+    return;
+  }
+  while (sheet.lock.test_and_set(std::memory_order_acquire)) {}
+  size_t size = last.size();
+  if (size > sizeof(sheet.text)) {  // whole lines
+    size = last.rfind('\n', sizeof(sheet.text) - 1);
+    size = size == std::string::npos ? 0 : size + 1;
+  }
+  std::memcpy(sheet.text, last.data(), size);
+  sheet.size = uint32_t(size);
+  sheet.lock.clear(std::memory_order_release);
+  sheet.version.store(++g.version, std::memory_order_release);
+}
+
+// The buttons of the question that is up, by their codes.
+std::vector<uint32_t> DialogCodes() {
+  std::vector<uint32_t> codes;
+  constexpr std::string_view kLine = "\nbutton\t";
+  for (size_t at = g.dialog_text.find(kLine); at != std::string::npos; at = g.dialog_text.find(kLine, at + 1)) {
+    codes.push_back(uint32_t(std::atoi(g.dialog_text.c_str() + at + kLine.size())));
+  }
+  return codes;
+}
+
+// A key on a question: the arrows go through its buttons, Enter takes the chosen one, Escape the one for Back.
+void DialogKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t code) {
+  const std::vector<uint32_t> codes = DialogCodes();
+  if (codes.empty()) return;
+  const int last = int(codes.size()) - 1, focus = std::clamp(bridge.dialog_focus.load(), 0, last);
+  if (code == kLeft || code == kUp || code == kRight || code == kDown) {
+    const int next = std::clamp(focus + (code == kRight || code == kDown ? 1 : -1), 0, last);
+    if (next == focus) return;
+    bridge.dialog_focus = next;
+    PlaySound(apt, ui, bfbc2::kSoundMove);
+  } else if (code == kA) {
+    apt.Press(ui, codes[size_t(focus)]);
+  } else if (code == kB && !last) {
+    apt.Press(ui, codes.front());
+  } else if (std::ranges::find(codes, code) != codes.end()) {
+    apt.Press(ui, code);
+  }
+}
+
+// A page that is not one of ours, once for each: the game's own is shown.
+void NotKnown(Apt& apt, const bfbc2::pages::Place& place, bool up, Clock::time_point now) {
+  if (!g.page_text.empty() || !up) g.unknown_since = now;
+  if (now - g.unknown_since < milliseconds(1500)) return;
+  static std::vector<std::string> told;
+  std::string name = place.level_page + "/";
+  if (apt.TypeOf(place.menu) == kTypeArray) name += apt.String(apt.At(place.menu, 0)) + "," + apt.String(apt.At(place.menu, 1));
+  else name += apt.String(place.menu);
+  if (told.size() > 30 || std::ranges::find(told, name) != told.end()) return;
+  told.push_back(name);
+  REXLOG_WARN("[GameUI] the page '{}' is not one of the PC ones: the game's own is shown", name);
+}
+
+// Toward the row that was clicked, then its button.
+void StepClick(Apt& apt, uint32_t ui, const bfbc2::pages::Place& place, Clock::time_point now) {
+  if (now - g.click.since > milliseconds(3000)) g.click.on = false;
+  if (!g.click.on || now < g.click.step) return;
+  bfbc2::pages::Nav nav;
+  if (bfbc2::pages::Build(apt, place, nav).empty() || g.click.list >= int(nav.lists.size())) {
+    g.click.on = false;
+    return;
+  }
+  const bfbc2::pages::NavList& list = nav.lists[size_t(g.click.list)];
+  g.built = {};
+  if (nav.focus != g.click.list) {
+    if (list.state && nav.page) apt.InvokeOn(nav.page, "goToState", {apt.Make(list.state)});
+    else apt.Press(ui, g.click.list > nav.focus ? kRight : kLeft);
+    g.click.step = now + milliseconds(110);
+    return;
+  }
+  int steps = 0;
+  if (list.selected != g.click.row) g.click.there = {};
+  for (int i = list.selected; i != g.click.row;) {
+    i += g.click.row > list.selected ? 1 : -1;
+    if (i < 0 || i >= 1000) break;
+    if (i >= int(list.off.size()) || !list.off[size_t(i)]) ++steps;
+  }
+  if (steps) {
+    for (int i = 0; i < std::min(steps, 6); ++i) apt.Press(ui, g.click.row > list.selected ? kDown : kUp);
+    g.click.step = now + milliseconds(70);
+    return;
+  }
+  if (nav.settle && g.click.code) {
+    if (g.click.there == Clock::time_point{}) g.click.there = now;
+    if (now - g.click.there < milliseconds(nav.settle)) return;
+  }
+  if (g.click.code) apt.Press(ui, g.click.code);
+  g.click.on = false;
+}
+
+void StepTab(Apt& apt, uint32_t ui, const bfbc2::pages::Place& place, Clock::time_point now) {
+  if (now - g.tab_since > milliseconds(6000)) g.tab = -1;
+  if (g.tab < 0 || now < g.tab_step) return;
+  bfbc2::pages::Nav nav;
+  (void)bfbc2::pages::Build(apt, place, nav);
+  if (!nav.tabs) return;  // the next page is not there yet
+  g.built = {};
+  if (nav.tab == g.tab || g.tab >= nav.tabs) {
+    g.tab = -1;
+    return;
+  }
+  apt.Press(ui, g.tab > nav.tab ? kRB : kLB);
+  g.tab_step = now + milliseconds(260);
+}
+
+// A click on a page or question of ours.
+void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::pages::Place& place, float x, float y,
+               Clock::time_point now) {
+  using bfbc2::UiAction;
+  uint32_t action = 0;
+  while (bridge.hits_lock.test_and_set(std::memory_order_acquire)) {}
+  for (int i = bridge.hit_count - 1; i >= 0 && !action; --i) {
+    const auto& hit = bridge.hits[size_t(i)];
+    if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) action = hit.action;
+  }
+  bridge.hits_lock.clear(std::memory_order_release);
+  const auto kind = static_cast<UiAction>(action >> 28);
+  const int a = int(action >> 16 & 0xFFF), b = int(action & 0xFFFF);
+  g.built = {};
+  switch (kind) {
+    case UiAction::kPrompt: apt.Press(ui, uint32_t(b)); break;
+    case UiAction::kTab:
+      g.tab = b;
+      g.tab_since = g.tab_step = now;
+      break;
+    case UiAction::kRow:
+    case UiAction::kLess:
+    case UiAction::kMore: {
+      bfbc2::pages::Nav nav;
+      if (bfbc2::pages::Build(apt, place, nav).empty() || a >= int(nav.lists.size())) return;
+      const auto& list = nav.lists[size_t(a)];
+      if (b < int(list.off.size()) && list.off[size_t(b)]) return;
+      const bool chosen = nav.focus == a && list.selected == b;
+      g.click = {true, a, b, kind == UiAction::kLess ? uint32_t(kLeft) : kind == UiAction::kMore ? uint32_t(kRight)
+                             : list.enters || chosen ? uint32_t(kA) : 0u, now, now, {}};
+      break;
+    }
+    case UiAction::kTile: {
+      bfbc2::pages::Nav nav;
+      if (bfbc2::pages::Build(apt, place, nav).empty() || !nav.grid) return;
+      const int column = b % 64, row = b / 64;
+      if (int(apt.Number(nav.grid, "curX", -1)) == column && int(apt.Number(nav.grid, "curY", -1)) == row) {
+        apt.Press(ui, kA);
+        return;
+      }
+      // The place as the grid's own numbers: the tile's, or its data's (the collectables).
+      const uint32_t cell = apt.At(apt.At(apt.Member(nav.grid, "gridData"), row), column);
+      const uint32_t clip = apt.At(cell, 0), data = apt.At(cell, 1);
+      uint32_t gx = apt.Member(clip, "myX"), gy = apt.Member(clip, "myY");
+      if (!apt.Defined(gx)) gx = apt.At(data, 3), gy = apt.At(data, 4);
+      if (int(apt.Number(gx, -1)) == column && int(apt.Number(gy, -1)) == row) {
+        apt.InvokeOn(nav.grid, "moveCursor", {gx, gy});
+        PlaySound(apt, ui, bfbc2::kSoundMove);
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
+void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
+  bfbc2::UiBridge* bridge = Bridge();
+  auto* in = REX_INPUT();
+  if (!bridge || !in) return;
+  const auto now = Clock::now();
+  bridge->updates.fetch_add(1, std::memory_order_relaxed);
+  const bool screen = bridge->screen_open.load();
+
+  // In a level the in-game menu is seen soon enough to be hidden before it has faded in.
+  const bool in_level = bfbc2::ReadSetting<int32_t>("bfbc2.client_phase", 0) == 2;
+  const bool poll = g.covered || now - g.polled >= milliseconds(in_level ? 12 : 50);
+  const bool work = bridge->pause_back.load() || bridge->pause_choose.load() || bridge->sound.load() || bridge->leave.load() || g.frames_to_leave || screen != g.screen_was_open ||
+                    std::ranges::any_of(bridge->options, [](const auto& o) { return o.changed.load(); });
+  if (!poll && !work && !g.active) return;
+
+  Apt apt(ctx, base, ui);
+  if (!apt.root()) return;
+
+  if (work) {
+    if (const int sound = bridge->sound.exchange(0)) PlaySound(apt, ui, sound);
+    if (screen && !g.screen_was_open) ReadOptions(apt, *bridge);
+    WriteOptions(apt, ui, *bridge);
+    if (!screen && g.screen_was_open) {
+      // Saved here, so that the game's page has nothing to ask about on its way out.
+      if (apt.Number(apt.Member(Extern(apt), "canSave"), 0) != 0) {
+        apt.Invoke(ui, "_root.fscommandProxy", {"saveSettings", " "});
+      }
+    }
+    if (screen != g.screen_was_open) g.seed = true;
+    g.screen_was_open = screen;
+    if (bridge->leave.exchange(false) && g.page) g.frames_to_leave = 6;
+    else if (g.frames_to_leave && --g.frames_to_leave == 0) apt.Press(ui, kB);
+  }
+
+  const uint32_t root = apt.Variable("_root");
+  const uint32_t common = apt.Member(root, "menuCommon");
+  bfbc2::pages::Place place{root, common, 0, in_level, {}, false};
+  if (poll) {
+    g.polled = now;
+    const uint32_t menu = apt.Member(common, "currentMenu");
+    const int type = apt.Defined(menu) ? apt.TypeOf(menu) : -1;
+    bool up = type == kTypeString || type == kTypeArray;
+    bool start = false;
+    place.menu = menu;
+    place.in_level = in_level;
+    const bool level_there = apt.Defined(apt.Member(root, "mcMenu"));
+    const bool loading = in_level && !level_there &&
+                         (apt.Defined(apt.Member(root, "jsquestion")) || apt.Defined(apt.Member(root, "levelInfo")));
+    bridge->level_there = in_level && level_there;
+    if (level_there) {
+      // In a level the page's own word: menuCommon may keep its last menu after a spawn. The movie's functions keep it
+      // in _root.
+      const uint32_t menu_page = apt.Member(root, "_page_menu"), hud_page = apt.Member(root, "_page_hud");
+      const bool menu_up = apt.Defined(menu_page) && apt.TypeOf(menu_page) == kTypeString;
+      const bool hud_up = apt.Defined(hud_page) && apt.TypeOf(hud_page) == kTypeString;
+      place.level_page = menu_up || hud_up ? apt.String(menu_up ? menu_page : hud_page) : std::string();
+      // The scores while their key is held: the soldier keeps the keys.
+      up = up && (menu_up || hud_up) && place.level_page != "lightboard";
+      start = in_level && place.level_page == "start";
+      if (start && bfbc2::pages::BrowserUp(apt, true)) {
+        start = false;
+        place.browser = true;
+      }
+    } else if (loading) {
+      place.level_page = "loading";
+    }
+    // Any dialog, also one without buttons ("please wait").
+    uint32_t dice = apt.Variable("dice");
+    if (!apt.Defined(dice)) dice = apt.Member(apt.Variable("_global"), "dice");
+    const bool dialog = apt.Length(apt.Path(dice, {"Dialog", "dialogClip", "_dlg_screen"})) > 0;
+    const uint32_t owner = apt.Member(common, "dpadVObj");
+    const bool main_name = type == kTypeString && apt.String(menu).empty();
+    const uint32_t main = up && main_name ? MainOf(apt, owner) : 0;
+    if (main && !in_level) place.browser = bfbc2::pages::BrowserUp(apt, false);
+    const bool main_up = main != 0 && !place.browser;
+    if (!main_up) bridge->main_menu = 0;
+    else if (!bridge->main_menu.load() && ReadEntries(apt, *bridge, main)) bridge->main_menu = 1;
+    g.level_page = place.level_page;
+    g.browser = place.browser;
+    // The question on top and the page under it, for the PC ones.
+    bool raw = false;
+    if (std::string question = dialog ? bfbc2::pages::Dialog(apt, raw) : std::string(); question != g.dialog_text) {
+      Publish(bridge->dialog_sheet, g.dialog_text, std::move(question));
+      const std::vector<uint32_t> codes = DialogCodes();
+      const auto accept = std::ranges::find(codes, uint32_t(kA));
+      bridge->dialog_focus = accept == codes.end() ? 0 : int(accept - codes.begin());
+    }
+    bridge->raw = raw;
+    const int options_page = up ? OptionsPage(apt, menu) : 0;
+    if (now - g.built >= milliseconds(100)) {
+      g.built = now;
+      std::string text;
+      if (in_level ? !place.level_page.empty() && !start && !options_page : up && !main_up && !options_page) {
+        bfbc2::pages::Nav nav;
+        text = bfbc2::pages::Build(apt, place, nav);
+        if (nav.every_frame) g.built = now - milliseconds(84);  // its text moves 30 times a second
+        if (text.empty() && !raw) NotKnown(apt, place, up, now);
+      }
+      Publish(bridge->page_sheet, g.page_text, std::move(text));
+    }
+    PausePoll(apt, *bridge, root, common, start, up, in_level && level_there && !place.level_page.empty(), now);
+    if (!up) {
+      Page asked;
+      up = ReadDialog(apt, asked);
+    }
+    const int options = up ? OptionsPage(apt, menu) : 0;
+    if (options != g.page) {
+      g.page = options;
+      bridge->page = options;
+    }
+    if (up) {
+      g.closed = now;
+      Activate(true);
+    } else if (g.active && (now - g.closed > milliseconds(1500) || !AnyHeld(*in))) {
+      // A key that closed the menu is let go before the soldier hears the keyboard again.
+      Activate(false);
+    }
+    bridge->menu = g.active;
+    bfbc2::g_game_menu.store(g.active, std::memory_order_release);
+    bfbc2::SetMenuKeys(g.active);
+    if (!g.active) Hover(*bridge, nullptr);
+  }
+  if (const int chosen = bridge->choose.exchange(0); chosen) {
+    g.goal = {Target::kRow, {}, 0, (chosen >> 8) - 1, chosen & 0xFF};
+    g.going = g.enter = true;
+    g.pressed = 0;
+    g.goal_since = now;
+    g.step_at = now;
+    g.used = now;
+  }
+  const int row = bridge->pause_choose.exchange(0);
+  if ((bridge->pause_back.exchange(false) || row == 1) && g.covered) {
+    // Back to the game: the page's own way out, and the page is gone in the same step.
+    const uint32_t owner = apt.Member(common, "dpadVObj");
+    if (apt.Defined(owner)) {
+      apt.InvokeOn(owner, apt.Defined(apt.Member(owner, "spmenu")) ? "buttonright" : "closeMenu", {});
+      if (!apt.Defined(apt.Member(root, "_page_menu"))) {
+        Uncover(apt, root);
+        g.covered = false;
+        bridge->pause = false;
+      }
+    }
+  } else if (row == kPauseBrowser && g.covered) {
+    apt.Press(ui, kY);
+  } else if (row > 1 && g.covered) {
+    g.goal = {Target::kRow, {}, 0, 0, row - 1};
+    g.going = g.enter = true;
+    g.pressed = 0;
+    g.goal_since = now;
+    g.step_at = now;
+  }
+  const bool covered = bridge->covered.load();
+  // Ours are drawn over the game's page: then a click means what is drawn.
+  const bool ours = bridge->page_sheet.version.load() || bridge->dialog_sheet.version.load();
+  if (!g.active || screen || covered) {
+    g.click.on = false;
+    g.tab = -1;
+    bridge->pointer_x = bridge->pointer_y = -1;
+    if (screen || covered) {
+      Hover(*bridge, nullptr);
+      g.seed = true;
+      (void)in->TakeWheel();
+    }
+    // What the PC menu chose is still carried out.
+    if (covered && !screen && g.going && now >= g.step_at) {
+      Page page;
+      ReadPage(apt, page, common);
+      Go(apt, ui, page, now);
+    }
+    return;
+  }
+
+  // The pointer on the stage: 16:9 in the middle of the window.
+  const rex::PointerState pointer = in->GetPointer();
+  bool over = false;
+  if (pointer.has_position && pointer.window_width > 16 && pointer.window_height > 16) {
+    const float s = std::min(pointer.window_width / 1280.0f, pointer.window_height / 720.0f);
+    const float x = (pointer.x - (pointer.window_width - 1280.0f * s) * 0.5f) / s;
+    const float y = (pointer.y - (pointer.window_height - 720.0f * s) * 0.5f) / s;
+    over = x >= 0 && y >= 0 && x < 1280 && y < 720;
+    g.x = x;
+    g.y = y;
+    bridge->pointer_x = x;
+    bridge->pointer_y = y;
+  }
+
+  const bool left = in->IsButtonDown(rex::MouseButton::kLeft), right = in->IsButtonDown(rex::MouseButton::kRight);
+  const int wheel = std::clamp(int(in->TakeWheel()), -5, 5);
+  std::array<bool, kKeyCount> held{};
+  for (size_t i = 0; i < kKeyCount; ++i) {
+    for (rex::VirtualKey key : kKeys[i].keys) held[i] = held[i] || (key != kNoKey && in->IsKeyDown(key));
+    for (rex::VirtualKey key : RowKeys(i)) held[i] = held[i] || in->IsKeyDown(key);
+  }
+  if (g.seed) {
+    // What is down when the menu opens belongs to what opened it.
+    g.seed = false;
+    g.held = held;
+    g.left = left;
+    g.right = right;
+    g.repeat.fill(now + std::chrono::hours(1));
+    return;
+  }
+
+  const bool clicked = left && !g.left && over, back = right && !g.right && over;
+  const bool look = clicked || g.going || now - g.looked >= milliseconds(60);
+  Page page;
+  if (ours) {
+    Hover(*bridge, nullptr);
+  } else if (look) {
+    g.looked = now;
+    ReadPage(apt, page, common);
+    const Target* target = over ? Under(page, g.x, g.y) : nullptr;
+    Hover(*bridge, target ? &target->rect : nullptr);
+  }
+
+  for (size_t i = 0; i < kKeyCount; ++i) {
+    bool press = held[i] && !g.held[i];
+    if (press) g.repeat[i] = now + milliseconds(420);
+    else if (held[i] && kKeys[i].repeats && now >= g.repeat[i]) {
+      press = true;
+      g.repeat[i] = now + milliseconds(110);
+    }
+    if (!press) continue;
+    g.used = now;
+    g.going = g.click.on = false;
+    g.built = {};
+    uint32_t code = kKeys[i].code;
+    if (bridge->dialog_sheet.version.load()) {
+      DialogKey(apt, ui, *bridge, code);
+      continue;
+    }
+    if (code == kA) {
+      // A page that only shows Start takes it for Enter.
+      Page prompts;
+      if (!look || ours) ReadPage(apt, prompts, common);
+      const Page& seen = look && !ours ? page : prompts;
+      if (seen.start && !seen.accept) code = kStart;
+    }
+    apt.Press(ui, code);
+  }
+  g.held = held;
+  if (wheel && !bridge->dialog_sheet.version.load()) {
+    g.used = now;
+    g.going = false;
+    g.click.on = false;
+    g.built = {};
+    for (int i = 0; i < std::abs(wheel); ++i) apt.Press(ui, wheel > 0 ? kUp : kDown);
+  }
+  if (back) {
+    g.used = now;
+    g.going = g.click.on = false;
+    g.built = {};
+    if (bridge->dialog_sheet.version.load()) DialogKey(apt, ui, *bridge, kB);
+    else apt.Press(ui, kB);
+  }
+  if (clicked) {
+    g.used = now;
+    place.menu = apt.Member(common, "currentMenu");
+    place.level_page = g.level_page;
+    place.browser = g.browser;
+    if (ours) ClickPage(apt, ui, *bridge, place, g.x, g.y, now);
+    else Click(apt, ui, page, g.x, g.y, now);
+  }
+  if (g.click.on || g.tab >= 0) {
+    place.menu = apt.Member(common, "currentMenu");
+    place.level_page = g.level_page;
+    place.browser = g.browser;
+    if (bridge->dialog_sheet.version.load()) {
+      g.click.on = false;
+      g.tab = -1;
+    }
+    StepClick(apt, ui, place, now);
+    StepTab(apt, ui, place, now);
+  }
+  if (g.going && look) Go(apt, ui, page, now);
+  g.left = left;
+  g.right = right;
+}
+
+}  // namespace
+
+// The UI's update, once a frame on the game's thread: in the main menu, while a level loads and in a level.
+REX_EXTERN(__imp__sub_82E98258);
+REX_HOOK_RAW(sub_82E98258) {
+  const uint32_t ui = ctx.r3.u32;
+  __imp__sub_82E98258(ctx, base);
+  const uint8_t* at = base + kUi;
+  if (ui && ui == (uint32_t(at[0]) << 24 | uint32_t(at[1]) << 16 | uint32_t(at[2]) << 8 | at[3])) Frame(ctx, base, ui);
+}

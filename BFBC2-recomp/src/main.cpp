@@ -38,6 +38,9 @@
 #ifdef _WIN32
 #include "bfbc2_host_diagnostics.h"
 #endif
+#include "bfbc2_game_font.h"
+#include "bfbc2_game_images.h"
+#include "bfbc2_game_text.h"
 #include "bfbc2_online.h"
 #include "bfbc2_package_manifest.h"
 #include "bfbc2_pc_text.h"
@@ -46,6 +49,7 @@
 #include "bfbc2_pc_ui.h"
 #include "bfbc2_recomp_app.h"
 #include "bfbc2_regpu_settings.h"
+#include "bfbc2_shader_archives.h"
 #ifdef BFBC2_HAS_NATIVE_X_RENDERER
 #include <native_x_renderer/native_x_renderer.h>
 #include "native_x_renderer_bfbc2.h"
@@ -188,6 +192,26 @@ constexpr char kGameplayTestSettingsDevice[] = "\\Device\\Bfbc2GameplayTestSetti
 constexpr char kGameSettingsPath[] = "\\Device\\Harddisk0\\Partition1\\XenonGameSettings.cfg";
 constexpr char kTestSettingsPath[] =
     "\\Device\\Bfbc2GameplayTestSettings\\XenonGameSettings.cfg";
+
+// The archives with the game's texts: the disc's, then the newest downloadable content's (Vietnam's entries).
+std::vector<std::filesystem::path> MenuTextArchives(const std::filesystem::path& game_root,
+                                                    const bfbc2::EffectivePackageView& packages) {
+  constexpr const char* kOverlay = "build_overlay-00.fbrb";
+  std::vector<std::filesystem::path> archives{game_root / "dist" / "xenon" / kOverlay};
+  if (!packages.dlc_version) return archives;
+  for (const auto& source : packages.sources) {
+    for (auto folder = source.host_path.parent_path(); folder.has_relative_path(); folder = folder.parent_path()) {
+      std::error_code error;
+      if (!std::filesystem::is_regular_file(folder / "package.mft", error)) continue;
+      if (folder != game_root && std::filesystem::is_regular_file(folder / kOverlay, error)) {
+        archives.push_back(folder / kOverlay);
+        return archives;
+      }
+      break;
+    }
+  }
+  return archives;
+}
 
 bool RegisterGameplayTestSettings(rex::filesystem::IFileSystem& files) {
   const std::string settings_root = REXCVAR_GET(gameplay_test_settings_root);
@@ -465,6 +489,19 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   if (!bfbc2::pc_text::Install(files, game_root, error))
     REXLOG_WARN("PC prompt text overlay unavailable: {}", error);
   bfbc2::sharp_text::Install(game_root);  // sharper copies of the game's glyph atlases (bfbc2_sharp_text)
+  bfbc2::game_font::Install(game_root);   // the game's lettering and texts for the PC menus
+  const auto text_archives = MenuTextArchives(game_root, package_view_);
+  bfbc2::game_text::Install(text_archives);
+  {
+    // The same folders have the pictures of the menus and the levels' shaders.
+    std::vector<std::filesystem::path> pictures, folders;
+    for (const auto& archive : text_archives) {
+      folders.push_back(archive.parent_path());
+      pictures.push_back(archive.parent_path() / "async" / "ondemand_awards-00.fbrb");
+    }
+    bfbc2::game_images::Install(std::move(pictures));
+    bfbc2::SetShaderArchiveRoots(std::move(folders));
+  }
   bfbc2::profiler::Start();                // the sampling profiler, if bfbc2_profile asks for it
 
   pending_intro_skip = IntroSkip::kOff;
@@ -481,6 +518,8 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   std::function<void(bfbc2::PrivatePage)> show_private;
   if (auto* ui = FindUI()) {
     dialog_ = std::make_shared<bfbc2::RuntimeSettingsDialog>(paths.config_file.Get(), online_);
+    // With the intro skipped the menu is there from the first picture on, while the game loads behind it.
+    dialog_->StartMenuAt(game_root, pending_intro_skip.load() != IntroSkip::kOff);
     dialog_guard_ = ui->AddDialog(*dialog_);
     show_private = [ui, weak = std::weak_ptr(dialog_), this](bfbc2::PrivatePage page) {
       ui->PostTask([weak, this, page] {

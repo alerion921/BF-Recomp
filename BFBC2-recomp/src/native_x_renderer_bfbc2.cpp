@@ -1,6 +1,21 @@
 #include "native_x_renderer_bfbc2.h"
 
+#include "bfbc2_shader_archives.h"
+
 namespace bfbc2 {
+namespace {
+
+// The pipelines that earlier play found: shaders by their hashes and the state they are drawn with, nothing of the
+// game's own. Made again from a storage (userdata/cache/native_x_renderer/454108A8.pipelines) with
+// --native_x_renderer_make_pipeline_list=<this file> --native_x_renderer_pipeline_list_inputs=<storage>.
+constexpr uint8_t kPipelineList[] = {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+#embed "454108A8.pipelines.list"
+#pragma clang diagnostic pop
+};
+
+}  // namespace
 
 const native_x_renderer::Profile& NativeXRendererProfile() {
   static const native_x_renderer::Profile profile = [] {
@@ -10,6 +25,9 @@ const native_x_renderer::Profile& NativeXRendererProfile() {
     p.output_width = 1280;
     p.output_height = 720;
     p.title_id = 0x454108A8;
+    p.pipeline_list = kPipelineList;
+    p.pipeline_list_size = sizeof(kPipelineList);
+    p.read_shader_archives = &ReadShaderArchives;
 
     // Game.xex resolves its finished scene through the same D3D wrapper at 0x833AF1AC in the
     // frontend (outer 0x8331DF3C) and during gameplay (outer 0x832BCDEC). Every resolve of every

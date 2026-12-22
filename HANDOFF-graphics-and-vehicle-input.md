@@ -307,3 +307,53 @@ shading still visible through it: the terrain's colour texture, not the scene ta
   the pages).
 Mountains: D263 leaves zero-width depth ranges alone and only touches opaque depth-writing terrain draws.
 Next: when each first appeared (before ce5959b?), whether the noise is the same each time / stays.
+
+## 22 December: from Xbox to PC menus (Claude; syntax-checked, not built or run)
+
+- **PC menus** (exe, drawn with the overlay; cvar `bfbc2_start_menu`, on): `bfbc2_start_menu.h/.cpp`.
+  - `StartMenu`: over the game's main menu, and from the first picture on when `skip_splash` skips the intro. Background:
+    the game's own menu videos (`Output/xenon/movies/introtransitions/*.res`, Bink 'i'; decoder `bfbc2_bink.*`, cut
+    from FFmpeg, LGPL header kept) on a thread. Progress: `native_x_renderer::LoadingProgress()`, then the UI's updates.
+    A choice made while loading is kept and carried out when the game's main menu is ready.
+  - `PauseMenu`: the in-game menu (Escape / the bound menu key), a panel over the left half with the game's six entries,
+    the objective and counts; the engine's map stays at the right.
+  - `bfbc2_options_screen.*`: F1, Options in both menus and the game's options pages. Shift+F1: the old window.
+  - `bfbc2_game_font.*` (Eurostile from font2/font3) and `bfbc2_game_text.*` (English texts by key from
+    `language_english_normal.bin`; hash: h = c + 33 * h from 0xFFFFFFFF; the DLC's archive goes over the disc's).
+- **Game side** (`bfbc2_game_ui.cpp`, GameDlc TU6 only): hook of the UI flush sub_82E98258; reads and steers the Flash
+  menus (native keys, mouse, wheel) and fills `UiBridge` (`bfbc2_ui_bridge.h`, exported by the exe as `Bfbc2UiBridge`).
+  The in-game page ('start' of mcMenu) is hidden with the game's own `_root.setMenuFade(0)` / `menuFader.setFade`;
+  it works on behind the panel. Opened by a controller it stays visible. cvar `bfbc2_menu_mouse` (on).
+- **Black screen at the start**: 14 of 17 s was the renderer's analysis of the stored shaders, each written to
+  `out/ucode_dump` by a leftover debug dump (since 86c7600). Dump removed (NXR shaders.cpp), the pipeline cache is read
+  on its own thread and `renderer::LoadingFrame` presents the overlay meanwhile (draw.cpp, renderer.cpp).
+- The game's own pages still used, with mouse and keys: squads, scoreboard, collectables, deploy/kit, stats, unlocks,
+  server/friend pages, and all its questions (dialogs).
+
+### Every page in the PC design (keyboard and mouse only; syntax-checked, layout previewed outside the game)
+- `bfbc2_game_pages.*` (GameDlc): reads each page of the game's from its scripts' data (extern arrays, lists' `_data`,
+  `gridData`) into a text sheet; the format is described in the header. `bfbc2_apt.h`: the access to the Flash scripts.
+- `bfbc2_page_view.*` (exe): draws the sheets (lists, tables, grids, panels, tabs, prompts, dialogs) and publishes
+  what can be clicked (`UiBridge::hits`); `bfbc2_game_ui.cpp` (ClickPage, StepClick, StepTab) carries clicks out.
+- The game's page works on behind: in the main menu it is covered by the menu video, in a level hidden with
+  setMenuFade. Between two pages the video stays (1.5 s), so the old look does not flash. Dialogs are drawn over ours.
+- Still the game's own: the licence, the account and code forms (they have text input).
+  A page that is not known is shown as the game has it and named in the log once ("[GameUI] the page '...'").
+- The cvars bfbc2_start_menu and bfbc2_menu_mouse are gone: the PC menus are always on.
+
+### In-match pages, one look, pictures, shader step (syntax-checked, layout previewed; not yet run in the game)
+- Why the old in-match menus showed: `_page_menu` / `_page_hud` are on `_root`, not on `_root.mcMenu`.
+- One look: `look::` in `bfbc2_menu_stage.*` holds sizes, colours, title, rows, tabs and key prompts. Every menu draws
+  from it (start menu, Esc menu, pages, options, dialogs). Change the look there only.
+- Loading, briefing and end-of-round (`loading_mp.res` / `loading_sp.res`) are pages too: Loading, Briefing, RoundStats,
+  RoundUnlocks, RoundTeam in `bfbc2_game_pages.cpp`.
+- PS Restored server browser: rows are `extern.psr_r0..5`, open is `psr_active` / `psr_paused`. Do not read psr_a,
+  psr_close, psr_open, psr_cancel, psr_cycle, psr_dirty, psr_confirm, psr_discard, psr_pause: reading them acts.
+  A must be pressed once: a repeated A joined the first server.
+- Pictures: `bfbc2_game_images.*` reads `ondemand_awards-00.fbrb` of the game and the DLC on a worker thread.
+- In the game's texts character 0xBD is a new line.
+- Shader step: `src/454108A8.pipelines.list` (hashes and states only, no shader code) is embedded. On the first start,
+  or with a new driver, NXR finds those shaders in the player's own files (`bfbc2_shader_archives.*`,
+  `pipeline_list.cpp`) and compiles them while the start menu shows the progress (`StartMenu::UpdateShaders`,
+  `DrawShaders`). The list was made from one player's cache (3356 shaders, 3502 pipelines); shaders not in it still
+  compile while playing. To see the step again, rename `userdata/cache/native_x_renderer`.

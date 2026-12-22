@@ -57,6 +57,7 @@
 #include <rex/kernel/title_runtime.h>
 
 #include "bfbc2_aim_motion.h"
+#include "bfbc2_game_ui.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_settings_access.h"
 
@@ -233,8 +234,16 @@ bool RowHeld(rex::hid::IInputSystem& in, const char* row) {
   return std::ranges::any_of(sources, [&](const auto& s) { return SourceHeld(in, s); });
 }
 
+// The keyboard feeds the pad where neither the seat nor one of the game's menus (bfbc2_game_ui.cpp) reads it itself.
+std::atomic<bool> g_menu_keys{false}, g_feed_applied{true};
+
+void ApplyFeed(rex::hid::IInputSystem& in) {
+  const bool on = g.feed.load() && !g_menu_keys.load();
+  if (g_feed_applied.exchange(on) != on) in.SetKeyboardPadFeed(on);
+}
+
 void SetFeed(rex::hid::IInputSystem& in, bool on) {
-  if (g.feed.exchange(on) != on) in.SetKeyboardPadFeed(on);
+  if (g.feed.exchange(on) != on) ApplyFeed(in);
 }
 
 // The keyboard back to the pad when no mapping has been written natively for a quarter of a second.
@@ -250,7 +259,7 @@ void StartWatchdog() {
                                                                  std::chrono::milliseconds(250)).count()) {
           g.last_native.store(0, std::memory_order_release);
           if (!g.feed.exchange(true)) {
-            if (auto* in = REX_INPUT()) in->SetKeyboardPadFeed(true);
+            if (auto* in = REX_INPUT()) ApplyFeed(*in);
           }
         }
       }
@@ -338,6 +347,11 @@ void Bfbc2InputNode(PPCRegister& node, PPCRegister& concept_index, PPCRegister& 
     if (stick == kUndefined && NodeOf(static_cast<uint8_t>(n)).family != kOther) stick = static_cast<uint8_t>(n);
   }
   g.node[c] = stick != kUndefined ? stick : first;
+}
+
+void bfbc2::SetMenuKeys(bool on) {
+  if (g_menu_keys.exchange(on) == on) return;
+  if (auto* in = REX_INPUT()) ApplyFeed(*in);
 }
 
 // The mapping is done: r27 the mapper, r28 the state the game keeps and sends.
@@ -436,6 +450,14 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.wheel_up = g.wheel_down = g.pending_wheel = 0;
     SetFeed(*in, true);
   };
+  // One of the game's menus is up: its keys are its own (bfbc2_game_ui.cpp). The key that closes it does not open it again.
+  if (bfbc2::g_game_menu.load(std::memory_order_acquire)) {
+    g.menu = false;
+    g.menu_release = {};
+    g.menu_key_was = true;
+    g.move_held = 0;
+    return leave();
+  }
   if (role == kUnknown || !native || blocked ||
       ((on_foot || soldier_aims) && !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true))) return leave();
 

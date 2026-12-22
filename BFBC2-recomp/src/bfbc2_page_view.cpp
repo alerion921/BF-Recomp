@@ -1,0 +1,723 @@
+#include "bfbc2_page_view.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <string_view>
+
+#include <imgui_internal.h>
+
+#include "bfbc2_apt_codes.h"
+#include "bfbc2_game_images.h"
+#include "bfbc2_keybinds.h"
+#include "bfbc2_menu_stage.h"
+#include "bfbc2_start_menu.h"
+#include "bfbc2_ui_bridge.h"
+
+namespace bfbc2 {
+
+struct SheetSource {
+  UiBridge::Sheet* sheet;
+};
+
+struct PageView::Canvas : look::Ink {
+  Stage s;
+  float mx, my;
+  std::vector<Hit>* hits;
+
+  Canvas(const Stage& stage, float x, float y, std::vector<Hit>* out) : Ink(look::InkOf(stage)), s(stage), mx(x), my(y), hits(out) {}
+  bool Over(float x, float y, float w, float h) const { return mx >= x && mx < x + w && my >= y && my < y + h; }
+  void Take(float x, float y, float w, float h, uint32_t action) const { hits->push_back({x, y, w, h, action}); }
+  void Fit(float x, float y, float w, const std::string& text, float size, ImU32 color, char align = 'l') const {
+    look::Fit(s, x, y, w, text, size, color, align);
+  }
+  // One of the game's pictures, whole, in the middle of the room it has. False until it is there.
+  bool Picture(const std::string& name, float x, float y, float w, float h, int alpha = 255, bool large = false) const {
+    const game_images::Picture* picture = game_images::Find(name, large);
+    if (!picture || w <= 0 || h <= 0) return false;
+    const float scale = std::min(w / picture->width, h / picture->height), pw = picture->width * scale, ph = picture->height * scale;
+    x += (w - pw) * 0.5f;
+    y += (h - ph) * 0.5f;
+    s.list->AddImage(picture->texture->GetTexRef(), s.At(x, y), s.At(x + pw, y + ph), ImVec2(0, 0), ImVec2(1, 1), s.Color(255, 255, 255, alpha));
+    return true;
+  }
+};
+
+namespace {
+
+float Real(const std::string& text, float fallback) {
+  char* end = nullptr;
+  const float v = std::strtof(text.c_str(), &end);
+  return end != text.c_str() && std::isfinite(v) ? v : fallback;
+}
+int Int(const std::string& text) { return std::atoi(text.c_str()); }
+const std::string& Field(const std::vector<std::string>& line, size_t i) {
+  static const std::string kNone;
+  return i < line.size() ? line[i] : kNone;
+}
+bool Has(const std::string& flags, char flag) { return flags.find(flag) != std::string::npos; }
+
+// The key that a prompt's button has in the menus (kKeys in bfbc2_game_ui.cpp).
+std::string KeyOf(uint32_t code) {
+  const char* row = nullptr;
+  switch (code) {
+    case apt::kA: return "ENTER";
+    case apt::kB: return "ESC";
+    case apt::kLB: return "Q";
+    case apt::kRB: return "E";
+    case apt::kLT: return "HOME";
+    case apt::kRT: return "END";
+    case apt::kStart: return "TAB";
+    case apt::kX: row = "keybind_x"; break;
+    case apt::kY: row = "keybind_y"; break;
+    case apt::kSelect: row = "keybind_back"; break;
+    default: return {};
+  }
+  constexpr std::string_view kTaken[] = {"Up",     "W",      "Down",   "S",        "Left",   "A",    "Right", "D",
+                                         "Return", "Space",  "Escape", "Backspace", "PageUp", "PageDown", "Home", "End",
+                                         "LMB",    "RMB",    "MMB",    "Mouse4",   "Mouse5", "WheelUp", "WheelDown", "Tab",
+                                         "Q",      "E"};
+  for (const std::string& key : keybinds::BoundKeys(row)) {
+    if (std::ranges::find(kTaken, std::string_view(key)) == std::end(kTaken)) return Upper(keybinds::DisplayName(key));
+  }
+  return {};
+}
+
+const char* PartOf(const std::string& section) {
+  if (section == "@VERTICAL_SINGLEPLAYER") return "sp";
+  if (section == "@VERTICAL_MULTIPLAYER" || section == "@VERTICAL_COOP") return "mp";
+  return "extras";
+}
+
+}  // namespace
+
+void PageView::Take(Doc& doc, SheetSource source) {
+  UiBridge::Sheet& sheet = *source.sheet;
+  const uint32_t version = sheet.version.load(std::memory_order_acquire);
+  if (version == doc.version) return;
+  doc.version = version;
+  doc.lines.clear();
+  if (!version) return;
+  std::string text;
+  while (sheet.lock.test_and_set(std::memory_order_acquire)) {}
+  text.assign(sheet.text, std::min<size_t>(sheet.size, sizeof(sheet.text)));
+  sheet.lock.clear(std::memory_order_release);
+  std::string_view rest(text);
+  while (!rest.empty()) {
+    const size_t end = rest.find('\n');
+    std::string_view line = rest.substr(0, end);
+    rest.remove_prefix(end == std::string_view::npos ? rest.size() : end + 1);
+    Line fields;
+    while (true) {
+      const size_t tab = line.find('\t');
+      fields.emplace_back(line.substr(0, tab));
+      if (tab == std::string_view::npos) break;
+      line.remove_prefix(tab + 1);
+    }
+    doc.lines.push_back(std::move(fields));
+  }
+}
+
+void PageView::Update(bool covered) {
+  UiBridge& bridge = GetUiBridge();
+  Take(page_, {&bridge.page_sheet});
+  Take(dialog_, {&bridge.dialog_sheet});
+  quiet_ = covered && !dialog_.lines.empty() && Field(dialog_.lines.front(), 3) == "1" && Field(dialog_.lines.front(), 2).starts_with("TCR_");
+  const double now = ImGui::GetTime();
+  if (const uint32_t updates = bridge.updates.load(); updates != updates_) {
+    updates_ = updates;
+    updated_ = now;
+  }
+  hits_.clear();
+}
+
+void PageView::Publish() {
+  UiBridge& bridge = GetUiBridge();
+  while (bridge.hits_lock.test_and_set(std::memory_order_acquire)) {}
+  bridge.hit_count = int(std::min<size_t>(hits_.size(), UiBridge::kMaxHits));
+  for (int i = 0; i < bridge.hit_count; ++i) {
+    const Hit& h = hits_[size_t(i)];
+    bridge.hits[size_t(i)] = {h.x, h.y, h.w, h.h, h.action};
+  }
+  bridge.hits_lock.clear(std::memory_order_release);
+}
+
+void PageView::DrawList(const Canvas& c, const List& list, float x, float w, float top, float bottom) {
+  const Stage& s = c.s;
+  float y = top;
+  if (!list.title.empty()) {
+    c.Fit(x, y, w, Upper(FieldText(list.title)), 18, list.focus ? c.orange : c.grey);
+    y += 27;
+  }
+  if (list.top) {
+    // What is chosen in this list, with its picture.
+    const std::string name = Upper(FieldText(Field(*list.top, 2)));
+    s.Box(x, y, w, 70, s.Color(255, 255, 255, list.focus ? 40 : 24));
+    s.Box(x, y + 68, w, 2, list.focus ? c.orange : s.Color(255, 255, 255, 60));
+    if (Field(*list.top, 1).empty()) {
+      c.Fit(x + 10, y + 24, w - 20, name, 22, c.white, 'c');
+    } else {
+      c.Picture(Field(*list.top, 1), x + 6, y + 5, w - 12, 38);
+      c.Fit(x + 6, y + 46, w - 12, name, 15, c.white, 'c');
+    }
+    y += 76;
+  }
+  // heading:width:align
+  struct Column {
+    std::string name;
+    float x, w;
+    char align;
+    bool marked;
+  };
+  std::vector<Column> columns;
+  float total = 0;
+  bool heads = false;
+  for (const std::string& field : list.columns) {
+    Column column{{}, 0, 1, 'l', false};
+    std::string_view rest(field);
+    if (rest.starts_with('*')) column.marked = true, rest.remove_prefix(1);
+    const size_t a = rest.find(':'), b = a == std::string_view::npos ? a : rest.find(':', a + 1);
+    column.name = std::string(rest.substr(0, a));
+    if (a != std::string_view::npos) column.w = Real(std::string(rest.substr(a + 1, b == std::string_view::npos ? b : b - a - 1)), 1);
+    if (b != std::string_view::npos && b + 1 < rest.size()) column.align = rest[b + 1];
+    total += column.w;
+    heads = heads || !column.name.empty();
+    columns.push_back(std::move(column));
+  }
+  if (columns.empty()) columns.push_back({{}, 0, 1, 'l', false}), total = 1;
+  constexpr float kPad = 14;
+  float at = x + kPad;
+  for (Column& column : columns) {
+    column.x = at;
+    column.w = (w - 2 * kPad - 6) * column.w / total;
+    at += column.w;
+  }
+  if (heads) {
+    for (const Column& column : columns) {
+      c.Fit(column.x, y, column.w - 8, Upper(FieldText(column.name)), 14, column.marked ? c.orange : c.grey, column.align);
+    }
+    y += 22;
+  }
+  const float height = list.rows.size() > 14 ? 28.f : look::kRow;
+  const int room = std::max(1, int((bottom - y) / height)), count = int(list.rows.size());
+  int selected = -1;
+  for (int i = 0; i < count; ++i) {
+    if (Has(list.rows[size_t(i)].flags, 's')) selected = i;
+  }
+  Scroll& scroll = scroll_[list.id];
+  if (selected != scroll.selected && selected >= 0) {
+    if (selected < scroll.first + 1) scroll.first = selected - 1;
+    if (selected > scroll.first + room - 2) scroll.first = selected - room + 2;
+  }
+  scroll.selected = selected;
+  scroll.first = std::clamp(scroll.first, 0, std::max(0, count - room));
+  for (int i = scroll.first; i < std::min(count, scroll.first + room); ++i, y += height) {
+    const Row& row = list.rows[size_t(i)];
+    const bool off = Has(row.flags, 'd'), heading = Has(row.flags, 'h'), here = Has(row.flags, 's') && !heading;
+    const bool takes = !off && !heading && !Has(row.flags, 'x');
+    const bool over = takes && c.Over(x, y, w, height - 2);
+    const float ty = y + (height - 2 - 18) * 0.5f - 2;
+    if (heading) {
+      if (!Field(row.cells, 0).empty()) c.Fit(x + kPad, ty, w * 0.7f, Upper(FieldText(row.cells[0])), 16, c.orange);
+      if (row.cells.size() > 1) c.Fit(x + kPad, ty, w - 2 * kPad - 6, Upper(FieldText(row.cells[1])), 16, c.orange, 'r');
+      s.Box(x, y + height - 4, w, 1, s.Color(255, 255, 255, 40));
+      continue;
+    }
+    look::Plate(s, x, y, w, height - 2, here, list.focus, over);
+    const ImU32 color = Has(row.flags, 'm') && !(here && list.focus)   ? c.note
+                        : Has(row.flags, 'q') && !(here && list.focus) ? s.Color(150, 214, 120)
+                                                                       : look::On(s, here, list.focus, off);
+    if (takes) c.Take(x, y, w, height - 2, MakeAction(UiAction::kRow, uint32_t(list.id), uint32_t(row.index)));
+    if (Has(row.flags, 'v')) {
+      // A value with its arrows on the right half.
+      const float vx = x + w * 0.5f, vw = w * 0.5f - 8;
+      c.Fit(x + kPad, ty, w * 0.5f - kPad - 8, Upper(FieldText(Field(row.cells, 0))), 18, color);
+      c.Fit(vx + 24, ty, vw - 48, Upper(FieldText(Field(row.cells, 1))), 18, color, 'c');
+      if (takes) {
+        const float ay = y + height * 0.5f - 1;
+        const bool less = Field(row.cells, 2) == "1", more = Field(row.cells, 3) == "1";
+        const auto shade = [&](bool on, bool hot) { return !on ? c.faint : hot && !(here && list.focus) ? c.orange : color; };
+        look::Arrow(s, vx + 12, ay, false, shade(less, c.Over(vx, y, 26, height)));
+        look::Arrow(s, vx + vw - 12, ay, true, shade(more, c.Over(vx + 26, y, vw - 26, height)));
+        if (more) c.Take(vx + 26, y, vw - 26, height - 2, MakeAction(UiAction::kMore, uint32_t(list.id), uint32_t(row.index)));
+        if (less) c.Take(vx, y, 26, height - 2, MakeAction(UiAction::kLess, uint32_t(list.id), uint32_t(row.index)));
+      }
+      continue;
+    }
+    for (size_t k = 0; k < columns.size() && k < row.cells.size(); ++k) {
+      const std::string text = FieldText(row.cells[k]);
+      const bool alone = columns.size() == 1;
+      c.Fit(columns[k].x, ty, columns[k].w - (alone ? 0 : 8), alone ? Upper(text) : text, 18, color, columns[k].align);
+    }
+  }
+  if (count > room) {
+    const float track = room * height - 2, start = y - room * height, bar = std::max(16.0f, track * room / count);
+    s.Box(x + w + 4, start, 3, track, s.Color(255, 255, 255, 30));
+    s.Box(x + w + 4, start + (track - bar) * float(scroll.first) / float(count - room), 3, bar, c.orange);
+  }
+}
+
+void PageView::DrawGrid(const Canvas& c, const Line& grid, const std::vector<const Line*>& tiles,
+                        const std::vector<const Line*>& groups, float x, float w, float top, float bottom) {
+  const Stage& s = c.s;
+  const int columns = std::clamp(Int(Field(grid, 1)), 1, 40), rows = std::clamp(Int(Field(grid, 2)), 1, 30);
+  if (!groups.empty()) x += 96, w -= 96;
+  bool pictures = false;
+  for (const Line* tile : tiles) pictures = pictures || !Field(*tile, 5).empty();
+  const float tw = std::min(w / float(columns), 190.0f), th = std::min((bottom - top) / float(rows), pictures ? 76.0f : 62.0f);
+  for (const Line* group : groups) {
+    const float y = top + th * Real(Field(*group, 1), 0), h = th * Real(Field(*group, 2), 1);
+    s.Box(x - 96, y, 92, h - 4, s.Color(255, 255, 255, 14));
+    c.Fit(x - 90, y + h * 0.5f - 11, 82, Upper(FieldText(Field(*group, 3))), 15, c.orange);
+  }
+  for (const Line* tile : tiles) {
+    const int column = Int(Field(*tile, 1)), row = Int(Field(*tile, 2));
+    const std::string& flags = Field(*tile, 3);
+    const float tx = x + tw * float(column), ty = top + th * float(row), bw = tw - 4, bh = th - 4;
+    const bool here = Has(flags, 's'), locked = Has(flags, 'l'), over = c.Over(tx, ty, bw, bh);
+    look::Plate(s, tx, ty, bw, bh, here, true, over);
+    const std::string text = Upper(FieldText(Field(*tile, 4)));
+    const std::string& picture = Field(*tile, 5);
+    const ImU32 ink = look::On(s, here, true, locked);
+    if (!picture.empty() && tw < 90) {
+      // An award: how often it was won stands in the corner.
+      c.Picture(picture, tx + 3, ty + 3, bw - 6, bh - 6, locked ? 60 : 255);
+      if (!text.empty()) c.Fit(tx + 3, ty + bh - 16, bw - 6, text, 14, ink, 'r');
+    } else if (!picture.empty()) {
+      const float line = std::min(16.0f, bh * 0.36f);
+      c.Picture(picture, tx + 5, ty + 2, bw - 10, bh - line - 3, locked ? 70 : 255);
+      c.Fit(tx + 5, ty + bh - line - 1, bw - 10, text, line * 0.86f, ink, 'c');
+    } else {
+      look::Words(s, tx + 8, ty, bw - 14, bh, text, ink, tw < 90 ? 'c' : 'l', 15);
+    }
+    if (!locked && !here) s.Box(tx, ty, 3, bh, s.Color(236, 140, 22, 200));
+    c.Take(tx, ty, bw, bh, MakeAction(UiAction::kTile, 0, uint32_t(row * 64 + column)));
+  }
+}
+
+void PageView::DrawPanel(const Canvas& c, const Panel& panel, float x, float w, float top, float bottom, bool wide) {
+  const Stage& s = c.s;
+  s.Box(x, top, w, bottom - top, s.Color(0, 0, 0, 90));
+  s.Box(x, top, w, 2, c.orange);
+  s.list->PushClipRect(s.At(x, top), s.At(x + w, bottom), true);
+  constexpr float kPad = 16;
+  float in = x + kPad, iw = w - 2 * kPad;
+  float y = top + 14;
+  if (wide) {
+    // Low and long: the picture at the left, the words in the middle, the bars at the right.
+    const float third = (iw - 2 * kPad) / 3;
+    y += s.WriteWrapped(in, y, third, Upper(FieldText(panel.title)), 23, c.white) + 8;
+    float words = top + 16, bars = top + 16;
+    for (const Line* item : panel.items) {
+      const std::string& kind = Field(*item, 0);
+      if (kind == "image") {
+        c.Picture(Field(*item, 1), in, y, third, bottom - y - 12, 255, true);
+      } else if (kind == "bar") {
+        const float bx = in + 2 * (third + kPad);
+        c.Fit(bx, bars, third, Upper(FieldText(Field(*item, 1))), 14, c.grey);
+        s.Box(bx, bars + 20, third, 7, s.Color(255, 255, 255, 40));
+        s.Box(bx, bars + 20, third * std::clamp(Real(Field(*item, 2), 0), 0.f, 1.f), 7, c.orange);
+        bars += 40;
+      } else {
+        words += s.WriteWrapped(in + third + kPad, words, third, FieldText(Field(*item, 1)), 16, c.white) + 8;
+      }
+    }
+    s.list->PopClipRect();
+    return;
+  }
+  if (!panel.title.empty()) y += s.WriteWrapped(in, y, iw, Upper(FieldText(panel.title)), 23, c.white) + 10;
+  for (const Line* item : panel.items) {
+    const std::string& kind = Field(*item, 0);
+    if (kind == "image") {
+      const float h = std::min(Real(Field(*item, 2), 90), std::max(0.0f, bottom - y - 8));
+      if (c.Picture(Field(*item, 1), in, y, iw, h, 255, true)) y += h + 10;
+      continue;
+    }
+    const std::string text = FieldText(Field(*item, 1));
+    if (kind == "button") {
+      // A choice in a text: its key, its words.
+      const uint32_t code = uint32_t(Int(Field(*item, 1)));
+      const bool over = c.Over(in, y, iw, look::kPlate + 4), here = Field(*item, 3) == "1";
+      const std::string key = KeyOf(code);
+      const float cap = look::KeyWidth(s, key);
+      look::Plate(s, in, y, iw, look::kPlate + 4, here, true, over);
+      look::Words(s, in + 14, y, iw - cap - 40, look::kPlate + 4, Upper(FieldText(Field(*item, 2))), look::On(s, here, true, false));
+      look::KeyCap(s, in + iw - cap - 10, y + 7, key);
+      c.Take(in, y, iw, look::kPlate + 4, MakeAction(UiAction::kPrompt, 0, code));
+      y += look::kPlate + 8;
+      continue;
+    }
+    if (text.empty()) continue;
+    if (kind == "head") {
+      y += 6;
+      y += s.WriteWrapped(in, y, iw, Upper(text), 18, c.orange) + 6;
+    } else if (kind == "text") {
+      y += s.WriteWrapped(in, y, iw, text, 16, c.white) + 10;
+    } else if (kind == "note") {
+      y += s.WriteWrapped(in, y, iw, text, 16, c.grey) + 8;
+    } else if (kind == "pair") {
+      const std::string value = FieldText(Field(*item, 2));
+      const float room = std::min(iw * 0.55f, s.Width(value, 17) + 4);
+      c.Fit(in, y, iw - room - 10, Upper(text), 15, c.grey);
+      c.Fit(in + iw - room, y - 1, room, value, 17, c.white, 'r');
+      s.Box(in, y + 23, iw, 1, s.Color(255, 255, 255, 26));
+      y += 29;
+    } else if (kind == "bar") {
+      c.Fit(in, y, iw, Upper(text), 14, c.grey);
+      s.Box(in, y + 20, iw, 7, s.Color(255, 255, 255, 40));
+      s.Box(in, y + 20, iw * std::clamp(Real(Field(*item, 2), 0), 0.f, 1.f), 7, c.orange);
+      y += 36;
+    }
+  }
+  s.list->PopClipRect();
+}
+
+// The credits run on between the steps of the game's text.
+void PageView::DrawCredits(const Canvas& c, const std::vector<const Line*>& credits, float dt) {
+  if (credits.empty()) {
+    credits_at_.clear();
+    credits_version_ = 0;
+    credits_shift_ = credits_speed_ = 0;
+    return;
+  }
+  if (credits_version_ != page_.version) {
+    credits_version_ = page_.version;
+    const double now = ImGui::GetTime();
+    std::map<std::string, float> at;
+    float moved = 0;
+    bool same = false;
+    for (const Line* credit : credits) {
+      const std::string key = Field(*credit, 2) + '\t' + Field(*credit, 3);
+      const float y = Real(Field(*credit, 1), 0);
+      if (const auto was = credits_at_.find(key); was != credits_at_.end() && !at.contains(key)) moved = was->second - y, same = true;
+      at[key] = y;
+    }
+    credits_at_ = std::move(at);
+    const float seconds = float(now - credits_step_);
+    credits_step_ = now;
+    if (same && moved > 0 && moved < 60 && seconds > 0.001f && seconds < 0.4f) {
+      const float speed = moved / seconds;
+      credits_speed_ += (speed - credits_speed_) * (credits_speed_ > 0 ? 0.08f : 1.0f);
+      credits_shift_ += moved;  // stays where it is drawn, and goes on from there
+    } else {
+      credits_shift_ = credits_speed_ = 0;
+    }
+  }
+  // At an even speed, held near the game's own place.
+  const float middle = credits_speed_ / 60.0f;
+  credits_shift_ += -credits_speed_ * dt + (middle - credits_shift_) * std::min(1.0f, dt * 2.5f);
+  if (std::abs(credits_shift_) > 60) credits_shift_ = 0;
+  const float right = look::kRight;
+  for (const Line* credit : credits) {
+    const float y = Real(Field(*credit, 1), 0) + credits_shift_;
+    if (y < 112 || y > 640) continue;
+    const float edge = std::clamp(std::min(y - 112, 640 - y) / 26.0f, 0.0f, 1.0f);
+    const ImU32 white = c.s.Color(240, 240, 236, int(255 * edge)), grey = c.s.Color(176, 176, 172, int(255 * edge));
+    const std::string left = FieldText(Field(*credit, 2)), other = FieldText(Field(*credit, 3));
+    // Not on whole pixels: it glides.
+    const auto write = [&](float x, const std::string& text, float size, ImU32 color) {
+      c.s.list->AddText(Stage::Font(false), size * c.s.scale, c.s.At(x, y), color, text.c_str(), text.c_str() + text.size());
+    };
+    if (other.empty()) {
+      write(look::kLeft + (right - look::kLeft - c.s.Width(left, 19)) * 0.5f, left, 19, white);
+    } else {
+      write(626 - c.s.Width(left, 18), left, 18, grey);
+      write(656, other, 18, white);
+    }
+  }
+}
+
+void PageView::DrawLoading(const Canvas& c, const Line& wait) {
+  constexpr float y = 640, w = look::kMenu;
+  const float part = Real(Field(wait, 1), -1);
+  c.s.Box(look::kLeft, y, w, 5, c.s.Color(255, 255, 255, 50));
+  if (part >= 0) {
+    c.s.Box(look::kLeft, y, w * std::min(part, 1.0f), 5, c.orange);
+  } else {
+    const float t = float(std::fmod(ImGui::GetTime() * 0.7, 1.0)), from = std::max(0.0f, t * 1.3f - 0.3f), to = std::min(1.0f, t * 1.3f);
+    c.s.Box(look::kLeft + w * from, y, w * (to - from), 5, c.orange);
+  }
+  c.Fit(look::kLeft, y + 10, w, Upper(FieldText(Field(wait, 2))), 17, c.white);
+}
+
+void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool frontend) {
+  UiBridge& bridge = GetUiBridge();
+  const double now = ImGui::GetTime();
+  const bool raw = bridge.raw.load();
+  if (page_up() || dialog_up() || menus_up) known_ = now;
+  // A level that loads: the game's screen for it does not show, nor does the moment before and after it.
+  const bool loads = !frontend && !bridge.level_there.load();
+  if (!loads) {
+    loads_since_ = -1;
+    cover_ = {};
+  } else if (loads_since_ < 0) {
+    loads_since_ = now;
+  }
+  bool covers = false;
+  for (const Line& line : page_.lines) covers = covers || line[0] == "cover";
+  if (loads && covers) {
+    if (cover_.version != page_.version) cover_ = page_;
+    cover_at_ = now;
+  }
+  const bool keep = loads && !page_up() && !cover_.lines.empty() && now - cover_at_ < 1.5;
+  const bool plain = loads && !page_up() && cover_.lines.empty() && now - loads_since_ < 15.0;
+  if (plain) {
+    static const Doc kPlain = [] {
+      Doc doc;
+      doc.lines = {{"cover", ""}, {"page", "", "@PC_LOADING"}, {"half"}, {"wait", "-1", "@PC_LOADING_MAP"}};
+      return doc;
+    }();
+    cover_at_ = now;
+    DrawSheet(io, backdrop, kPlain, true, false);
+    return;
+  }
+  const Doc& doc = keep ? cover_ : page_;
+  const bool page = !doc.lines.empty() && !menus_up;
+  // Between two pages, too, the game's own do not show.
+  const bool between = now - known_ < 1.5 && now - updated_ < 0.5;
+  if (raw || (!page && !(frontend && !menus_up && between)) || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) {
+    fade_ = 0;
+    if (!page) shown_.clear();
+    return;
+  }
+  DrawSheet(io, backdrop, doc, page, frontend);
+}
+
+void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bool page, bool frontend) {
+  UiBridge& bridge = GetUiBridge();
+  if (io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return;
+  game_font::Update(*io.Fonts);
+  if (!BeginScreen("##bfbc2-page", io.DisplaySize)) {
+    ImGui::End();
+    return;
+  }
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const Line *title = nullptr, *cover = nullptr, *figure = nullptr, *wait = nullptr;
+  bool half = false, below = false;
+  for (const Line& line : doc.lines) {
+    if (line[0] == "page") title = &line;
+    if (line[0] == "cover") cover = &line;
+    if (line[0] == "figure" && !Field(line, 1).empty()) figure = &line;
+    if (line[0] == "wait") wait = &line;
+    half = half || line[0] == "half";
+    below = below || line[0] == "below";
+  }
+  if (title && Field(*title, 2) != shown_) {
+    shown_ = Field(*title, 2);
+    scroll_.clear();
+    fade_ = cover ? 1.0f : 0.0f;
+  }
+  if (frontend || cover) {
+    list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(12, 12, 12, 255));
+    if (title) backdrop.Show(cover ? "mp" : PartOf(Field(*title, 1)));
+    backdrop.Draw(list, io.DisplaySize, 1);
+    list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(8, 8, 8, page ? cover ? 150 : 176 : 90));
+  }
+  if (!page || !title) {
+    ImGui::End();
+    return;
+  }
+  fade_ = std::min(1.0f, fade_ + io.DeltaTime * 7);
+  Canvas c(StageOf(list, io.DisplaySize, fade_), bridge.pointer_x.load(), bridge.pointer_y.load(), &hits_);
+  const Stage& s = c.s;
+  if (dialog_up()) c.mx = c.my = -1;
+  constexpr float kLeft = look::kLeft;
+  const float right = half ? kLeft + look::kMenu : figure ? 996.f : look::kRight;
+  if (cover && half && c.Picture(Field(*cover, 1), 560, 130, 654, 430)) {
+    // The map, where the game shows it too.
+  }
+  if (half) look::HalfSheet(s, io.DisplaySize);
+  else if (!frontend && !cover) list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(10, 10, 10, 214));
+
+  // The parts.
+  std::vector<const Line*> tabs, tiles, groups, prompts, notes, credits;
+  const Line* grid = nullptr;
+  std::vector<List> lists;
+  std::vector<Panel> panels;
+  std::string hint;
+  for (const Line& line : doc.lines) {
+    const std::string& kind = line[0];
+    if (kind == "tab") tabs.push_back(&line);
+    else if (kind == "tile") tiles.push_back(&line);
+    else if (kind == "group") groups.push_back(&line);
+    else if (kind == "prompt") prompts.push_back(&line);
+    else if (kind == "credit") credits.push_back(&line);
+    else if (kind == "grid") grid = &line;
+    else if (kind == "hint") hint = FieldText(Field(line, 1));
+    else if (kind == "list") {
+      List made;
+      made.id = Int(Field(line, 1));
+      made.title = Field(line, 2);
+      made.focus = Field(line, 3) == "1";
+      made.weight = std::max(0.1f, Real(Field(line, 4), 1));
+      if (line.size() > 5) made.columns.assign(line.begin() + 5, line.end());
+      lists.push_back(std::move(made));
+    } else if (kind == "top" && !lists.empty()) {
+      lists.back().top = &line;
+    } else if (kind == "row" && !lists.empty()) {
+      Row row;
+      row.index = Int(Field(line, 1));
+      row.flags = Field(line, 2);
+      if (line.size() > 3) row.cells.assign(line.begin() + 3, line.end());
+      lists.back().rows.push_back(std::move(row));
+    } else if (kind == "panel") {
+      panels.push_back({Field(line, 1), std::max(0.1f, Real(Field(line, 2), 1)), {}});
+    } else if (kind == "head" || kind == "text" || kind == "pair" || kind == "bar" || kind == "note" || kind == "image" || kind == "button") {
+      if (!panels.empty()) panels.back().items.push_back(&line);
+      else notes.push_back(&line);
+    }
+  }
+
+  look::Title(s, FieldText(Field(*title, 1)), FieldText(Field(*title, 2)), right);
+  float top = look::kTop;
+  if (!tabs.empty()) {
+    float x = kLeft;
+    x += look::KeyCap(s, x, top - 2, KeyOf(apt::kLB)) + 8;
+    for (size_t i = 0; i < tabs.size(); ++i) {
+      const std::string text = Upper(FieldText(Field(*tabs[i], 1)));
+      const bool here = Field(*tabs[i], 2) == "1";
+      const float w = s.Width(text, look::kText) + 32;
+      look::Plate(s, x, top - 6, w, 30, here, true, c.Over(x, top - 6, w, 30));
+      look::Words(s, x + 16, top - 6, w, 30, text, look::On(s, here, true, false));
+      c.Take(x, top - 6, w, 30, MakeAction(UiAction::kTab, 0, uint32_t(i)));
+      x += w + 4;
+    }
+    look::KeyCap(s, x + 4, top - 2, KeyOf(apt::kRB));
+    top += 42;
+  }
+  const float bottom = 612;
+  DrawCredits(c, credits, io.DeltaTime);
+  if (figure) c.Picture(Field(*figure, 1), 1006, 112, 208, 512, 255, true);
+
+  constexpr float kGap = 22;
+  if (half) {
+    // One under the other: each as high as its rows, the last one takes the rest.
+    float y = top;
+    const float end = bottom - (notes.empty() ? 0.f : 30.f);
+    for (size_t i = 0; i < lists.size(); ++i) {
+      const float need = (lists[i].title.empty() ? 0.f : 27.f) + float(lists[i].rows.size()) * look::kRow + 4;
+      const bool last = i + 1 == lists.size() && panels.empty();
+      const float room = last ? end - y : std::min(need, (end - y) * 0.62f);
+      DrawList(c, lists[i], kLeft, right - kLeft, y, y + room);
+      y += std::min(need, room) + 18;
+    }
+    for (size_t i = 0; i < panels.size(); ++i) {
+      const float room = (end - y - 14 * float(panels.size() - 1 - i)) / float(panels.size() - i);
+      if (room > 40) DrawPanel(c, panels[i], kLeft, right - kLeft, y, y + room);
+      y += room + 14;
+    }
+  } else {
+    const float list_bottom = below ? 432.f : bottom - (notes.empty() ? 0.f : 30.f);
+    float total = grid ? 1.5f : 0.f;
+    size_t parts = grid ? 1 : 0;
+    for (const List& l : lists) total += l.weight, ++parts;
+    if (!below) {
+      for (const Panel& p : panels) total += p.weight, ++parts;
+    }
+    const float gap = parts > 5 ? 8.f : kGap;
+    const float room = right - kLeft - gap * float(parts > 1 ? parts - 1 : 0);
+    float x = kLeft;
+    if (grid) {
+      const float w = room * 1.5f / total;
+      DrawGrid(c, *grid, tiles, groups, x, w, top, list_bottom);
+      x += w + gap;
+    }
+    for (const List& l : lists) {
+      const float w = room * l.weight / total;
+      DrawList(c, l, x, w, top, list_bottom);
+      x += w + gap;
+    }
+    if (below) {
+      if (!panels.empty()) DrawPanel(c, panels.front(), kLeft, right - kLeft, 444, bottom, true);
+    } else {
+      for (const Panel& p : panels) {
+        const float w = room * p.weight / total;
+        DrawPanel(c, p, x, w, top, list_bottom);
+        x += w + gap;
+      }
+    }
+  }
+  float ny = bottom - 24;
+  for (const Line* note : notes) {
+    c.Fit(kLeft, ny, right - kLeft, FieldText(Field(*note, 1)), 17, c.note);
+    ny -= 24;
+  }
+  if (!hint.empty()) c.Fit(kLeft, 620, right - kLeft, hint, 16, c.grey);
+  if (wait) DrawLoading(c, *wait);
+
+  // What the keys do here; each can be clicked.
+  std::vector<look::Prompt> shown;
+  for (const Line* prompt : prompts) shown.push_back({KeyOf(uint32_t(Int(Field(*prompt, 1)))), Upper(FieldText(Field(*prompt, 2)))});
+  std::vector<ImVec4> areas;
+  look::Prompts(s, half ? look::kRight : right, shown, c.mx, c.my, &areas);
+  for (size_t i = 0; i < areas.size(); ++i) {
+    c.Take(areas[i].x, areas[i].y, areas[i].z, areas[i].w, MakeAction(UiAction::kPrompt, 0, uint32_t(Int(Field(*prompts[i], 1)))));
+  }
+  ImGui::End();
+}
+
+void PageView::DrawDialog(ImGuiIO& io) {
+  if (!dialog_up() || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) {
+    dialog_fade_ = 0;
+    if (quiet_) hits_.clear();
+    Publish();
+    return;
+  }
+  hits_.clear();  // nothing under it can be clicked
+  UiBridge& bridge = GetUiBridge();
+  game_font::Update(*io.Fonts);
+  dialog_fade_ = std::min(1.0f, dialog_fade_ + io.DeltaTime * 10);
+  ImDrawList* list = ImGui::GetForegroundDrawList();
+  const Canvas c(StageOf(list, io.DisplaySize, dialog_fade_), bridge.pointer_x.load(), bridge.pointer_y.load(), &hits_);
+  const Stage& s = c.s;
+  const Line& head = dialog_.lines.front();
+  const std::string title = Upper(FieldText(Field(head, 1))), text = FieldText(Field(head, 2));
+  const bool busy = Field(head, 3) == "1";
+  constexpr float kX = 300, kW = 680;
+  ImFont* font = Stage::Font(false);
+  const float text_height =
+      text.empty() ? 0 : font->CalcTextSizeA(19 * s.scale, FLT_MAX, kW * s.scale, text.c_str(), text.c_str() + text.size()).y / s.scale;
+  // A band over the whole width; it covers the game's own box in the middle.
+  const float height = std::clamp(text_height + 170, 300.0f, 640.0f), y0 = 360 - height * 0.5f;
+  list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(0, 0, 0, 120));
+  list->AddRectFilled(ImVec2(0, s.At(0, y0).y), ImVec2(io.DisplaySize.x, s.At(0, y0 + height).y), IM_COL32(14, 14, 14, 255));
+  list->AddRectFilled(ImVec2(0, s.At(0, y0).y), ImVec2(io.DisplaySize.x, s.At(0, y0 + 3).y), c.orange);
+  list->AddRectFilled(ImVec2(0, s.At(0, y0 + height - 1).y), ImVec2(io.DisplaySize.x, s.At(0, y0 + height).y), s.Color(255, 255, 255, 50));
+  const float block = (title.empty() ? 0.f : 46.f) + text_height + 58;
+  float y = y0 + std::max(24.0f, (height - block) * 0.5f);
+  if (!title.empty()) {
+    c.Fit(kX, y, kW, title, 30, c.orange);
+    y += 46;
+  }
+  if (!text.empty()) y += s.WriteWrapped(kX, y, kW, text, 19, c.white) + 24;
+  if (busy) {
+    // Something the game waits for.
+    const float t = float(std::fmod(ImGui::GetTime() * 0.7, 1.0)), from = std::max(0.0f, t * 1.3f - 0.3f), to = std::min(1.0f, t * 1.3f);
+    s.Box(kX, y, kW, 5, s.Color(255, 255, 255, 45));
+    s.Box(kX + kW * from, y, kW * (to - from), 5, c.orange);
+  }
+  // The arrows go through the buttons (bfbc2_game_ui.cpp); the pointer chooses the one it moves onto.
+  const bool moved = c.mx != dialog_mx_ || c.my != dialog_my_;
+  dialog_mx_ = c.mx;
+  dialog_my_ = c.my;
+  float x = kX;
+  int index = 0;
+  for (const Line& line : dialog_.lines) {
+    if (line[0] != "button") continue;
+    const uint32_t code = uint32_t(Int(Field(line, 1)));
+    const std::string name = Upper(FieldText(Field(line, 2)));
+    const float w = std::max(170.0f, s.Width(name, look::kText) + 44), h = look::kPlate + 4;
+    const bool over = c.Over(x, y, w, h);
+    if (over && moved) bridge.dialog_focus = index;
+    const bool here = bridge.dialog_focus.load() == index;
+    look::Plate(s, x, y, w, h, here, true, over);
+    look::Words(s, x + 14, y, w - 28, h, name, look::On(s, here, true, false), 'c');
+    c.Take(x, y, w, h, MakeAction(UiAction::kPrompt, 0, code));
+    x += w + 10;
+    ++index;
+  }
+  Publish();
+}
+
+}  // namespace bfbc2

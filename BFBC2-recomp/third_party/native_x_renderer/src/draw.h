@@ -80,6 +80,9 @@ class DrawPath {
   bool Initialize(Device& device, rex::xenos::RegisterFile& registers, ResolvedTextures& resolved,
                   const RenderScale& scale, const std::filesystem::path& storage);
 
+  // Before Initialize: the storage has just got records of a pipeline list, to be compiled for the first time.
+  void SetNewList(bool on) { cold_ = on; }
+
   // Guest memory a draw reads that the game may have reused since the draw was captured (D71): an inline draw's
   // vertices and indices, in the command buffer. `data` holds them as they were.
   struct Copy {
@@ -352,6 +355,7 @@ class DrawPath {
   std::vector<Stored> stored_;  // stored pipelines not created yet
   std::vector<Pipeline*> warming_;  // owned by PipelineCache for the lifetime of the draw path
   uint32_t stored_total_ = 0;
+  bool cold_ = false;  // the driver has not compiled them yet
   std::chrono::steady_clock::time_point stored_start_;
   Diligent::RefCntAutoPtr<Diligent::IPipelineStateCache> pipeline_cache_;
   std::filesystem::path pipeline_cache_path_;

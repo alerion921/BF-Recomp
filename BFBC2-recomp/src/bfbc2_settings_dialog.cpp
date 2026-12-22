@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include <imgui.h>
+#include <rex/app/app.h>
 #include <rex/cvar.h>
 #include <rex/ui/ui_system.h>
 #include <rex/gpu/graphics_system.h>
@@ -18,6 +19,7 @@
 #include "bfbc2_live_settings.h"
 #include "bfbc2_pc_text.h"
 #include "bfbc2_pc_ui.h"
+#include "bfbc2_ui_bridge.h"
 #if BFBC2_HAS_REGPU
 #include "bfbc2_regpu_menu.h"
 #endif
@@ -136,18 +138,83 @@ std::string FindKey(Test&& test) {
 
 }  // namespace
 
+std::string PressedKeyName(bool down) {
+  return FindKey([down](ImGuiKey key) { return down ? ImGui::IsKeyDown(key) : ImGui::IsKeyPressed(key, false); });
+}
+const char* ExtraMouseButton() { return ExtraMouseButtonDown(); }
+
 RuntimeSettingsDialog::RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online)
     : online_(online), view_(std::move(config_path)) {}
 
-void RuntimeSettingsDialog::Show() { view_.Show(); }
+void RuntimeSettingsDialog::Show() { screen_.Open(0, GetUiBridge().page.load() != 0); }
 void RuntimeSettingsDialog::Hide() {
   private_mode_ = nullptr;
   view_.Hide();
+  CloseScreen();
 }
-void RuntimeSettingsDialog::Toggle() { visible() ? Hide() : Show(); }
+
+// Leaving the options leaves the game's own page behind them as well.
+void RuntimeSettingsDialog::CloseScreen() {
+  if (screen_.visible()) screen_.Close();
+  auto& bridge = GetUiBridge();
+  if (screen_.over_game_page() && bridge.page.load() && !page_done_) {
+    page_done_ = true;
+    leaving_until_ = ImGui::GetTime() + 1.2;
+    bridge.leave = true;
+  }
+}
+
+// The options screen, and what the pointer is over in the game's own menus.
+void RuntimeSettingsDialog::DrawScreen(ImGuiIO& io) {
+  auto& bridge = GetUiBridge();
+  const int page = bridge.page.load();
+  if (!page) page_done_ = false;
+  if (page && !page_done_ && !PageOpen()) screen_.Open(page, true);
+  if (!page && screen_.visible() && screen_.over_game_page()) screen_.Close();  // the game left its page
+  const bool shown = screen_.visible();
+  // In the main menu the page stands on the game's picture, in a level on a dark sheet.
+  MenuBackdrop* backdrop =
+      start_.visible() || rex::cvar::Query<int32_t>("client_phase") == 1 ? &start_.backdrop() : nullptr;
+  if (shown) {
+    screen_.Draw(io, true, backdrop);
+    if (!screen_.visible()) CloseScreen();
+  } else if (page && page_done_ && ImGui::GetTime() < leaving_until_) {
+    screen_.Draw(io, false, backdrop);
+  }
+  bridge.screen_open = PageOpen();
+  if (visible() || !bridge.hover.load() || io.DisplaySize.x < 64 || io.DisplaySize.y < 64) return;
+  const float scale = std::min(io.DisplaySize.x / 1280.0f, io.DisplaySize.y / 720.0f);
+  const ImVec2 from((io.DisplaySize.x - 1280.0f * scale) * 0.5f + bridge.hover_x * scale,
+                    (io.DisplaySize.y - 720.0f * scale) * 0.5f + bridge.hover_y * scale);
+  const ImVec2 to(from.x + bridge.hover_w * scale, from.y + bridge.hover_h * scale);
+  ImDrawList* list = ImGui::GetBackgroundDrawList();
+  list->AddRectFilled(from, to, IM_COL32(236, 140, 22, 40));
+  list->AddRectFilled(from, ImVec2(from.x + 3 * scale, to.y), IM_COL32(236, 140, 22, 220));
+}
+void RuntimeSettingsDialog::Toggle() { PageOpen() ? Hide() : Show(); }
+
+void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
+  pages_.Update(start_.visible());
+  const bool dialog = pages_.dialog_up();
+  switch (start_.Draw(io, !PageOpen(), dialog, !online_.private_levels().empty())) {
+    case StartMenu::Choice::kOptions: screen_.Open(0, false); break;
+    case StartMenu::Choice::kLocalMatch: online_.Trigger(); break;
+    case StartMenu::Choice::kQuit: rex::app::RequestShutdown(0); break;
+    default: break;
+  }
+  if (pause_.Draw(io, !PageOpen(), dialog) == PauseMenu::Choice::kOptions) screen_.Open(0, false);
+  GetUiBridge().covered = (start_.visible() || pause_.visible()) && !dialog;
+  pages_.DrawPage(io, start_.backdrop(), start_.visible() || pause_.visible(), rex::cvar::Query<int32_t>("client_phase") != 2);
+  pages_.DrawDialog(io);
+}
+
 bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
-  const bool keys_free = !view_.capturing();
-  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F1, false)) Toggle();
+  const bool keys_free = !view_.capturing() && !screen_.capturing();
+  if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F1, false)) {
+    // Shift+F1: the old window with every setting, among them the ones for the other renderers.
+    if (io.KeyShift && !PageOpen()) view_.Show();
+    else Toggle();
+  }
   if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F9, false)) online_.Trigger();
   if (keys_free && ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
     rex::cvar::SetFlagByName("show_fps_counter",
@@ -204,9 +271,38 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
     }
     ImGui::End();
   }
+  DrawStart(io);
   if (private_mode_) DrawPrivate(io);
-  else view_.Draw(io, true);
+  else if (view_.visible()) view_.Draw(io, true);
+  DrawScreen(io);
+  HoldClosingKey();
   return true;
+}
+
+void RuntimeSettingsDialog::HoldClosingKey() {
+  const double now = ImGui::GetTime();
+  if (MenusOpen()) {
+    was_open_ = true;
+    closing_ = false;
+    return;
+  }
+  if (was_open_) {
+    was_open_ = false;
+    closing_ = true;
+    closing_since_ = now;
+  }
+  if (!closing_) return;
+  bool held = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right);
+  for (const ImGuiKey key : {ImGuiKey_Escape, ImGuiKey_Backspace, ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space}) {
+    held = held || ImGui::IsKeyDown(key);
+  }
+  if (const std::string down = held ? std::string() : PressedKeyName(true); !down.empty()) {
+    for (const char* row : {"keybind_start", "bfbc2_vkey_menu"}) {
+      const auto keys = keybinds::BoundKeys(row);
+      held = held || std::ranges::find(keys, down) != keys.end();
+    }
+  }
+  closing_ = held && now - closing_since_ < 2.0;
 }
 
 void RuntimeSettingsDialog::ShowPrivate(OnlineMode& online, PrivatePage page) {
@@ -215,6 +311,7 @@ void RuntimeSettingsDialog::ShowPrivate(OnlineMode& online, PrivatePage page) {
     return;
   }
   view_.Hide();
+  CloseScreen();
   private_mode_ = &online;
   private_page_ = page;
   direct_ = false;
@@ -382,17 +479,22 @@ void RuntimeSettingsView::DrawKeybinds(unsigned vehicle_context) {
     }
     ImGui::EndTable();
   }
-  if (ImGui::Button(vehicle ? "Reset all vehicle and flight keys" : "Reset on-foot keys")) {
-    for (const auto& action : actions) {
-      if (!Apply(action.cvar, action.keys)) return;
-    }
-    if (!vehicle) keybinds::ReleaseLookKeys();
-    status_ = vehicle ? "Vehicle and flight keys reset." : "On-foot keys reset.";
-  }
+  if (ImGui::Button(vehicle ? "Reset all vehicle and flight keys" : "Reset on-foot keys")) ResetKeys(vehicle);
   if (change >= 0) {
     if (vehicle) SetVehicleKeys(static_cast<size_t>(change), new_keys);
     else SetKeys(static_cast<size_t>(change), new_keys);
   }
+}
+
+void RuntimeSettingsView::ResetKeys(bool vehicle) {
+  const std::span<const keybinds::Action> actions = vehicle
+      ? std::span<const keybinds::Action>(keybinds::kVehicleActions)
+      : std::span<const keybinds::Action>(keybinds::kActions);
+  for (const auto& action : actions) {
+    if (!Apply(action.cvar, action.keys)) return;
+  }
+  if (!vehicle) keybinds::ReleaseLookKeys();
+  status_ = vehicle ? "Vehicle and flight keys reset." : "On-foot keys reset.";
 }
 
 // A vehicle action's keys. A key does one thing in a seat, so other vehicle actions lose it.

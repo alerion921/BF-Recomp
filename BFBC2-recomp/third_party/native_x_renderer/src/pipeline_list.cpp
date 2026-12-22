@@ -2,6 +2,8 @@
 
 #include "pipeline_list.h"
 
+#include "renderer.h"
+
 #include <native_x_renderer/native_x_renderer.h>
 #include <rex/xenos/ucode.h>
 #include <rex/logging/log_category.h>
@@ -433,6 +435,10 @@ bool PipelineList::Read(const std::filesystem::path& path, std::string& error) {
     }
     data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
   }
+  return Parse(data, error);
+}
+
+bool PipelineList::Parse(const std::vector<uint8_t>& data, std::string& error) {
   Header header{};
   size_t pos = 0;
   if (!Get(data, pos, header) || header.magic != kMagic) {
@@ -621,6 +627,71 @@ void ResolvePipelineList(const PipelineList& list, GameShaders& game, std::vecto
     pipelines.push_back(p);
     ++report.pipelines;
   }
+}
+
+bool ImportPipelineList(const Profile& profile, const std::filesystem::path& base) {
+  if (!profile.pipeline_list || !profile.pipeline_list_size) return false;
+  const std::string id = std::to_string(XXH3_64bits(profile.pipeline_list, profile.pipeline_list_size));
+  std::filesystem::path stamp = base, records = base;
+  stamp += ".list";
+  records += ".pipelines";
+  std::string known;
+  std::getline(std::ifstream(stamp, std::ios::binary), known);
+  if (known == id) return false;
+  const auto used = [&] {
+    std::error_code error;
+    std::filesystem::create_directories(base.parent_path(), error);
+    std::ofstream(stamp, std::ios::binary | std::ios::trunc) << id;
+  };
+  PipelineList list;
+  std::string error;
+  const std::vector<uint8_t> data(profile.pipeline_list, profile.pipeline_list + profile.pipeline_list_size);
+  if (!list.Parse(data, error) || list.title_id != profile.title_id) {
+    REXLOG_WARN("[native_x_renderer] the pipeline list in the executable is not used: {}", error.empty() ? "another title's" : error);
+    return false;
+  }
+  // A player who has all of it already.
+  {
+    std::vector<PipelineStorage::Shader> shaders;
+    std::vector<PipelineStorage::Translation> translations;
+    std::vector<PipelineStorage::PipelineRecord> pipelines;
+    std::unordered_set<uint64_t> have;
+    const auto key = [](const PipelineStorage::PipelineRecord& r) { return XXH3_64bits(&r, sizeof(r)); };
+    if (PipelineStorage::Read(records, shaders, translations, pipelines)) {
+      for (const auto& pipeline : pipelines) have.insert(key(pipeline));
+    }
+    if (std::ranges::all_of(list.pipelines, [&](const auto& pipeline) { return have.contains(key(pipeline)); })) {
+      used();
+      return false;
+    }
+  }
+  renderer::SetShaderWork({0, 0, true, true});
+  GameShaders game;
+  if (!game.Load({}, profile)) {
+    REXLOG_WARN("[native_x_renderer] pipeline list: no shader found in the game's files");
+    return false;
+  }
+  std::vector<PipelineStorage::Shader> shaders;
+  std::vector<PipelineStorage::Translation> translations;
+  std::vector<PipelineStorage::PipelineRecord> pipelines;
+  ResolveReport report;
+  ResolvePipelineList(list, game, shaders, translations, pipelines, report);
+  REXLOG_INFO("[native_x_renderer] pipeline list: {} of {} shaders rebuilt from the game's files, {} pipelines for this player",
+              report.shaders, list.shaders.size(), report.pipelines);
+  if (pipelines.empty()) return false;
+  PipelineStorage storage;
+  std::vector<PipelineStorage::Shader> s;
+  std::vector<PipelineStorage::Translation> t;
+  std::vector<PipelineStorage::PipelineRecord> p;
+  std::error_code made;
+  std::filesystem::create_directories(base.parent_path(), made);
+  if (!storage.Open(records, s, t, p)) return false;
+  for (const auto& shader : shaders) storage.AddShader(shader.type, shader.hash, shader.ucode.data(), uint32_t(shader.ucode.size()));
+  for (const auto& translation : translations) storage.AddTranslation(translation.type, translation.hash, translation.modification);
+  for (const auto& pipeline : pipelines) storage.AddPipeline(pipeline);
+  storage.Flush();
+  used();
+  return true;
 }
 
 }  // namespace native_x_renderer

@@ -11,6 +11,7 @@
 #include "guest_textures.h"
 #include "pipelines.h"
 #include "primitives.h"
+#include "renderer.h"
 #include "shaders.h"
 #include "state.h"
 #include "storage.h"
@@ -25,6 +26,7 @@
 #include <rex/logging/log_category.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <chrono>
@@ -364,6 +366,7 @@ bool DrawPath::Initialize(Device& device, rg::RegisterFile& registers, ResolvedT
   pipelines_ = std::make_unique<PipelineCache>();
   pipelines_->Initialize(render_device, buffers, device.pipeline_library());
   if (!storage.empty()) OpenStorage(storage);
+  else renderer::SetLoadingProgress(1.0f);
   const std::string& alpha_to_coverage = GetSettings().alpha_to_coverage.Get();
   alpha_to_coverage_blend_.msaa = alpha_to_coverage != "dither";
   alpha_to_coverage_blend_.one = alpha_to_coverage == "blend";
@@ -383,34 +386,71 @@ void DrawPath::OpenStorage(const std::filesystem::path& storage) {
   // data from another device or driver.
   pipeline_cache_path_ = storage;
   pipeline_cache_path_ += ".vkcache";
+  // Read and given to the driver on a thread of its own (hundreds of MB): the shaders below are analyzed meanwhile.
+  renderer::LoadingFrame(0.02f);
   std::vector<uint8_t> blob;
-  {
-    std::ifstream file(pipeline_cache_path_, std::ios::binary);
-    if (file) blob.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-  }
-  PipelineStateCacheCreateInfo cache_info;
-  cache_info.Desc.Name = "NativeXRenderer pipeline cache";
-  cache_info.Desc.Mode = PSO_CACHE_MODE_LOAD_STORE;
-  cache_info.pCacheData = blob.empty() ? nullptr : blob.data();
-  cache_info.CacheDataSize = uint32_t(blob.size());
-  render_device->CreatePipelineStateCache(cache_info, &pipeline_cache_);
-  if (pipeline_cache_) pipelines_->SetCache(pipeline_cache_);
+  RefCntAutoPtr<IPipelineStateCache> cache;
+  std::atomic<bool> cache_done{false};
+  std::thread cache_thread([&] {
+    {
+      std::ifstream file(pipeline_cache_path_, std::ios::binary | std::ios::ate);
+      const std::streamoff size = file ? std::streamoff(file.tellg()) : 0;
+      if (size > 0 && size <= std::streamoff(UINT32_MAX)) {
+        blob.resize(size_t(size));
+        file.seekg(0);
+        if (!file.read(reinterpret_cast<char*>(blob.data()), size)) blob.clear();
+      }
+    }
+    PipelineStateCacheCreateInfo cache_info;
+    cache_info.Desc.Name = "NativeXRenderer pipeline cache";
+    cache_info.Desc.Mode = PSO_CACHE_MODE_LOAD_STORE;
+    cache_info.pCacheData = blob.empty() ? nullptr : blob.data();
+    cache_info.CacheDataSize = uint32_t(blob.size());
+    render_device->CreatePipelineStateCache(cache_info, &cache);
+    cache_done.store(true, std::memory_order_release);
+  });
+  const auto finish_cache = [&](float progress) {
+    while (!cache_done.load(std::memory_order_acquire)) {
+      renderer::LoadingFrame(progress);
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    cache_thread.join();
+    pipeline_cache_ = cache;
+    if (pipeline_cache_) pipelines_->SetCache(pipeline_cache_);
+  };
 
   // The shaders and pipelines of earlier runs: analyzed now, translated by the workers, and the pipelines
   // created as their shaders get ready (PrepareStored, every frame).
   std::filesystem::path records = storage;
   records += ".pipelines";
   storage_ = std::make_unique<PipelineStorage>();
+  {
+    // Another card or driver cannot use the cache: everything is compiled again, as at a first start.
+    std::filesystem::path stamp = storage;
+    stamp += ".driver";
+    std::string known;
+    std::getline(std::ifstream(stamp, std::ios::binary), known);
+    if (!known.empty() && known != device_->DriverIdentity()) cold_ = true;
+  }
   std::vector<PipelineStorage::Shader> shaders;
   std::vector<PipelineStorage::Translation> translations;
   std::vector<PipelineStorage::PipelineRecord> pipelines;
   if (!storage_->Open(records, shaders, translations, pipelines)) {
     storage_.reset();
+    finish_cache(0.5f);
+    renderer::SetShaderWork({});
+    renderer::SetLoadingProgress(1.0f);
     return;
   }
+  size_t analyzed = 0;
   for (const auto& shader : shaders) {
     shaders_->Get(xenos::ShaderType(shader.type), shader.ucode.data(), uint32_t(shader.ucode.size()));
+    renderer::LoadingFrame(0.02f + 0.38f * float(++analyzed) / float(shaders.size()));
   }
+  finish_cache(0.4f);
+  if (blob.empty()) cold_ = true;
+  // The pictures presented meanwhile were frames of their own.
+  guest_textures_->BeginFrame(device_->frames_expected() + 1, device_->frames_completed());
   bool pending = false;
   // Every stored translation, also those of draws that make no pipeline (no target, for one).
   for (const auto& translation : translations) {
@@ -436,24 +476,26 @@ void DrawPath::OpenStorage(const std::filesystem::path& storage) {
   shaders_->SetStorage(storage_.get());
   stored_total_ = uint32_t(stored_.size());
   stored_start_ = std::chrono::steady_clock::now();
+  renderer::SetShaderWork({0, stored_total_, cold_, stored_total_ != 0});
   REXLOG_INFO("[native_x_renderer] pipeline storage {}: {} shaders, {} translations and {} pipelines from earlier runs; "
               "pipeline cache {} KB",
               records.string(), shaders.size(), translations.size(), pipelines.size(), blob.size() >> 10);
 }
 
 void DrawPath::PrepareStored() {
-  if (stored_.empty()) return;
+  if (stored_.empty() && warming_.empty()) return;
   // On a cold driver cache a per-frame limit alone can enqueue thousands
   // of compiles ahead of a weapon or light needed now. Bound outstanding
   // background work across frames, leaving live draws free to request any
   // pipeline. Poll without waiting or creating bindings for unused passes.
-  constexpr size_t kMaxWarming = 16;
+  // At a first start the menu waits for them: as many as the processor takes.
+  const size_t most_warming = cold_ && renderer::ShaderRush() ? 96 : 16;
   std::erase_if(warming_, [](Pipeline* p) {
     return p->ready || p->failed || p->pso->GetStatus(false) != PIPELINE_STATE_STATUS_COMPILING;
   });
   constexpr uint32_t kPerFrame = 64;
   uint32_t created = 0;
-  for (size_t i = 0; i < stored_.size() && created < kPerFrame && warming_.size() < kMaxWarming;) {
+  for (size_t i = 0; i < stored_.size() && created < kPerFrame && warming_.size() < most_warming;) {
     Stored& s = stored_[i];
     bool vertex_pending = false, pixel_pending = false;
     IShader* vertex = shaders_->GetHostShader(*s.vertex_shader, s.vertex_modification, vertex_pending);
@@ -476,8 +518,14 @@ void DrawPath::PrepareStored() {
     s = stored_.back();
     stored_.pop_back();
   }
-  if (stored_.empty()) {
+  renderer::SetLoadingProgress(0.4f + 0.6f * (1.0f - float(stored_.size()) / float(std::max(stored_total_, 1u))));
+  const uint32_t open = uint32_t(stored_.size() + (cold_ ? warming_.size() : 0));
+  renderer::SetShaderWork({stored_total_ - std::min(open, stored_total_), stored_total_, cold_, open != 0});
+  if (stored_.empty() && (!cold_ || warming_.empty())) {
     warming_.clear();
+    std::filesystem::path stamp = pipeline_cache_path_;
+    stamp.replace_extension(".driver");
+    std::ofstream(stamp, std::ios::binary | std::ios::trunc) << device_->DriverIdentity();
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stored_start_).count();
     REXLOG_INFO("[native_x_renderer] pipeline storage: the {} stored pipelines created in {:.0f} ms after the first draw "
                 "(their compilation continues on DiligentCore's threads); {} pipelines with the resource signature, {} "

@@ -106,10 +106,12 @@ bool FoldLayerJumps(const std::vector<uint32_t>& code, std::vector<uint32_t>& fo
 // The SDK's analysis throws on some invalid microcode and dereferences null on other (a texture fetch
 // whose filter has no name): the access violation becomes a failure here, like the exceptions (which
 // the filter lets through to the caller's catch).
-bool AnalyzeProtected(rg::Shader& shader, rex::string::StringBuffer& disassembly, bool dump = true) {
+bool AnalyzeProtected(rg::Shader& shader, rex::string::StringBuffer& disassembly) {
 #ifdef _WIN32
   __try {
-    shader.AnalyzeUcode(disassembly, dump ? "C:/Users/krist/Desktop/BF-Recomp/BFBC2-recomp/out/ucode_dump" : "");
+    // No dump: writing every stored shader's listing to a file took 9 to 37 s of each start (19 to 22 Dec 2026), a
+    // black screen, as the render thread analyzes them all before the first frame.
+    shader.AnalyzeUcode(disassembly, "");
     return true;
   } __except (_exception_code() == 0xC0000005u ? 1 /* EXCEPTION_EXECUTE_HANDLER */
                                                 : 0 /* EXCEPTION_CONTINUE_SEARCH */) {
@@ -226,7 +228,7 @@ rg::SPIRVShader* ShaderCache::Get(rg::xenos::ShaderType type, const uint32_t* uc
     if (FoldLayerJumps(shader->GetUcodeData(), folded)) {
       auto candidate = std::make_unique<rg::SPIRVShader>(type, hash, folded.data(), folded.size(), std::endian::native);
       try {
-        if (AnalyzeProtected(*candidate, disassembly_buffer_, false) && candidate->GetLabelAddresses().empty() &&
+        if (AnalyzeProtected(*candidate, disassembly_buffer_) && candidate->GetLabelAddresses().empty() &&
             candidate->GetTextureBindings().size() == shader->GetTextureBindings().size() &&
             !std::memcmp(candidate->GetConstantRegisterMap().float_bitmap,
                          shader->GetConstantRegisterMap().float_bitmap,
@@ -396,14 +398,6 @@ void ShaderCache::Translate(rg::SPIRVShaderTranslator& translator, const Job& jo
   }
   if (!translation->IsValid()) return finish(kFailed);
   std::vector<uint32_t> spirv = HostModule(*translation);
-  static std::atomic<bool> dumped_terrain{false};
-  if (vertex && shader.GetUcodeDataHash() == 0xA3DE0120414D58A8ULL && !dumped_terrain.exchange(true)) {
-    FILE* f = std::fopen("C:/Users/krist/Desktop/BF-Recomp/BFBC2-recomp/out/vs_A3DE.spv", "wb");
-    if (f) {
-      std::fwrite(spirv.data(), 4, spirv.size(), f);
-      std::fclose(f);
-    }
-  }
   // D146: what a draw could fix in this pixel shader.
   if (specialize_ && !vertex) {
     job.host->specializable =

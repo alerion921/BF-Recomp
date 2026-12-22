@@ -153,6 +153,11 @@ void internal::Stop() {
 
 bool Renders() { return g_renderer; }
 
+float LoadingProgress() { return renderer::LoadingProgress(); }
+
+ShaderWork GetShaderWork() { return renderer::GetShaderWork(); }
+void SetShaderRush(bool on) { renderer::SetShaderRush(on); }
+
 double AspectFactor() { return g_renderer ? renderer::AspectFactor() : 1.0; }
 
 void SetGameAspectBox(bool on) {

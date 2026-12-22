@@ -288,6 +288,11 @@ struct Profile {
   // else, so a buffer may be dropped when `add` returns. With shader_files or without them. nullptr: none.
   void (*read_shader_archives)(const std::filesystem::path& game_data_root,
                                const std::function<void(const uint8_t* data, size_t size)>& add) = nullptr;
+  // The pipeline list inside the executable (as the file <TITLEID>.pipelines.list): at the first start with it, its
+  // shaders are rebuilt from the player's files (with an empty game data root for the readers above: the game knows
+  // its own) and go into the player's storage, so that a new player's first run prepares what earlier play found.
+  const uint8_t* pipeline_list = nullptr;
+  size_t pipeline_list_size = 0;
 };
 
 // With SDK 0.13 NativeXRenderer is a Xenos graphics driver of its own (D195), selected by gpu.driver = native: the
@@ -390,5 +395,20 @@ using TextureUpscaleFn = bool (*)(uint32_t width, uint32_t height, const uint8_t
 void SetTextureUpscaler(TextureUpscaleFn fn);
 // The same image decoded now, not shown, so a later ReplaceTexture with it is at once. Two at most are kept.
 void PreloadTextureImage(const std::filesystem::path& image, float brightness);
+
+// How far the shaders and pipelines of earlier runs are loaded at the start: 0 to 1. From any thread.
+float LoadingProgress();
+
+// The pipelines prepared before play. first: they are compiled anew (a new player, another graphics card or driver, a
+// new list), which takes a while; else they come from the cache in a moment. total 0 with first: being looked for in
+// the game's files. From any thread.
+struct ShaderWork {
+  uint32_t done = 0, total = 0;
+  bool first = false;
+  bool busy = false;
+};
+ShaderWork GetShaderWork();
+// All the processor for that work while nothing is played (a menu that shows its progress); off: a little at a time.
+void SetShaderRush(bool on);
 
 }  // namespace native_x_renderer
