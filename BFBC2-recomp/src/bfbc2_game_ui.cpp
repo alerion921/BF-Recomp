@@ -36,6 +36,7 @@
 #include <rex/logging/log_category.h>
 
 #include "bfbc2_apt.h"
+#include "bfbc2_game_hud.h"
 #include "bfbc2_game_pages.h"
 #include "bfbc2_game_ui.h"
 #include "bfbc2_settings_access.h"
@@ -346,6 +347,7 @@ const std::vector<rex::VirtualKey>& RowKeys(size_t bind) {
 
 struct State {
   bool active = false, seed = true;
+  Clock::time_point hud_at{};
   Clock::time_point polled{}, closed{}, looked{}, opened{};
   std::array<bool, kKeyCount> held{};
   std::array<Clock::time_point, kKeyCount> repeat{};
@@ -789,6 +791,27 @@ std::vector<uint32_t> DialogCodes() {
   return codes;
 }
 
+// The question on top, as its script has it.
+uint32_t TopDialog(Apt& apt) {
+  uint32_t dice = apt.Variable("dice");
+  if (!apt.Defined(dice)) dice = apt.Member(apt.Variable("_global"), "dice");
+  const uint32_t stack = apt.Path(dice, {"Dialog", "dialogClip", "_dlg_screen"});
+  return apt.Path(apt.At(stack, apt.Length(stack) - 1), {"dlg"});
+}
+
+// A button of the question. In a level its own functions are called: a key first goes through the listeners of every
+// movie there, and one of a closed question or of a level that ends takes it from this one.
+void Answer(Apt& apt, uint32_t ui, uint32_t code) {
+  const uint32_t dialog = TopDialog(apt);
+  if (dialog && bfbc2::ReadSetting<int32_t>("bfbc2.client_phase", 0) == 2) {
+    if (const char* name = code == kA ? "buttondown" : code == kB ? "buttonright" : nullptr) {
+      apt.InvokeOn(dialog, name, {});
+      return;
+    }
+  }
+  apt.Press(ui, code);
+}
+
 // A key on a question: the arrows go through its buttons, Enter takes the chosen one, Escape the one for Back.
 void DialogKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t code) {
   const std::vector<uint32_t> codes = DialogCodes();
@@ -800,11 +823,11 @@ void DialogKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t code) {
     bridge.dialog_focus = next;
     PlaySound(apt, ui, bfbc2::kSoundMove);
   } else if (code == kA) {
-    apt.Press(ui, codes[size_t(focus)]);
+    Answer(apt, ui, codes[size_t(focus)]);
   } else if (code == kB && !last) {
-    apt.Press(ui, codes.front());
+    Answer(apt, ui, codes.front());
   } else if (std::ranges::find(codes, code) != codes.end()) {
-    apt.Press(ui, code);
+    Answer(apt, ui, code);
   }
 }
 
@@ -976,7 +999,10 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
   const int a = int(action >> 16 & 0xFFF), b = int(action & 0xFFFF);
   g.built = {};
   switch (kind) {
-    case UiAction::kPrompt: apt.Press(ui, uint32_t(b)); break;
+    case UiAction::kPrompt:
+      if (bridge.dialog_sheet.version.load()) Answer(apt, ui, uint32_t(b));
+      else apt.Press(ui, uint32_t(b));
+      break;
     case UiAction::kTab:
       g.tab = b;
       g.tab_since = g.tab_step = now;
@@ -1106,6 +1132,8 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       bridge->dialog_focus = accept == codes.end() ? 0 : int(accept - codes.begin());
     }
     bridge->raw = raw;
+    // Ours is there for it: the game's own box and its dark plate are not drawn, from the first one on.
+    if (!raw) apt.Hide(apt.Path(dice, {"Dialog", "dialogClip"}), true);
     const int options_page = up ? OptionsPage(apt, menu) : 0;
     if (now - g.built >= milliseconds(100)) {
       g.built = now;
@@ -1126,6 +1154,10 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
         if (text.empty() && !raw) NotKnown(apt, place, up, now);
       }
       Publish(bridge->page_sheet, g.page_text, std::move(text));
+    }
+    if (now - g.hud_at >= milliseconds(33)) {
+      g.hud_at = now;
+      bfbc2::hud::Poll(apt, *bridge, root, in_level && level_there);
     }
     PausePoll(apt, *bridge, root, common, start, up, in_level && level_there && !place.level_page.empty(), now);
     if (!up) {
@@ -1193,11 +1225,15 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   } else if (row == kPauseBrowser && g.covered) {
     apt.Press(ui, kY);
   } else if (row > 1 && g.covered) {
-    g.goal = {Target::kRow, {}, 0, 0, row - 1};
-    g.going = g.enter = true;
-    g.pressed = 0;
-    g.goal_since = now;
-    g.step_at = now;
+    // As the page does it for the A button, without the way through the keys (see Answer).
+    const uint32_t owner = apt.Member(common, "dpadVObj");
+    uint32_t menu = apt.Member(owner, "menu_main");
+    if (!apt.Defined(menu)) menu = apt.Member(owner, "spmenu");
+    if (row <= apt.Length(apt.Member(menu, "_entries"))) {
+      apt.InvokeOn(menu, "selectItem", {apt.Int(row - 1)});
+      apt.InvokeOn(common, "buttondown", {});
+      REXLOG_INFO("[GameUI] the in-game menu's row {} was chosen", row - 1);
+    }
   }
   const bool covered = bridge->covered.load();
   // Ours are drawn over the game's page: then a click means what is drawn.

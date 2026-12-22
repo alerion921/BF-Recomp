@@ -258,6 +258,82 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
   }
 }
 
+void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, const Panel* about, const Line* figure, float dt) {
+  const Stage& s = c.s;
+  constexpr float kEnd = 990, kGap = 6, kFrom = 150, kTo = 442, kMiddle = (kFrom + kTo) * 0.5f, kBig = 104, kSmall = 44, kRowGap = 4;
+  constexpr float kFirst = (kBig + kSmall) * 0.5f + kRowGap;
+  // The row of what is chosen.
+  s.Box(look::kLeft - 8, kMiddle - kBig * 0.5f - 8, kEnd - look::kLeft + 16, kBig + 16, s.Color(255, 255, 255, 16));
+  s.Box(look::kLeft - 8, kMiddle - kBig * 0.5f - 8, kEnd - look::kLeft + 16, 1, s.Color(255, 255, 255, 50));
+  s.Box(look::kLeft - 8, kMiddle + kBig * 0.5f + 7, kEnd - look::kLeft + 16, 1, s.Color(255, 255, 255, 50));
+  float total = 0;
+  for (const List& l : lists) total += l.weight;
+  const float room = kEnd - look::kLeft - kGap * float(lists.size() - 1);
+  float x = look::kLeft;
+  for (const List& l : lists) {
+    const float w = room * l.weight / total;
+    const int count = int(l.rows.size());
+    int selected = 0;
+    for (int i = 0; i < count; ++i) {
+      if (Has(l.rows[size_t(i)].flags, 's')) selected = i;
+    }
+    const auto [slide, fresh] = slides_.try_emplace(l.id, float(selected));
+    float& at = slide->second;
+    if (fresh || std::abs(at - float(selected)) > 12) at = float(selected);
+    at += (float(selected) - at) * std::min(1.0f, dt * 16);
+    if (std::abs(at - float(selected)) < 0.01f) at = float(selected);
+
+    c.Fit(x + 2, 121, w - 4, Upper(FieldText(l.title)), 16, l.focus ? c.orange : c.grey);
+    s.Box(x, 142, w, 2, l.focus ? c.orange : s.Color(255, 255, 255, 40));
+    s.list->PushClipRect(s.At(x, kFrom), s.At(x + w, kTo), true);
+    for (int i = 0; i < count; ++i) {
+      const Row& row = l.rows[size_t(i)];
+      const float d = float(i) - at, far = std::abs(d), near = std::max(0.0f, 1 - far);
+      const float shift = far < 1 ? far * kFirst : kFirst + (far - 1) * (kSmall + kRowGap);
+      const float h = kSmall + (kBig - kSmall) * near, y = kMiddle + (d < 0 ? -shift : shift) - h * 0.5f;
+      if (y + h < kFrom || y > kTo) continue;
+      const bool off = Has(row.flags, 'd'), here = i == selected;
+      const float seen_from = std::max(y, kFrom), seen_to = std::min(y + h, kTo);
+      const bool over = !off && c.Over(x, seen_from, w, seen_to - seen_from);
+      look::Plate(s, x, y, w, h, here, l.focus, over);
+      const ImU32 ink = look::On(s, here, l.focus, off);
+      const std::string name = Upper(FieldText(Field(row.cells, 0)));
+      const std::string& picture = Field(row.cells, 1);
+      const int light = off ? 60 : 255;
+      if (picture.empty()) {
+        c.Fit(x + 12, y + h * 0.5f - 12 - 2 * near, w - 20, name, 17 + 4 * near, ink);
+      } else if (near > 0.5f) {
+        c.Picture(picture, x + 6, y + 6, w - 12, h - 32, light);
+        c.Fit(x + 5, y + h - 23, w - 10, name, 15, ink, 'c');
+      } else {
+        c.Picture(picture, x + 4, y + 3, w - 8, h - 19, light);
+        c.Fit(x + 5, y + h - 16, w - 10, name, 12.5f, ink, 'c');
+      }
+      if (off) {
+        // Not unlocked yet.
+        const float lx = x + w - 15, ly = y + 6;
+        s.Box(lx, ly + 5, 10, 8, c.grey);
+        s.list->AddRect(s.At(lx + 2, ly), s.At(lx + 8, ly + 8), c.grey, 3 * s.scale, 0, 1.5f * s.scale);
+      } else if (seen_to - seen_from > 12) {
+        c.Take(x, seen_from, w, seen_to - seen_from, MakeAction(UiAction::kRow, uint32_t(l.id), uint32_t(row.index)));
+      }
+    }
+    s.list->PopClipRect();
+    // More of them than there is room for.
+    constexpr int kRoom = 2;
+    const float ax = x + w * 0.5f;
+    if (selected > kRoom) s.list->AddTriangleFilled(s.At(ax, kFrom - 5), s.At(ax + 6, kFrom + 1), s.At(ax - 6, kFrom + 1), c.orange);
+    if (count - 1 - selected > kRoom) s.list->AddTriangleFilled(s.At(ax, kTo + 7), s.At(ax - 6, kTo + 1), s.At(ax + 6, kTo + 1), c.orange);
+    x += w + kGap;
+  }
+  if (about) DrawPanel(c, *about, look::kLeft - 8, kEnd - look::kLeft + 16, 456, 616, true);
+  if (figure) c.Picture(Field(*figure, 1), 1006, 108, 208, 456, 255, true);
+  constexpr float bx = 1010, by = 576, bw = look::kRight - bx, bh = 40;
+  look::Plate(s, bx, by, bw, bh, true, !c.Over(bx, by, bw, bh), true);
+  look::Words(s, bx + 8, by, bw - 16, bh, Upper(MenuText("PC_LOADOUT_USE")), c.Over(bx, by, bw, bh) ? c.white : c.dark, 'c');
+  c.Take(bx, by, bw, bh, MakeAction(UiAction::kPrompt, 0, apt::kA));
+}
+
 void PageView::DrawGrid(const Canvas& c, const Line& grid, const std::vector<const Line*>& tiles,
                         const std::vector<const Line*>& groups, float x, float w, float top, float bottom) {
   const Stage& s = c.s;
@@ -494,7 +570,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   }
   ImDrawList* list = ImGui::GetWindowDrawList();
   const Line *title = nullptr, *cover = nullptr, *figure = nullptr, *wait = nullptr;
-  bool half = false, below = false;
+  bool half = false, below = false, loadout = false;
   for (const Line& line : doc.lines) {
     if (line[0] == "page") title = &line;
     if (line[0] == "cover") cover = &line;
@@ -502,10 +578,12 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     if (line[0] == "wait") wait = &line;
     half = half || line[0] == "half";
     below = below || line[0] == "below";
+    loadout = loadout || line[0] == "loadout";
   }
   if (title && Field(*title, 2) != shown_) {
     shown_ = Field(*title, 2);
     scroll_.clear();
+    slides_.clear();
     fade_ = cover ? 1.0f : 0.0f;
   }
   if (frontend || cover) {
@@ -531,7 +609,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   else if (!frontend && !cover) list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(10, 10, 10, 214));
 
   // The parts.
-  std::vector<const Line*> tabs, tiles, groups, prompts, notes, credits;
+  std::vector<const Line*> tabs, tiles, groups, prompts, notes, credits, buttons;
   const Line* grid = nullptr;
   std::vector<List> lists;
   std::vector<Panel> panels;
@@ -565,6 +643,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
       panels.push_back({Field(line, 1), std::max(0.1f, Real(Field(line, 2), 1)), {}});
     } else if (kind == "head" || kind == "text" || kind == "pair" || kind == "bar" || kind == "note" || kind == "image" || kind == "button") {
       if (!panels.empty()) panels.back().items.push_back(&line);
+      else if (kind == "button") buttons.push_back(&line);
       else notes.push_back(&line);
     }
   }
@@ -588,13 +667,29 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   }
   const float bottom = 612;
   DrawCredits(c, credits, io.DeltaTime);
-  if (figure) c.Picture(Field(*figure, 1), 1006, 112, 208, 512, 255, true);
+  if (figure && !loadout) c.Picture(Field(*figure, 1), 1006, 112, 208, 512, 255, true);
 
-  constexpr float kGap = 22;
-  if (half) {
+  constexpr float kGap = 22, kButton = 40;
+  const float buttons_from = bottom - kButton;
+  if (!buttons.empty()) {
+    // The page's own buttons, side by side along its end.
+    const float w = (right - kLeft - 8 * float(buttons.size() - 1)) / float(buttons.size());
+    float x = kLeft;
+    for (const Line* button : buttons) {
+      const bool here = Field(*button, 3) == "1", over = c.Over(x, buttons_from, w, kButton);
+      look::Plate(s, x, buttons_from, w, kButton, here || over, true, over);
+      look::Words(s, x + 10, buttons_from, w - 20, kButton, Upper(FieldText(Field(*button, 2))), look::On(s, here || over, true, false), 'c');
+      c.Take(x, buttons_from, w, kButton, MakeAction(UiAction::kPrompt, 0, uint32_t(Int(Field(*button, 1)))));
+      x += w + 8;
+    }
+  }
+  const float notes_from = buttons.empty() ? bottom : buttons_from - 10;
+  if (loadout) {
+    DrawLoadout(c, lists, panels.empty() ? nullptr : &panels.front(), figure, io.DeltaTime);
+  } else if (half) {
     // One under the other: each as high as its rows, the last one takes the rest.
     float y = top;
-    const float end = bottom - (notes.empty() ? 0.f : 30.f);
+    const float end = notes_from - (notes.empty() ? 0.f : 30.f);
     for (size_t i = 0; i < lists.size(); ++i) {
       const float need = (lists[i].title.empty() ? 0.f : 27.f) + float(lists[i].rows.size()) * look::kRow + 4;
       const bool last = i + 1 == lists.size() && panels.empty();
@@ -638,7 +733,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
       }
     }
   }
-  float ny = bottom - 24;
+  float ny = notes_from - 24;
   for (const Line* note : notes) {
     c.Fit(kLeft, ny, right - kLeft, FieldText(Field(*note, 1)), 17, c.note);
     ny -= 24;

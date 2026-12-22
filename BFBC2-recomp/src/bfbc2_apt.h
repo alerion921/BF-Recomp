@@ -222,6 +222,23 @@ class Apt {
     return Keep(Call(sub_833F5600, {scratch_ + 0x200}));
   }
 
+  // A whole number for a script's argument.
+  uint32_t Int(int32_t value) { return installed_ ? Keep(Call(sub_833EAE70, {uint32_t(value)})) : 0; }
+  // object.name = value, as the interpreter's SetMember does it.
+  void Set(uint32_t object, std::string_view name, uint32_t value) {
+    if (!installed_ || !Defined(object) || !value || !Text(scratch_ + 16, name)) return;
+    Call(sub_833E8E98, {scratch_, scratch_ + 16});
+    Call(sub_834163F8, {kStack, object, object, scratch_, value, 1, 0, 1});
+    Call(sub_833EC200, {Word(scratch_)});
+  }
+  // Takes a clip with all that is in it out of sight, or shows it; its scripts go on. Only when it is not so already.
+  void Hide(uint32_t clip, bool hidden) {
+    if (!Defined(clip) || TypeOf(clip) != kTypeClip) return;
+    const double alpha = Number(clip, "_alpha", -1);
+    if (alpha < 0 || (alpha < 1) == hidden) return;
+    Set(clip, "_alpha", Int(hidden ? 0 : 100));
+  }
+
   // A button's event, down then up, as the pad's listener posts it.
   void Press(uint32_t ui, uint32_t code) {
     if (!installed_) return;

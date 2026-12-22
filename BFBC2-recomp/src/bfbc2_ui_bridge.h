@@ -159,6 +159,33 @@ struct UiBridge {
   std::atomic<uint32_t> typed_version{0};
   std::atomic<int> form_press{0};           // a button of it, by its code
 
+  // What a match shows on the screen, for the PC look of it (bfbc2_game_hud.cpp reads it, bfbc2_hud_view.cpp draws it).
+  struct Hud {
+    struct Mate {
+      char name[32];
+      int8_t kit;            // 0 assault, 1 engineer, 2 recon, 4 medic; -1: dead
+      bool leader, vehicle;
+    };
+    bool ammo, low;          // the ammunition is shown; little is left in the magazine
+    int clip, reserve, grenades;  // grenades -1: not shown
+    char weapon[48];         // a text key, or its name
+    bool looking;            // for a squad
+    int mate_count;
+    Mate mates[4];
+    bool map, conquest;      // the small map is up; its head has the teams and the flags
+    char team[2][28];        // text keys: the own one, the other
+    int tickets[2];
+    int flags;
+    uint8_t flag[8];         // 0 nobody's, 1 the other team's, 2 the own
+    bool flag_blinks[8];
+    bool capture, capture_own;
+    float capture_part;
+  };
+  std::atomic_flag hud_lock = ATOMIC_FLAG_INIT;
+  Hud hud{};
+  std::atomic<bool> hud_up{false};          // it is on the screen now
+  std::atomic<bool> hud_on{false};          // the setting (bfbc2_hud): the game's own parts are hidden
+
   // Where the pointer is on the stage while the game's menus have it.
   std::atomic<float> pointer_x{-1}, pointer_y{-1};
   // Where the program's own menus see it, on the same stage: known before it moves on a page that just opened.

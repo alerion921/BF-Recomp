@@ -398,3 +398,18 @@ Next: when each first appeared (before ce5959b?), whether the noise is the same 
 - GitHub zip: asked for, on hold until everything works.
 - The freeze was a deadlock in the SDK: InputSystem::GetState holds its mutex while SDL3InputDriver::State::Pump waited for the UI thread (RunOnUIThread); the UI thread waited for the same mutex in ReleaseUIBlock (SyncOverlayBlock, when a question of the game's takes the keys from our menu). Pump now posts and does not wait: patches/rexglue-v015-input-pump-no-wait.patch (in rexglue-sdk.json; the local SDK has it, its stamp is updated). It also saves the game's thread a wait for the UI thread at each controller read.
 - Mouse in the sub menus (12:04): ImGui's WantCaptureMouse was set by our page window over the whole screen, so the SDK kept moves, clicks and the wheel from the input system that bfbc2_game_ui.cpp reads. BeginScreen(..., mouse) has NoMouseInputs now for the game's pages and for our menus under a question. bridge.mouse_x/y: the pointer until it moves on a page that just opened.
+
+### Round 7 (Claude, 22 Dec, from his 12:09 and 12:13 messages; unbuilt)
+- `bfbc2_apt.h`: `Int` (sub_833EAE70 makes a whole number), `Set` (sub_834163F8, the interpreter's SetMember) and `Hide`
+  (a clip's `_alpha`). Game image base for reading game_03 data: 0x82A00000.
+- In-game menu in multiplayer: a row is chosen with the page's own functions (`selectItem`, then `menuCommon.buttondown`)
+  instead of posted keys: a posted key goes through the listeners of every movie, and an "event eater" of a closed
+  question takes it. A question in a level is answered with its own `buttondown`/`buttonright` for the same reason.
+- `MenusOpen()`: with a question of the game's up, only the old window and a form keep the input; before, our server
+  page or options kept it and the question could not be answered.
+- The game's own question box is hidden (`dice.Dialog.dialogClip._alpha` 0): ours always stands for it.
+- Deploy page: buttons "Deploy" and "Loadout". Kit page: `loadout` sheet, `PageView::DrawLoadout`, columns as the game's.
+- HUD: `bfbc2_game_hud.cpp` (reads extern and hides ammoBar, grenades, squad, mapInfo1*) and `bfbc2_hud_view.cpp` (draws).
+  Setting `bfbc2_hud` (true), in the options under Display. The map's picture is the game's. In Rush and Squad Deathmatch
+  the head over the map is still the game's own. Squad kits: 0 assault, 1 engineer, 2 recon, 4 medic (weaponicon.swf).
+- Main menu: Vietnam is a heading of its own (the game only has it when it is installed); Game files opens its page.

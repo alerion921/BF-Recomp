@@ -48,8 +48,6 @@ class PcPages {
   std::function<bool(const char*)> has_entry;
   // The files that are needed online and are not there; -1: the disc's own are not.
   static int FilesMissing();
-  // The system's dialog for the disc image or for DLC and updates, on the files' page.
-  void Browse(install::Pick pick);
   // The program before the game: only its files' page is there, and it cannot be left.
   void OnlyFiles();
 

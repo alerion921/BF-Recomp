@@ -204,16 +204,10 @@ void StartMenu::Build(bool from_game, bool hosting) {
   const std::string key = headings_.empty() ? std::string() : headings_[size_t(heading_)].key;
   const Entry before = headings_.empty() || entry_ < 0 ? Entry{} : headings_[size_t(heading_)].entries[size_t(entry_)];
   headings_.clear();
-  std::vector<Entry> vietnam;
   const auto add = [&](std::string_view heading, std::string_view name, std::string_view entry_id, int column, int row) {
     // The options are our own page and the Xbox's store is closed.
     if (heading == "MAINMENU_SETTINGS" || heading == "MAINMENU_STORE" || heading == "MAINMENU_QUIT" || heading == "DEV") return;
     Entry entry{std::string(name), std::string(entry_id), std::string(heading), column, row};
-    // Vietnam is more of multiplayer: its entries stand beside the same ones there.
-    if (heading == "MAINMENU_NAM") {
-      if (entry_id != "mp-custom" && entry_id.find("psr") == entry_id.npos) vietnam.push_back(std::move(entry));
-      return;
-    }
     auto it = std::ranges::find(headings_, heading, &Heading::key);
     if (it == headings_.end()) {
       Heading made;
@@ -222,8 +216,9 @@ void StartMenu::Build(bool from_game, bool hosting) {
       headings_.push_back(std::move(made));
       it = headings_.end() - 1;
     }
-    // The friends' page has the way to the game's lobby.
-    if (entry_id != "mp-custom") it->entries.push_back(std::move(entry));
+    // The friends' page has the way to the game's lobby. The server browser lists Vietnam's servers with the others.
+    if (entry_id == "mp-custom" || (heading == "MAINMENU_NAM" && entry_id.find("psr") != entry_id.npos)) return;
+    it->entries.push_back(std::move(entry));
   };
   if (from_game) {
     const UiBridge& bridge = GetUiBridge();
@@ -236,10 +231,6 @@ void StartMenu::Build(bool from_game, bool hosting) {
   }
   if (const auto it = std::ranges::find(headings_, "MAINMENU_MP", &Heading::key); it != headings_.end()) {
     auto& list = it->entries;
-    for (Entry& entry : vietnam) {
-      const auto twin = std::ranges::find(list, entry.id, &Entry::id);
-      list.insert(twin == list.end() ? list.end() : twin + 1, std::move(entry));
-    }
     // The servers first, then quick play; after them our own pages.
     const auto browser = std::ranges::find_if(list, [](const Entry& e) { return e.id.find("psr") != std::string::npos; });
     if (browser != list.end()) std::rotate(list.begin(), browser, browser + 1);
@@ -247,6 +238,12 @@ void StartMenu::Build(bool from_game, bool hosting) {
     auto after = std::ranges::find_if(list, [](const Entry& e) { return e.id == "mp-unlocks"; });
     after = list.insert(after, {"MENU_FRIENDS_LIST", "pc-friends", {}, 0, 0, Choice::kFriends});
     if (hosting) list.insert(after, {"MENU_HOST_GAME", "pc-host", {}, 0, 0, Choice::kHost});
+  }
+  // Vietnam, which the game has only when it is installed, right under multiplayer.
+  if (const auto mp = std::ranges::find(headings_, "MAINMENU_MP", &Heading::key),
+      nam = std::ranges::find(headings_, "MAINMENU_NAM", &Heading::key);
+      mp < nam && nam != headings_.end()) {
+    std::rotate(mp + 1, nam, nam + 1);
   }
   const auto own = [this](const char* name, const char* part, Choice choice) {
     Heading heading;
@@ -256,10 +253,7 @@ void StartMenu::Build(bool from_game, bool hosting) {
     headings_.push_back(std::move(heading));
   };
   own("MENU_PROFILE", "op", Choice::kProfile);
-  own("MENU_GAME_FILES", "op", Choice::kNone);
-  headings_.back().entries = {{"PC_FILES_OVERVIEW", "pc-files", {}, 0, 0, Choice::kFiles},
-                              {"PC_FILES_UPDATES", "pc-updates", {}, 0, 0, Choice::kUpdates},
-                              {"PC_FILES_DISC", "pc-disc", {}, 0, 0, Choice::kDisc}};
+  own("MENU_GAME_FILES", "op", Choice::kFiles);  // the ISO, DLC and updates are chosen on that page
   own("MAINMENU_SETTINGS", "op", Choice::kOptions);
   own("MAINMENU_QUIT", "main", Choice::kQuit);
   // The same place as before.
@@ -304,9 +298,7 @@ bool StartMenu::ChooseEntry(std::string_view id) {
 
 std::string StartMenu::EntryText(const Entry& entry) const {
   if (entry.id.find("psr") != std::string::npos) return Upper(MenuText("PC_SERVER_BROWSER"));
-  std::string text = Upper(MenuText(entry.name));
-  if (entry.heading == "MAINMENU_NAM" && text.find("VIETNAM") == std::string::npos) text += " - VIETNAM";
-  return text;
+  return Upper(MenuText(entry.name));
 }
 
 // Where the game is.
@@ -660,7 +652,7 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
   const auto free_row = [&](int row) { return row >= 0 && row < pause.count && !pause.rows[row].disabled; };
   if (row_ >= pause.count) row_ = 0;
   for (int i = 0; i < pause.count && !free_row(row_); ++i) row_ = (row_ + 1) % pause.count;
-  if (chosen_ && (dialog || ImGui::GetTime() - chosen_at_ > 4.0)) chosen_ = 0;  // it asks, or did not take it
+  if (chosen_ && (dialog || ImGui::GetTime() - chosen_at_ > 1.2)) chosen_ = 0;  // it asks, or did not take it
   interactive = interactive && !dialog;
   if (fresh_) interactive = fresh_ = false;                           // the key that opened it
   const bool ours = interactive && !chosen_ && !back_;

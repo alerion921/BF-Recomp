@@ -1,0 +1,13 @@
+#pragma once
+
+#include <cstdint>
+
+#include "bfbc2_apt.h"
+#include "bfbc2_ui_bridge.h"
+
+namespace bfbc2::hud {
+
+// On the game's thread, some 30 times a second. level: a level's movies are there.
+void Poll(apt::Apt& apt, UiBridge& bridge, uint32_t root, bool level);
+
+}  // namespace bfbc2::hud

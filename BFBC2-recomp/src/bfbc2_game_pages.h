@@ -5,6 +5,7 @@
 // tabs. A field that starts with @ is a text key of the game's; others are shown as they are where the game has no text
 // of that name; \x1f starts what goes into a text's {0}, {1}.
 //   page   section  title            tab   text  current
+//   loadout                          (the lists are the columns of the kit page: name, picture in each row)
 //   half                             (a panel over the left half: the level stays in sight)
 //   cover  picture                   (over the whole screen on this picture: a level loads behind it)
 //   figure picture                   (a tall picture at the right side)

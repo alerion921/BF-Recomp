@@ -104,9 +104,9 @@ constexpr std::pair<std::string_view, const char*> kNames[] = {
     {"MENU_FRIENDS_LIST", "Friends"},
     {"MENU_PROFILE", "My profile"},
     {"MENU_GAME_FILES", "Game files"},
-    {"PC_FILES_OVERVIEW", "What is installed"},
-    {"PC_FILES_UPDATES", "Install DLC and updates"},
-    {"PC_FILES_DISC", "Choose the game's ISO"},
+    {"PC_DEPLOY", "Deploy"},
+    {"PC_LOADOUT", "Loadout"},
+    {"PC_LOADOUT_USE", "Use this loadout"},
     {"BUTTON_EULA_ACCEPT", "Accept"},
     {"BUTTON_EDIT", "Edit"},
     // The console's save messages: the game has them under other keys.
@@ -188,9 +188,6 @@ constexpr HintText kHints[] = {
     {"MENU_EXTRAS_CREDITS", "Who made Battlefield: Bad Company 2."},
     {"MENU_EXTRAS_CREDITS_VIETNAM", "Who made the Vietnam expansion."},
     // Files
-    {"PC_FILES_OVERVIEW", "Each file that the game needs: whether it is there, and what to look for when it is not."},
-    {"PC_FILES_UPDATES", "Choose the DLC and update files on your PC. Archives and packages work as they are."},
-    {"PC_FILES_DISC", "Choose your disc image of the game. It is unpacked here, and your ISO stays as it is."},
     // In a match or a mission
     {"MENU_TITLE_RESUME", "Back to the game."},
     {"MENU_TITLE_RESTART_CHECKPOINT", "Play on from the last checkpoint. What you did since then is lost."},

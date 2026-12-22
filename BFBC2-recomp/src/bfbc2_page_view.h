@@ -64,6 +64,9 @@ class PageView {
   void DrawGrid(const Canvas& c, const Line& grid, const std::vector<const Line*>& tiles, const std::vector<const Line*>& groups,
                 float x, float w, float top, float bottom);
   void DrawPanel(const Canvas& c, const Panel& panel, float x, float w, float top, float bottom, bool wide = false);
+  // The kit page, as the game lays it out: a column for the kit and for each weapon or gadget, what is chosen in the
+  // middle row, and the soldier beside them.
+  void DrawLoadout(const Canvas& c, const std::vector<List>& lists, const Panel* about, const Line* figure, float dt);
   void DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bool page, bool frontend);
   void DrawCredits(const Canvas& c, const std::vector<const Line*>& credits, float dt);
   void DrawLoading(const Canvas& c, const Line& wait);
@@ -82,6 +85,7 @@ class PageView {
   float credits_shift_ = 0, credits_speed_ = 0;
   double credits_step_ = 0;
   std::map<int, Scroll> scroll_;
+  std::map<int, float> slides_;  // which row each of the kit page's columns has in the middle: on its way to the chosen one
   std::string shown_;  // the page's title: a new page starts at its top
   double known_ = -100, updated_ = -100;
   uint32_t updates_ = 0;

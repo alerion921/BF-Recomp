@@ -15,6 +15,7 @@
 #include <rex/gpu/graphics_system.h>
 #include <utility>
 
+#include "bfbc2_hud_view.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_live_settings.h"
 #include "bfbc2_pc_text.h"
@@ -219,8 +220,6 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
     case StartMenu::Choice::kFriends: pc_.Open(Page::kFriends); break;
     case StartMenu::Choice::kProfile: pc_.Open(Page::kProfile); break;
     case StartMenu::Choice::kFiles: pc_.Open(Page::kFiles); break;
-    case StartMenu::Choice::kDisc: pc_.Browse(install::Pick::kDisc); break;
-    case StartMenu::Choice::kUpdates: pc_.Browse(install::Pick::kFiles); break;
     case StartMenu::Choice::kQuit: pc_.Open(Page::kQuit); break;
     default: break;
   }
@@ -297,6 +296,7 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
     }
     ImGui::End();
   }
+  DrawHud(io, MenusOpen() || pages_.page_up());
   DrawStart(io);
   if (view_.visible()) view_.Draw(io, true);
   DrawScreen(io);

@@ -67,7 +67,7 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effects_tick.cpp)
     target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)
     # The game's menus with the keyboard and mouse, and what the PC menus read of them.
-    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp src/bfbc2_game_hud.cpp)
     # The game's own server for hosted matches, and as a program of its own (--bfbc2.server=true).
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_server.cpp)
 endif()
@@ -134,6 +134,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_game_images.cpp
     src/bfbc2_game_text.cpp
     src/bfbc2_host.cpp
+    src/bfbc2_hud_view.cpp
     src/bfbc2_install.cpp
     src/bfbc2_keybinds.cpp
     src/bfbc2_live_settings.cpp

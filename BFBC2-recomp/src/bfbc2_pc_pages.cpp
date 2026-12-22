@@ -195,11 +195,6 @@ void PcPages::Note(std::string text, bool bad) {
   note_at_ = ImGui::GetTime();
 }
 
-void PcPages::Browse(install::Pick pick) {
-  Open(Page::kFiles);
-  install::Browse(pick, Window());
-}
-
 std::string PcPages::TakeEntry() { return std::exchange(entry_, {}); }
 
 int PcPages::FilesMissing() {

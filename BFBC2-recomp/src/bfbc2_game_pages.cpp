@@ -75,6 +75,9 @@ std::string KitName(int kit) {
   return kit >= 0 && kit < 4 ? kNames[kit] : "@MP_KIT_UNKNOWN";
 }
 
+// A squad mate's: the pictures that the game's movies show for it are assault, engineer, recon, none, medic.
+std::string SquadKit(int kit) { return kit == 2 ? "@KIT_RECON" : kit == 4 ? "@KIT_MEDIC" : KitName(kit == 3 ? -1 : kit); }
+
 struct Builder {
   Apt& apt;
   const Place& place;
@@ -717,7 +720,7 @@ struct Builder {
       const uint32_t mate = apt.At(squad, i);
       const std::string kit = Text(apt, mate, 1);
       out.Row(i, focus && i == selected ? "s" : "",
-              {Text(apt, mate, 0) + (Value(apt, mate, 2) != 0 ? "  *" : ""), kit.empty() ? std::string() : KitName(int(Value(apt, mate, 1)))});
+              {Text(apt, mate, 0) + (Value(apt, mate, 2) != 0 ? "  *" : ""), kit.empty() ? std::string() : SquadKit(int(Value(apt, mate, 1)))});
     }
     if (!apt.Length(squad)) out.Row(0, "d", {"@PC_NO_SQUAD"});
   }
@@ -839,6 +842,7 @@ struct Builder {
     const bool crate = columns == 2;
     Title(crate ? "@VERTICAL_SINGLEPLAYER" : Mode(), crate ? "@PC_WEAPON_CRATE" : "@MP_KIT_SELECTION");
     const uint32_t heads = apt.Member(owner, "slotsHeaders");
+    if (!crate) out.Line({"loadout"});
     if (!crate) out.Line({"figure", apt.String(Game("kitImage$" + Text(apt, Chosen(apt.At(slots, 0)), 0)))});
     nav.focus = int(apt.Number(owner, "curSlot", 0));
     std::string chosen;
@@ -865,7 +869,7 @@ struct Builder {
         std::string name = crate ? Text(apt, row, 2) : c ? WeaponName(id) : Text(apt, row, 0);
         if (name.empty()) name = id;
         if (c == nav.focus && i == selected) chosen = id;
-        out.Row(i, std::string(i == selected ? "s" : "") + (off ? "d" : ""), {name});
+        out.Row(i, std::string(i == selected ? "s" : "") + (off ? "d" : ""), {name, crate || c ? WeaponPicture(id) : std::string()});
       }
     }
     if (chosen.empty() && !crate && columns > 1) chosen = Text(apt, Chosen(apt.At(slots, 1)), 4);
@@ -1031,6 +1035,11 @@ struct Builder {
     if (players > 0) out.Line({"note", "@PC_PLAYERS_NEEDED\x1f" + Whole(players)});
     else if (wait <= 0) out.Line({"note", "@MP_READY"});
     else out.Line({"note", (asked ? "@MP_JOINING_IN\x1f" : "@MP_READY_TO_JOIN_IN\x1f") + Whole(std::ceil(wait))});
+    // What the page's two buttons do, as large as a menu's rows.
+    const uint32_t actions = apt.Member(place.common, "actions");
+    const auto shown = [&](int i) { return apt.Number(apt.At(actions, i), "isShown", 0) != 0; };
+    if (shown(1)) out.Line({"button", std::to_string(apt::kA), "@PC_DEPLOY", "1"});
+    if (shown(2)) out.Line({"button", std::to_string(apt::kB), "@PC_LOADOUT", "0"});
     return true;
   }
 

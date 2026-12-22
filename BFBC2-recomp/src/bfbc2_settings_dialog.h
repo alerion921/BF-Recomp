@@ -73,7 +73,10 @@ class RuntimeSettingsDialog final : public rex::ui::DialogBase {
   bool NeedsContinuousPaint() const override { return true; }
  private:
   // A question of the game's is answered on its side, also over these menus.
-  bool MenusOpen() const { return PageOpen() || pages_.form_up() || ((start_.visible() || pause_.visible()) && !pages_.dialog_up()); }
+  bool MenusOpen() const {
+    return view_.visible() || pages_.form_up() ||
+           ((screen_.visible() || pc_.up() || start_.visible() || pause_.visible()) && !pages_.dialog_up());
+  }
   bool PageOpen() const { return view_.visible() || screen_.visible() || pc_.up(); }
   void DrawStart(ImGuiIO& io);
   void DrawScreen(ImGuiIO& io);

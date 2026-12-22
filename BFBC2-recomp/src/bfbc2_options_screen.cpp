@@ -309,6 +309,7 @@ void OptionsScreen::BuildVideo() {
          {"None", "30", "60", "90", "120", "144", "165", "240", "300"});
   Choice("bfbc2_menu_fps", "Frame rate in menus", "The main menu's own limit. The lower of the two applies.", Save::kLive,
          {"30", "60", "0"}, {"30", "60", "As in play"});
+  Toggle("bfbc2_hud", "New look in the match", "Ammunition, squad and map in the style of these menus. Off: as the game draws them.");
   Toggle("show_fps_counter", "Show frame rate", "Also with F2.");
   Header("Picture");
   GameSlider(kOptBrightness, "Brightness", "The game's own brightness.");

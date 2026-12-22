@@ -46,7 +46,7 @@ class MenuBackdrop {
 // loads is carried out when it is ready.
 class StartMenu {
  public:
-  enum class Choice { kNone, kOptions, kServers, kHost, kFriends, kProfile, kFiles, kDisc, kUpdates, kQuit };
+  enum class Choice { kNone, kOptions, kServers, kHost, kFriends, kProfile, kFiles, kQuit };
 
   // from_start: also while the game loads (the intro is skipped, nothing of it would be covered).
   void Start(const std::filesystem::path& game_root, bool from_start);
@@ -69,7 +69,7 @@ class StartMenu {
  private:
   struct Entry {
     std::string name, id;  // name: the game's text key
-    std::string heading;   // the game's own, which may be another one than here (Vietnam's are under multiplayer)
+    std::string heading;   // the game's own
     int column = 0, row = 0;
     Choice choice = Choice::kNone;  // a page of ours
   };
