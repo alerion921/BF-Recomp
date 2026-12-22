@@ -350,6 +350,7 @@ class DrawPath {
     PipelineState state;
   };
   std::vector<Stored> stored_;  // stored pipelines not created yet
+  std::vector<Pipeline*> warming_;  // owned by PipelineCache for the lifetime of the draw path
   uint32_t stored_total_ = 0;
   std::chrono::steady_clock::time_point stored_start_;
   Diligent::RefCntAutoPtr<Diligent::IPipelineStateCache> pipeline_cache_;

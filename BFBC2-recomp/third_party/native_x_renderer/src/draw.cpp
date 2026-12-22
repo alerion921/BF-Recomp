@@ -443,10 +443,17 @@ void DrawPath::OpenStorage(const std::filesystem::path& storage) {
 
 void DrawPath::PrepareStored() {
   if (stored_.empty()) return;
-  // A bounded number per frame: each creation is quick (DiligentCore compiles them on its threads).
+  // On a cold driver cache a per-frame limit alone can enqueue thousands
+  // of compiles ahead of a weapon or light needed now. Bound outstanding
+  // background work across frames, leaving live draws free to request any
+  // pipeline. Poll without waiting or creating bindings for unused passes.
+  constexpr size_t kMaxWarming = 16;
+  std::erase_if(warming_, [](Pipeline* p) {
+    return p->ready || p->failed || p->pso->GetStatus(false) != PIPELINE_STATE_STATUS_COMPILING;
+  });
   constexpr uint32_t kPerFrame = 64;
   uint32_t created = 0;
-  for (size_t i = 0; i < stored_.size() && created < kPerFrame;) {
+  for (size_t i = 0; i < stored_.size() && created < kPerFrame && warming_.size() < kMaxWarming;) {
     Stored& s = stored_[i];
     bool vertex_pending = false, pixel_pending = false;
     IShader* vertex = shaders_->GetHostShader(*s.vertex_shader, s.vertex_modification, vertex_pending);
@@ -459,13 +466,18 @@ void DrawPath::PrepareStored() {
     if (vertex && (pixel || !s.pixel_shader)) {
       s.state.vertex_shader = vertex;
       s.state.pixel_shader = pixel;
-      pipelines_->Get(s.state, *s.vertex_shader, s.pixel_shader);
+      bool submitted = false;
+      Pipeline* p = pipelines_->Get(s.state, *s.vertex_shader, s.pixel_shader, &submitted);
+      if (p && submitted && p->pso->GetStatus(false) == PIPELINE_STATE_STATUS_COMPILING) {
+        warming_.push_back(p);
+      }
       ++created;
     }
     s = stored_.back();
     stored_.pop_back();
   }
   if (stored_.empty()) {
+    warming_.clear();
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stored_start_).count();
     REXLOG_INFO("[native_x_renderer] pipeline storage: the {} stored pipelines created in {:.0f} ms after the first draw "
                 "(their compilation continues on DiligentCore's threads); {} pipelines with the resource signature, {} "
@@ -1194,6 +1206,38 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
                    textures_kept,
                    terrain_overlap};
   FillSystemConstants(draw);
+  // D139: these particle programs export only oC0. Limit the source after
+  // exponent bias and before blending. A zero range selects the unmodified
+  // color, even if the same program later draws into a different format.
+  const uint64_t particle_vs = pixel_shader ? shaders_->ParticleVertexForPixel(pixel_shader->GetUcodeDataHash()) : 0;
+  if (particle_vs) {
+    auto& range = system_constants_.edram_rt_clamp[0];
+    if (vertex_shader->GetUcodeDataHash() != particle_vs || !state.targets[0].blend_enable) {
+      std::memset(range, 0, sizeof(range));
+    } else {
+      using Format = xenos::ColorRenderTargetFormat;
+      constexpr float rgb10[4] = {0.0f, 0.0f, 31.875f, 1.0f};
+      constexpr float fixed16[4] = {-32.0f, -32.0f, 32.0f, 32.0f};
+      constexpr float half16[4] = {-65504.0f, -65504.0f, 65504.0f, 65504.0f};
+      const auto info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::kRTRegisterIndices[0]);
+      switch (xenos::GetStorageColorFormat(info.color_format)) {
+        case Format::k_2_10_10_10_FLOAT:
+          std::memcpy(range, rgb10, sizeof(range));
+          break;
+        case Format::k_16_16:
+        case Format::k_16_16_16_16:
+          std::memcpy(range, fixed16, sizeof(range));
+          break;
+        case Format::k_16_16_FLOAT:
+        case Format::k_16_16_16_16_FLOAT:
+          std::memcpy(range, half16, sizeof(range));
+          break;
+        default:
+          std::memset(range, 0, sizeof(range));
+          break;
+      }
+    }
+  }
   // BC2's composite samples a single-channel noise texture at tf2. Only
   // the final MAD uses c4.rgb, to add (noise - 0.5) * c4 to the graded image.
   const bool bc2_composite = pixel_shader && pixel_shader->GetUcodeDataHash() == 0x1944D8806C47E5B2ull;
@@ -2369,30 +2413,6 @@ void DrawPath::FillSystemConstants(const DrawContext& draw) {
     int32_t bias = color_infos[i].color_exp_bias;
     uint32_t bits = 0x3F800000u + (uint32_t(bias) << 23);
     std::memcpy(&c.color_exp_bias[i], &bits, sizeof(bits));
-    // Reborn D139: limit the source *before* blending into a wider host target.
-    // Keep the ordinary exponent bias. A zero range disables the clamp for
-    // normalized and full-float targets, including after a format change.
-    using Format = xenos::ColorRenderTargetFormat;
-    constexpr float rgb10[4] = {0.0f, 0.0f, 31.875f, 1.0f};
-    constexpr float fixed16[4] = {-32.0f, -32.0f, 32.0f, 32.0f};
-    constexpr float half16[4] = {-65504.0f, -65504.0f, 65504.0f, 65504.0f};
-    auto& range = c.edram_rt_clamp[i];
-    switch (xenos::GetStorageColorFormat(color_infos[i].color_format)) {
-      case Format::k_2_10_10_10_FLOAT:
-        std::memcpy(range, rgb10, sizeof(range));
-        break;
-      case Format::k_16_16:
-      case Format::k_16_16_16_16:
-        std::memcpy(range, fixed16, sizeof(range));
-        break;
-      case Format::k_16_16_FLOAT:
-      case Format::k_16_16_16_16_FLOAT:
-        std::memcpy(range, half16, sizeof(range));
-        break;
-      default:
-        std::memset(range, 0, sizeof(range));
-        break;
-    }
     if (!GetSettings().dump_resolves.Get()) continue;
     uint64_t dbg_fr = device_->frames_presented();
     uint32_t dbg_bucket = uint32_t(dbg_fr / 450);

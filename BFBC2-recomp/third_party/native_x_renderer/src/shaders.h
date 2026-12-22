@@ -52,6 +52,17 @@ class ShaderCache {
   bool Initialize(Diligent::IRenderDevice* device, const RenderScale& scale, bool scale_in_constants,
                   unsigned worker_count = 0);
 
+  // D139 applies only to BC2's two depth-faded particle programs. A shared
+  // pixel shader used with other geometry must still pass the original color.
+  uint64_t ParticleVertexForPixel(uint64_t ps) const {
+    if (!bc2_) return 0;
+    switch (ps) {
+      case 0xE20CB2628975A77Dull: return 0x5A744AC88C442DFCull;
+      case 0x8F0953D08BC9C3CFull: return 0x6CCD4BEE1095C6AFull;
+      default: return 0;
+    }
+  }
+
   // The render thread's translator, for the default modifications (it translates nothing).
   rex::gpu::SPIRVShaderTranslator& translator() { return *translator_; }
   const rex::gpu::SPIRVShaderTranslator::Features& features() const { return features_; }
@@ -141,6 +152,7 @@ class ShaderCache {
   rex::gpu::SPIRVShaderTranslator::Features features_;
   RenderScale scale_;
   bool scale_in_constants_ = true;
+  bool bc2_ = false;
   PipelineStorage* storage_ = nullptr;
   std::unique_ptr<rex::gpu::SPIRVShaderTranslator> translator_;
   rex::string::StringBuffer disassembly_buffer_;

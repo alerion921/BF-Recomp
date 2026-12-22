@@ -151,8 +151,7 @@ bool ShaderCache::Initialize(IRenderDevice* device, const RenderScale& scale, bo
   features_.max_storage_buffer_range = UINT32_MAX;  // one binding for the whole 512 MB
   features_.full_draw_index_uint32 = true;
   features_.image_view_format_swizzle = false;
-  // D139: both the foreground translator and translation workers use these features.
-  features_.native_color_range = internal::Guest().title_id == 0x454108A8;
+  bc2_ = internal::Guest().title_id == 0x454108A8;
   // Alpha to coverage on targets with one sample: the translator applies its 2x2 dither through the shader's sample
   // mask, which it writes only with sample rate shading (D138).
   features_.sample_rate_shading = SampleRateShadingEnabled(device);
@@ -373,10 +372,20 @@ void ShaderCache::Translate(rg::SPIRVShaderTranslator& translator, const Job& jo
   bool vertex = shader.GetType() == rg::xenos::ShaderType::kVertex;
   auto finish = [&](uint32_t state) { job.host->state.store(state, std::memory_order_release); };
   bool translated = false;
-  // Pixel shaders: predicated blocks with texture fetches masked per pixel inside a whole quad (D264).
-  translator.SetQuadPredication(!vertex && GetSettings().quad_predication.Get());
   try {
-    translated = translator.TranslateAnalyzedShader(*translation);
+    // Keep the regular worker's SPIR-V (and driver cache keys) unchanged for
+    // materials, lighting and post-processing. Only create this translator on
+    // a particle shader cache miss, for both stored and live translations.
+    std::unique_ptr<rg::SPIRVShaderTranslator> particle;
+    if (!vertex && ParticleVertexForPixel(shader.GetUcodeDataHash())) {
+      auto features = features_;
+      features.native_color_range = true;
+      particle = std::make_unique<rg::SPIRVShaderTranslator>(features, true, true, false);
+      ConfigureScale(*particle);
+    }
+    auto& active = particle ? *particle : translator;
+    active.SetQuadPredication(!vertex && GetSettings().quad_predication.Get());  // D264
+    translated = active.TranslateAnalyzedShader(*translation);
   } catch (const std::exception& e) {
     REXLOG_ERROR("[native_x_renderer] translation threw: {}", e.what());
   }
