@@ -296,3 +296,47 @@ Prefer resizing the window after startup for the first scaling comparison.
 Readback, tiled-memory, bindless, and fuzzy-alpha switches are diagnostic
 comparisons, not general graphics-quality settings; see
 [Renderer comparisons](./Testing.md#renderer-comparisons).
+
+## BC2 weather and ambient precipitation hooks
+
+The weather controls in [GraphicsOptions](../GraphicsOptions.md) use guest hooks
+implemented in `src/bfbc2_weather.cpp` and `src/bfbc2_precipitation.cpp`. Title
+Update 6 addresses and their Multiplayer Update 3 and base-game counterparts are
+listed in `config/dlc/83201ac8.toml`, `config/dlc/83200e28.toml` and
+`config/game_functions.toml`.
+
+* **Fog:** the weather renderer update reads `DynamicFogData.Density` from the
+  active fog object (`Fog+0x80`) and stores it into its render parameters at
+  `+0xf0` (`0x833C1260` in TU6). `Bfbc2WeatherFogDensity` scales that value.
+  Weather draw tests `WeatherState.ApplyFog` (`0x833C25E0`); when the fog setting
+  is zero, `Bfbc2WeatherFogApply` clears that flag as well. SP02's gameplay
+  weather states use a density of `0.1`; the bundled default state uses `0`.
+* **Clouds:** weather draw gates its volumetric cloud path on
+  `WeatherSystem+0x2e` (`0x833C1918` in TU6). `Bfbc2WeatherClouds` overrides the
+  loaded gate byte.
+* **Sky:** weather dispatch gates draw entries on `WeatherSystem+0x2d`
+  (`0x833C2EF0` in TU6). `Bfbc2WeatherSky` overrides that byte; this covers the
+  weather draw entries, so disabling sky also hides clouds.
+* **Sun:** the active `DynamicSunData` at `WeatherState+0x60` has `Color`
+  (`+0x20`), `Direction` (`+0x30`), `Theta` (`+0x40`), `Gain` (`+0x44`), `Phi`
+  (`+0x48`) and `Size` (`+0x4c`). The weather renderer update splats `Gain`
+  into `v10` at `0x833C121C` (TU6, after `vspltw v10,v11,0`) and multiplies
+  `Color` by it; `Bfbc2WeatherSunUpdate` scales that splatted gain. Weather
+  draw merges `Color` and `Gain` into the uploaded sun constant `v1` at
+  `0x833C234C` (TU6, after `vrlimi128 v1,v11,3,2`); `Bfbc2WeatherSunDraw`
+  scales that gain lane. Both hooks only change the loaded vector.
+* **Ambient precipitation:** emitter wrapper lookup (`0x82F70088` in TU6) reads
+  the definition Name string at definition `+0xb8`. `Bfbc2EmitterLookup` tags
+  wrappers whose full name has an ambient path or `em_amb_` basename and whose
+  basename contains `_snow` or `_rain`; non-ambient effects and scripted
+  `cutscene`, `satcrash`, `impact` and `destruction` names are excluded. When
+  precipitation is off, `Bfbc2EmitterCreated` and `Bfbc2EmitterUpdate` clear
+  spawning bit `0x20` of emitter byte `+0xd0`, and `Bfbc2EmitterRender` clears
+  it from the loaded render flags. The game's own expiry logic uses the same
+  bit, so cleanup, update and lifetime continue normally. Scripted and
+  non-ambient snow/rain effects are outside this filter.
+
+The three hook files only read the settings cvars
+(`bfbc2.bfbc2_fog`, `bfbc2.bfbc2_clouds`, `bfbc2.bfbc2_sky`,
+`bfbc2.bfbc2_sun`, `bfbc2.bfbc2_precipitation`) and do not modify
+`XenonGameSettings.cfg`.

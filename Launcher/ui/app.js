@@ -508,6 +508,7 @@ const BC2_SECTIONS = {
     ],
     Shadows: ['native_x_renderer_shadow_scale'],
     Vegetation: ['bfbc2_plant_wind'],
+    Weather: ['bfbc2_fog', 'bfbc2_clouds', 'bfbc2_sky', 'bfbc2_sun', 'bfbc2_precipitation'],
   },
   Display: {
     'Window & monitor': ['window', 'monitor', 'resolution', 'aspect'],

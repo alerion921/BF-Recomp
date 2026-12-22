@@ -181,12 +181,30 @@ rest apply after restarting BC2.
   * **Plant wind** controls BC2's overgrowth wind animation
     (`Overgrowth.WindEnable`). **Game** leaves the game's configured value
     unchanged.
+  * **Fog thickness** scales BC2's weather fog density. 1.00 is the game's
+    own, 0 disables fog.
+  * **Clouds** controls BC2's weather cloud layers. **Game** leaves the
+    weather's configured setting unchanged.
+  * **Sky** controls BC2's weather skydome. **Game** leaves the weather's
+    configured setting unchanged. Off also hides clouds because they share
+    the weather pass.
+  * **Sun brightness** scales BC2's weather sun intensity. 1.00 is the
+    game's own and 0 disables the sun.
+  * **Rain and snow** controls BC2's ambient precipitation emitters. Off stops
+    ambient rain and snow emitters such as snowflakes, snow or rain mist and
+    their cloud emitters; particles already in the air fade out. Switching
+    back On may need a level reload. Scripted cutscene, impact and destruction
+    snow or rain effects are not changed.
+
+The fog, cloud, sky, sun and precipitation controls apply live in F1 and are
+saved for the next launch from the launcher or F1.
 
 The BC2 game-setting controls are written into the launch-time copy of
 `XenonGameSettings.cfg`; changing them requires restarting BC2.
 
 BC2 does not include BF1943 and BC1's blood toggle, HDR, ultrawide HUD, ray
-tracing, or water, fog, cloud and other atmosphere controls.
+tracing, or water and other atmosphere controls. Its fog, cloud, sky, sun and
+ambient rain and snow controls affect BC2's own weather rendering.
 
 ## Comparison with BF1943 and Bad Company 1
 
@@ -200,7 +218,7 @@ recognizing specific game shaders, which even varies between 1943 and BC1.
 | Frame generation | FSR 3.1 on Vulkan | FSR 3.1 frame generation on NativeXRenderer; DLSS frame generation on Direct3D 12 |
 | Picture | Looks (Stock, Enhanced, Vivid, Toon, Noir, WW2), motion blur, HDR, sharpness and grain | Looks, FOV, motion blur and foreground blur, shadow toggle/quality/distance, film grain, brightness, sharpness and texture detail (NativeXRenderer and BC2 settings) |
 | Camera and display | FOV, motion blur, HDR and ultrawide HUD controls | FOV and motion blur; HDR and ultrawide HUD have not been ported |
-| Shadows and atmosphere | Shadow detail and distance, ambient occlusion, fog, clouds, light shafts and more | Ambient occlusion with its shape controls, shadow map resolution, BC2 shadow controls and plant wind; other atmosphere controls have not been ported |
+| Shadows and atmosphere | Shadow detail and distance, ambient occlusion, fog, clouds, light shafts and more | Ambient occlusion with its shape controls, shadow map resolution, BC2 shadow controls, plant wind, fog thickness, sky, clouds, sun brightness and an ambient rain and snow toggle; water, light shafts and other atmosphere controls have not been ported |
 
 BC1 retains the game's world sun shadows because BF1943's ray tracing
 uses different mesh shaders. It also hides BF1943's plant wind control.

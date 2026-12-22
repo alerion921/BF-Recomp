@@ -2,6 +2,7 @@
 
 #include "shaders.h"
 #include "sdk.h"
+#include "internal.h"
 #include "settings.h"
 
 #include "device.h"
@@ -150,6 +151,8 @@ bool ShaderCache::Initialize(IRenderDevice* device, const RenderScale& scale, bo
   features_.max_storage_buffer_range = UINT32_MAX;  // one binding for the whole 512 MB
   features_.full_draw_index_uint32 = true;
   features_.image_view_format_swizzle = false;
+  // D139: both the foreground translator and translation workers use these features.
+  features_.native_color_range = internal::Guest().title_id == 0x454108A8;
   // Alpha to coverage on targets with one sample: the translator applies its 2x2 dither through the shader's sample
   // mask, which it writes only with sample rate shading (D138).
   features_.sample_rate_shading = SampleRateShadingEnabled(device);

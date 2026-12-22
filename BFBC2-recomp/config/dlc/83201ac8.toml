@@ -110,6 +110,84 @@ name = "Bfbc2EmitterFrames"
 registers = ["r11", "r10", "f13"]
 after_instruction = false
 
+# Weather (src/bfbc2_weather.cpp): fog density just loaded from DynamicFogData,
+# before it is stored in the weather render params.
+[[midasm_hook]]
+address = 0x833C1260
+name = "Bfbc2WeatherFogDensity"
+registers = ["f9"]
+after_instruction = false
+
+# WeatherState.ApplyFog just loaded, before the weather draw's fog check.
+[[midasm_hook]]
+address = 0x833C25E0
+name = "Bfbc2WeatherFogApply"
+registers = ["r11"]
+after_instruction = true
+
+# WeatherSystem+0x2e (cloud path gate) just loaded.
+[[midasm_hook]]
+address = 0x833C1918
+name = "Bfbc2WeatherClouds"
+registers = ["r17"]
+after_instruction = true
+
+# WeatherSystem+0x2d (weather draw entry gate) just loaded.
+[[midasm_hook]]
+address = 0x833C2EF0
+name = "Bfbc2WeatherSky"
+registers = ["r9"]
+after_instruction = true
+
+# DynamicSunData.Gain splatted into v10, before Color * Gain in weather update.
+[[midasm_hook]]
+address = 0x833C121C
+name = "Bfbc2WeatherSunUpdate"
+registers = ["v10"]
+after_instruction = true
+
+# Weather draw sun constant v1 [r, g, b, gain] merged, before it is uploaded.
+[[midasm_hook]]
+address = 0x833C234C
+name = "Bfbc2WeatherSunDraw"
+registers = ["v1"]
+after_instruction = true
+
+# Ambient precipitation emitters (src/bfbc2_precipitation.cpp): wrapper and its
+# definition at the cached and new wrapper paths; both tag rain/snow wrappers.
+[[midasm_hook]]
+address = 0x82F7010C
+name = "Bfbc2EmitterLookup"
+registers = ["r3", "r29"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82F70130
+name = "Bfbc2EmitterLookup"
+registers = ["r3", "r29"]
+after_instruction = true
+
+# New emitter (r3) and its wrapper (r29), after the emitter factory returns.
+[[midasm_hook]]
+address = 0x82F70338
+name = "Bfbc2EmitterCreated"
+registers = ["r3", "r29"]
+after_instruction = true
+
+# Emitter (r3) and its wrapper (r9) just loaded from emitter+0x150.
+[[midasm_hook]]
+address = 0x82F7056C
+name = "Bfbc2EmitterUpdate"
+registers = ["r3", "r9"]
+after_instruction = true
+
+# Emitter+0xd0 flags (r6) just loaded in render/simulation, emitter in r24.
+[[midasm_hook]]
+address = 0x82F70898
+name = "Bfbc2EmitterRender"
+registers = ["r6", "r24"]
+after_instruction = true
+
 # Match-only call to sub_82BF6BA8. f1 is the simulation step, f2 the smoothed
 # frame time, r27 the tick count and r30 the zero-based index in this frame.
 [[midasm_hook]]

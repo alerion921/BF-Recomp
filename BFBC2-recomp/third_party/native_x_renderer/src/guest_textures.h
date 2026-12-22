@@ -123,6 +123,9 @@ class GuestTextures final : public rex::gpu::TextureCache {
   // The fetch constants as RequestTextures last saw them, for the ones in `seen_mask_` (D83).
   std::array<std::array<uint32_t, 6>, 32> seen_{};
   uint32_t seen_mask_ = 0;
+  uint32_t portrait_mask_ = 0;
+  uint64_t frame_ = 0;
+  uint32_t portrait_reports_ = 0;
   uint64_t generation_ = 1;
   Stats stats_;
   // Images that replace guest textures by their base level's hash: D176's folder and D177's choices of the game.

@@ -1,0 +1,59 @@
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.h b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+index 0c11efe..2d36b8e 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.h
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+@@ -392,6 +392,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+ 
+     bool demote_to_helper_invocation;
+     bool sample_rate_shading;
++
++    // NativeXRenderer D139. Only a caller supplying per-target limits opts in.
++    bool native_color_range = false;
+   };
+ 
+   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_rb.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_rb.cpp
+index 6dbdfd6..5d95c62 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator_rb.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator_rb.cpp
+@@ -843,6 +843,40 @@ void SPIRVShaderTranslator::CompleteFragmentShaderInMain() {
+                                           id_vector_temp_),
+               spv::NoPrecision));
+ 
++      // BC2 / NativeXRenderer (Reborn D139). Clamp after exponent bias, before
++      // hardware blending. A zero upper RGB limit leaves the target alone.
++      // Ordinary Vulkan and the interlocked EDRAM path keep their original code.
++      if (features_.native_color_range && !edram_fragment_shader_interlock_) {
++        spv::Id cleaned = builder_->createTriOp(spv::OpSelect, type_float4,
++                                                builder_->createUnaryOp(spv::OpIsNan, type_bool4, color),
++                                                const_float4_0, color);
++        id_vector_temp_.clear();
++        id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantEDRAMRTClamp));
++        id_vector_temp_.push_back(builder_->makeIntConstant(static_cast<i32>(color_target_index)));
++        spv::Id rt_clamp = builder_->createLoad(
++            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_, id_vector_temp_),
++            spv::NoPrecision);
++        spv::Id color_low = builder_->createCompositeExtract(rt_clamp, type_float, 0);
++        spv::Id alpha_low = builder_->createCompositeExtract(rt_clamp, type_float, 1);
++        spv::Id color_high = builder_->createCompositeExtract(rt_clamp, type_float, 2);
++        spv::Id alpha_high = builder_->createCompositeExtract(rt_clamp, type_float, 3);
++        id_vector_temp_.clear();
++        for (int i = 0; i < 3; ++i) id_vector_temp_.push_back(color_low);
++        id_vector_temp_.push_back(alpha_low);
++        spv::Id low = builder_->createCompositeConstruct(type_float4, id_vector_temp_);
++        id_vector_temp_.clear();
++        for (int i = 0; i < 3; ++i) id_vector_temp_.push_back(color_high);
++        id_vector_temp_.push_back(alpha_high);
++        spv::Id high = builder_->createCompositeConstruct(type_float4, id_vector_temp_);
++        spv::Id clamped = builder_->CreateTriBuiltinCall(type_float4, ext_inst_glsl_std_450_, GLSLstd450FClamp,
++                                                         cleaned, low, high);
++        spv::Id enabled = builder_->createBinOp(spv::OpFOrdGreaterThan, type_bool, color_high,
++                                                const_float_0);
++        color = builder_->createTriOp(spv::OpSelect, type_float4,
++                                      builder_->smearScalar(spv::NoPrecision, enabled, type_bool4),
++                                      clamped, color);
++      }
++
+       if (edram_fragment_shader_interlock_) {
+         spv::Id fsi_color_written = builder_->createBinOp(
+             spv::OpINotEqual, type_bool,

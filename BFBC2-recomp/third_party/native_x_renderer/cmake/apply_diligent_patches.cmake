@@ -5,7 +5,8 @@
 # - Pristine checkout (no changes to tracked files): every patch is applied in order, and a stamp with the
 #   series hash is written to the checkout's git directory.
 # - Checkout already patched with this same series (stamp matches): nothing to do.
-# - Anything else (the patches changed, or files were edited): stop and explain how to start over.
+# - Previous series plus one new patch: apply just that patch on top without resetting local files.
+# - Any other series mismatch: stop and explain how to start over.
 
 find_package(Git REQUIRED)
 
@@ -15,9 +16,11 @@ list(LENGTH _nxr_diligent_patches _nxr_diligent_patch_count)
 
 set(_nxr_series "")
 foreach(_patch IN LISTS _nxr_diligent_patches)
+    set(_nxr_previous_series "${_nxr_series}")
     file(SHA256 "${_patch}" _hash)
     string(APPEND _nxr_series "${_hash}\n")
 endforeach()
+string(SHA256 _nxr_previous_hash "${_nxr_previous_series}")
 string(SHA256 _nxr_series_hash "${_nxr_series}")
 
 execute_process(
@@ -39,8 +42,17 @@ if(EXISTS "${_nxr_stamp}")
     string(STRIP "${_nxr_stamp_hash}" _nxr_stamp_hash)
 endif()
 
-if(_nxr_status STREQUAL "")
-    foreach(_patch IN LISTS _nxr_diligent_patches)
+if(NOT _nxr_status STREQUAL "" AND _nxr_stamp_hash STREQUAL _nxr_previous_hash)
+    # git apply is atomic on failure. Leave the existing stamp in place until it succeeds.
+    list(GET _nxr_diligent_patches -1 _nxr_pending)
+elseif(_nxr_status STREQUAL "")
+    set(_nxr_pending ${_nxr_diligent_patches})
+else()
+    set(_nxr_pending "")
+endif()
+
+if(_nxr_pending)
+    foreach(_patch IN LISTS _nxr_pending)
         get_filename_component(_name "${_patch}" NAME)
         execute_process(
             COMMAND "${GIT_EXECUTABLE}" apply "${_patch}"
@@ -54,7 +66,7 @@ if(_nxr_status STREQUAL "")
         endif()
     endforeach()
     file(WRITE "${_nxr_stamp}" "${_nxr_series_hash}\n")
-    message(STATUS "[diligent-patches] applied ${_nxr_diligent_patch_count} patches to ${NATIVE_X_RENDERER_DILIGENT_DIR}")
+    message(STATUS "[diligent-patches] ${_nxr_diligent_patch_count} patches now applied to ${NATIVE_X_RENDERER_DILIGENT_DIR}")
 elseif(_nxr_stamp_hash STREQUAL _nxr_series_hash)
     message(STATUS "[diligent-patches] ${_nxr_diligent_patch_count} patches already applied")
 else()

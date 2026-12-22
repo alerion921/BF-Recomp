@@ -44,6 +44,7 @@ namespace native_x_renderer {
 
 using namespace Diligent;
 namespace renderer {
+bool MirrorFirstVertexRead(ResolvedTexture& target);
 void DebugDumpTexture(const char* tag, Diligent::ITexture* texture, bool save_file, uint32_t slice);
 }
 namespace reg = rex::xenos::reg;
@@ -233,8 +234,9 @@ RefCntAutoPtr<IShader> CreateMotionPixelShader(IRenderDevice* device) {
       "layout(location = " + std::to_string(ShaderCache::kMotionCurrentLocation) + ") in vec4 current_position;\n"
       "layout(location = 0) out vec2 out_motion;\n"
       "void main() {\n"
-      "  out_motion = (previous_position.xy / previous_position.w - current_position.xy / current_position.w) *\n"
-      "               ndc_to_pixels.xy;\n"
+      "  if (previous_position.w <= 1e-4 || current_position.w <= 1e-4) { out_motion = vec2(0.0); return; }\n"
+      "  vec2 delta = previous_position.xy / previous_position.w - current_position.xy / current_position.w;\n"
+      "  out_motion = clamp(delta, vec2(-2.0), vec2(2.0)) * ndc_to_pixels.xy;\n"
       "}\n";
   RefCntAutoPtr<IShader> shader;
   std::vector<uint32_t> spirv = CompileGlsl(GlslStage::kPixel, source, "NativeXRenderer motion PS");
@@ -1132,18 +1134,20 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
       if (!first_vertex_address) first_vertex_address = fetch.address;
       if (request_vertices) memory_->RequestRange(fetch.address << 2, fetch.size << 2);
       memory_->CheckGeometryRange(fetch.address << 2, fetch.size << 2);
-      // D140: vertices the GPU computed into a resolve; from its next resolve on it is read back (renderer.cpp).
+      // D140 handles later resolves. D155 fills a previously unknown stream before this draw.
       if (resolved_) {
         if (ResolvedTexture* vertex_source = resolved_->VertexSource(fetch.address << 2, fetch.size << 2);
             vertex_source && !vertex_source->vertex_data) {
+          const bool queued = vertex_source->pending_vertex_pitch && renderer::MirrorFirstVertexRead(*vertex_source);
+          if (queued) TargetsChanged();  // the compute pass unbinds targets and changes the pipeline
           vertex_source->vertex_data = true;
           static uint32_t logged = 0;
           if (logged < 32) {
             ++logged;
             REXLOG_INFO("[native_x_renderer] a draw (vs {:016X}) reads the {}x{} float resolve at {:#x} as vertices: "
-                        "read back from its next resolve on (D140)",
+                        "{}",
                         vertex_shader->GetUcodeDataHash(), vertex_source->guest_width, vertex_source->guest_height,
-                        vertex_source->address);
+                        vertex_source->address, queued ? "first copy queued (D155)" : "regular resolve path (D140)");
           }
         }
       }
@@ -2365,6 +2369,30 @@ void DrawPath::FillSystemConstants(const DrawContext& draw) {
     int32_t bias = color_infos[i].color_exp_bias;
     uint32_t bits = 0x3F800000u + (uint32_t(bias) << 23);
     std::memcpy(&c.color_exp_bias[i], &bits, sizeof(bits));
+    // Reborn D139: limit the source *before* blending into a wider host target.
+    // Keep the ordinary exponent bias. A zero range disables the clamp for
+    // normalized and full-float targets, including after a format change.
+    using Format = xenos::ColorRenderTargetFormat;
+    constexpr float rgb10[4] = {0.0f, 0.0f, 31.875f, 1.0f};
+    constexpr float fixed16[4] = {-32.0f, -32.0f, 32.0f, 32.0f};
+    constexpr float half16[4] = {-65504.0f, -65504.0f, 65504.0f, 65504.0f};
+    auto& range = c.edram_rt_clamp[i];
+    switch (xenos::GetStorageColorFormat(color_infos[i].color_format)) {
+      case Format::k_2_10_10_10_FLOAT:
+        std::memcpy(range, rgb10, sizeof(range));
+        break;
+      case Format::k_16_16:
+      case Format::k_16_16_16_16:
+        std::memcpy(range, fixed16, sizeof(range));
+        break;
+      case Format::k_16_16_FLOAT:
+      case Format::k_16_16_16_16_FLOAT:
+        std::memcpy(range, half16, sizeof(range));
+        break;
+      default:
+        std::memset(range, 0, sizeof(range));
+        break;
+    }
     if (!GetSettings().dump_resolves.Get()) continue;
     uint64_t dbg_fr = device_->frames_presented();
     uint32_t dbg_bucket = uint32_t(dbg_fr / 450);

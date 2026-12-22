@@ -528,6 +528,47 @@
       "defaults": {"bfbc2_plant_wind":"\"game\""}
     },
     {
+      "id": "bfbc2_fog", "label": "Fog thickness", "group": "Effects",
+      "help": "Scales BC2's weather fog density. 1.00 is the game's own, 0 disables fog. Live in F1 > Effects.",
+      "slider": {"key":"bfbc2_fog", "min":0, "max":2, "step":0.05, "format":"%.2f"},
+      "defaults": {"bfbc2_fog":"1.0"}
+    },
+    {
+      "id": "bfbc2_clouds", "label": "Clouds", "group": "Effects",
+      "help": "Controls BC2's weather cloud layers. Game keeps the weather's own setting. Live in F1 > Effects.",
+      "choices": [
+        {"label":"Game", "set":{"bfbc2_clouds":"\"game\""}},
+        {"label":"On", "set":{"bfbc2_clouds":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_clouds":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_clouds":"\"game\""}
+    },
+    {
+      "id": "bfbc2_sky", "label": "Sky", "group": "Effects",
+      "help": "Controls BC2's weather skydome. Game keeps the weather's own setting. Off also hides clouds because they share the weather pass. Live in F1 > Effects.",
+      "choices": [
+        {"label":"Game", "set":{"bfbc2_sky":"\"game\""}},
+        {"label":"On", "set":{"bfbc2_sky":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_sky":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_sky":"\"game\""}
+    },
+    {
+      "id": "bfbc2_sun", "label": "Sun brightness", "group": "Effects",
+      "help": "Scales BC2's weather sun intensity. 1.00 is the game's own, 0 disables the sun. Live in F1 > Effects.",
+      "slider": {"key":"bfbc2_sun", "min":0, "max":2, "step":0.05, "format":"%.2f"},
+      "defaults": {"bfbc2_sun":"1.0"}
+    },
+    {
+      "id": "bfbc2_precipitation", "label": "Rain and snow", "group": "Effects",
+      "help": "Off stops BC2's ambient rain and snow emitters; particles already in the air fade out. Switching back On may need a level reload. Live in F1 > Effects.",
+      "choices": [
+        {"label":"On", "set":{"bfbc2_precipitation":"\"on\""}},
+        {"label":"Off", "set":{"bfbc2_precipitation":"\"off\""}}
+      ],
+      "defaults": {"bfbc2_precipitation":"\"on\""}
+    },
+    {
       "id": "present_dither", "label": "Output dithering", "group": "Graphics",
       "help": "Adds fine noise to reduce banding in gradients.",
       "choices": [

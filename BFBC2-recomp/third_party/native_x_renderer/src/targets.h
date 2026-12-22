@@ -207,6 +207,11 @@ struct ResolvedTexture {
   // A draw reads its memory as vertices (BF1943 Reborn's D140: particle data the GPU computes, then fetches per vertex):
   // its resolves are read back into guest memory and the mirror, which vertex fetches read.
   bool vertex_data = false;
+  // D155: the first vertex fetch can precede D140's discovery of a GPU-produced
+  // vertex stream. Nonzero pitch means this resolve still needs its first copy.
+  uint32_t pending_vertex_pitch = 0;
+  uint32_t vertex_endian = 0;
+  bool vertex_tiled = false;
   // The guest's data in the memory it covers, as of the resolve that started watching it (D74).
   uint64_t guest_hash = 0;
 

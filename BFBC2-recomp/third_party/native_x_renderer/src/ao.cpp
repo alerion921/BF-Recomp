@@ -66,6 +66,13 @@ layout(set = 0, binding = 0, std140) uniform GtaoConstants {
 #define XE_GTAO_FALLOFF_RANGE 0.615
 #define XE_GTAO_SAMPLE_DISTRIBUTION_POWER 2.0
 #define XE_GTAO_OCCLUSION_TERM_SCALE 1.5
+// D901: bound sky depth before the edge differences and cross products.
+// Use the same reconstruction in the prefilter and half-resolution composite.
+float BoundedViewDepth(float d) {
+  float divisor = depth_unpack.y - d;
+  if (divisor == 0.0) return 65504.0;
+  return clamp(depth_unpack.x / divisor, 1e-6, 65504.0);
+}
 )";
 
 // Pass 1: XeGTAO_PrefilterDepths16x16. Each thread takes 2x2 working pixels; a group of 8x8, 16x16 pixels and their
@@ -84,7 +91,7 @@ float ViewDepth(ivec2 p) {
   ivec2 size = params2.yz;
   float d = texelFetch(src_depth, min(p, size - 1), 0).x;
   d = (d - depth_unpack.z) * depth_unpack.w;
-  return clamp(depth_unpack.x / (depth_unpack.y - d), 0.0, 3.402823466e+38);
+  return BoundedViewDepth(d);
 }
 
 float WorkDepth(ivec2 p) {
@@ -200,7 +207,8 @@ vec3 CalculateNormal(vec4 edges_lrtb, vec3 center, vec3 left, vec3 right, vec3 t
   bottom = normalize(bottom - center);
   vec3 normal = accepted.x * cross(left, top) + accepted.y * cross(top, right) + accepted.z * cross(right, bottom) +
                 accepted.w * cross(bottom, left);
-  return normalize(normal);
+  float len2 = dot(normal, normal);
+  return len2 > 1e-20 ? normal * inversesqrt(len2) : vec3(0.0, 0.0, -1.0);
 }
 
 float FastSqrt(float x) { return intBitsToFloat(0x1fbd1df5 + (floatBitsToInt(x) >> 1)); }
@@ -296,7 +304,7 @@ void main() {
     vec3 projected_normal_vec = viewspace_normal - axis_vec * dot(viewspace_normal, axis_vec);
     float sign_norm = sign(dot(ortho_direction_vec, projected_normal_vec));
     float projected_normal_vec_length = length(projected_normal_vec);
-    float cos_norm = clamp(dot(projected_normal_vec, view_vec) / projected_normal_vec_length, 0.0, 1.0);
+    float cos_norm = clamp(dot(projected_normal_vec, view_vec) / max(projected_normal_vec_length, 1e-8), 0.0, 1.0);
     float n = sign_norm * FastACos(cos_norm);
     float low_horizon_cos0 = cos(n + XE_GTAO_PI_HALF);
     float low_horizon_cos1 = cos(n - XE_GTAO_PI_HALF);
@@ -325,8 +333,8 @@ void main() {
       vec3 sample_delta1 = sample_pos1 - pix_center_pos;
       float sample_dist0 = length(sample_delta0);
       float sample_dist1 = length(sample_delta1);
-      vec3 sample_horizon_vec0 = sample_delta0 / sample_dist0;
-      vec3 sample_horizon_vec1 = sample_delta1 / sample_dist1;
+      vec3 sample_horizon_vec0 = sample_delta0 / max(sample_dist0, 1e-12);
+      vec3 sample_horizon_vec1 = sample_delta1 / max(sample_dist1, 1e-12);
       float weight0 = clamp(sample_dist0 * falloff_mul + falloff_add, 0.0, 1.0);
       float weight1 = clamp(sample_dist1 * falloff_mul + falloff_add, 0.0, 1.0);
       float shc0 = dot(sample_horizon_vec0, view_vec);
@@ -345,7 +353,7 @@ void main() {
     visibility += projected_normal_vec_length * (iarc0 + iarc1);
   }
   visibility /= float(SLICE_COUNT);
-  visibility = pow(visibility, params0.z);
+  visibility = pow(max(visibility, 0.0), params0.z);
   visibility = max(0.03, visibility);
   visibility = clamp(visibility / XE_GTAO_OCCLUSION_TERM_SCALE, 0.0, 1.0);
   imageStore(out_term, pix, vec4(visibility, packed_edges, 0.0, 0.0));
@@ -553,7 +561,7 @@ void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   float d = texelFetch(scene_depth, min(p, full_size - 1), 0).x;
   d = (d - depth_unpack.z) * depth_unpack.w;
-  float z = clamp(depth_unpack.x / (depth_unpack.y - d), 0.0, 3.402823466e+38);
+  float z = BoundedViewDepth(d);
   float multiplier = 1.0;
   if (z < params1.w) {
     ivec2 size = ivec2(viewport.xy);
@@ -938,7 +946,7 @@ void AmbientOcclusion::Apply(IDeviceContext* context, const Targets& targets, IT
   constants.params1[0] = 3.3f;  // its depth level offset
   constants.params1[1] = std::max(settings_.strength, 0.0f) / 2.2f;
   constants.params1[2] = settings_.bright;
-  constants.params1[3] = camera.far_plane * 0.999f;
+  constants.params1[3] = std::min(camera.far_plane * 0.999f, 65504.0f);
   constants.params2[0] = int32_t((temporal || settings_.noise_moves) ? noise_index % 64 : 0);
   constants.params2[1] = int32_t(targets.width);
   constants.params2[2] = int32_t(targets.height);

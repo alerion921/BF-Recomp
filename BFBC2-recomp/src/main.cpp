@@ -95,6 +95,18 @@ REXCVAR_DEFINE_STRING(bfbc2_foreground_blur, "game", "BFBC2",
 REXCVAR_DEFINE_STRING(bfbc2_plant_wind, "game", "BFBC2",
                       "Overgrowth wind animation (game keeps Overgrowth.WindEnable as configured)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(bfbc2_fog, 1.0, "BFBC2",
+                      "Weather fog density scale (1 the game's own, 0 disables fog)")
+    .range(0.0, 2.0);
+REXCVAR_DEFINE_STRING(bfbc2_clouds, "game", "BFBC2",
+                      "Weather cloud layers (game keeps the weather's own setting)");
+REXCVAR_DEFINE_STRING(bfbc2_sky, "game", "BFBC2",
+                      "Weather skydome (game keeps the weather's own setting; Off also hides clouds)");
+REXCVAR_DEFINE_DOUBLE(bfbc2_sun, 1.0, "BFBC2",
+                      "Weather sun intensity scale (1 the game's own, 0 disables the sun)")
+    .range(0.0, 2.0);
+REXCVAR_DEFINE_STRING(bfbc2_precipitation, "on", "BFBC2",
+                      "Ambient rain and snow emitters (Off stops them; existing particles fade)");
 REXCVAR_DEFINE_BOOL(bfbc2_native_keys, true, "BFBC2",
                     "On foot the keys press the game's own actions, not a pretend controller (false: as a controller)");
 REXCVAR_DEFINE_BOOL(bfbc2_vehicle_mnk, true, "BFBC2",

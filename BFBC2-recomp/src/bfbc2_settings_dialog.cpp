@@ -1131,6 +1131,50 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Sets BC2's Overgrowth.WindEnable. Game keeps the game's configured value.");
       }
+      ImGui::Separator();
+      ImGui::TextUnformatted("Game weather (live)");
+      constexpr auto kFog = "bfbc2_fog";
+      float fog = static_cast<float>(rex::cvar::Query<double>(kFog));
+      if (ImGui::SliderFloat("Fog thickness", &fog, 0.f, 2.f, "%.2f",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+        Apply(kFog, std::to_string(fog));
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Scales BC2's weather fog density. 1.00 is the game's own; 0 disables fog.");
+      }
+      constexpr std::array<const char*, 3> kWeatherStates = {"game", "on", "off"};
+      const auto weather_toggle = [this, &kWeatherStates](const char* key, const char* label,
+                                                         const char* description) {
+        const std::string current = rex::cvar::Query<std::string>(key);
+        int state = current == "on" ? 1 : current == "off" ? 2 : 0;
+        if (ImGui::Combo(label, &state, "Game\0On\0Off\0")) {
+          Apply(key, kWeatherStates[state]);
+        }
+        if (description && ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("%s", description);
+        }
+      };
+      weather_toggle("bfbc2_clouds", "Clouds",
+                     "Controls BC2's weather cloud layers. Game keeps the weather's own setting.");
+      weather_toggle("bfbc2_sky", "Sky",
+                     "Controls BC2's weather skydome. Off also hides clouds because they share the weather pass.");
+      constexpr auto kSun = "bfbc2_sun";
+      float sun = static_cast<float>(rex::cvar::Query<double>(kSun));
+      if (ImGui::SliderFloat("Sun brightness", &sun, 0.f, 2.f, "%.2f",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+        Apply(kSun, std::to_string(sun));
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Scales BC2's weather sun intensity. 1.00 is the game's own; 0 disables the sun.");
+      }
+      const std::string precipitation = rex::cvar::Query<std::string>("bfbc2_precipitation");
+      int precipitation_state = precipitation == "off" ? 1 : 0;
+      if (ImGui::Combo("Rain and snow", &precipitation_state, "On\0Off\0")) {
+        Apply("bfbc2_precipitation", precipitation_state == 1 ? "off" : "on");
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Off stops BC2's ambient rain and snow emitters; particles already in the air fade out. Switching back On may need a level reload.");
+      }
       ImGui::EndTabItem();
     }
 

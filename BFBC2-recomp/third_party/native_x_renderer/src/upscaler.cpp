@@ -56,8 +56,11 @@ void main() {
   float depth = (texelFetch(depthTex, pixel, 0).r - depth_range.x) / (depth_range.y - depth_range.x);
   vec2 uv = (vec2(pixel) + 0.5 - jitter.xy) * size.zw;
   vec4 last = reprojection * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+  // D901: a projection through the previous camera plane cannot give a
+  // usable motion vector. Keep the half-float history finite.
+  if (last.w <= 1e-4) { out_motion = vec2(0.0); return; }
   vec2 last_uv = vec2(last.x / last.w * 0.5 + 0.5, 0.5 - last.y / last.w * 0.5);
-  out_motion = (last_uv - uv) * size.xy;
+  out_motion = clamp((last_uv - uv) * size.xy, -size.xy, size.xy);
 }
 )";
 

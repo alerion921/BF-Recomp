@@ -81,6 +81,8 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
             src/bfbc2_fov.cpp
             src/bfbc2_camera_shake.cpp
             src/bfbc2_vehicle_input.cpp
+            src/bfbc2_weather.cpp
+            src/bfbc2_precipitation.cpp
         )
     endif()
 endforeach()

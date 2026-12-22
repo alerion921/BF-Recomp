@@ -2571,6 +2571,18 @@ void ExecuteResolve(const Command& c) {
     }
   }
   g_resolved.Touch(target, ResolveGuestBytes(c.fetch[0], c.fetch[5], format, width, height, slices, cube, volume));
+  // D155: remember the layout only for a possible new vertex stream. The
+  // regular 256x32 light resolves already have a GPU write or a CPU copy.
+  if (target && format == uint32_t(rg::xenos::TextureFormat::k_32_32_32_32_FLOAT)) {
+    target->pending_vertex_pitch = 0;
+    if (!mirror_gpu && !read_back && !vertex_data && !source->depth && !cube && !volume &&
+        !slice && slices == 1 && write.pitch >= width && target->format == TEX_FORMAT_RGBA32_FLOAT &&
+        g_profile && g_profile->title_id == 0x454108A8 && GetSettings().mirror_write_gpu.Get()) {
+      target->pending_vertex_pitch = write.pitch;
+      target->vertex_tiled = write.tiled;
+      target->vertex_endian = write.endian;
+    }
+  }
   if (luminance_queued) {
     // (Touch's counter is now this resolve's: the write, once done, marks the memory this resolve's again.)
     luminance_queued->resolve = target->last_resolve;
@@ -3755,6 +3767,50 @@ void CapturePresent(StateTracker& tracker, const uint8_t* base) {
 }
 
 }  // namespace
+
+// D155: called only on the first draw that identifies a new vertex stream.
+// Queue the copy between its resolve and the draw, on the same record thread.
+// Capture the view by reference count, never the mutable registry entry.
+bool MirrorFirstVertexRead(ResolvedTexture& target) {
+  GuestMemory* memory = g_resolved.memory();
+  if (!target.pending_vertex_pitch || !memory || !memory->uav() || !target.ArrayView() ||
+      !target.watched || g_resolved.FindNewest(target.address) != &target) return false;
+
+  Blitter::MirrorWrite write;
+  write.address = target.address;
+  write.width = target.guest_width;
+  write.height = target.guest_height;
+  write.pitch = target.pending_vertex_pitch;
+  write.guest_format = target.guest_format;
+  write.tiled = target.vertex_tiled;
+  write.endian = target.vertex_endian;
+  write.scale_x = target.scale.x;
+  write.scale_y = target.scale.y;
+  // VertexSource indexes single-slice RGBA32F only. Bound the compute
+  // shader's writes, including the last 32x32 tile, to the live allocation.
+  if (!write.width || !write.height || write.pitch < write.width) return false;
+  const uint64_t bytes = write.tiled
+      ? rex::xenos::GetTiledAddressUpperBound2D(write.width, write.height, write.pitch, 4)
+      : (uint64_t(write.height - 1) * write.pitch + write.width) * 16;
+  if (!bytes || bytes > target.guest_bytes || uint64_t(write.address) + bytes > GuestMemory::kBufferSize) return false;
+
+  RefCntAutoPtr<ITextureView> view(target.ArrayView());
+  Record([write, view, buffer = memory->buffer(), uav = memory->uav()](IDeviceContext* context) {
+    context->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+    if (!g_blit.WriteToMirror(context, view, buffer, uav, write)) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        REXLOG_WARN("[native_x_renderer] D155: first vertex mirror write failed at {:#x}", write.address);
+      }
+    }
+  });
+  target.pending_vertex_pitch = 0;
+  if (write.pitch == write.width && bytes == uint64_t(write.width) * write.height * 16) {
+    memory->ParticleLightMirrored(write.address, uint32_t(bytes));
+  }
+  return true;
+}
 
 void DetachTitle() {
   // The game's threads have stopped: no command comes after the ones queued. The thread stops first, the command

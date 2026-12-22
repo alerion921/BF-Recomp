@@ -51,6 +51,10 @@ vec4 GuestRange(vec4 c) {
     return clamp(mix(c, vec4(0.0), nan4), vec4(-32.0), vec4(32.0));
   }
   if (scale.y == 0.0) return c;
+  // D901: a NaN in a 7e3 resolve can spread through bloom. Check the
+  // exponent and mantissa directly even under relaxed shader float rules.
+  bvec4 invalid = greaterThan(floatBitsToUint(c) & uvec4(0x7FFFFFFFu), uvec4(0x7F800000u));
+  c = mix(c, vec4(0.0), invalid);
   float a = clamp(c.a, 0.0, 1.0);
   if (scale.y == 1.0) a = round(a * 3.0) / 3.0;
   return vec4(clamp(c.rgb, 0.0, 31.875), a);
@@ -249,12 +253,14 @@ layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 2) uniform usampler2D ramp;
 layout(location = 0) out vec4 color;
 float ApplyRamp(float value, int channel) {
+  // D901: never convert a NaN to an integer ramp coordinate.
+  if ((floatBitsToUint(value) & 0x7FFFFFFFu) > 0x7F800000u) value = 0.0;
   value = clamp(value, 0.0, 1.0);
   if (gamma.x == 0) {
-    uint entry = texelFetch(ramp, ivec2(int(value * 255.0 + 0.5), 0), 0).r;
+    uint entry = texelFetch(ramp, ivec2(clamp(int(value * 255.0 + 0.5), 0, 255), 0), 0).r;
     return float((entry >> uint(20 - 10 * channel)) & 1023u) / 1023.0;
   }
-  uint v = uint(value * 1023.0 + 0.5);
+  uint v = min(uint(value * 1023.0 + 0.5), 1023u);
   uint entry = texelFetch(ramp, ivec2(int(v >> 3u), 1 + channel), 0).r;
   float result = float(entry & 0xFFFFu) + float((v & 7u) * (entry >> 16u)) * 0.125;
   return clamp(result * 1.52737048e-05, 0.0, 1.0);

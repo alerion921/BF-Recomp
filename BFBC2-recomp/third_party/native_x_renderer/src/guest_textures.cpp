@@ -355,6 +355,12 @@ class GuestTextures::HostTexture final : public rg::TextureCache::Texture {
     }
     SetHostMemoryUsage(size);
     host_size_ = size;
+    // BC2 streams the kit-selection soldier from ondemand_awards into reused pages.
+    // Restrict the extra coherency check to the layout of those portrait cards.
+    portrait = key.format == xenos::TextureFormat::k_DXT4_5 && key.tiled && key.base_page &&
+               key.dimension == xenos::DataDimension::k2DOrStacked && key.GetDepthOrArraySize() == 1 &&
+               key.GetWidth() == 512 && key.GetHeight() == 1024 && !key.mip_max_level &&
+               GetGuestBaseSize() == 512u * 1024 && internal::Guest().title_id == 0x454108A8;
     ++cache.stats_.textures;
     cache.stats_.host_bytes += size;
   }
@@ -370,6 +376,8 @@ class GuestTextures::HostTexture final : public rg::TextureCache::Texture {
 
   // The guest data of the last load.
   std::optional<uint64_t> base_hash, mips_hash;
+  bool portrait = false;
+  uint64_t next_portrait_check = 0;
   // D148: the byte ranges of the mips that the image is made of (MipsReadRanges), found at the first hash; empty: the
   // whole of them.
   bool mips_ranges_known = false;
@@ -481,12 +489,31 @@ void GuestTextures::RequestTextures(uint32_t used_texture_mask) {
     std::array<uint32_t, 6>& seen = seen_[index];
     if ((seen_mask_ & (UINT32_C(1) << index)) && !std::memcmp(seen.data(), fetch, sizeof(seen))) continue;
     std::memcpy(seen.data(), fetch, sizeof(seen));
-    seen_mask_ |= UINT32_C(1) << index;
+    const uint32_t bit = UINT32_C(1) << index;
+    seen_mask_ |= bit;
+    // Prefilter in the existing changed-slot loop. The full check is on HostTexture.
+    const auto size = GetRegisterFile().GetTextureFetch(index).size_2d;
+    portrait_mask_ &= ~bit;
+    if (size.width == 511 && size.height == 1023) portrait_mask_ |= bit;
     TextureFetchConstantWritten(index);
   }
   // The texture data's pages stay watched: the cache learns of the game's writes there through the watches (D97).
   memory_.BeginTextureRequests();
   TextureCache::RequestTextures(used_texture_mask);
+  // A direct file read can complete after the first draw without tripping a
+  // write watch. Check on the next frame after a change, then once per
+  // 12 frames while the same card is being drawn.
+  remaining = used_texture_mask & portrait_mask_;
+  while (rex::bit_scan_forward(remaining, &index)) {
+    remaining &= ~(UINT32_C(1) << index);
+    const auto* binding = GetValidTextureBinding(index);
+    if (!binding || !binding->texture) continue;
+    auto& card = static_cast<HostTexture&>(*binding->texture);
+    if (!card.portrait || frame_ < card.next_portrait_check || !card.base_hash || card.GetOutdatedMask()) continue;
+    if (!memory_.IsRangeValid(memory_.AcquireLock(), binding->key.base_page << 12, card.GetGuestBaseSize())) continue;
+    const auto previous = card.base_hash;
+    if (LoadHostTextureDataFromResidentMemory(card, true, false) && previous != card.base_hash) ++generation_;
+  }
   memory_.EndTextureRequests();
 }
 
@@ -538,6 +565,7 @@ ITextureView* GuestTextures::GetView(uint32_t fetch_constant, xenos::FetchOpDime
 void GuestTextures::BeginFrame(uint64_t frame, uint64_t completed_frame) {
   CompletedSubmissionUpdated(completed_frame);
   BeginSubmission(frame);
+  frame_ = frame;
   TextureCache::BeginFrame();
   ++generation_;  // the textures are marked used again in the new submission (D83)
   if (replacements_) replacements_->BeginFrame();  // D176: the images decoded since, made textures
@@ -790,6 +818,7 @@ bool GuestTextures::LoadHostTextureDataFromResidentMemory(Texture& texture, bool
     }
     base_hash = hash(key.base_page, host_texture.GetGuestBaseSize());
     load_base = host_texture.base_hash != base_hash;
+    if (host_texture.portrait) host_texture.next_portrait_check = frame_ + (load_base ? 1 : 12);
     // D176: each texture's hash once, the name of an image that replaces it (native_x_renderer_texture_log), and its
     // base level as a DDS file (native_x_renderer_texture_dump).
     static const bool log = GetSettings().texture_log.Get();
@@ -867,7 +896,23 @@ bool GuestTextures::LoadHostTextureDataFromResidentMemory(Texture& texture, bool
   }
   // Pages a host resolve made valid hold no data in the mirror; if the game reused them (its write watch not armed
   // after a release or reprotect), the mirror would still have the old bytes.
-  if (load_base) memory_.SyncResolveMarkedRange(key.base_page << 12, host_texture.GetGuestBaseSize());
+  if (load_base && host_texture.portrait) {
+    // The hash above is of CPU bytes, while the untile shader reads the GPU
+    // mirror. Refresh it even if the allocator left these pages marked valid.
+    memory_.UploadRange(key.base_page << 12, host_texture.GetGuestBaseSize());
+    if (portrait_reports_ < 12) {
+      ++portrait_reports_;
+      // The retail cards share the same transparent DXT5 corner. Diagnostic
+      // only, since custom portraits may have different artwork.
+      constexpr uint8_t corner[] = {0x00, 0xFF, 0x92, 0x49, 0x49, 0x24, 0x24, 0x92};
+      const auto* bytes = internal::PhysicalPointer(key.base_page << 12);
+      REXLOG_INFO("[nxr-portrait] {} at {:#x}, hash {:016X}, retail corner {}",
+                  host_texture.base_hash ? "updated" : "loaded", key.base_page << 12, base_hash,
+                  !std::memcmp(bytes, corner, sizeof(corner)));
+    }
+  } else if (load_base) {
+    memory_.SyncResolveMarkedRange(key.base_page << 12, host_texture.GetGuestBaseSize());
+  }
   if (load_mips) memory_.SyncResolveMarkedRange(key.mip_page << 12, host_texture.GetGuestMipsSize());
   if (!LoadFromMemory(host_texture, load_base, load_mips)) return false;
   if (load_base) host_texture.base_hash = base_hash;
