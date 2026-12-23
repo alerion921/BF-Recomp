@@ -232,7 +232,21 @@ class Recipe {
     view_.failed = true;
   }
 
+  // The player's server in the background is the game's program too (bfbc2_host.cpp): while it runs, no new one can take
+  // its place.
+  void StopServer() {
+    constexpr const wchar_t* kStopName = L"Local\\bfbc2-recomp-server-stop";
+    for (int i = 0; i < 48 && !stop_; ++i) {
+      HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, kStopName);
+      if (!stop) return;
+      SetEvent(stop);
+      CloseHandle(stop);
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+  }
+
   void Run(const Folders& f, const std::string& iso, const std::vector<std::string>& packages) {
+    StopServer();
     if (std::string why; !BringSource(f, why)) return Fail(why);
     const fs::path node = f.data / "Setup" / "node.exe", script = f.data / "Setup" / "setup.js";
     if (stop_) return Fail(kStopped);

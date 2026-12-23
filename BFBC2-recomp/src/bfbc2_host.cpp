@@ -34,6 +34,7 @@
 
 REXCVAR_DEFINE_BOOL(server, false, "BFBC2/Online", "Run as a dedicated server: no picture, sound or player (the host page starts it)");
 REXCVAR_DEFINE_STRING(server_folder, "", "BFBC2/Online", "The dedicated server's folder with plan.txt and status.txt");
+REXCVAR_DEFINE_STRING(server_for, "", "BFBC2/Online", "The number of the game's process that the dedicated server belongs to; it ends with it");
 
 namespace bfbc2::host {
 namespace {
@@ -66,6 +67,8 @@ void Limit(Plan& p) {
   p.kicks = std::clamp(p.kicks, 0, 50);
   p.difficulty = std::clamp(p.difficulty, 0, 3);
   p.enemy_health = std::clamp(p.enemy_health, 25, 500);
+  p.bots = std::clamp(p.bots, 0, 10);
+  p.bot_skill = std::clamp(p.bot_skill, 0, 3);
   std::erase_if(p.maps, [](const std::string& m) { return !GoodMap(m); });
   if (p.maps.size() > 32) p.maps.resize(32);
   if (std::ranges::find(Skies(), p.sky, [](const Sky& s) { return std::string_view(s.id); }) == Skies().end()) p.sky = "map";
@@ -196,6 +199,8 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "kicks") p.kicks = number;
     else if (key == "difficulty") p.difficulty = number;
     else if (key == "enemy_health") p.enemy_health = number;
+    else if (key == "bots") p.bots = number;
+    else if (key == "bot_skill") p.bot_skill = number;
   }
   Limit(p);
   return p;
@@ -219,7 +224,8 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
       << "\nplayers=" << p.players << "\nstart=" << p.start << "\ntickets=" << p.tickets << "\nrate=" << p.rate
       << "\nsky=" << p.sky << "\ndestruction=" << RuleText(p.destruction) << "\nspotting=" << RuleText(p.spotting)
       << "\nunlocks=" << RuleText(p.unlocks) << "\nkicks=" << p.kicks
-      << "\ndifficulty=" << p.difficulty << "\nenemy_health=" << p.enemy_health << '\n';
+      << "\ndifficulty=" << p.difficulty << "\nenemy_health=" << p.enemy_health
+      << "\nbots=" << p.bots << "\nbot_skill=" << p.bot_skill << '\n';
   return bool(out.flush());
 }
 
@@ -274,6 +280,10 @@ void Publish(const Plan& p) {
   hosting.tickets = p.tickets;
   hosting.difficulty = Onslaught(p) ? 3 + std::clamp(p.difficulty, 0, 3) : -1;
   hosting.enemy_health = Onslaught(p) ? p.enemy_health : 100;
+  hosting.players = PlayersOf(p);
+  hosting.bots = Onslaught(p) ? 0 : p.bots;
+  hosting.bot_skill = p.bot_skill;
+  std::snprintf(hosting.folder, sizeof(hosting.folder), "%s", Utf8(install::GetLayout().root).c_str());
   hosting.only_here = p.where == Where::kThisPc;
   if (ServerMode()) GetUiBridge().tick_rate = p.rate > 30 ? p.rate : 0;
   hosting.on = true;
@@ -302,9 +312,14 @@ void WatchForStop() {
   if (once.exchange(true)) return;
   HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, kStopName);
   if (!stop) return;
-  std::thread([stop] {
-    WaitForSingleObject(stop, INFINITE);
-    REXLOG_INFO("[Server] stops: the game asked for it");
+  // The game that started it: when that is closed, or falls over, the server ends too.
+  const DWORD number = DWORD(std::strtoul(std::string(REXCVAR_GET(server_for)).c_str(), nullptr, 10));
+  const HANDLE game = number ? OpenProcess(SYNCHRONIZE, FALSE, number) : nullptr;
+  std::thread([stop, game, gone = number && !game] {
+    const HANDLE both[2] = {stop, game};
+    const bool closed = gone || WaitForMultipleObjects(game ? 2 : 1, both, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+    SetEvent(stop);
+    REXLOG_INFO("[Server] stops: {}", closed ? "the game was closed" : "the game asked for it");
     rex::app::RequestShutdown(0);
     // The game's own loops may not end.
     std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -370,6 +385,7 @@ bool StartServer(const Plan& plan, std::string& error) {
   };
   command += L" --bfbc2.server=true --bfbc2.normal_frontend_settings=true --bfbc2.skip_splash=true --bfbc2.psrestored=false"
              L" --bfbc2.user_profile_name=Server --ui.driver=none --gpu.driver=null --apu.mute=true --hid.mnk_mode=false";
+  command += L" --bfbc2.server_for=" + std::to_wstring(GetCurrentProcessId());
   add(L"--bfbc2.server_folder", folder);
   add(L"--app.user_root", user);
   add(L"--title.game_root", files);

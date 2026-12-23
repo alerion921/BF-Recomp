@@ -766,7 +766,18 @@ const bfbc2 = (() => {
       const L = layout(root, id);
       fs.mkdirSync(L.app, { recursive: true });
       for (const f of fs.readdirSync(B)) {
-        if (/\.(exe|dll)$/i.test(f) || f === 'recomplauncher.json') fs.copyFileSync(path.join(B, f), path.join(L.app, f));
+        if (!/\.(exe|dll)$/i.test(f) && f !== 'recomplauncher.json') continue;
+        // Windows keeps a program that has just ended for a moment longer.
+        for (let tries = 0; ; ++tries) {
+          try {
+            fs.copyFileSync(path.join(B, f), path.join(L.app, f));
+            break;
+          } catch (e) {
+            if (!['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+            if (tries >= 10) throw new Error(`${f} is still running. Close the game, and stop your own server in it (Host game), then press the button again. If neither is open, end ${f} in the Task Manager.`);
+            await new Promise((done) => setTimeout(done, 500));
+          }
+        }
       }
       for (const f of ['recomplauncher.json', 'THIRD_PARTY_NOTICES.txt']) {
         if (exists(path.join(T, f))) fs.copyFileSync(path.join(T, f), path.join(L.app, f));

@@ -1080,11 +1080,16 @@ void PcPages::DrawHost(const Shown& c) {
   }
   if (host::Onslaught(p)) {
     if (const int by = value("players", "Players at most", std::to_string(host::PlayersOf(p)) + " (Onslaught)")) p.players = StepOf({1, 2, 3, 4}, host::PlayersOf(p), by);
-  } else if (const int by = value("players", "Players at most", std::to_string(p.players))) {
+  } else if (const int by = value("players", p.bots ? "Players at most (bots too)" : "Players at most", std::to_string(p.players))) {
     p.players = StepOf({2, 4, 8, 12, 16, 20, 24}, p.players, by);
   }
   if (const int by = value("first", "Round starts with", p.start == 1 ? "1 player" : std::to_string(p.start) + " players")) p.start = std::clamp(p.start + by, 1, host::PlayersOf(p));
   p.start = std::min(p.start, host::PlayersOf(p));
+  if (!host::Onslaught(p)) {
+    if (const int by = value("bots", "Bots fill each side up to", p.bots ? std::to_string(p.bots) : "No bots")) p.bots = StepOf({0, 2, 4, 6, 8, 10}, p.bots, by);
+    constexpr const char* kSkills[] = {"Easy", "Normal", "Hard", "Expert"};
+    if (const int by = value("bot_skill", "Bots' skill", kSkills[std::clamp(p.bot_skill, 0, 3)])) p.bot_skill = (p.bot_skill + by + 4) % 4;
+  }
   if (host::Onslaught(p)) {
     constexpr const char* kDifficulties[] = {"Casual", "Normal", "Hard", "Hardcore"};
     if (const int by = value("difficulty", "Difficulty", kDifficulties[std::clamp(p.difficulty, 0, 3)])) p.difficulty = (p.difficulty + by + 4) % 4;
@@ -1827,23 +1832,19 @@ void PcPages::DrawFiles(const Shown& c) {
 
 void PcPages::DrawQuit(ImGuiIO& io, const Shown& c) {
   const bool server = host::Server().running;
-  const float w = 480, h = server ? 228.f : 146.f, x = 640 - w * 0.5f, y = 360 - h * 0.5f;
+  const float w = 480, h = server ? 180.f : 146.f, x = 640 - w * 0.5f, y = 360 - h * 0.5f;
   c.s.list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, c.s.Color(0, 0, 0, 150));
   c.s.Box(x, y, w, h, c.s.Color(16, 16, 16, 250));
   c.s.Box(x, y, w, 3, c.orange);
   c.Fit(x + 26, y + 24, w - 52, "DO YOU WANT TO QUIT?", 26, c.white, 'c');
   float by = y + 76;
   if (server) {
-    c.s.WriteWrapped(x + 26, by, w - 52, "Your server in the background keeps running.", 16, c.grey);
+    c.s.WriteWrapped(x + 26, by, w - 52, "Your server in the background stops too.", 16, c.grey);
     by += 34;
   }
   const float half = (w - 60) * 0.5f;
   if (form_.Button("yes", x + 26, by, half, "Yes", false, 'c', 42)) rex::app::RequestShutdown(0);
   if (form_.Button("no", x + 34 + half, by, half, "No", false, 'c', 42)) Close();
-  if (server && form_.Button("both", x + 26, by + 50, w - 52, "Yes, and stop the server", false, 'c', 42)) {
-    host::StopServer();
-    rex::app::RequestShutdown(0);
-  }
   if (form_.on() && Pressed({ImGuiKey_Y, ImGuiKey_J}, false)) rex::app::RequestShutdown(0);
   if (form_.on() && Pressed({ImGuiKey_N}, false)) Close();
 }

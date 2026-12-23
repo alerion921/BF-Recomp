@@ -762,3 +762,77 @@ Read from the test install's logs 010-015 and its profile run (log 015, 185 fps,
   watch again when it finds a page that lost it ("[nxr-geometry] the write watch of ... was lost": should not appear any more).
 - 12:27: kill marks by the server's update: 24-90 ms after the bullet (log 047); the message comes 1000 ms after the kill, always.
 - Next, asked at 12:33: bots in own hosted matches, all normal maps and modes, both kinds of hosting.
+
+## 23 Dec, 12:44: bots in own hosted matches (Claude; RESEARCH ONLY, no code yet). TU6 addresses, read from the image
+Wanted: all normal maps and modes, hosted in this game and in the background. Never on PS Restored's servers.
+- **How others do it**: Project Phoenix (PC, github, PolyForm Noncommercial: learn from it, copy no code) makes the engine's own AI players, drives them through the AI's
+  input path and has its own navigation grid (rays against the server's physics, A*). Notes from its changelog: an AI player is deleted when its soldier dies;
+  Interact is skipped for AI players, an M-COM must be used directly; clients may leave AI players out of the scoreboard; survey time per tick must be limited.
+  Napisal's mod: the campaign's AI on multiplayer maps. JeffMolenaar's repository: a setup shell without the method.
+- **The engine's own AI spawner** sub_82E50708 (ServerSoldierSpawnEntity, Onslaught): player = sub_82C2E048(players, 0); soldier = sub_82CAB488(SoldierEntityData);
+  sub_82C171B0(player, squad); sub_82C11860(player, team); sub_82C0BA38(player, 1) (player+0xC5D, "is AI"); sub_82C24250(players, player, name);
+  sub_82C21250(player, soldier); sub_82CBB5C0 (health). players = [sub_82C11398() + 0x2C]: +4 most, +0x58/+0x5C begin/end of the list, +0x6C by number.
+- **A real player's way**, better for kits: create + name sub_82C2FA88(players, 0, name); kit sub_82C1C678(player, kit id, unlock list, index) -> player+0xC14
+  (data, by id through sub_82C453D8), +0xC18 unlocks; spawn sub_82C1C788(player, spawn point id or 0 = the team's own) -> sub_82C0D240 -> sub_82E55070.
+- **AI on**: sub_82C2F630 starts it (sub_82C97810, sub_82C97250, sub_82C85488) only if [server+0x64]+0x3AE (LevelData.HasAI) and Server.IsAiEnabled. HasAI is 1 in
+  Onslaught's levels, 0 in the others.
+- **Data is there for every map**: AI/Behaviours, Orders, Formations, Animations, Pathfinding/*, Squads, Vehicles in mp_common; Settings (default behaviour and senses),
+  Weapons, Difficulty in each disc map's update bundle, in mp2_common (BC1 maps, sp maps) and nam_common (Vietnam).
+- **Walking**: Kynapse, needs ai/levels/<map>/infantry/pathdata.hpd (and vehicle/). Only Onslaught (002, 004, 005, 008) and the campaign have one. ONS_MP_002 has
+  MP_002's own terrain, so its file should fit MP_002; same for 004, 005, 008 and probably sp_02 / sp_005 for MP_SP_002* / MP_SP_005* (NOT checked). All
+  others need navigation of our own: rays against the server's physics, A*, then MoveTo orders without path finding from point to point.
+- **Orders**: MoveTo, HoldGround, SearchAndDestroy, Patrol, FollowPlayer; ServerOrderEntity (class 83D14840, vtable near 82A0B0E0, ctor sub_82C7C5C8 or sub_82C7C610);
+  data has UsePathFinding. The path file's loader: 8309B404 in sub_83096510.
+- **Still to find**: the ids of the kits a team has, how an order object is given to one soldier, what the loader does without a file, a ray against the
+  server's physics, flags and M-COMs.
+- **12:52, decided by Kristian: use Phoenix' own code** (its license allows it, noncommercial, with its terms along). Its planner is in third_party/phoenix (not in the
+  build yet): nav.c needs only a ray callback. Its docs/ENGINE-NOTES.md has the PC server's functions; the same ones here (PC -> TU6):
+  context 19C4CC0 -> sub_82C11398(): +4 rays, +0xC frame, +0x2C players, +0x30 level (+0x78 -> +4 teams, +8 spawns);
+  allocate 64CDF0 -> 82C2E048; register 63A660 -> 82C24250; setTeam 614460 -> 82C11860; setAI 5F97E0 -> 82C0BA38; setSquad 61C0A0 -> 82C171B0; selectKit
+  625670 -> 82C1C678; selectedSpawn 6257A0 -> 82C1C788 (never 0 for the spawn id); resource by id 6CCF00 -> 82C453D8; ray 741510 -> 82CDE460 ([context+4],
+  name, 1, from, to, hit, 0, 0), as sub_82C2D798 calls it. Player: team +0x30, squad +0x34, number +0x64, input +0xB18, soldier +0xB3C, spawn +0xC10,
+  kit +0xC14, unlocks +0xC18, AI +0xC5D. Kits: team data +0x20, a list of SoldierAsset (+0x50 the soldier's data; PC offsets, NOT checked here).
+  Still to match: ready 614E10, input constructor/attach/push, setAiming 7D0700, the soldier's step (vtable +0x110 / +0x11C on PC), onKilled's delete for AI, interact 7D98B0.
+- Phoenix' release zip has surveyed grids (.nav) for the maps; its release page cannot be reached from Claude's side. Same world, so they should fit (NOT checked).
+
+## 23 Dec, afternoon: bots in own hosted matches (WRITTEN, syntax-checked, NOT built, NOT run)
+
+- src/bfbc2_bots.cpp (GameDlc, TU6 only; runs only while UiBridge::hosting.on and hosting.bots > 0, never on PS Restored's servers, never in Onslaught or the campaign).
+  Settings: Plan.bots (each side is filled up to so many, people count; 0/2/4/6/8/10, default 8) and Plan.bot_skill (0-3), two rows on the Host game page, plan.txt "bots" and "bot_skill".
+- third_party/phoenix/nav.c is library bfbc2_walking (CMakeLists.txt, enable_language(C)); notice in THIRD_PARTY_NOTICES.txt; Make-Release.bat takes the folder along (not routes).
+  The walking map of each map is made once with rays while people play and kept in Games\bfbc2\walking\<MAP>.nav. Until then bots walk straight at their goal.
+- Matched since the notes above (PC -> TU6): ready 614E10 -> 82C11B50; input ctor 724D10 -> 82CCF0B0 (0x148 bytes, states of 0xA0), push 724E30 -> 82CCF1F8, attach: player +0xB38;
+  onKilled -> 82CC4B70 and 82CC5E58, both leaveGame 82C2D788 + deletePlayer 82C1F008 (skipped for ours by the caller's address); soldier's step vt+0x108 82CA2818; character step 832D5480;
+  setPlayer 82CC2AC0 (body +0x120: +0xDD moved by the AI, +0xDE stepped by a connection); interact 82E13CD0, the players' way to it 82C2D0F8; unlock bits player +0x70; interaction type data +0xAC (2 arm, 3 disarm).
+  Classes for the entity lists: flags 83D18340 (owner +0x7C, in use +0xAD, locked data +0x13A), interactions 83D16FD0. A team's spawn points: spawn manager +0x10 + 16*team.
+  Ray 82CDE460's 7th argument: 8 leaves soldiers out (832CCBA0), 0x20 the group bodies (832AF020); 0x10 (their bodies) and 2 (water, for bullets) are ASSUMED from who uses them.
+- (The section below replaces this version.)
+- What to read in the log: lines with [Bots] (comes for team, a kit for team, is in the match at, the walking map).
+
+## 23 Dec, later: bots, second version (WRITTEN, syntax-checked, NOT built, NOT run)
+- src/bfbc2_bots.cpp is rewritten. A bot is a normal player without a connection now (+0xC5D = 0; 1 only while it is made): points, awards, medkits, use, change of seat are the
+  game's own then. Signed up as sub_82BF7408 does it: 82C2E048, team, input, name 82C24250, squad 82C171B0, ids 82C0B780/82C0B7B0 (0xE000BFBC2....), tag 82C1E7A0, points 82C5AB78.
+  Gone as a connection is: 82C2D788, 0.4 s later 82C5AD80 + 82C1F008. [context+0x4C] (keeper of people's points) is 0 during the two calls of points.
+- Hooks: 82C33A18 (step), 82CC2AC0 (body +0xDE = 0), 82CAD530 (0 for ours: input is read each step), 82BF26A0/82BF1A68/82BDF4D8 (nothing without a connection). The old ones on
+  82C2D788/82C1F008 are gone, the game does not delete them at death any more.
+- Numbers: hosting.players (new, = Players at most) counts people and bots; two places of the program and one on each side (table 83634B14) always stay free, so nobody waits for
+  a bot to go. Too many: a bot leaves at once (dead first, else far from people); a person gone: another one comes after 4-11 s. Same people from map to map (g_who).
+- Names/tags/ranks: MakeName, MakeWho (45 % with a tag, 6 tags a map), rank 1-50 mostly low, set again when 82C56FB8 forgets it (KeepRank).
+- Kits (Objects/Soldiers): place 2 rocket/mine/defibrillator/mortar, or the launcher that belongs to the rifle (else the last upgrade, C4, is there), place 5 ammo/medkit/power
+  tool/sensor. In the hands: 82CA09B8([soldier+0x2B0], place, 1). First version looked for "_snp_": the names have "_sni_". Mortar and C4 are not used.
+- Vehicles: class 83D15150, names data+0xC (KindOf has all of the game's), in 82C2CEA8, allowed 82CAE5D0, out 82C2A668. A gun's axes: seat [vehicle+0x90][i], weapons +0xFC, which
+  +0xF4, part +0x24/+0x28 -> base+0x50*(n+1)+0x40*i. All guns: Roll turns (+ to a smaller heading), Pitch raises. They drive cars and tanks on nav's drive map, ride along in
+  everything, man guns; boats and helicopters are not steered by them. Drive map only when the walking map AND its check of stairs are done.
+- Host page: "Players at most (bots too)".
+
+## 23 Dec, 13:38: first run of the bots (logs 049, 050 of the test install), three faults, fixed (NOT built, NOT run)
+- They came and went all the time, were on the other side, and spawned at the other side's places: 82E0D750 -> 82C2E588 gives everybody who comes in a side, on these levels the other
+  one than he had, 30 ms after the kit and the place were chosen. So one side was always short of bots. sub_82C2AB88 now does nothing for ours. After one leaves nobody comes for 3 s.
+- They stood still: player +0xB44 is the vehicle he sits in, 0 on foot (82C1E7F0; +0xB54 is what he steers), Live() took it for the soldier and gave empty input always.
+- The person's name was empty: his game answers the server's question with {account's number, letters} (82C38768 -> sub_82BF7690), and with a number those letters are his name.
+  bfbc2_server.cpp puts the profile's name there (connection +0x8C0, sent by bfbc2_connect_name.cpp), only on own servers; the log says what the answer had.
+
+## 23 Dec, 13:53: the test install did not update (EBUSY on app\bfbc2_recomp.exe)
+- The background server of the last match was still running from that file. Asked: closing the game stops the server too. It gets the game's process number (--bfbc2.server_for) and
+  ends when that process does, also after a crash (WatchForStop). Quit question: "Your server in the background stops too.", the third button is gone.
+- The starter asks a running server to stop before it makes the game (StopServer); Launcher/lib/games.js tries the copy 10 times and then says in words what is running. NOT built.

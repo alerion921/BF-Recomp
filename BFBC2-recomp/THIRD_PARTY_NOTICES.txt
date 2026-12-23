@@ -121,3 +121,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Project Phoenix' walking maps (third_party/phoenix: nav.c, nav.h, nav_async.inc, phoenix_platform.h)
+-----------------------------------------------------------------------------------------------------
+
+How the computer players of a hosted match find their way. From
+https://github.com/sumemailadress-eng/Battlefield-Bad-Company-2-bot-mod---Project-Phoenix, version 3.1.1, commit
+448d098, unchanged. PolyForm Noncommercial License 1.0.0: https://polyformproject.org/licenses/noncommercial/1.0.0
+(the whole text is third_party/phoenix/LICENSE). For noncommercial purposes only.
+
+Required Notice: Copyright 2026 sumemailadress-eng (https://github.com/sumemailadress-eng/Battlefield-Bad-Company-2-bot-mod---Project-Phoenix)

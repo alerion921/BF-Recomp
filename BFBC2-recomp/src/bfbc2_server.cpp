@@ -293,6 +293,32 @@ REX_HOOK_RAW(sub_82D79C40) {
   REXLOG_INFO("[Server] the level is ready ({} ms)", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
 }
 
+// Who a player is, from his game's answer to the server: (connection, {account's number, 16 letters}, ..). With a number the
+// name that comes with it is his name in the match, and it is empty when his game is not signed in with one. On a player's
+// own server he has the name of his profile, which came before with his wish to join (connection +0x8C0).
+REX_EXTERN(__imp__sub_82BF7690);
+REX_HOOK_RAW(sub_82BF7690) {
+  const auto* bridge = bfbc2::GameUiBridge();
+  auto* memory = REX_GUEST_MEMORY();
+  if (bridge && memory && bridge->hosting.on.load() && ctx.r3.u32 && ctx.r4.u32) {
+    const uint32_t begin = Word(ctx.r3.u32 + 0x8C0), end = Word(ctx.r3.u32 + 0x8C4);
+    const uint32_t size = begin && end > begin ? std::min(end - begin, 15u) : 0;
+    const auto name = size ? memory->GetReadOnlySpan(begin, size) : decltype(memory->GetReadOnlySpan(begin, size)){};
+    const auto to = memory->GetWritableSpan(ctx.r4.u32 + 8, 16);
+    if (name && to) {
+      const bool same = std::memcmp(to->data(), name->data(), size) == 0 && to->data()[size] == std::byte{0}, empty = to->data()[0] == std::byte{0};
+      if (!same) {
+        std::memset(to->data(), 0, 16);
+        std::memcpy(to->data(), name->data(), size);
+      }
+      REXLOG_INFO("[Server] a player comes in with the name of his profile ({} letters; his answer had {})", size, same ? "the same" : empty ? "none" : "another");
+    } else {
+      REXLOG_INFO("[Server] a player comes in without the name of a profile");
+    }
+  }
+  __imp__sub_82BF7690(ctx, base);
+}
+
 // f1: how much health a soldier starts with.
 REX_EXTERN(__imp__sub_82CAD5E8);
 REX_HOOK_RAW(sub_82CAD5E8) {

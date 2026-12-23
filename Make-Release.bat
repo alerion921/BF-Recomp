@@ -46,13 +46,13 @@ $files = @(
 # The tests are named in CMakeLists.txt.
 $folders = @('BFBC2-recomp/cmake', 'BFBC2-recomp/config', 'BFBC2-recomp/patches', 'BFBC2-recomp/src',
     'BFBC2-recomp/tests', 'BFBC2-recomp/tools', 'BFBC2-recomp/third_party/native_x_renderer',
-    'BFBC2-recomp/third_party/fidelityfx/include')
+    'BFBC2-recomp/third_party/fidelityfx/include', 'BFBC2-recomp/third_party/phoenix')
 # Kinds of files that are source. Another kind in these folders is left out and named.
 $kinds = @('.c', '.cpp', '.h', '.hpp', '.inc', '.inl', '.in', '.cmake', '.toml', '.json', '.patch', '.md', '.txt',
     '.py', '.hlsl', '.hlsli', '.glsl', '.ps1')
 $named = @('LICENSE', '.gitattributes', '.gitignore', '.gitmodules', '454108A8.pipelines.list')
 # Downloaded by the recipe, made by a build, put in above, or notes.
-$skip = '(^|/)(__pycache__|diligent-core|\.git|\.github)(/|$)|/bfbc2\.ico$|^BFBC2-recomp/third_party/native_x_renderer/docs(/|$)'
+$skip = '(^|/)(__pycache__|diligent-core|\.git|\.github)(/|$)|/bfbc2\.ico$|^BFBC2-recomp/third_party/native_x_renderer/docs(/|$)|^BFBC2-recomp/third_party/phoenix/routes(/|$)'
 
 function Under([string]$folder) {
     foreach ($item in Get-ChildItem -LiteralPath (Join-Path $root $folder) -Force) {

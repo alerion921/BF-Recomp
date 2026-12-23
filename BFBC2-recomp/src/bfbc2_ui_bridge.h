@@ -157,6 +157,10 @@ struct UiBridge {
     std::atomic<int> tickets{100};          // of the level's own, in percent
     std::atomic<int> difficulty{-1};        // Onslaught's, 3 to 6 (bfbc2_server.cpp); -1: as it is
     std::atomic<int> enemy_health{100};     // Onslaught's enemies', in percent
+    std::atomic<int> players{24};           // at most in a match, computer players too
+    std::atomic<int> bots{0};               // computer players fill each side up to so many (bfbc2_bots.cpp)
+    std::atomic<int> bot_skill{1};          // 0 to 3
+    char folder[1024]{};                    // Games\bfbc2, UTF-8: their walking maps are kept there
     std::atomic<int> round{0};              // counted at each change of the map
     std::atomic<bool> only_here{false};     // nobody but this PC gets in
   };

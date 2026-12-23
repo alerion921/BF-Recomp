@@ -74,6 +74,13 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp src/bfbc2_game_hud.cpp)
     # The game's own server for hosted matches, and as a program of its own (--bfbc2.server=true).
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_server.cpp)
+    # Computer players in those matches; how they find their way is Project Phoenix' (third_party/phoenix).
+    enable_language(C)
+    add_library(bfbc2_walking STATIC third_party/phoenix/nav.c)
+    set_target_properties(bfbc2_walking PROPERTIES C_STANDARD 11)
+    target_compile_options(bfbc2_walking PRIVATE -w)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_bots.cpp)
+    target_link_libraries(bfbc2_recomp_GameDlc PRIVATE bfbc2_walking)
     # A player's own server at 60 steps a second.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_tick_rate.cpp)
 endif()

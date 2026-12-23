@@ -230,7 +230,7 @@ constexpr HintText kHints[] = {
     {"servers/matches", "Enter or a double click joins the match. LAN: in your own network. Online: for everybody on the internet."},
     {"host/name", "The name that others see in the list."},
     {"host/port", "The UDP port of your server. For players from the internet it has to be open in your router."},
-    {"host/where_runs", "In this game: you play in it, and it ends with you. In the background: a program of its own without a picture, that goes on when you leave."},
+    {"host/where_runs", "In this game: you play in it, and it ends with you. In the background: a program of its own without a picture. It goes on when you leave the match, and stops when you close the game."},
     {"host/where", "Only you on this PC, or everybody who can reach it. For a game of your own and for a server in the background."},
     {"host/master", "Optional: the list that others can find your server on; the arrows go through the ones that you keep. You are asked when it starts. The game's port and UDP 19432 have to be open in your router."},
     {"host/masters", "Add, change or delete master servers."},

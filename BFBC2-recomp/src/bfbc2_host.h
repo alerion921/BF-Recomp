@@ -30,6 +30,8 @@ struct Plan {
   int difficulty = 1;              // Onslaught's: casual, normal, hard, hardcore
   int enemy_health = 100;          // Onslaught's enemies', in percent of the difficulty's
   int kicks = 0;                   // team kills until a kick, 0: the game's
+  int bots = 8;                    // computer players fill each side up to so many, 0: none; not in Onslaught
+  int bot_skill = 1;               // easy, normal, hard, expert
 };
 
 // The light that a match has for everybody with this program: the game itself has no setting for the time of day.
