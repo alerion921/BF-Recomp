@@ -341,6 +341,8 @@ void OptionsScreen::BuildGameplay() {
   GameToggle(kOptSubtitles, "Subtitles", "Shows what is said as text.");
   GameToggle(kOptHints, "Hints", "Shows hints during play.");
   GameToggle(kOptToolTips, "Tooltips", "Shows short explanations in the game.");
+  Choice("bfbc2_blood", "Blood", "Game is the console's: small and nearly black. More is redder, larger and stays longer.",
+         Save::kRestart, {"off", "game", "more"}, {"Off", "Game", "More"});
   Header("View");
   Slider("bfbc2_fov", "Field of view", "In degrees. 55 is the game's own. Scopes keep the zoom that they have with it.",
          Save::kLive, 0, 55, 1, "%.0f");
@@ -351,6 +353,8 @@ void OptionsScreen::BuildGameplay() {
   rows_.back().shown_from = 55;
   Slider("bfbc2_camera_shake", "Camera shake", "From blasts and hits. 1.00 is the game's own.", Save::kLive, 0, 2, 0.05,
          "%.2f", "Off");
+  Toggle("bfbc2_head_bob", "Head bob", "The view moves up and down when you walk and run.");
+  Toggle("bfbc2_turn_tilt", "Tilt when turning", "The view leans over when you turn fast.");
   Header("Smoothness");
   Toggle("bfbc2_smooth_match_camera", "Smooth camera",
          "A match moves 30 times a second. This moves the view on every frame between.");
@@ -491,6 +495,8 @@ void OptionsScreen::BuildGraphics() {
          "%.0f", "Game");
   if (!NativeRenderer()) return;
   Slider("native_x_renderer.shadow_scale", "Shadow resolution", "Times the game's own.", Save::kNative, 0, 4, 0.5, "%.1f", "Auto");
+  Header("Reflections");
+  Choice("bfbc2_reflections", "Reflections", "The world in windows, metal and water.", Save::kRestart, {"off", "game"}, {"Off", "On"});
   Header("Ambient occlusion");
   Choice("native_x_renderer.ao", "Ambient occlusion", "Soft shade in corners and under things.", Save::kNative,
          {"off", "low", "medium", "high", "ultra"}, {"Off", "Low", "Medium", "High", "Ultra"});

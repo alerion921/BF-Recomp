@@ -392,7 +392,7 @@ void Draw(const Stage& s, const Sight& sight, uint32_t hits, uint32_t kills, boo
   seen_kills = kills;
   if (sight.up) Cross(s, sight, look);
   if (sight.blow_count) Blows(s, sight, look);
-  if (!sight.up) return;
+  // Without a crosshair too: through a sight, or when a grenade hits after the own soldier fell.
   const double kill_time = look.hit_time * 1.6;
   if (now - kill_at < kill_time) Hit(s, 640, 360, look, true, float((now - kill_at) / kill_time));
   else Hit(s, 640, 360, look, false, float((now - hit_at) / look.hit_time));

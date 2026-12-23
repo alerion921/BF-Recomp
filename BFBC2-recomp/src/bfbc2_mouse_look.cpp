@@ -4,7 +4,6 @@
 // the game's own wrap, stance constraints and weapon limits.
 #include "bfbc2_recomp_init.h"
 
-#include <algorithm>
 #include <cmath>
 #include <numbers>
 
@@ -18,19 +17,16 @@
 bfbc2::AimMotion bfbc2::g_aim_motion;
 
 namespace {
-// How much smaller the picture's piece of the world is than without aiming. A turn times this moves the picture as far
-// on the screen as the same movement of the mouse does without a scope; the plain turn is far too fast in one.
-double ZoomShare(bfbc2::AimMotion& aim, bool zoomed) {
-  const double view = aim.view_fov.load(std::memory_order_relaxed);
-  const bool good = view > 1.0 && view < 170.0;
-  if (!zoomed) {
-    if (good) aim.plain_fov.store(view, std::memory_order_relaxed);
-    return 1.0;
-  }
-  const double plain = aim.plain_fov.load(std::memory_order_relaxed);
-  if (!good || plain <= 1.0) return 1.0;
-  constexpr double kHalf = std::numbers::pi / 360.0;
-  return std::clamp(std::tan(view * kHalf) / std::tan(plain * kHalf), 0.02, 1.0);
+// How much of the plain turn a movement of the mouse makes while aiming: as in the later Battlefields ("uniform soldier
+// aiming", coefficient 133 %), so that it feels the same at every zoom. It goes by the game's own fields of view (55
+// degrees, 15 in a sniper's scope: 0.29), not by the setting's: a wide view made every scope slow (0.09), and the
+// sensitivity that was chosen could hardly be felt in it. Without any of this a scope was far too fast.
+double ZoomShare(const bfbc2::AimMotion& aim, bool zoomed) {
+  constexpr double kPlain = 55.0, kCoefficient = 4.0 / 3.0, kHalf = std::numbers::pi / 360.0;
+  const double view = aim.game_fov.load(std::memory_order_relaxed);
+  if (!zoomed || !(view > 1.0 && view < kPlain)) return 1.0;
+  const auto across = [](double degrees) { return std::atan(kCoefficient * std::tan(degrees * kHalf)); };
+  return across(view) / across(kPlain);
 }
 }  // namespace
 

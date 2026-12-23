@@ -31,6 +31,7 @@ class PcPages {
   void Open(Page page);
   // The host page with Onslaught's maps, the matches that players host, or why a match did not start.
   void OpenOnslaught();
+  void OpenHost();
   void OpenMatches();
   void HostFailed();
   void Close();
@@ -146,6 +147,8 @@ class PcPages {
   bool plan_read_ = false;
   std::string port_text_;
   int map_row_ = 0, map_kind_ = 0;
+  std::vector<std::string> match_maps_;  // of the plan, before Onslaught's took their place
+  double onslaught_at_ = -1;             // when the game's Onslaught page was left for the host page
 
   // Friends
   net::Friends friends_;
@@ -171,6 +174,7 @@ class PcPages {
   std::vector<std::string> names_;
   net::Friends taken_;       // whether PS Restored has a player with the name that is typed
   std::string taken_name_, key_name_;
+  std::string import_;       // a name that is taken once its keys on this PC are looked through
   double typed_at_ = 0;
 
   // Files

@@ -3,6 +3,9 @@
 #include <atomic>
 
 namespace bfbc2 {
+// Once per drawn frame, on the client's thread: the keys of the match are looked at more often than the game's 30 steps
+// a second take them (bfbc2_vehicle_input.cpp).
+void WatchKeys();
 
 // A menu of the game's is up and has the keyboard and the mouse (bfbc2_game_ui.cpp): the pointer is free and the
 // soldier's and vehicles' controls rest. Defined in bfbc2_frame_timing.cpp, false where the menu layer is not built.

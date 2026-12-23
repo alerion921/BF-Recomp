@@ -704,3 +704,52 @@ Read from the test install's logs 010-015 and its profile run (log 015, 185 fps,
 - **Restart**: `install::Restart`: the new run starts at once and waits (BFBC2_WAIT_FOR) for this one, which ends itself after 5 s at the latest.
 - **Refused name**: `install::LookForKeys` goes through the fixed drives for other installations' userdata; My profile offers each key that differs (Yes: taken,
   restart). Kristian's Alerion belongs to the console.key of the project's own installation (signed in with it on 22 Dec, its logs).
+
+## 23 Dec: Kristian's list of 10:58 (Claude; syntax-checked, NOT built or run)
+- **Campaign freeze in the water**: proven from bfbc2_hang_report.txt (main thread 100 %, inside sub_82DDE260+0x421, the branch for a slice
+  of time that is used only partly). The loop ended on `sum >= frame time`; the sum could stay one rounding step below. Hook
+  `Bfbc2MoveTimeUsed` (82DDE38C TU6, 82DDD4D4 Update 3; bfbc2_frame_timing.cpp) makes the sum the frame's time there.
+- **Scope sensitivity**: `ZoomShare` goes by the game's own fields of view (55, 15 in a sniper's scope), not the setting's, with the later
+  Battlefields' 133 % coefficient: 0.29 where it was 0.09 (and 1 before that).
+- **Going back to a name**: the test install's "player alerion.key" was made on 23 Dec; the project's older console.key is the one PS Restored
+  knew. The run was restarted 0.7 s before the search for it ended. Now `install::FindKeys` runs when an old name is chosen, the page waits
+  for it, and an older key is offered before the restart. `KeyRefused` keeps a copy of a refused key ("player x.refusedN.key"): tried last.
+- **Reflections**: the world's cubemap (128 a side, sub_833C35C0) gets its smaller, softened levels from sub_82F0C6A8, a Resolve per level and
+  face. The renderer skipped every resolve with a level, so rough surfaces had the sharpest one. Cubes now have levels
+  (`ResolvedTexture::LevelWritten`, `CubeView` shows only the finished ones); 2D textures are as before. May also be the white edges in
+  the hair at night (not proven). Setting `bfbc2_reflections`: off (black cube), game, fine (WorldRender.ReflectionCubemapSize 256).
+- **Blood**: the game has it (FX/Impacts/Character, on all maps and in the campaign), nearly black and small. `bfbc2_blood` off/game/more:
+  `bfbc2_blood.cpp` changes size, colour and age of those emitters when sub_82F5EE28 files their settings (TU6 only).
+- **Smoke flickers more after rejoining: cause NOT found.** Log 038: second match, light tables all found, 0 invalidated, same counters.
+  Nothing changed for it.
+
+## 23 Dec: Kristian's list of 11:31 (Claude; syntax-checked, NOT built or run)
+- Confirmed by him: scope sensitivity, name change, blood, reflections, no freeze after the boat. Still open: white hair, smoke after rejoining.
+- **Campaign too fast / jittery**: log 043 has 200-297 aim updates a second there and 30 in a match. The campaign ran one step per drawn frame
+  (client+0xD0 == 0 -> r26 in sub_82C093E8; server+0x1E -> r29 in sub_82D701F0). Now both take a match's path, 30 whole steps a second:
+  `Bfbc2CampaignSteps` (82C0A0FC, decides once a frame: state 3 "Ingame", not paused, at most 3 steps) and `Bfbc2StepPath` (82C0947C, 82D70350).
+  The smoothing between steps, the effects' clock and the mouse prediction follow from it. Update 3's addresses: 82C0A3BC, 82C0973C, 82D705E8.
+- **Keys**: `WatchKeys` looks at the bound keys in every drawn frame, `StepKeys` gives each change to the game for at least one step: a short
+  press between two steps was lost, and letting go between two quick ones too.
+- **Kill mark in the campaign**: its enemies are no players. `WatchSoldiers` reads the client's list of ClientSoldierEntity (83D18780). In a match the
+  mark waits for the enemy's fall or the server's message; the log now has "[HitMarker] a kill, by ..., N ms after the bullet hit" (24 lines).
+- **Names at the start of mission 1**: read from the list's own rows (`fields.crlist._data`, SP01_CREDITS_...), not from its text boxes.
+- 11:45: **Camera shake at 0 still shook**: the slider only scales the blast curves. Two settings of their own now (`bfbc2_camera_shake.cpp`):
+  `bfbc2_head_bob` answers 0 for the profile's hidden `CameraBobbing` (sub_82DE10D0), `bfbc2_turn_tilt` gives the turning tilt no speed
+  (sub_82DDA6A8). Both off in the standard settings. NOT built or run. Log 044 shows the campaign at 30 steps; its kill marks work.
+- 11:46: **Crash in sp_01** (log 044): guest physical memory full, then a read of 0x4 in sub_82B628D0. The only run with 256x256 reflection cubes
+  (setting "fine"), and the only one with failed allocations. "fine" is gone.
+- 11:57: **Kill mark in Onslaught, sometimes a second late** (log 045: 2 of 4 by the enemy's fall, 2 by the server's message ~1040 ms after the
+  bullet, itself ~900 ms after the fall). `WatchKills` knew players by their place in the list, and lost track when one left it. By their object now,
+  and `WatchSoldiers` (the list of soldiers, as in the campaign) runs in every mode beside it. The marks are drawn without a crosshair too. NOT built or run.
+- 12:07: **Onslaught, more settings** (syntax-checked, NOT built or run). The game's two pages that make a match go through the online service, untouched.
+  The host page has two more rows with Onslaught maps: difficulty (`UiBridge::hosting.difficulty`, written to the server's +0x60 before
+  sub_82D79C40; 3-6 = Ons_Casual, Ons_Normal, Ons_Hard, Ons_Hardcore of AI/Difficulty in mp2_common, picked by sub_82C879E8; Normal is the standard)
+  and the enemies' health (sub_82CAD5E8, only soldiers of the computer's). Ways there: "Host with more settings" under Onslaught in the main menu, and
+  "More settings" (Tab or a click) on the create pages, which leaves the page first. The multiplayer maps chosen before come back with Host game.
+- 12:10: **Kill mark still "desynced"** (log 046: 104 and 339 ms after the bullet by the fall; the server's message 750-830 ms after the fall). The
+  update of a soldier is read by sub_82E8C6D8 and goes through sub_82E8C458 into the buffer that smooths movement; health (+0x20, a raw float) and the number
+  of who hurt him last (+0x28; the server's +0x178) are in it. The mark now comes there, for own kills only, so a team mate's last shot gives none;
+  a hit that only the server saw is marked there too. Falls told this way are not marked again (`Settled`). The log says "by the server's update".
+  Score and kill feed still wait for the server's message. If it must be faster than the way to the server and back: the client's bullet
+  computes the server's damage itself (sub_82CD7058 at 82CF1810), but a server that disagrees would make a false kill mark. NOT done.

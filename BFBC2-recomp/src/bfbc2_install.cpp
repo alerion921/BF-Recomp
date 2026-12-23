@@ -1189,16 +1189,22 @@ void KeyFor(const std::string& name) {
   g_key_name = CleanPlayerName(name);
 }
 
+namespace {
+void ForgetSearch();
+}
+
 void TakeFoundKey(const std::string& name, const std::filesystem::path& file) {
   KeyFor(name);
   TakeKey(file);
+  ForgetSearch();
 }
 
 // ---- Keys of other installations
 
 namespace {
 std::atomic<bool> g_looking{false};
-std::vector<FoundKey> g_found;  // under g_mutex
+std::vector<FoundKey> g_found;  // under g_mutex, for the name
+std::string g_found_name;
 
 std::string FileBytes(const fs::path& file) {
   std::ifstream in(file, std::ios::binary);
@@ -1218,6 +1224,27 @@ std::string DayOf(const fs::path& file) {
   (void)file;
   return {};
 #endif
+}
+
+int64_t TimeOf(const fs::path& file) {
+  std::error_code ec;
+  const auto time = fs::last_write_time(file, ec);
+  return ec ? 0 : int64_t(time.time_since_epoch().count());
+}
+
+void ForgetSearch() {
+  std::lock_guard lock(g_mutex);
+  g_found_name.clear();
+}
+
+// This installation's files in keys that begin so: "player alerion.refused", "player alerion.key.before".
+std::vector<fs::path> KeysCalled(const std::string& begin) {
+  std::vector<fs::path> out;
+  std::error_code ec;
+  for (fs::directory_iterator it(g_layout.user / "plugins" / "454108A8" / "keys", ec), end; !ec && it != end; it.increment(ec)) {
+    if (Utf8(it->path().filename()).starts_with(begin)) out.push_back(it->path());
+  }
+  return out;
 }
 
 // user: an installation's userdata. What it has for the name, if anything that is not here already.
@@ -1252,7 +1279,21 @@ void Look(const std::string& name) {
   std::vector<FoundKey> out;
 #ifdef _WIN32
   const fs::path own = g_layout.user / "plugins" / "454108A8";
-  const std::vector<std::string> mine = {FileBytes(own / "console.key"), FileBytes(own / "keys" / ("player " + Lower(name) + ".key"))};
+  // console.key is the present player's.
+  const std::vector<std::string> players = KnownPlayers();
+  const fs::path here = !players.empty() && Lower(players.front()) == Lower(name) ? own / "console.key" : own / "keys" / ("player " + Lower(name) + ".key");
+  const std::vector<std::string> mine = {FileBytes(here)};
+  // One that was here before another took its place.
+  for (const fs::path& file : KeysCalled("player " + Lower(name) + ".key.before")) {
+    const std::string bytes = FileBytes(file);
+    if (bytes.size() != 33 || bytes == mine.front() || std::ranges::any_of(out, [&](const FoundKey& o) { return FileBytes(o.file) == bytes; })) continue;
+    FoundKey found;
+    found.file = file;
+    found.folder = "This installation";
+    found.day = DayOf(file);
+    found.named = true;
+    out.push_back(std::move(found));
+  }
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(25);
   // A level at a time, so what lies near the top of a drive comes first.
   std::vector<fs::path> level, next;
@@ -1288,28 +1329,58 @@ void Look(const std::string& name) {
     level.swap(next);
   }
 #endif
-  std::ranges::stable_sort(out, [](const FoundKey& a, const FoundKey& b) { return a.named > b.named; });
+  // PS Restored keeps a name for the key that it was first used with: the oldest one is the likeliest.
+  std::vector<std::string> refused;
+  for (const fs::path& file : KeysCalled("player " + Lower(name) + ".refused")) refused.push_back(FileBytes(file));
+#ifdef _WIN32
+  const bool have = mine.front().size() == 33, bad = have && std::ranges::find(refused, mine.front()) != refused.end();
+  const int64_t time = TimeOf(here);
+#else
+  const bool have = false, bad = false;
+  const int64_t time = 0;
+#endif
+  for (FoundKey& found : out) {
+    found.refused = std::ranges::find(refused, FileBytes(found.file)) != refused.end();
+    found.time = TimeOf(found.file);
+    found.better = !found.refused && (have ? bad || found.time < time : found.named);
+  }
+  std::ranges::stable_sort(out, [](const FoundKey& a, const FoundKey& b) {
+    if (a.refused != b.refused) return b.refused;
+    return a.time < b.time;
+  });
   REXLOG_INFO("[Player] {} other installations on this PC have a key that may be this name's", out.size());
   {
     std::lock_guard lock(g_mutex);
     g_found = std::move(out);
+    g_found_name = name;
   }
   g_looking = false;
 }
 }  // namespace
 
-void LookForKeys(const std::string& name) {
-  if (g_looking.exchange(true)) return;
+bool FindKeys(const std::string& name, std::vector<FoundKey>& found) {
+  if (g_looking) return false;
   {
     std::lock_guard lock(g_mutex);
-    g_found.clear();
+    if (!g_found_name.empty() && Lower(g_found_name) == Lower(name)) {
+      found = g_found;
+      return true;
+    }
   }
-  std::thread(Look, name).detach();
+  if (!g_looking.exchange(true)) std::thread(Look, name).detach();
+  return false;
 }
-bool LookingForKeys() { return g_looking; }
-std::vector<FoundKey> FoundKeys() {
-  std::lock_guard lock(g_mutex);
-  return g_found;
+
+void KeyRefused(const std::string& name) {
+  std::error_code ec;
+  const fs::path folder = g_layout.user / "plugins" / "454108A8";
+  const std::string bytes = FileBytes(folder / "console.key"), begin = "player " + Lower(name) + ".refused";
+  if (bytes.size() != 33) return;
+  const std::vector<fs::path> before = KeysCalled(begin);
+  if (std::ranges::any_of(before, [&](const fs::path& file) { return FileBytes(file) == bytes; })) return;
+  fs::create_directories(folder / "keys", ec);
+  fs::copy_file(folder / "console.key", folder / "keys" / (begin + std::to_string(before.size() + 1) + ".key"), fs::copy_options::skip_existing, ec);
+  ForgetSearch();
 }
 
 // ---- Starting again

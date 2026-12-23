@@ -224,11 +224,16 @@ struct ResolvedTexture {
   // Every slice as a 2D array, as the translated shaders sample 2D and stacked textures (not a cube or a 3D texture).
   Diligent::ITextureView* ArrayView() const { return cube || volume ? nullptr : array_view_; }
   // The six faces as a cube, for a cube texture.
-  Diligent::ITextureView* CubeView() const { return cube ? array_view_ : nullptr; }
+  Diligent::ITextureView* CubeView() const { return cube ? cube_view_ : nullptr; }
   // The 3D texture, for a volume (D-next-3).
   Diligent::ITextureView* VolumeView() const { return volume ? array_view_ : nullptr; }
-  // A render target view of one slice. Created on first use.
-  Diligent::ITextureView* SliceView(uint32_t slice);
+  // A render target view of one slice, of a cube's face at one level. Created on first use.
+  Diligent::ITextureView* SliceView(uint32_t slice, uint32_t level = 0);
+  // A cube has all its levels on the host. A game makes them one after the other from the one before (BC2's world
+  // reflection, TU6 sub_82F0C6A8), so CubeView has the levels whose six faces were written, and no others. True when
+  // that is one more now.
+  uint32_t levels = 1;
+  bool LevelWritten(uint32_t slice, uint32_t level);
 
   // A depth resolve into a k_24_8 or k_24_8_FLOAT texture writes depth and stencil as 32-bit words, which a
   // fetch may read as k_8_8_8_8 to get the stencil (GRAW's objective outline). The host texture holds the
@@ -242,7 +247,12 @@ struct ResolvedTexture {
 
  private:
   friend class ResolvedTextures;
+  bool SetCubeView();
   Diligent::ITextureView* array_view_ = nullptr;
+  std::vector<uint8_t> level_faces_;  // of each level of a cube, a bit per face
+  uint32_t levels_ready_ = 1;
+  Diligent::RefCntAutoPtr<Diligent::ITextureView> cube_view_;
+  std::vector<Diligent::RefCntAutoPtr<Diligent::ITextureView>> old_cube_views_;  // frames on the way may hold them
   Diligent::RefCntAutoPtr<Diligent::ITextureView> slice_0_;
   std::vector<Diligent::RefCntAutoPtr<Diligent::ITextureView>> slice_views_;
   Diligent::RefCntAutoPtr<Diligent::ITexture> packed_;
@@ -298,6 +308,8 @@ class ResolvedTextures {
   // Changes whenever what FindNewest returns may have changed (D83): a texture created, resolved to, invalidated or
   // freed.
   uint64_t generation() const { return generation_; }
+  // What is kept for a texture has to be looked up again (a cube's view has another level).
+  void ViewsChanged() { ++generation_; }
   // A fetch found no valid resolved texture at `address`: if a resolve wrote there and its texture was invalidated
   // (D70) or freed (D52) since, the draw reads the guest's memory, which no resolve wrote. Counted, and the first
   // such addresses logged: the diagnosis of a texture the game resolved once and still samples.

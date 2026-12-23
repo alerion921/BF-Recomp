@@ -64,6 +64,7 @@ double Bfbc2SmoothFov(int slot, double value) {
 // f0: the camera's field of view in degrees, its base and offset added.
 void Bfbc2CameraFov(PPCRegister& degrees) {
   double value = degrees.f64;
+  bfbc2::g_aim_motion.game_fov.store(value, std::memory_order_relaxed);
   const double extra = bfbc2::ReadSetting<double>(
       bfbc2::g_aim_motion.mounted.load(std::memory_order_relaxed) ? "bfbc2.bfbc2_vehicle_fov" : "bfbc2.bfbc2_fov", 0.0);
   // The offset that the game adds is its zoom (55 and about -40 for a rifle's scope), so the setting counts in full for
@@ -73,7 +74,6 @@ void Bfbc2CameraFov(PPCRegister& degrees) {
     value = std::min(value + extra * std::clamp((value - kScope) / (kPlain - kScope), 0.0, 1.0), 130.0);
   }
   degrees.f64 = Bfbc2SmoothFov(0, value);
-  bfbc2::g_aim_motion.view_fov.store(degrees.f64, std::memory_order_relaxed);
 }
 
 // f0: a scope's field of view in degrees.

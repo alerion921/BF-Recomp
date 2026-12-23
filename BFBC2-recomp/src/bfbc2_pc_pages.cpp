@@ -189,6 +189,7 @@ void PcPages::Open(Page page) {
       name_ = rex::cvar::GetFlagByName("user_profile_name");
       names_ = install::KnownPlayers();
       name_changed_ = tag_read_ = false;
+      import_.clear();
       if (!name_.empty() && !me_.Has(name_)) me_.Add(name_);
       me_.Refresh(true);
       form_.Reset("name");
@@ -200,8 +201,25 @@ void PcPages::Open(Page page) {
   }
 }
 
+void PcPages::OpenHost() {
+  Open(Page::kHost);
+  // The multiplayer maps that Onslaught took the place of.
+  if (host::Onslaught(plan_) && !match_maps_.empty()) {
+    plan_.maps = std::exchange(match_maps_, {});
+    map_kind_ = 0;
+  }
+}
+
 void PcPages::OpenOnslaught() {
   Open(Page::kHost);
+  if (!host::Onslaught(plan_)) {
+    const auto& levels = online_.private_levels();
+    const auto first = std::ranges::find_if(levels, [](const PrivateLevel& level) { return level.id.starts_with("ONS_"); });
+    if (first != levels.end()) {
+      match_maps_ = plan_.maps;
+      plan_.maps = {first->id};
+    }
+  }
   map_kind_ = 5;
   map_row_ = 0;
 }
@@ -315,6 +333,7 @@ void PcPages::Update(bool in_menu, bool dialog) {
       bridge.login_refused = false;
       refused_at_ = -1;
       refused_ = true;
+      install::KeyRefused(rex::cvar::GetFlagByName("user_profile_name"));
       if (page_ == Page::kServers) bridge.browse_back = true;
       Open(Page::kProfile);
       form_.Choose("key");
@@ -322,6 +341,16 @@ void PcPages::Update(bool in_menu, bool dialog) {
   }
   if (page_ == Page::kServers || page_ == Page::kFriends || page_ == Page::kTogether) feed_.Refresh(10);
   if (bridge.compare_asked.exchange(false) && page_ == Page::kNone) Open(Page::kCompare);
+  // The game's page is on its way out; a question of its own may keep it there.
+  if (bridge.onslaught_asked.exchange(false)) onslaught_at_ = now;
+  if (onslaught_at_ >= 0) {
+    if (now - onslaught_at_ > 4 || page_ != Page::kNone) {
+      onslaught_at_ = -1;
+    } else if (in_menu && !dialog && !bridge.page_sheet.version.load()) {
+      onslaught_at_ = -1;
+      OpenOnslaught();
+    }
+  }
   if (const uint32_t version = feed_.version(); version != live_version_) {
     live_version_ = version;
     live_ = feed_.Get();
@@ -1028,7 +1057,7 @@ void PcPages::StartHosting(bool listed) {
 
 void PcPages::DrawHost(const Shown& c) {
   host::Plan& p = plan_;
-  look::Title(c.s, MenuText("MAINMENU_MP"), "HOST GAME", 520);
+  look::Title(c.s, MenuText(host::Onslaught(p) ? "MAINMENU_COOP" : "MAINMENU_MP"), "HOST GAME", 520);
   constexpr float x = kLeft, w = 520;
   const host::ServerState& server = host::Server();
   float y = 124;
@@ -1056,6 +1085,13 @@ void PcPages::DrawHost(const Shown& c) {
   }
   if (const int by = value("first", "Round starts with", p.start == 1 ? "1 player" : std::to_string(p.start) + " players")) p.start = std::clamp(p.start + by, 1, host::PlayersOf(p));
   p.start = std::min(p.start, host::PlayersOf(p));
+  if (host::Onslaught(p)) {
+    constexpr const char* kDifficulties[] = {"Casual", "Normal", "Hard", "Hardcore"};
+    if (const int by = value("difficulty", "Difficulty", kDifficulties[std::clamp(p.difficulty, 0, 3)])) p.difficulty = (p.difficulty + by + 4) % 4;
+    if (const int by = value("enemy_health", "Enemies' health", std::to_string(p.enemy_health) + "%")) {
+      p.enemy_health = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 500}, p.enemy_health, by);
+    }
+  }
   if (const int by = value("tickets", "Round length (tickets)", std::to_string(p.tickets) + "%")) {
     p.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, p.tickets, by);
   }
@@ -1519,7 +1555,7 @@ void PcPages::DrawProfile(const Shown& c) {
   bool done = false;
   if (form_.Text("name", kLeft, 124, w - 132, "Player name", name_, 15, "Your name", NameChar, false, &done)) name_changed_ = false, typed_at_ = time;
   const std::string clean = install::CleanPlayerName(name_);
-  const bool can = !clean.empty() && clean != now && !name_changed_;
+  const bool can = !clean.empty() && clean != now && !name_changed_ && import_.empty();
   if (can && !Same(clean, now) && !install::HasKey(clean) && !Same(clean, taken_name_) && time - typed_at_ > 0.8 && !taken_.busy()) {
     if (!taken_name_.empty()) taken_.Remove(taken_name_);
     for (const net::Player& p : taken_.Get()) taken_.Remove(p.name);
@@ -1533,30 +1569,59 @@ void PcPages::DrawProfile(const Shown& c) {
     asking = taken_.busy();
   }
   const bool save = form_.Button("save", kLeft + w - 124, 147, 124, "Save", !can, 'c', 34) || (done && can);
-  if (save && !taken) use(clean);
-  if (save && taken) {
-    Question("This name is taken", "PS Restored has a player named " + clean + " already. Without that player's console.key you cannot play online with this name. Use it anyway?",
-             {"Yes", "No"}, [use, clean](int button) { if (button == 0) use(clean); });
+  if (save && !taken) {
+    // One from before has a key here already, which need not be its first one.
+    if (install::HasKey(clean)) import_ = clean;
+    else use(clean);
   }
-  if (name_changed_) {
+  if (save && taken) {
+    Question("This name is taken", "PS Restored has a player named " + clean + " already. Without that player's console.key you cannot play online with this name. Use it anyway? The game starts again then.",
+             {"Yes", "No"}, [this, clean](int button) { if (button == 0) import_ = clean; });
+  }
+  // A name goes with the key that it was first used with, or PS Restored lets nobody in.
+  if (std::vector<install::FoundKey> found; !import_.empty() && ask_.buttons.empty() && install::FindKeys(import_, found)) {
+    const std::string name = std::exchange(import_, {});
+    const auto start = [use, name] {
+      use(name);
+      install::Restart();
+    };
+    const auto one = std::ranges::find_if(found, [](const install::FoundKey& key) { return key.better; });
+    if (one == found.end()) {
+      start();
+    } else {
+      Question(name + "'s first key was found",
+               one->folder + " has a console.key of " + one->day + (one->named ? " that belongs to " + name : " that may be " + name + "'s") +
+                   (install::HasKey(name) ? ", older than the one here" : "") + ". PS Restored takes a name only with the key it was first used with. Use that one? No plays with the one here. The game starts again either way.",
+               {"Yes", "No", "Cancel"}, [this, start, name, file = one->file](int button) {
+                 if (button > 1) return;
+                 if (button == 0) {
+                   install::TakeFoundKey(name, file);
+                   if (install::KeyTaken() < 0) {
+                     Note("That key could not be used.", true);
+                     return;
+                   }
+                 }
+                 start();
+               });
+    }
+  }
+  if (!import_.empty()) {
+    c.s.WriteWrapped(kLeft, 192, w, "Looking for " + import_ + "'s key on this PC. The game starts again as " + import_ + " when that is done ...", 17, c.note);
+  } else if (name_changed_) {
     c.Fit(kLeft, 192, w, "Saved. The new name is used after a restart.", 17, c.note);
     if (form_.Button("restart", kLeft, 218, w, "Restart the game now", false, 'c', 36)) install::Restart();
   } else if (refused_ && Same(clean, now)) {
     c.s.WriteWrapped(kLeft, 192, w, "PS Restored refused " + now + ": this installation has another console.key than the one the name was first used with. " +
                                         (key_look_ == 1 ? "Looking for that one on this PC ..." : "Choose that one with the button below, or take another name."), 15, c.red);
-    if (!key_look_) {
-      key_look_ = 1;
-      key_at_ = 0;
-      install::LookForKeys(now);
-    } else if (key_look_ == 1 && !install::LookingForKeys() && ask_.buttons.empty()) {
-      const std::vector<install::FoundKey> found = install::FoundKeys();
+    if (!key_look_) key_look_ = 1, key_at_ = 0;
+    if (std::vector<install::FoundKey> found; key_look_ == 1 && ask_.buttons.empty() && install::FindKeys(now, found)) {
       if (key_at_ >= found.size()) {
         key_look_ = 2;
         if (found.empty()) Note("No other installation on this PC has a console.key for " + now + ".", true);
       } else {
         const install::FoundKey& one = found[key_at_++];
         Question(now + "'s key was found",
-                 one.folder + " has a console.key of " + one.day + (one.named ? " that belongs to " + now : " that may be " + now + "'s") + ". Use it here? The game starts again then.",
+                 one.folder + " has a console.key of " + one.day + (one.named ? " that belongs to " + now : " that may be " + now + "'s") + (one.refused ? ". It was refused before" : "") + ". Use it here? The game starts again then.",
                  {"Yes", "No"}, [this, now, file = one.file](int button) {
                    if (button) return;
                    key_look_ = 2;
@@ -1607,10 +1672,13 @@ void PcPages::DrawProfile(const Shown& c) {
   int at = 0;
   for (const std::string& name : names_) {
     if (Same(name, now) || at == 4) continue;
-    if (form_.Button("name" + std::to_string(at), kLeft + float(at % 2) * (half + 8), y + float(at / 2) * 38, half, name, name_changed_, 'c', 34)) {
-      Question(name, "What do you want to do with this name?", {"Import", "Delete", "Cancel"}, [this, use, name](int button) {
+    if (form_.Button("name" + std::to_string(at), kLeft + float(at % 2) * (half + 8), y + float(at / 2) * 38, half, name, name_changed_ || !import_.empty(), 'c', 34)) {
+      // The search takes a moment: it is mostly done when the questions are answered.
+      std::vector<install::FoundKey> soon;
+      (void)install::FindKeys(name, soon);
+      Question(name, "What do you want to do with this name?", {"Import", "Delete", "Cancel"}, [this, name](int button) {
         if (button == 0) {
-          Question("Import " + name, "Play as " + name + " from the next start on, with its own console.key?", {"Yes", "No"}, [use, name](int yes) { if (yes == 0) use(name); });
+          Question("Import " + name, "Play as " + name + ", with its own console.key? The game starts again then.", {"Yes", "No"}, [this, name](int yes) { if (yes == 0) import_ = name; });
         } else if (button == 1) {
           Question("Delete " + name, "Take " + name + " off this PC? Its console.key and its save are put away in the folder save-backups. Without them it cannot play on PS Restored.", {"Yes", "No"},
                    [this, name](int yes) {

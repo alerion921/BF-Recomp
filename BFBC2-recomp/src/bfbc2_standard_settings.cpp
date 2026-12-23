@@ -44,6 +44,8 @@ constexpr Entry kEntries[] = {
     // The game.
     {"bfbc2.bfbc2_fov", "30"},
     {"bfbc2.bfbc2_camera_shake", "0"},
+    {"bfbc2.bfbc2_head_bob", "false"},
+    {"bfbc2.bfbc2_turn_tilt", "false"},
     {"bfbc2.bfbc2_motion_blur", "off"},
     {"bfbc2.bfbc2_foreground_blur", "off"},
     {"bfbc2.bfbc2_icon_size", "0.6"},

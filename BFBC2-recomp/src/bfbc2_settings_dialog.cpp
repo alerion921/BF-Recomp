@@ -224,7 +224,8 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
   switch (start_.Draw(io, !PageOpen(), dialog, !online_.private_levels().empty())) {
     case StartMenu::Choice::kOptions: screen_.Open(0, false); break;
     case StartMenu::Choice::kServers: pc_.OpenMatches(); break;
-    case StartMenu::Choice::kHost: pc_.Open(Page::kHost); break;
+    case StartMenu::Choice::kHost: pc_.OpenHost(); break;
+    case StartMenu::Choice::kHostOnslaught: pc_.OpenOnslaught(); break;
     case StartMenu::Choice::kFriends: pc_.Open(Page::kFriends); break;
     case StartMenu::Choice::kProfile: pc_.Open(Page::kProfile); break;
     case StartMenu::Choice::kFiles: pc_.Open(Page::kFiles); break;

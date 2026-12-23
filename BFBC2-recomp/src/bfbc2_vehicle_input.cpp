@@ -182,6 +182,57 @@ std::vector<std::string> SplitKeys(std::string_view text) {
   return keys;
 }
 
+// The keys that the bindings use, looked at in every drawn frame. The game takes them 30 times a second: a short press
+// that fell between two steps was lost, and so was letting go between two quick presses. Each change now lasts a step.
+struct WatchedKey {
+  bool watched = false, down = false, given = false;
+  int changes = 0;  // since what was given to the last step
+};
+std::array<WatchedKey, 256> g_keys;
+
+bool KeyDown(rex::hid::IInputSystem& in, uint32_t code) {
+  switch (code) {
+    case 0x01: return in.IsButtonDown(rex::MouseButton::kLeft);
+    case 0x02: return in.IsButtonDown(rex::MouseButton::kRight);
+    case 0x04: return in.IsButtonDown(rex::MouseButton::kMiddle);
+    case 0x05: return in.IsButtonDown(rex::MouseButton::kX1);
+    case 0x06: return in.IsButtonDown(rex::MouseButton::kX2);
+    default: return in.IsKeyDown(static_cast<rex::VirtualKey>(code));
+  }
+}
+
+void LookAtKeys(rex::hid::IInputSystem& in) {
+  for (uint32_t code = 0; code < g_keys.size(); ++code) {
+    WatchedKey& key = g_keys[code];
+    if (!key.watched) continue;
+    const bool down = KeyDown(in, code);
+    if (down == key.down) continue;
+    key.down = down;
+    if (++key.changes > 3) key.changes -= 2;
+  }
+}
+
+// One step of the game: each key goes on by one change at most.
+void StepKeys(rex::hid::IInputSystem& in) {
+  LookAtKeys(in);
+  for (WatchedKey& key : g_keys) {
+    if (!key.changes) continue;
+    --key.changes;
+    key.given = !key.given;
+  }
+}
+
+bool KeyHeld(rex::hid::IInputSystem& in, uint32_t code) {
+  if (code >= g_keys.size()) return KeyDown(in, code);
+  WatchedKey& key = g_keys[code];
+  if (!key.watched) {
+    key.watched = true;
+    key.down = key.given = KeyDown(in, code);
+    key.changes = 0;
+  }
+  return key.given;
+}
+
 bool SourceHeld(rex::hid::IInputSystem& in, const rex::InputSource& s) {
   if (s.type == rex::InputSourceType::kMouseWheel) return s.sign > 0 ? g.wheel_up > 0 : g.wheel_down > 0;
   if (s.type != rex::InputSourceType::kKey) return false;  // pad inputs are the controller's
@@ -189,14 +240,7 @@ bool SourceHeld(rex::hid::IInputSystem& in, const rex::InputSource& s) {
     const auto held = static_cast<uint8_t>(in.GetModifiers()), want = static_cast<uint8_t>(s.modifiers);
     if ((held & want) != want) return false;
   }
-  switch (s.code) {
-    case 0x01: return in.IsButtonDown(rex::MouseButton::kLeft);
-    case 0x02: return in.IsButtonDown(rex::MouseButton::kRight);
-    case 0x04: return in.IsButtonDown(rex::MouseButton::kMiddle);
-    case 0x05: return in.IsButtonDown(rex::MouseButton::kX1);
-    case 0x06: return in.IsButtonDown(rex::MouseButton::kX2);
-    default: return in.IsKeyDown(static_cast<rex::VirtualKey>(s.code));
-  }
+  return KeyHeld(in, uint32_t(s.code));
 }
 
 bool Held(rex::hid::IInputSystem& in, size_t action) {
@@ -464,6 +508,10 @@ std::atomic<int64_t> bfbc2::g_score_key{0};
 std::atomic<int> bfbc2::g_place{0};
 std::atomic<int> bfbc2::g_seats{0};
 
+void bfbc2::WatchKeys() {
+  if (auto* in = REX_INPUT()) LookAtKeys(*in);
+}
+
 void bfbc2::SetMenuKeys(bool on) {
   if (g_menu_keys.exchange(on) == on) return;
   if (auto* in = REX_INPUT()) ApplyFeed(*in);
@@ -486,6 +534,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     return;
   }
   StartWatchdog();
+  StepKeys(*in);
 
   const auto now = Clock::now();
   const double dt = std::clamp(std::chrono::duration<double>(now - g.last).count(), 0.0, 0.1);

@@ -27,6 +27,8 @@ struct Plan {
   std::string sky = "map";         // kSkies
   std::string master;              // the master server that lists it, as it was typed; empty: the usual one
   Rule destruction = Rule::kGame, spotting = Rule::kGame, unlocks = Rule::kGame;
+  int difficulty = 1;              // Onslaught's: casual, normal, hard, hardcore
+  int enemy_health = 100;          // Onslaught's enemies', in percent of the difficulty's
   int kicks = 0;                   // team kills until a kick, 0: the game's
 };
 

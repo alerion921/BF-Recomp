@@ -127,6 +127,53 @@ void ReportRates(uint32_t game, bool frontend) {
 
 }  // namespace
 
+namespace {
+// This frame, the campaign runs in whole steps as a match does.
+std::atomic<bool> g_campaign_steps{false};
+}  // namespace
+
+// TU6 82C0A0FC, once per frame, before the server's side and the client's are stepped: ticks are the whole steps of
+// 1/30 s that passed, seconds the frame's time.
+// The campaign has a path of its own: one step per drawn frame, as long as that frame was (client+0xD0 is 0, sub_82C093E8;
+// server+0x1E, sub_82D701F0). On the console that was 1/30 s too. At 200 frames a second whatever counts steps ran seven
+// times as fast (the hand-over of a weapon, how soldiers move and shoot, how long a key has to be down), and walking
+// shook. Both sides know the path of a match as well, with whole steps, and bfbc2_smooth_view.cpp fills in the frames
+// between them.
+void Bfbc2CampaignSteps(PPCRegister& ticks, PPCRegister& game, PPCRegister& seconds) {
+  auto* memory = REX_GUEST_MEMORY();
+  const auto word = [memory](uint32_t address) -> uint32_t {
+    const auto value = memory->Load<rex::be_u32>(address);
+    return value ? static_cast<uint32_t>(*value) : 0;
+  };
+  bool steps = false;
+  if (memory && game.u32 && bfbc2::ReadSetting<bool>("bfbc2.bfbc2_realtime_frames", true)) {
+    constexpr uint32_t kIngame = 3;
+    const uint32_t client = word(game.u32 + 0xB4);
+    // Paused, no time passes: the campaign's own path has something to do then.
+    if (client && word(client + 0xD0) == 0 && word(client + 0xA0) == kIngame && word(client + 0x34) && seconds.f64 > 1e-6) {
+      steps = true;
+      // The time of a pause or of loading comes all at once. The campaign's own path makes at most 1/20 s of it.
+      if (ticks.u32 > 3) ticks.u64 = 3;
+    }
+  }
+  static bool told = false;
+  if (steps && !told) {
+    told = true;
+    REXLOG_INFO("[FrameTiming] the campaign runs in whole steps, as a match does");
+  }
+  g_campaign_steps.store(steps, std::memory_order_release);
+}
+
+// TU6 82C0947C (the client's side) and 82D70350 (the server's): 1 for the campaign's own path.
+void Bfbc2StepPath(PPCRegister& single) {
+  if (g_campaign_steps.load(std::memory_order_acquire)) single.u64 = 0;
+}
+
+// TU6 82DDE38C, Multiplayer Update 3 82DDD4D4. Here only when the slice at hand reaches past the frame's end, so the
+// time added up (f0) is the frame's (f1) and nothing is left to take. The game compared the two and went round again
+// when they were one rounding step apart: with a rest too small to change the sum, for ever.
+void Bfbc2MoveTimeUsed(PPCRegister& used, PPCRegister& frame) { used.f64 = frame.f64; }
+
 void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   const bool realtime = bfbc2::ReadSetting<bool>("bfbc2.bfbc2_realtime_frames", true);
   // Log from the game call site, so the log confirms the client actually
@@ -141,6 +188,7 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
   ReportGameplayVblank(realtime && !frontend);
   bfbc2::g_client_game.store(game.u32, std::memory_order_relaxed);
   ReportRates(game.u32, frontend);
+  if (!frontend) bfbc2::WatchKeys();
   static auto* phase = []() -> rex::Setting<int32_t>* {
     auto found = REX_SETTINGS().Find("bfbc2.client_phase");
     if (!found || (*found)->GetType() != rex::detail::TypeOf<int32_t>()) return nullptr;

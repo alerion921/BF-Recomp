@@ -115,6 +115,10 @@ constexpr std::pair<std::string_view, const char*> kNames[] = {
     {"PC_ROUND_SCORE", "This round"},
     {"PC_SERVER_BROWSER", "Server browser"},
     {"MENU_HOST_GAME", "Host game"},
+    {"MENU_HOST_ONSLAUGHT", "Host with more settings"},
+    {"PC_MORE_SETTINGS", "More settings"},
+    {"PC_MORE_SETTINGS_WHY", "This match runs on the online service, which only takes what is on this page. More settings hosts it on this PC: "
+                             "difficulty, the enemies' health, time of day, everything unlocked and more."},
     {"MENU_FRIENDS_LIST", "Friends"},
     {"MENU_PROFILE", "My profile"},
     {"MENU_GAME_FILES", "Game files"},
@@ -180,6 +184,7 @@ constexpr HintText kHints[] = {
     {"PC_SERVER_BROWSER", "All the servers of PS Restored with map, mode, players and ping, and the matches that players host."},
     {"MENU_MP_PLAY_NOW", "Choose a mode, and the game finds a server with room for you."},
     {"MENU_PLAY_NOW", "Choose a mode, and the game finds a server with room for you."},
+    {"MENU_HOST_ONSLAUGHT", "Onslaught on this PC with your own difficulty, enemies' health, time of day and rules. Alone, for your network or for the internet."},
     {"MENU_HOST_GAME", "Host a match of your own: maps, players, rules and time of day. Alone, for your network or for the internet."},
     {"MENU_FRIENDS_LIST", "Who of your friends plays, and where. Join them, or add players that you met."},
     {"MENU_MP_PLAY_WITH_FRIEND", "The game's own lobby, to get a squad together before a match."},

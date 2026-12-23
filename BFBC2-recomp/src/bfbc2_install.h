@@ -95,10 +95,14 @@ struct FoundKey {
   std::string folder;        // the installation, to show
   std::string day;           // since when the key is there: "21.12.2026"
   bool named = false;        // that installation says that it is the name's
+  bool refused = false;      // PS Restored refused it for this name before
+  bool better = false;       // more likely the one that the name was first used with than the one that is here
+  int64_t time = 0;
 };
-void LookForKeys(const std::string& name);
-bool LookingForKeys();
-std::vector<FoundKey> FoundKeys();
+// True when the search for this name's keys is done, with what was found, the likeliest first. Starts it when needed.
+bool FindKeys(const std::string& name, std::vector<FoundKey>& found);
+// PS Restored let nobody in with the present player's key: it is remembered, so that others are tried before it.
+void KeyRefused(const std::string& name);
 // Takes one of them, as KeyFor and a picked file do (KeyTaken).
 void TakeFoundKey(const std::string& name, const std::filesystem::path& file);
 // Takes a name that is not the present one off the list. Its key and its save go to save-backups\\names.

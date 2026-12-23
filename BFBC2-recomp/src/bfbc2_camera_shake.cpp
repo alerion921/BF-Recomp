@@ -8,10 +8,19 @@
 // f28, f29 and f0, and before any of them is used, Bfbc2CameraShake scales them.
 // The curves keep running as the game made them, so nothing lingers after a
 // shake ends.
+//
+// Two more things move the view, each with a setting of its own (Title Update 6).
+// Walking and running (bfbc2.bfbc2_head_bob): the game has a switch of its own for that,
+// CameraBobbing in the player's profile, on unless it says otherwise, and no menu
+// shows it (asked for at 82DB7EC8, 82E63F44 and 82E6C294). And the tilt of a
+// soldier who turns fast (bfbc2.bfbc2_turn_tilt): sub_82C6D850 gives it the speed (f1) and the direction
+// (f2), and it goes back to level by itself when there is none.
 #include "bfbc2_recomp_init.h"
 
 #include <algorithm>
 #include <cmath>
+
+#include <rex/ppc/recompiled_code.h>
 
 #include "bfbc2_settings_access.h"
 
@@ -35,3 +44,22 @@ void Bfbc2CameraShake(PPCRegister& yaw, PPCRegister& roll, PPCRegister& pitch) {
   roll.f64 = Scaled(roll.f64, scale);
   pitch.f64 = Scaled(pitch.f64, scale);
 }
+
+#ifdef BFBC2_TU6_EFFECTS
+// (the profile's options, a name, what it is without an entry)
+REX_EXTERN(__imp__sub_82DE10D0);
+REX_HOOK_RAW(sub_82DE10D0) {
+  constexpr uint32_t kCameraBobbing = 0x82A17DC8;  // the name itself
+  if (ctx.r4.u32 == kCameraBobbing && !bfbc2::ReadSetting<bool>("bfbc2.bfbc2_head_bob", true)) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_82DE10D0(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_82DDA6A8);
+REX_HOOK_RAW(sub_82DDA6A8) {
+  if (!bfbc2::ReadSetting<bool>("bfbc2.bfbc2_turn_tilt", true)) ctx.f1.f64 = ctx.f2.f64 = 0.0;
+  __imp__sub_82DDA6A8(ctx, base);
+}
+#endif

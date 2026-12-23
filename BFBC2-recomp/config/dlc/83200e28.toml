@@ -1,6 +1,35 @@
 longjmp_address = 0x83207D90
 setjmp_address = 0x83207AC0
 
+# The client's player movement (sub_82DDD3A8) takes time slices off a list until they add up to this frame's time. A
+# slice that is used only partly ends that; its rest is worked out in single precision, and the sum could stay one
+# rounding step short for ever: black picture, the main thread at 100 % (campaign, 23 Dec 2026, bfbc2_hang_report.txt).
+[[midasm_hook]]
+address = 0x82DDD4D4
+name = "Bfbc2MoveTimeUsed"
+registers = ["f0", "f1"]
+after_instruction = false
+
+# The campaign in whole steps of 1/30 s, as a match (src/bfbc2_frame_timing.cpp): r27 the steps, r28 the game, f31
+# the frame's time; then what chooses the path on the client's side (r26) and the server's (r29).
+[[midasm_hook]]
+address = 0x82C0A3BC
+name = "Bfbc2CampaignSteps"
+registers = ["r27", "r28", "f31"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C0973C
+name = "Bfbc2StepPath"
+registers = ["r26"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D705E8
+name = "Bfbc2StepPath"
+registers = ["r29"]
+after_instruction = false
+
 # Soldier aim after the stick curve, before the game's yaw wrap and pitch limits.
 [[midasm_hook]]
 address = 0x82C70A08

@@ -94,6 +94,8 @@ REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_fov, 0.0, "BFBC2",
 REXCVAR_DEFINE_DOUBLE(bfbc2_camera_shake, 1.0, "BFBC2",
                       "Camera shake strength from hits and blasts (1 the game's own, 0 none)")
     .range(0.0, 2.0);
+REXCVAR_DEFINE_BOOL(bfbc2_head_bob, true, "BFBC2", "The view bobs when the soldier walks and runs");
+REXCVAR_DEFINE_BOOL(bfbc2_turn_tilt, true, "BFBC2", "The view tilts when the soldier turns fast");
 REXCVAR_DEFINE_STRING(bfbc2_shadows, "game", "BFBC2",
                       "Game shadows on or off (game keeps Render.ShadowsEnable as configured)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -103,6 +105,12 @@ REXCVAR_DEFINE_STRING(bfbc2_nice_shadows, "game", "BFBC2",
 REXCVAR_DEFINE_DOUBLE(bfbc2_shadow_distance, 0.0, "BFBC2",
                       "WorldRender.ShadowmapViewDistance (0 keeps the game's own value)")
     .range(0.0, 400.0)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(bfbc2_reflections, "game", "BFBC2",
+                      "The world in shiny surfaces: off or game")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(bfbc2_blood, "more", "BFBC2",
+                      "Blood on hits: off, game (small and nearly black) or more (redder, larger, longer)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(bfbc2_motion_blur, "game", "BFBC2",
                       "Game motion blur (game keeps Render.BlurEnable as configured)")
@@ -274,6 +282,8 @@ std::vector<std::string> GameGraphicsSettingsDirectives() {
     std::snprintf(line, sizeof(line), "WorldRender.ShadowmapViewDistance %.1f", shadow_distance);
     lines.emplace_back(line);
   }
+  // Not WorldRender.ReflectionCubemapSize: twice the size takes four times the memory, and the campaign has none left
+  // (sp_01 crashed with 256 after two minutes, 23 Dec 2026).
   choice(REXCVAR_GET(bfbc2_motion_blur), "Render.BlurEnable");
   choice(REXCVAR_GET(bfbc2_foreground_blur), "Render.ForegroundBlurEnable");
   choice(REXCVAR_GET(bfbc2_plant_wind), "Overgrowth.WindEnable");
@@ -403,6 +413,7 @@ void SettleInstallation() {
   install::SetLayout(layout);
   if (bfbc2::host::ServerMode()) return;
   bfbc2::standard::Apply();
+  if (REXCVAR_GET(bfbc2_reflections) == "fine") rex::cvar::SetFlagByName("bfbc2_reflections", "game");  // there for one day
 
   const std::string name = REXCVAR_GET(user_profile_name);
   rex::cvar::SetFlagByName("user_profile_given", name);

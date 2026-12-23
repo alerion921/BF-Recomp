@@ -1575,6 +1575,8 @@ void ResolveClears(const Command& c, HostTarget* source, const Blitter::Rect& co
   }
 }
 
+uint32_t LevelSize(uint32_t size, uint32_t level) { return std::max(size >> level, 1u); }
+
 // Resolve(dev, flags, srcRect*, destTexture, destPoint*, level, slice, clearColor*, Z (f1), stencil, ...).
 // flags: 0-3 = RT0-3, 4 = depth; 0x10-0x80 = one sample (fragment 0-3) instead of the average; 0x100, 0x200:
 // clear the color, the depth and stencil afterwards (ResolveClears).
@@ -2240,7 +2242,10 @@ void ExecuteResolve(const Command& c) {
       if (c.r[1] & 0x300) ResolveClears(c, source, copied);
     }
   } clears{c, source, copied};
-  if (!source || !c.has_texture || level) {
+  // The smaller levels of a cube are written too: a game softens its reflections in them. Without them each surface had
+  // the sharpest one, however rough it is.
+  const bool cube_level = level && c.has_texture && ((c.fetch[5] >> 9) & 3) == uint32_t(rex::xenos::DataDimension::kCube);
+  if (!source || !c.has_texture || (level && !cube_level)) {
     ++g_stats.skipped_resolves;
     return;
   }
@@ -2290,9 +2295,14 @@ void ExecuteResolve(const Command& c) {
   const bool reduced_variant = g_pair_views && source->reduced && width == g_profile->output_width &&
                                height == g_profile->output_height;
   // A volume at scale 1 (a light volume's few texels, sampled by position, not by the screen's pixels).
-  ResolvedTexture* target = g_resolved.GetOrCreate(address, format, width, height, slices, cube, source->shadow,
-                                                   source->native || volume, reduced_variant && !volume, volume);
-  ITextureView* target_view = target ? target->SliceView(slice) : nullptr;
+  // A smaller level goes into the texture that its largest one was written to.
+  ResolvedTexture* target = cube_level ? g_resolved.FindNewest(address, true)
+                                       : g_resolved.GetOrCreate(address, format, width, height, slices, cube, source->shadow,
+                                                                source->native || volume, reduced_variant && !volume, volume);
+  if (cube_level && target && (target->guest_format != format || target->guest_width != width || target->guest_height != height)) {
+    target = nullptr;
+  }
+  ITextureView* target_view = target ? target->SliceView(slice, level) : nullptr;
   if (!target_view) {
     ++g_stats.skipped_resolves;
     return;
@@ -2310,9 +2320,9 @@ void ExecuteResolve(const Command& c) {
   }
   // Clip to both textures, in guest pixels.
   from.width = std::min({from.width, source->guest_width - std::min(source->guest_width, uint32_t(from.x)),
-                         target->guest_width - std::min(target->guest_width, uint32_t(to.x))});
+                         LevelSize(target->guest_width, level) - std::min(LevelSize(target->guest_width, level), uint32_t(to.x))});
   from.height = std::min({from.height, source->guest_height - std::min(source->guest_height, uint32_t(from.y)),
-                          target->guest_height - std::min(target->guest_height, uint32_t(to.y))});
+                          LevelSize(target->guest_height, level) - std::min(LevelSize(target->guest_height, level), uint32_t(to.y))});
   to.width = from.width;
   to.height = from.height;
   copied = from;
@@ -2363,8 +2373,8 @@ void ExecuteResolve(const Command& c) {
   }
   from.width = std::min(from.width, source->width - std::min(source->width, uint32_t(from.x)));
   from.height = std::min(from.height, source->height - std::min(source->height, uint32_t(from.y)));
-  to.width = std::min(to.width, target->width - std::min(target->width, uint32_t(to.x)));
-  to.height = std::min(to.height, target->height - std::min(target->height, uint32_t(to.y)));
+  to.width = std::min(to.width, LevelSize(target->width, level) - std::min(LevelSize(target->width, level), uint32_t(to.x)));
+  to.height = std::min(to.height, LevelSize(target->height, level) - std::min(LevelSize(target->height, level), uint32_t(to.y)));
   if (!scaled) {
     from.width = to.width = std::min(from.width, to.width);
     from.height = to.height = std::min(from.height, to.height);
@@ -2431,6 +2441,13 @@ void ExecuteResolve(const Command& c) {
   Record([srv = source->srv, kind, from, view = target_view, to, options](IDeviceContext* context) {
     g_blit.Copy(context, srv, kind, from, view, to, options);
   });
+  if (cube && target->LevelWritten(slice, level)) g_resolved.ViewsChanged();
+  if (cube_level) {
+    g_resolved.MarkUsed(target);
+    if (g_draw) g_draw->TargetsChanged();
+    ++g_stats.resolves;
+    return;
+  }
   if (dump_resolves) {
     if (target->texture && !source->depth) {
       uint64_t fr = g_device->frames_presented();

@@ -64,6 +64,8 @@ void Limit(Plan& p) {
   p.tickets = std::clamp(p.tickets, 10, 1000);
   p.rate = p.rate > 30 ? 60 : std::max(p.rate, 0);
   p.kicks = std::clamp(p.kicks, 0, 50);
+  p.difficulty = std::clamp(p.difficulty, 0, 3);
+  p.enemy_health = std::clamp(p.enemy_health, 25, 500);
   std::erase_if(p.maps, [](const std::string& m) { return !GoodMap(m); });
   if (p.maps.size() > 32) p.maps.resize(32);
   if (std::ranges::find(Skies(), p.sky, [](const Sky& s) { return std::string_view(s.id); }) == Skies().end()) p.sky = "map";
@@ -192,6 +194,8 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "spotting") p.spotting = RuleOf(value);
     else if (key == "unlocks") p.unlocks = RuleOf(value);
     else if (key == "kicks") p.kicks = number;
+    else if (key == "difficulty") p.difficulty = number;
+    else if (key == "enemy_health") p.enemy_health = number;
   }
   Limit(p);
   return p;
@@ -214,7 +218,8 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
   out << "dedicated=" << int(p.dedicated) << "\nwhere=" << int(p.where) << "\nport=" << p.port << "\nbeacon=" << p.beacon
       << "\nplayers=" << p.players << "\nstart=" << p.start << "\ntickets=" << p.tickets << "\nrate=" << p.rate
       << "\nsky=" << p.sky << "\ndestruction=" << RuleText(p.destruction) << "\nspotting=" << RuleText(p.spotting)
-      << "\nunlocks=" << RuleText(p.unlocks) << "\nkicks=" << p.kicks << '\n';
+      << "\nunlocks=" << RuleText(p.unlocks) << "\nkicks=" << p.kicks
+      << "\ndifficulty=" << p.difficulty << "\nenemy_health=" << p.enemy_health << '\n';
   return bool(out.flush());
 }
 
@@ -267,6 +272,8 @@ void Publish(const Plan& p) {
   hosting.round = 0;
   hosting.port = p.port;
   hosting.tickets = p.tickets;
+  hosting.difficulty = Onslaught(p) ? 3 + std::clamp(p.difficulty, 0, 3) : -1;
+  hosting.enemy_health = Onslaught(p) ? p.enemy_health : 100;
   hosting.only_here = p.where == Where::kThisPc;
   if (ServerMode()) GetUiBridge().tick_rate = p.rate > 30 ? p.rate : 0;
   hosting.on = true;

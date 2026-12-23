@@ -202,7 +202,8 @@ saved for the next launch from the launcher or F1.
 The BC2 game-setting controls are written into the launch-time copy of
 `XenonGameSettings.cfg`; changing them requires restarting BC2.
 
-BC2 does not include BF1943 and BC1's blood toggle, HDR, ultrawide HUD, ray
+BC2 has blood effects of its own; `bfbc2_blood` (off, game, more) changes them.
+It does not include BF1943 and BC1's HDR, ultrawide HUD, ray
 tracing, or water and other atmosphere controls. Its fog, cloud, sky, sun and
 ambient rain and snow controls affect BC2's own weather rendering.
 

@@ -240,6 +240,12 @@ void StartMenu::Build(bool from_game, bool hosting) {
     after = list.insert(after, {"MENU_FRIENDS_LIST", "pc-friends", {}, 0, 0, Choice::kFriends});
     if (hosting) list.insert(after, {"MENU_HOST_GAME", "pc-host", {}, 0, 0, Choice::kHost});
   }
+  // The game's two pages that make an Onslaught match have little to choose: ours has the rest.
+  if (const auto it = std::ranges::find(headings_, "MAINMENU_COOP", &Heading::key); hosting && it != headings_.end()) {
+    auto& list = it->entries;
+    const auto after = std::ranges::find_if(list, [](const Entry& e) { return e.name == "MENU_COOP_LEADERBOARDS"; });
+    list.insert(after, {"MENU_HOST_ONSLAUGHT", "pc-host-onslaught", {}, 0, 0, Choice::kHostOnslaught});
+  }
   // Vietnam, which the game has only when it is installed, right under multiplayer.
   if (const auto mp = std::ranges::find(headings_, "MAINMENU_MP", &Heading::key),
       nam = std::ranges::find(headings_, "MAINMENU_NAM", &Heading::key);

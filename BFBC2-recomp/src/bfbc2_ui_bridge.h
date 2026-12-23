@@ -155,6 +155,8 @@ struct UiBridge {
     int map_count = 0, map = 0;             // the one that is played
     std::atomic<int> port{0};               // the server's own UDP port
     std::atomic<int> tickets{100};          // of the level's own, in percent
+    std::atomic<int> difficulty{-1};        // Onslaught's, 3 to 6 (bfbc2_server.cpp); -1: as it is
+    std::atomic<int> enemy_health{100};     // Onslaught's enemies', in percent
     std::atomic<int> round{0};              // counted at each change of the map
     std::atomic<bool> only_here{false};     // nobody but this PC gets in
   };
@@ -337,6 +339,8 @@ struct UiBridge {
   std::atomic<uint32_t> updates{0};
   // The game was asked to compare with friends: it knows none, the page of ours does.
   std::atomic<bool> compare_asked{false};
+  // More settings than the game's page for an Onslaught match has: the host page, once the game's page is left.
+  std::atomic<bool> onslaught_asked{false};
   // PS Restored refused the player's name and key: the box that says so was shown.
   std::atomic<bool> login_refused{false};
   // The clan tag, its letters in one number (0: none): the one that the game has, and one to give it.

@@ -48,7 +48,7 @@ class MenuBackdrop {
 // loads is carried out when it is ready.
 class StartMenu {
  public:
-  enum class Choice { kNone, kOptions, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits };
+  enum class Choice { kNone, kOptions, kServers, kHost, kHostOnslaught, kFriends, kProfile, kFiles, kQuit, kCredits };
 
   // from_start: also while the game loads (the intro is skipped, nothing of it would be covered).
   void Start(const std::filesystem::path& game_root, bool from_start);

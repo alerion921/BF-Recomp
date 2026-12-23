@@ -1,8 +1,9 @@
 // Compiled into Game and GameDlc. Two hooks run once per client frame: after the
 // simulation, and where the game hands the world camera to its renderer.
 //
-// The campaign simulates once per frame, but a match (multiplayer, Onslaught)
-// simulates 30 ticks a second and leaves the camera where the last tick put it.
+// A match (multiplayer, Onslaught), and the campaign since it runs the same way
+// (Bfbc2CampaignSteps, bfbc2_frame_timing.cpp), simulates 30 ticks a second and
+// leaves the camera where the last tick put it.
 // Between ticks this moves the rendered view only: from the previous tick's
 // place to the last one's. On foot it also turns by the mouse counts that the
 // next tick will add to the aim. The game's own camera, aim and network state
@@ -173,7 +174,7 @@ bfbc2::CameraFrame bfbc2::PreviousCamera(const CameraFrame& camera) {
 }
 
 // Once per client frame, after the simulation and before anything is drawn.
-// r26: 1 when the game simulates one step per frame, which is the campaign.
+// r26: 1 when the game simulates one step per frame: the campaign paused or loading, and the menu.
 // r27: the ticks that a match has just simulated.
 void Bfbc2ClientStep(PPCRegister& single_step, PPCRegister& ticks) {
   static double ticks_per_frame = 1;

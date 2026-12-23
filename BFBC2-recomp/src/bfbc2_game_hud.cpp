@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -587,13 +588,10 @@ void PollExtra(Apt& apt, UiBridge& bridge, uint32_t root, uint32_t game, bool le
         now.credits_fade[side] = all * std::min(1.f, float(frame - 1) / 9) * std::min(1.f, float(101 - frame) / 24);
         if (frame < 8) {
           const size_t mark = apt.Mark();
-          const uint32_t fields = apt.Member(column, "fields");
-          for (int i = 0; i < 10; ++i) {
-            const uint32_t row = apt.Member(fields, "cr" + std::to_string(9 - i));
-            // A row that no name was put in yet has the words it was drawn with.
-            const std::string words = Plain(apt.Caption(apt.Member(row, "textBox")));
-            Copy(kept[side][i], sizeof(kept[side][i]), words == "the text" ? std::string() : words);
-          }
+          // The list's own rows: names of texts (SP01_CREDITS_...). Its text boxes get them later than they are looked at
+          // here, and have the words they were drawn with ("the text") until then.
+          const uint32_t rows = apt.Member(apt.Member(apt.Member(column, "fields"), "crlist"), "_data");
+          for (int i = 0; i < 10; ++i) Copy(kept[side][i], sizeof(kept[side][i]), Plain(apt.String(apt.At(rows, i))));
           apt.Release(mark);
         }
         std::memcpy(now.credits[side], kept[side], sizeof(kept[side]));
@@ -991,6 +989,11 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
 // after the enemy fell. The hit and the enemy's fall come with the state of the world, in the same update. So an enemy
 // who falls in the moment that a hit of ours is told is ours, and the message about it later is not shown again.
 //
+// Both wait in the buffer that smooths the others' movement, though, and a bullet that only the server saw hit gave no
+// mark until its message. The update itself is read before that: a soldier's health, and behind it the number of the
+// player who hurt him last (the server's soldier keeps it at +0x178, sub_82CBB7E0, and sends it in sub_82CB1488). So the
+// mark of a kill comes when the update does (sub_82E8C458), for the own kills only; the rest is for what it leaves out.
+//
 // "uCHit" itself is late by the way to the server and back, too: the server tells the soldier when and whom he hit last,
 // and the HUD looks at that. But the own bullets fly on this side as well, and the game knows here at once what each one
 // runs into (sub_82CF1388): an enemy soldier is a hit then, and he is the one whose fall is ours.
@@ -1003,7 +1006,7 @@ struct KillWatch {
     bool alive = false;
   };
   std::array<Player, 64> players{};
-  Clock::time_point polled{}, hit{}, fell{}, told{};
+  Clock::time_point polled{}, looked{}, hit{}, fell{}, told{};
   int early = 0;  // shown before their message
   // The soldiers that own bullets ran into, and when.
   struct Struck {
@@ -1013,11 +1016,26 @@ struct KillWatch {
   std::array<Struck, 8> struck{};
   Clock::time_point seen{};  // the last of them
   std::mutex mutex;          // bullets fly in another step of the game than the one that draws the HUD
+  // The AI's soldiers are not players: all soldiers that are there, and whether each was alive at the last look.
+  struct Soldier {
+    bool alive = false, enemy = false;  // enemy: as long as he lived, a fallen one may have no side
+    uint32_t look = 0;
+  };
+  std::unordered_map<uint32_t, Soldier> soldiers;
+  uint32_t look = 0;
+  bool WasAlive(uint32_t soldier) {
+    std::lock_guard lock(mutex);
+    const auto it = soldiers.find(soldier);
+    return it != soldiers.end() && it->second.alive;
+  }
 
-  void Strike(uint32_t soldier) {
+  // told: the mark is shown by the game's own word (the campaign, where that comes at once).
+  void Strike(uint32_t soldier, bool told_by_game = false) {
     std::lock_guard lock(mutex);
     const auto now = Clock::now();
-    seen = now;
+    // Dead by the server's word already, he only did not fall yet.
+    if (const auto it = updates.find(soldier); it != updates.end() && it->second.fallen && now - it->second.fell < std::chrono::seconds(5)) return;
+    if (!told_by_game) seen = now;
     Struck* to = &struck[0];
     for (Struck& s : struck) {
       if (s.soldier == soldier) {
@@ -1027,7 +1045,7 @@ struct KillWatch {
       if (s.at < to->at) to = &s;
     }
     *to = {soldier, now};
-    if (g_bridge) g_bridge->sight_hits.fetch_add(1);
+    if (g_bridge && !told_by_game) g_bridge->sight_hits.fetch_add(1);
   }
   bool TakeStruck(uint32_t soldier, Clock::time_point now) {
     std::lock_guard lock(mutex);
@@ -1042,13 +1060,74 @@ struct KillWatch {
   // The server's word on hits that were shown already.
   bool Known() {
     std::lock_guard lock(mutex);
-    return Clock::now() - seen < std::chrono::milliseconds(500);
+    return Clock::now() - std::max(seen, shown) < std::chrono::milliseconds(500);
   }
 
-  void Kill(Clock::time_point now) {
-    hit = fell = {};
-    told = now;
-    ++early;
+  // What the server's updates said of each soldier (sub_82E8C458 below).
+  struct Update {
+    float health = 0;
+    bool known = false, fallen = false;
+    Clock::time_point fell{}, at{};
+  };
+  std::unordered_map<uint32_t, Update> updates;
+  Clock::time_point shown{};  // the last hit that was marked by an update
+  void Arrive(uint32_t soldier, float health, bool mine) {
+    const auto now = Clock::now();
+    bool kill = false, hit = false;
+    {
+      std::lock_guard lock(mutex);
+      Update& last = updates[soldier];
+      if (health <= 0) {
+        // Told again, or another soldier at the same place of the memory.
+        if (!last.fallen || now - last.fell > std::chrono::seconds(5)) {
+          kill = mine;
+          last.fell = now;
+        }
+        last.fallen = true;
+        for (Struck& s : struck) {
+          if (s.soldier == soldier) s = {};
+        }
+      } else {
+        hit = mine && (!last.known || health < last.health);
+        last.fallen = false;
+      }
+      last.health = health;
+      last.known = true;
+      last.at = now;
+      if (updates.size() > 256) std::erase_if(updates, [&](const auto& u) { return now - u.second.at > std::chrono::seconds(60); });
+    }
+    if (kill) {
+      Kill(now, "the server's update");
+    } else if (hit && !Known()) {
+      {
+        std::lock_guard lock(mutex);
+        shown = now;
+      }
+      if (g_bridge) g_bridge->sight_hits.fetch_add(1);
+    }
+  }
+  // An update told of this fall, and whose it was: seeing him fall says nothing new.
+  bool Settled(uint32_t soldier, Clock::time_point now) {
+    std::lock_guard lock(mutex);
+    const auto it = updates.find(soldier);
+    return it != updates.end() && it->second.fallen && now - it->second.fell < std::chrono::seconds(5);
+  }
+
+  // How long the mark of a kill took, the first ones of a run: from the last own bullet that hit somebody.
+  void Report(const char* how) {
+    static std::atomic<int> lines{0};
+    if (seen == Clock::time_point{} || lines.fetch_add(1) >= 24) return;
+    REXLOG_INFO("[HitMarker] a kill, by {}, {} ms after the bullet hit", how, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - seen).count());
+  }
+
+  void Kill(Clock::time_point now, const char* how = "the enemy's fall") {
+    {
+      std::lock_guard lock(mutex);
+      Report(how);
+      hit = fell = {};
+      told = shown = now;  // the server's word on the shot that killed is no new hit
+      ++early;
+    }
     if (g_bridge) g_bridge->sight_kills.fetch_add(1);
   }
   void Hit() {
@@ -1057,11 +1136,16 @@ struct KillWatch {
     if (now - fell < kTogether) Kill(now);
   }
   void Message() {
-    if (early > 0 && Clock::now() - told < std::chrono::seconds(3)) {
-      --early;
-      return;
+    {
+      std::lock_guard lock(mutex);
+      if (early > 0 && Clock::now() - told < std::chrono::seconds(3)) {
+        --early;
+        Report("the server's message (shown already)");
+        return;
+      }
+      early = 0;
+      Report("the server's message");
     }
-    early = 0;
     if (g_bridge) g_bridge->sight_kills.fetch_add(1);
   }
 };
@@ -1094,10 +1178,15 @@ static void WatchKills(PPCContext& from, uint8_t* base) {
   };
   const uint32_t side = Word(base, own + 0x30);
   const uint32_t count = std::min<uint32_t>(Word(base, list + 4), uint32_t(watch.players.size()));
-  for (uint32_t i = 0; i < count; ++i) {
+  // By who he is, not by his place: one who leaves moves all after him, and the AI's leave when they fall.
+  const auto before = watch.players;
+  for (uint32_t i = 0; i < uint32_t(watch.players.size()); ++i) {
     auto& player = watch.players[i];
-    const uint32_t object = Word(base, all + 4 * i);
-    if (object != player.object) player = {object, 0, false};
+    const uint32_t object = i < count ? Word(base, all + 4 * i) : 0;
+    if (object != player.object) {
+      const auto was = std::ranges::find(before, object, &bfbc2::hud::KillWatch::Player::object);
+      player = object && was != before.end() ? *was : bfbc2::hud::KillWatch::Player{object, 0, false};
+    }
     if (!object || object == own) continue;
     const uint32_t soldier = call(object, 0x34);
     bool alive = false;
@@ -1106,13 +1195,66 @@ static void WatchKills(PPCContext& from, uint8_t* base) {
       (void)call(soldier + 0x2C, 8);
       alive = ctx.f1.f64 > 0;
     }
-    if (player.alive && !alive && Word(base, object + 0x30) != side) {
+    if (player.alive && !alive && Word(base, object + 0x30) != side && !watch.Settled(player.soldier, now)) {
       watch.fell = now;
       if (watch.TakeStruck(player.soldier, now) || now - watch.hit < watch.kTogether) watch.Kill(now);
     }
     player.alive = alive;
     if (alive) player.soldier = soldier;
   }
+}
+
+// The same for soldiers without a player, the AI's in the campaign and in Onslaught: the client's list of its soldiers. sub_82CED8F0's object has the world at +4, that one the
+// lists of its entities at +4 -> +0x30A4: begin and end, 16 bytes for each class by its number (+0x1C), as sub_831F1820 and
+// sub_831EF250 walk them.
+static void WatchSoldiers(PPCContext& from, uint8_t* base) {
+  using bfbc2::hud::Word;
+  constexpr uint32_t kSoldierClass = 0x83D18780;
+  auto& watch = bfbc2::hud::g_kills;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - watch.looked < std::chrono::milliseconds(8)) return;
+  watch.looked = now;
+  PPCContext ctx = from;
+  ctx.r1.u64 = (from.r1.u32 - 512) & ~15u;
+  sub_82CED8F0(ctx, base);
+  const uint32_t client = ctx.r3.u32, players = client ? Word(base, client + 0x2C) : 0, own = players ? Word(base, players + 0xB4) : 0;
+  const uint32_t world = client ? Word(base, client + 4) : 0, entities = world ? Word(base, world + 4) : 0;
+  const uint32_t lists = entities ? Word(base, entities + 0x30A4) : 0;
+  if (!own || !lists) return;
+  const auto call = [&](uint32_t object, uint32_t slot) -> uint32_t {
+    ctx.r3.u64 = object;
+    const uint32_t functions = Word(base, object), function = functions ? Word(base, functions + slot) : 0;
+    if (!function) return 0;
+    ctx.ctr.u64 = function;
+    REX_CALL_INDIRECT_FUNC(function);
+    return ctx.r3.u32;
+  };
+  const uint32_t me = call(own, 0x34);
+  if (!me) return;
+  const uint32_t side = call(me + 0x3C, 4);
+  const uint32_t list = lists + 16 * (Word(base, kSoldierClass + 0x1C) >> 16);
+  const uint32_t begin = Word(base, list), end = Word(base, list + 4);
+  if (!begin || end < begin || end - begin > 4 * 512) return;
+  ++watch.look;
+  for (uint32_t at = begin; at < end; at += 4) {
+    const uint32_t soldier = Word(base, at);
+    if (!soldier || soldier == me) continue;
+    ctx.f1.f64 = 0;
+    (void)call(soldier + 0x2C, 8);
+    const bool alive = ctx.f1.f64 > 0, enemy = alive && call(soldier + 0x3C, 4) != side;
+    bool fell = false;
+    {
+      std::lock_guard lock(watch.mutex);
+      auto& known = watch.soldiers[soldier];
+      fell = known.alive && known.enemy && !alive;
+      known = {alive, enemy, watch.look};
+    }
+    if (!fell || watch.Settled(soldier, now)) continue;
+    watch.fell = now;
+    if (watch.TakeStruck(soldier, now) || now - watch.hit < watch.kTogether) watch.Kill(now);
+  }
+  std::lock_guard lock(watch.mutex);
+  std::erase_if(watch.soldiers, [&](const auto& entry) { return entry.second.look != watch.look; });
 }
 
 // What a bullet of this side runs into: r3 the bullet (ClientBulletEntity), r4 the contact, with the body at +0x20 and the
@@ -1144,6 +1286,8 @@ static uint32_t StruckEnemy(PPCContext& from, uint8_t* base) {
   if (!own || !owner || call(owner, 4) != own) return 0;
   const uint32_t me = call(own, 0x34);
   if (!me || me == entity || call(me + 0x3C, 4) == call(entity + 0x3C, 4)) return 0;
+  // The campaign's server is this program and moves first: the soldier can have fallen in this very step.
+  if (bfbc2::hud::g_bridge && bfbc2::hud::g_bridge->campaign.load(std::memory_order_relaxed)) return bfbc2::hud::g_kills.WasAlive(entity) ? entity : 0;
   ctx.f1.f64 = 0;
   (void)call(entity + 0x2C, 8);
   return ctx.f1.f64 > 0 ? entity : 0;
@@ -1151,10 +1295,46 @@ static uint32_t StruckEnemy(PPCContext& from, uint8_t* base) {
 
 REX_EXTERN(__imp__sub_82CF1388);
 REX_HOOK_RAW(sub_82CF1388) {
-  if (bfbc2::hud::g_bridge && !bfbc2::hud::g_bridge->campaign.load(std::memory_order_relaxed)) {
-    if (const uint32_t soldier = StruckEnemy(ctx, base)) bfbc2::hud::g_kills.Strike(soldier);
+  if (bfbc2::hud::g_bridge) {
+    if (const uint32_t soldier = StruckEnemy(ctx, base)) bfbc2::hud::g_kills.Strike(soldier, bfbc2::hud::g_bridge->campaign.load(std::memory_order_relaxed));
   }
   __imp__sub_82CF1388(ctx, base);
+}
+
+// A soldier's update from the server goes into his buffer: r3 that one, the soldier's at +0x1C8; r5 the update. Its
+// health is at +0x20 as it is, the number of who hurt him last at +0x28 (-1: nobody), both there when +0x164 has the bit.
+// The number is the place in the list of the players (sub_82CE6A80).
+REX_EXTERN(__imp__sub_82E8C458);
+REX_HOOK_RAW(sub_82E8C458) {
+  using bfbc2::hud::Word;
+  if (bfbc2::hud::g_bridge && !bfbc2::hud::g_bridge->campaign.load(std::memory_order_relaxed) && ctx.r5.u32 &&
+      (Word(base, ctx.r5.u32 + 0x164) & 0x02000000)) {
+    const uint32_t soldier = ctx.r3.u32 - 0x1C8, from = Word(base, ctx.r5.u32 + 0x28);
+    const float health = std::bit_cast<float>(Word(base, ctx.r5.u32 + 0x20));
+    PPCContext call = ctx;
+    call.r1.u64 = (ctx.r1.u32 - 512) & ~15u;
+    sub_82CED8F0(call, base);
+    const uint32_t list = call.r3.u32 ? Word(base, call.r3.u32 + 0x2C) : 0;
+    const uint32_t own = list ? Word(base, list + 0xB4) : 0, all = list ? Word(base, list + 0xB8) : 0;
+    if (own && all && health == health) {
+      bool mine = from < Word(base, list + 4) && Word(base, all + 4 * from) == own;
+      if (mine) {
+        // Not oneself, and nobody of the own side.
+        const auto ask = [&](uint32_t object, uint32_t slot) -> uint32_t {
+          const uint32_t functions = Word(base, object), function = functions ? Word(base, functions + slot) : 0;
+          if (!function) return 0;
+          call.r3.u64 = object;
+          call.ctr.u64 = function;
+          PPCContext& ctx = call;
+          REX_CALL_INDIRECT_FUNC(function);
+          return ctx.r3.u32;
+        };
+        mine = ask(own, 0x34) != soldier && ask(soldier + 0x3C, 4) != Word(base, own + 0x30);
+      }
+      bfbc2::hud::g_kills.Arrive(soldier, health, mine);
+    }
+  }
+  __imp__sub_82E8C458(ctx, base);
 }
 
 REX_EXTERN(__imp__sub_82EA5290);
@@ -1178,7 +1358,11 @@ REX_HOOK_RAW(sub_82EA6C40) {
 // (menu/minimap/icons_data, loaded by sub_82D878C0) at +0x275A4, the list itself 4 bytes on.
 REX_EXTERN(__imp__sub_82D98BA0);
 REX_HOOK_RAW(sub_82D98BA0) {
-  if (bfbc2::hud::g_bridge && !bfbc2::hud::g_bridge->campaign.load()) WatchKills(ctx, base);
+  if (bfbc2::hud::g_bridge) {
+    // Whichever sees an enemy fall first takes the hit with it, so a kill is marked once.
+    WatchSoldiers(ctx, base);
+    if (!bfbc2::hud::g_bridge->campaign.load()) WatchKills(ctx, base);
+  }
   if (const uint32_t hud = bfbc2::hud::Word(base, ctx.r3.u32)) bfbc2::hud::SizeIcons(base, bfbc2::hud::Word(base, hud + 0x275A4 + 4));
   __imp__sub_82D98BA0(ctx, base);
 }

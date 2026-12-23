@@ -52,7 +52,10 @@
         "async_shader_compilation": "false",
         "bfbc2_fov": "30.0",
         "bfbc2_camera_shake": "0.0",
+        "bfbc2_head_bob": "false",
+        "bfbc2_turn_tilt": "false",
         "bfbc2_motion_blur": "\"off\"",
+        "bfbc2_blood": "\"more\"",
         "bfbc2_foreground_blur": "\"off\"",
         "bfbc2_icon_size": "0.6",
         "bfbc2_menu_fps": "0",
@@ -426,9 +429,27 @@
     },
     {
       "id": "bfbc2_camera_shake", "label": "Camera shake", "group": "Effects",
-      "help": "How hard the view shakes from blasts and hits. 1.00 is the game's own, 0 disables it. Live in F1 > Effects.",
+      "help": "How hard the view shakes from blasts and hits. 1.00 is the game's own; 0 disables it. Live in F1 > Effects.",
       "slider": {"key":"bfbc2_camera_shake", "min":0, "max":2, "step":0.05, "format":"%.2f"},
       "defaults": {"bfbc2_camera_shake":"0.0"}
+    },
+    {
+      "id": "bfbc2_head_bob", "label": "Head bob", "group": "Effects",
+      "help": "The view moves up and down when you walk and run. Also in Options > Gameplay.",
+      "choices": [
+        {"label":"On", "set":{"bfbc2_head_bob":"true"}},
+        {"label":"Off", "set":{"bfbc2_head_bob":"false"}}
+      ],
+      "defaults": {"bfbc2_head_bob":"false"}
+    },
+    {
+      "id": "bfbc2_turn_tilt", "label": "Tilt when turning", "group": "Effects",
+      "help": "The view leans over when you turn fast. Also in Options > Gameplay.",
+      "choices": [
+        {"label":"On", "set":{"bfbc2_turn_tilt":"true"}},
+        {"label":"Off", "set":{"bfbc2_turn_tilt":"false"}}
+      ],
+      "defaults": {"bfbc2_turn_tilt":"false"}
     },
     {
       "id": "bfbc2_motion_blur", "label": "Motion blur", "group": "Picture",
@@ -469,6 +490,25 @@
         {"label":"Off", "set":{"bfbc2_nice_shadows":"\"off\""}}
       ],
       "defaults": {"bfbc2_nice_shadows":"\"game\""}
+    },
+    {
+      "id": "bfbc2_reflections", "label": "Reflections", "group": "Picture",
+      "help": "The world in windows, metal and water. Off leaves it out. Applies after restarting BC2; also in Options > Graphics.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_reflections":"\"off\""}},
+        {"label":"On", "set":{"bfbc2_reflections":"\"game\""}}
+      ],
+      "defaults": {"bfbc2_reflections":"\"game\""}
+    },
+    {
+      "id": "bfbc2_blood", "label": "Blood", "group": "Effects",
+      "help": "Blood on hits. Game is the console's, small and nearly black; More is redder, larger and stays longer. Applies after restarting BC2; also in Options > Gameplay.",
+      "choices": [
+        {"label":"Off", "set":{"bfbc2_blood":"\"off\""}},
+        {"label":"Game", "set":{"bfbc2_blood":"\"game\""}},
+        {"label":"More", "set":{"bfbc2_blood":"\"more\""}}
+      ],
+      "defaults": {"bfbc2_blood":"\"more\""}
     },
     {
       "id": "bfbc2_shadow_distance", "label": "Shadow distance", "group": "Shadows",

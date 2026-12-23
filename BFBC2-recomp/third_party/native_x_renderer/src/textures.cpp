@@ -12,6 +12,8 @@
 
 #include <rex/xenos/texture.h>
 #include <rex/logging/log_category.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 
 #include <algorithm>
 #include <array>
@@ -97,8 +99,9 @@ bool Textures::Initialize(IRenderDevice* device, ResolvedTextures& resolved, Gue
   placeholder_2d_ = CreatePlaceholder(device, RESOURCE_DIM_TEX_2D_ARRAY, "NativeXRenderer placeholder 2D");
   placeholder_3d_ = CreatePlaceholder(device, RESOURCE_DIM_TEX_3D, "NativeXRenderer placeholder 3D");
   placeholder_cube_ = CreatePlaceholder(device, RESOURCE_DIM_TEX_CUBE, "NativeXRenderer placeholder cube");
+  black_cube_ = CreatePlaceholder(device, RESOURCE_DIM_TEX_CUBE, "NativeXRenderer black cube", 0xFF000000u);
   placeholder_packed_ = CreatePlaceholder(device, RESOURCE_DIM_TEX_2D_ARRAY, "NativeXRenderer placeholder packed", 0);
-  if (!placeholder_2d_ || !placeholder_3d_ || !placeholder_cube_ || !placeholder_packed_) return false;
+  if (!placeholder_2d_ || !placeholder_3d_ || !placeholder_cube_ || !black_cube_ || !placeholder_packed_) return false;
   placeholder_views_[0] = placeholder_2d_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
   placeholder_views_[1] = placeholder_3d_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
   placeholder_views_[2] = placeholder_cube_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
@@ -180,6 +183,16 @@ void Textures::Replay(const DrawRecord& record) {
   if (record.packed) packed_read_ = record.packed;
 }
 
+// BC2's own setting (Options > Graphics): "off" leaves the world out of shiny surfaces. Read once: it takes a restart.
+static bool WorldReflectionsOff() {
+  static const bool off = [] {
+    auto found = REX_SETTINGS().Find("bfbc2.bfbc2_reflections");
+    if (!found || (*found)->GetType() != rex::detail::TypeOf<std::string>()) return false;
+    return static_cast<rex::Setting<std::string>*>(*found)->Get() == "off";
+  }();
+  return off;
+}
+
 ITextureView* Textures::FindView(const xenos::TextureFetch& fetch, uint32_t fetch_constant,
                                  xenos::FetchOpDimension dimension, bool is_signed, uint8_t& kind, bool& guest_read,
                                  uint32_t& packed_address) {
@@ -204,6 +217,10 @@ ITextureView* Textures::FindView(const xenos::TextureFetch& fetch, uint32_t fetc
       if (elsewhere) texture = table;
     }
     if (texture) {
+      if (cube && WorldReflectionsOff()) {
+        kind = 2;
+        return black_cube_->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
+      }
       if (ReadsPackedWords(*texture, fetch, cube)) {
         // Depth resolves into it write the words from now on; until then zero words, no stencil (D64).
         texture->read_packed = true;

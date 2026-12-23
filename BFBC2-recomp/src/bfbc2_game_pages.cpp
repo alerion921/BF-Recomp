@@ -346,6 +346,11 @@ struct Builder {
       out.Line({"head", apt.String(apt.Member(level, "disp"))});
       out.Line({"text", apt.String(apt.Member(level, "longdesc"))});
     }
+    // bfbc2_game_ui.cpp takes the key on these two pages.
+    if (title == "@MENU_COOP_PRIVATE" || title == "@MENU_COOP_PUBLIC") {
+      out.Line({"text", "@PC_MORE_SETTINGS_WHY"});
+      out.Line({"prompt", std::to_string(apt::kStart), "@PC_MORE_SETTINGS"});
+    }
     return true;
   }
 

@@ -13,6 +13,9 @@
 //   ServerMain (sub_82BE2530), the second before the level's other bundles (sub_82CDC680).
 // - At a round's end the level's Mission entity asks for the next level with sub_82C4C3D8(level name, 0, 1), an empty
 //   name for this level again. The next map of the list goes there, and the players stay.
+// - Onslaught's difficulty is the server's at +0x60 when it loads the level: 0 to 2 are the campaign's, 3 to 6 are
+//   Ons_Casual, Ons_Normal, Ons_Hard and Ons_Hardcore of AI/Difficulty (sub_82C879E8). How much health a soldier starts
+//   with is sub_82CAD5E8(soldier), the difficulty's share in it; the AI's say so in function 0x28 of what is at +0xC0.
 // - A team's tickets are its ServerTicketCounterEntity's: the level's InitialTicketCount (data +148), read when it is
 //   made and at each start of a round.
 #include "bfbc2_recomp_init.h"
@@ -278,10 +281,41 @@ REX_HOOK_RAW(sub_82BB14E8) {
 REX_EXTERN(__imp__sub_82D79C40);
 REX_HOOK_RAW(sub_82D79C40) {
   const auto start = Clock::now();
+  if (const auto* bridge = bfbc2::GameUiBridge(); bridge && bridge->hosting.on.load() && ctx.r3.u32) {
+    if (const int wanted = bridge->hosting.difficulty.load(); wanted >= 3 && wanted <= 6) {
+      REXLOG_INFO("[Server] Onslaught's difficulty is {} (it was {})", wanted, Word(ctx.r3.u32 + 0x60));
+      Store(ctx.r3.u32 + 0x60, uint32_t(wanted));
+    }
+  }
   __imp__sub_82D79C40(ctx, base);
   if (!Dedicated()) return;
   g_loaded = true;
   REXLOG_INFO("[Server] the level is ready ({} ms)", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+}
+
+// f1: how much health a soldier starts with.
+REX_EXTERN(__imp__sub_82CAD5E8);
+REX_HOOK_RAW(sub_82CAD5E8) {
+  const uint32_t soldier = ctx.r3.u32;
+  __imp__sub_82CAD5E8(ctx, base);
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (!bridge || !bridge->hosting.on.load(std::memory_order_relaxed)) return;
+  const int percent = bridge->hosting.enemy_health.load(std::memory_order_relaxed);
+  if (percent == 100 || percent < 10) return;
+  const uint32_t functions = Word(soldier + 0xC0), function = functions ? Word(functions + 0x28) : 0;
+  if (!function) return;
+  const double health = ctx.f1.f64;
+  bool computer = false;
+  {
+    PPCContext call = ctx;
+    call.r1.u64 = (ctx.r1.u32 - 256) & ~15u;
+    call.r3.u64 = soldier + 0xC0;
+    call.ctr.u64 = function;
+    PPCContext& ctx = call;
+    REX_CALL_INDIRECT_FUNC(function);
+    computer = (ctx.r3.u32 & 0xFF) != 0;
+  }
+  if (computer) ctx.f1.f64 = double(float(health * percent / 100));
 }
 
 // The server is made: (this, 39, 16, params).

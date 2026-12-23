@@ -1051,6 +1051,15 @@ bool LoadingKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t root, u
     bridge.compare_asked = true;
     return true;
   }
+  // The page that makes an Onslaught match: ours has more to choose. This one is left first, the host page needs the menu.
+  if (code == kStart && (g.page_text.starts_with("page\t@VERTICAL_COOP\t@MENU_COOP_PRIVATE") ||
+                         g.page_text.starts_with("page\t@VERTICAL_COOP\t@MENU_COOP_PUBLIC"))) {
+    PlaySound(apt, ui, bfbc2::kSoundSelect);
+    bridge.onslaught_asked = true;
+    bridge.back_sheet = bridge.page_sheet.version.load();
+    apt.Press(ui, kB);
+    return true;
+  }
   if (code == kB && g.page_text.starts_with("page\t") && g.page_text.find("\t+/-:0.8:r") != std::string::npos) {
     apt.Press(ui, kA);
     return true;

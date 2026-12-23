@@ -165,7 +165,7 @@ class Textures {
   Diligent::IRenderDevice* device_ = nullptr;
   ResolvedTextures* resolved_ = nullptr;
   GuestTextures* guest_ = nullptr;
-  Diligent::RefCntAutoPtr<Diligent::ITexture> placeholder_2d_, placeholder_3d_, placeholder_cube_;
+  Diligent::RefCntAutoPtr<Diligent::ITexture> placeholder_2d_, placeholder_3d_, placeholder_cube_, black_cube_;
   // Zero words for a depth resolve read as k_8_8_8_8 before its words are written (D64).
   Diligent::RefCntAutoPtr<Diligent::ITexture> placeholder_packed_;
   Diligent::ITextureView* placeholder_views_[3] = {};  // 2D array, 3D, cube

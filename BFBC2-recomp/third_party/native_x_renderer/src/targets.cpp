@@ -18,6 +18,7 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <bit>
 #include <set>
 #include <string>
 
@@ -264,10 +265,10 @@ HostTarget* RenderTargets::Get(const GuestSurface& s, Kind kind) {
   return &target;
 }
 
-ITextureView* ResolvedTexture::SliceView(uint32_t slice) {
-  if (!texture || slice >= slices) return nullptr;
-  if (slice_views_.empty()) slice_views_.resize(slices);
-  RefCntAutoPtr<ITextureView>& view = slice_views_[slice];
+ITextureView* ResolvedTexture::SliceView(uint32_t slice, uint32_t level) {
+  if (!texture || slice >= slices || level >= levels) return nullptr;
+  if (slice_views_.empty()) slice_views_.resize(size_t(slices) * levels);
+  RefCntAutoPtr<ITextureView>& view = slice_views_[size_t(level) * slices + slice];
   if (!view) {
     TextureViewDesc desc;
     desc.ViewType = TEXTURE_VIEW_RENDER_TARGET;
@@ -280,10 +281,40 @@ ITextureView* ResolvedTexture::SliceView(uint32_t slice) {
       desc.TextureDim = RESOURCE_DIM_TEX_2D_ARRAY;
       desc.FirstArraySlice = slice;
       desc.NumArraySlices = 1;
+      desc.MostDetailedMip = level;
+      desc.NumMipLevels = 1;
     }
     texture->CreateView(desc, &view);
   }
   return view;
+}
+
+bool ResolvedTexture::SetCubeView() {
+  TextureViewDesc desc;
+  desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+  desc.TextureDim = RESOURCE_DIM_TEX_CUBE;
+  desc.MostDetailedMip = 0;
+  desc.NumMipLevels = levels_ready_;
+  desc.FirstArraySlice = 0;
+  desc.NumArraySlices = 6;
+  RefCntAutoPtr<ITextureView> view;
+  texture->CreateView(desc, &view);
+  if (!view) return false;
+  if (cube_view_) old_cube_views_.push_back(cube_view_);
+  cube_view_ = view;
+  return true;
+}
+
+bool ResolvedTexture::LevelWritten(uint32_t slice, uint32_t level) {
+  if (!cube || slice >= 6 || level >= levels) return false;
+  if (level_faces_.empty()) level_faces_.resize(levels);
+  level_faces_[level] |= uint8_t(1u << slice);
+  const uint32_t before = levels_ready_;
+  while (levels_ready_ < levels && level_faces_[levels_ready_] == 0x3F) ++levels_ready_;
+  if (levels_ready_ == before) return false;
+  if (SetCubeView()) return true;
+  levels_ready_ = before;
+  return false;
 }
 
 ITextureView* ResolvedTexture::PackedSliceView(IRenderDevice* device, uint32_t slice) {
@@ -510,8 +541,13 @@ ResolvedTexture* ResolvedTextures::GetOrCreate(uint32_t address, uint32_t guest_
   }
   desc.Format = format;
   desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
+  if (cube) desc.MipLevels = uint32_t(std::bit_width(std::max(1u, std::min(width, height))));
   device_->CreateTexture(desc, nullptr, &texture.texture);
   if (!texture.texture) return nullptr;
+  if (cube) {
+    texture.levels = desc.MipLevels;
+    if (!texture.SetCubeView()) return nullptr;
+  }
   texture.array_view_ = texture.texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
   if (!cube && !volume) {
     TextureViewDesc slice_0;
