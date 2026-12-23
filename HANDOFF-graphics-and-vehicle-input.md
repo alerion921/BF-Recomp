@@ -836,3 +836,16 @@ Wanted: all normal maps and modes, hosted in this game and in the background. Ne
 - The background server of the last match was still running from that file. Asked: closing the game stops the server too. It gets the game's process number (--bfbc2.server_for) and
   ends when that process does, also after a crash (WatchForStop). Quit question: "Your server in the background stops too.", the third button is gone.
 - The starter asks a running server to stop before it makes the game (StopServer); Launcher/lib/games.js tries the copy 10 times and then says in words what is running. NOT built.
+
+## 23 Dec, 14:15: bots fly, steer boats, use C4 and the mortar, leave flags that are theirs (WRITTEN, syntax-checked, NOT built, NOT run)
+- 14:04 build confirmed by Kristian (names, sides, points, vehicles). Flicker (particles) and the kill marker are closed; white marks in hair stay open.
+- Flags: an own flag is no goal unless an enemy is within 40 m of it (Threatened). As soon as a flag is its side's a bot goes on (0.2-1.5 s). While it takes one it walks around in
+  it and looks around. Every bot on its way to a place makes that place 25 m dearer for the others. All flags own: before the flag nearest to the next enemy, on his side.
+- C4: weapon -> +0x10 its firing; +8 data, [+0x40]+0x24 FireLogicType (4 = fltDetonatedFiring, sub_82CABC38). +0x3C state (2 idle), +0x7C in it, +0xA6 "the detonator is in the hand",
+  set when it is taken out (82CB00B8). Input: fire = PrimaryFire +0x4C (with +0xA6: detonates), ReloadInputAction +0x8C = EiaZoom: throws one, then +0xA6 is set again.
+  Bots (Blast): beside a slow or standing enemy vehicle, two at tanks and helicopters, else one; 11 m away; fire. Half of the recons keep C4, the other half take the mortar.
+- Mortar (CallShells): held 3 s (MaxHoldTime 2.6, it fires by itself then, states 13-15 of 82CAF260), target 45-300 m in sight, sky over it, no friend within 14 m, 50-80 s between.
+- Helicopters (Fly, from Phoenix' heli_brain): seat 0. 83297438 takes throttle less brake for the lift. Two per side; an empty one is left to people for 20 s first. Three losses of
+  control of one kind in a level: that kind is left alone. Rockets by the gun's own axes (GunOf seat 0). Guests without a gun are set down 35-65 m before the goal.
+- Boats (Steer): rays for water (0x18 stops at it, 0x1A goes through), 13 headings every 0.35 s, ashore within 85 m of the goal. Three per side, only when it helps (GoesByWater).
+- Falling faster than 9 m/s: parachute (action 17).
