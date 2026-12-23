@@ -2050,14 +2050,21 @@ void WaitLuminanceReadBacks(uint64_t tag) {
     return !g_luminance_unwritten.empty() && g_luminance_unwritten.front().first < tag;
   };
   if (!unwritten_before()) return;
+  // One that did not come in 2 s holds up no further signal: each would wait as long, and the game stand still.
+  static uint64_t given_up = 0;  // the command processor's thread's: the newest value queued then
+  if (g_luminance_unwritten.front().second <= given_up) return;
   const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (unwritten_before()) {
     if (std::chrono::steady_clock::now() >= until) {
       static bool logged = false;
       if (!logged) {
         logged = true;
-        REXLOG_WARN("[native_x_renderer] a signal waited 2 s for the luminance's queued read back; going on");
+        REXLOG_WARN("[native_x_renderer] a signal waited 2 s for the luminance's queued read back; going on (read back "
+                    "{} waited for, {} written, the GPU done with {})",
+                    g_luminance_unwritten.front().second, g_luminance_written,
+                    g_luminance_fence ? g_luminance_fence->GetCompletedValue() : 0);
       }
+      given_up = g_luminance_unwritten.back().second;
       return;
     }
     g_luminance_cv.wait_for(lock, std::chrono::milliseconds(2));

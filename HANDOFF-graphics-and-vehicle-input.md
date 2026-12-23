@@ -925,3 +925,38 @@ then has the same 11 bundles for a map as the official one. Not built yet; the p
   uncompressed, installed with the weapon bundles, not in the game's list). Recomp: `Pack.pictures`, `pack_weapons::Picture`.
   Blades and grenades have ids of their own now (US_LongKnife, Shingunto, US_Bayonet, JAP_Bayonet, US_Pineapple, JAP_Type97).
 - Open: voices (Japanese, MEC), jeep horn, missing ground pieces on the BFBC1 maps (terrain files are complete; needs a screenshot).
+
+## 23 Dec, 22:00: voices, jeep horn, ground on the BFBC1 maps (recomp: one line in bfbc2_bots.cpp, syntax-checked, NOT built; nothing run)
+
+- Voices (converter `voices.py`): the Japanese and MEC kits had the Russian voice lists. Copies of those lists now have the lines of
+  `voai_jp_*` (18 shouts, all that BFBC2 has in Japanese) and `VOMP_MEC*`; calls without a line of their own are silent.
+- Horn (converter `horns.py`): BFBC2 has no horn component. On the two jeeps (Willys, Kurogane) the horn is a weapon of the
+  driver's seat: fire button, a copy of the jeep's own gun with the horn's sound, no damage, no effects. Bots do not use it (`GunOf`).
+- To test: build BC2, add `output\pack_loose` again on Game files, restart the game.
+
+## 23 Dec, 22:35: Kristian's tests of 21:45-22:06 (logs 069, 070) (renderer and bots syntax-checked, NOT built; nothing run)
+
+Renderer (`third_party/native_x_renderer/src`):
+- **Gray patches / missing ground (1943 and BFBC1 maps)**: `pipelines.cpp` `Ready`. A pixel shader with more than 16 samplers gives its pipeline a
+  layout of its own (D131), and there the vertex shader's textures were looked for under the translator's names only; they have the places'
+  names. The ground's height map was not set, so those tiles were flat, at height 0. BFBC2's own ground never has more than 16.
+- **Iwo Jima stands still** (cause NOT found): a luminance read back that the GPU never finished; each later signal waited 2 s for it.
+  `WaitLuminanceReadBacks` now waits for one only once, and the warning says how far the GPU is. If it happens again: that line first.
+Converter:
+- **Long guns invisible, soldiers deformed**: meshes got BFBC2's bone numbers after their mesh sets, which are how it knows them, so never
+  (40 meshes on Wake, 13 on Final Ignition). Sets are last now.
+- **Green/purple reflections and water**: skies without a mask had `PcbmMultiplyAddAlpha`; all of BFBC2's MP maps without one have `PcbmAdd`.
+  Fits the data, seen by nobody yet.
+- **Letters on breaking walls and windows**: the debug font. BFBC2's depth programs have only the textures they read, from place 0 on; 1.0's had
+  the cut-out's mask in place 3-6 (`shader_merge.compact_depth_programs`).
+- **Coral Sea, one team dies at the start**: combat areas had Team1/UseTeamRestriction from a Rush level; neutral now, on all maps.
+- **Death camera under the map**: the donor's camera places; now the source's view (`gamemode._flow`).
+- 20 sounds from 1943's `async/ondemand_sounds` (shells) that the log missed.
+- To test: build BC2 (renderer changed), add `output\pack_loose` again on Game files, restart.
+
+## 23 Dec, late: Kristian's test of 22:45 (log 072): sky, water/gun colours, Coral Sea, small maps (Map Conversion Tool only; no recomp or renderer change, nothing run)
+- **Sky gray, water and guns green/purple: one cause.** The game draws the sky dome with the vertex layout that the level's shader database gives under the name "Environment" (0x833C6390, lookup 0x24). The merge kept the 1.0 game's layout there (363f9859) while the programs are BFBC2's (layout fc3e8b21): 0 of 8 programs fit, so the dome was never drawn, neither in the picture nor in the live reflection cube, which kept what was in memory. All ten maps had it. Now BFBC2's layout wins for every name that is not a mesh (`shader_merge.merge`); 8 of 8 fit in all maps, no other engine name lacks a program.
+- PcbmAdd was a wrong guess; it stays for skies without a cloud picture (their Trancparency is 0).
+- Ascension, End of the Line and Over and Out had moving volumetric clouds: they get mp_004's or mp_007's cloud picture with its mask, as strong as their own sky is bright (`tidy._bc1_clouds`).
+- **Small maps of BFBC1**: the converter used the loading screen's map picture. `minimap.py` draws the 2048 m picture from the old map's models (houses, roads, trees) and ground picture. u = 0.5 - x/2048, v = 0.5 - z/2048, checked with spawns of mp_004 and Wake Island.
+- **Coral Sea**: 1.0 has four combat areas (two on each carrier) and 3 s to return; every BFBC2 level has one. Now one area just inside the surrounding one, 10 s (`tidy._one_area`). That BFBC2 takes a soldier in one of several as outside is concluded from the log and this difference, not read in the code.

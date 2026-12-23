@@ -348,17 +348,23 @@ bool PipelineCache::Ready(Pipeline& p) {
     return false;
   }
 
+  // Each shader is named by itself (D131): in a layout of its own one of the two can have the places' names and the other
+  // the translator's. 1943's ground: a pixel shader with 17 samplers, its vertex shader's height map xe_vs_t0. Looked for
+  // under the translator's name only, the height map was not set and the ground was flat, far below the map.
+  auto find = [&](uint32_t stage, const std::string& place, const std::string& translator) {
+    IShaderResourceVariable* variable = pipeline->srb->GetVariableByName(kStages[stage], place.c_str());
+    if (!variable && !p.signature) variable = pipeline->srb->GetVariableByName(kStages[stage], translator.c_str());
+    return variable;
+  };
   for (uint32_t stage = 0; stage < 2; ++stage) {
     if (!shaders[stage]) continue;
     const auto& textures = shaders[stage]->GetTextureBindingsAfterTranslation();
     for (uint32_t i = 0; i < uint32_t(textures.size()); ++i) {
-      std::string name = p.signature ? SignatureName(stage, true, i) : TextureName(textures[i]);
-      pipeline->textures[stage].push_back(pipeline->srb->GetVariableByName(kStages[stage], name.c_str()));
+      pipeline->textures[stage].push_back(find(stage, SignatureName(stage, true, i), TextureName(textures[i])));
     }
     const auto& samplers = shaders[stage]->GetSamplerBindingsAfterTranslation();
     for (uint32_t i = 0; i < uint32_t(samplers.size()); ++i) {
-      std::string name = p.signature ? SignatureName(stage, false, i) : SamplerName(samplers[i]);
-      pipeline->samplers[stage].push_back(pipeline->srb->GetVariableByName(kStages[stage], name.c_str()));
+      pipeline->samplers[stage].push_back(find(stage, SignatureName(stage, false, i), SamplerName(samplers[i])));
     }
     pipeline->texture_objects[stage].assign(pipeline->textures[stage].size(), nullptr);
     pipeline->sampler_objects[stage].assign(pipeline->samplers[stage].size(), nullptr);
