@@ -21,7 +21,11 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::array<std::string_view, 4> kBundles = {"level-00.fbrb", "loader-00.fbrb", "terrain-00.fbrb", "ingame-00.fbrb"};
+// The announcer and the soldiers' voices. The game asks for the bundle of its language with every map and stops with a
+// disc error without one; its own maps have them from the common levels alone.
+constexpr std::array<std::string_view, 7> kVoices = {"en", "de", "es", "fr", "it", "pl", "ru"};
 constexpr std::string_view kSounds = "streaming_sounds-00.fbrb";
+constexpr std::string_view kPictures = "bf1943_pictures-00.fbrb";
 constexpr std::string_view kMapsDevice = "\\Device\\Bfbc2MapPacks", kListDevice = "\\Device\\Bfbc2MapPackList";
 constexpr std::string_view kListName = "GAME:\\map_packs.mft";
 
@@ -49,6 +53,13 @@ bool GoodId(std::string_view id) {
 bool OwnLevel(std::string_view id) {
   return id.starts_with("MP_") || id.starts_with("MP1_") || id.starts_with("MP2_") || id.starts_with("SP_") || id.starts_with("NAM_") ||
          id.starts_with("ONS_") || id.starts_with("BC1_");
+}
+
+// A weapon that only a pack has: never one of the game's own.
+bool PackWeapon(const std::string& file) {
+  constexpr std::string_view end = "-00.fbrb";
+  return (file.starts_with("bf1943_") || file.starts_with("bfbc1_")) && file.ends_with(end) && file.size() < 64 &&
+         std::ranges::all_of(file.substr(0, file.size() - end.size()), [](unsigned char c) { return std::islower(c) || std::isdigit(c) || c == '_'; });
 }
 
 std::string Clean(std::string text, size_t most) {
@@ -130,6 +141,18 @@ Pack Look(const fs::path& folder) {
   for (const fs::path& at : {folder / kSounds, folder / "dist" / "xenon" / kSounds}) {
     if (pack.sounds.empty() && fs::is_regular_file(at, ec)) pack.sounds = at;
   }
+  for (const fs::path& at : {folder / "async" / "weapon", folder / "dist" / "xenon" / "async" / "weapon"}) {
+    if (!pack.weapons.empty()) break;
+    std::error_code none;
+    for (fs::directory_iterator it(at, none), end; !none && it != end; it.increment(none)) {
+      std::error_code one;
+      if (PackWeapon(Lower(Utf8(it->path().filename()))) && it->is_regular_file(one)) pack.weapons.push_back(it->path());
+    }
+  }
+  std::ranges::sort(pack.weapons);
+  for (const fs::path& weapon : pack.weapons) {
+    if (Lower(Utf8(weapon.filename())) == kPictures) pack.pictures = weapon;
+  }
   pack.name = Clean(note["name"].text, 48);
   pack.id = Lower(note["id"].text);
   std::erase_if(pack.id, [](unsigned char c) { return !std::isalnum(c) && c != '_' && c != '-'; });
@@ -202,7 +225,17 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   std::vector<Map> maps;
   // The game's own streamed sounds and those of the packs make one archive, the game's first.
   std::string sounds;
+  std::vector<std::string> weapons;
   for (const Pack& pack : packs) {
+    for (const fs::path& weapon : pack.weapons) {
+      const std::string file = Lower(Utf8(weapon.filename()));
+      if (file == kPictures || std::ranges::find(weapons, file) != weapons.end()) continue;
+      std::string inside = Utf8(weapon.lexically_relative(store));
+      std::ranges::replace(inside, '/', '\\');
+      if (!link("game:\\dist\\xenon\\async\\weapon\\" + file, std::string(kMapsDevice) + "\\" + inside)) continue;
+      list += "BundleSource game:async/weapon/" + file + "\r\nBundleTarget game:async/weapon/" + file + "\r\n";
+      weapons.push_back(file);
+    }
     if (!pack.sounds.empty()) {
       std::string inside = Utf8(pack.sounds.lexically_relative(store));
       std::ranges::replace(inside, '/', '\\');
@@ -229,6 +262,11 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
         if (bundle != "terrain-00.fbrb") lines += "BundleTarget game:levels/mp_common/" + std::string(bundle) + "\r\n";
       }
       if (!ok) continue;
+      for (const std::string_view language : kVoices) {
+        const std::string voice = "/vo/" + std::string(language) + "-00.fbrb\r\n";
+        lines += "BundleSource game:levels/" + level + voice + "BundleTarget package:levels/mp2_common" + voice +
+                 "BundleTarget game:levels/mp_common" + voice;
+      }
       list += lines;
       maps.push_back(map);
     }
@@ -254,7 +292,7 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   if (!mount(kListDevice, folder) || !link(std::string(kListName), std::string(kListDevice) + "\\map_packs.mft")) return;
   g_maps = std::move(maps);
   g_list = kListName;
-  for (const Pack& pack : packs) REXLOG_INFO("[Maps] pack '{}' ({} maps) from '{}'", pack.name, pack.maps.size(), Utf8(pack.folder));
+  for (const Pack& pack : packs) REXLOG_INFO("[Maps] pack '{}' ({} maps, {} weapons) from '{}'", pack.name, pack.maps.size(), pack.weapons.size(), Utf8(pack.folder));
 }
 
 }  // namespace bfbc2::map_packs

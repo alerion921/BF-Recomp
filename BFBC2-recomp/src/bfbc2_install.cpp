@@ -925,6 +925,15 @@ void InstallMaps(const map_packs::Pack& from, Found& found) {
         fs::copy_file(pack.sounds, incoming / "streaming_sounds-00.fbrb", fs::copy_options::overwrite_existing, ec);
         if (ec) Fail("Cannot copy " + Utf8(pack.sounds) + " (" + ec.message() + ").");
       }
+      if (!pack.weapons.empty()) {
+        Say("Installing the maps' weapons");
+        const fs::path weapons = incoming / "async" / "weapon";
+        fs::create_directories(weapons, ec);
+        for (const fs::path& weapon : pack.weapons) {
+          fs::copy_file(weapon, weapons / weapon.filename(), fs::copy_options::overwrite_existing, ec);
+          if (ec) Fail("Cannot copy " + Utf8(weapon) + " (" + ec.message() + ").");
+        }
+      }
       const std::string note = map_packs::Note(pack);
       WriteFile(incoming / "pack.json", note.data(), note.size());
     } catch (...) {

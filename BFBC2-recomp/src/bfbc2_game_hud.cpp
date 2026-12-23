@@ -19,6 +19,7 @@
 
 #include "bfbc2_game_pages.h"
 #include "bfbc2_game_ui.h"
+#include "bfbc2_pack_weapons.h"
 
 // What the match shows on the screen, read from the game's own values for the PC look of it (bfbc2_hud_view.cpp), and
 // the game's own parts taken out of sight where ours are. The movies: hudlayer_shared (mcS), hudlayer_mp_* (mcG).
@@ -60,6 +61,7 @@ std::string WeaponName(Apt& apt, uint32_t game) {
   last = id;
   name.clear();
   if (id.empty() || id == "undefined") return name;
+  if (const auto* pack = pack_weapons::Find(id)) return name = pack->name;
   const uint32_t data = apt.Member(game, "weaponData$" + id);
   for (const int field : {10, 0}) {
     name = apt.String(apt.At(data, field));
@@ -95,6 +97,7 @@ int Kills(Apt& apt, uint32_t game, uint32_t clip, const char* alone, Hud::Kill* 
     const bool hit = !head.empty() && head != "false" && head != "0";
     static std::map<std::string, std::string> known;
     std::string& key = known[weapon];
+    if (const auto* pack = key.empty() ? pack_weapons::Find(weapon) : nullptr) key = "{0:s}<" + std::string(pack->name) + ">";
     if (key.empty()) key = apt.String(apt.Member(game, "weaponKillMsgSID$" + weapon));
     Copy(kill.by, sizeof(kill.by), key + '\x1f' + (hit ? "|" : ""));
   }
@@ -114,11 +117,12 @@ const Look& LookOf(Apt& apt, uint32_t game, const std::string& id) {
   Look look;
   const size_t mark = apt.Mark();
   for (const char* list : {"weaponData$", "unlockWeaponData$"}) {
-    const uint32_t data = apt.Member(game, list + id);
+    const uint32_t data = apt.Member(game, list + pack_weapons::Listed(id));
     if (look.name.empty()) look.name = Text(apt, data, 10);
     if (look.picture.empty()) look.picture = Text(apt, data, 3);
   }
   apt.Release(mark);
+  if (const auto* pack = pack_weapons::Find(id)) look = {std::string(pack->name), pack_weapons::Picture(*pack)};
   return known.emplace(id, std::move(look)).first->second;
 }
 

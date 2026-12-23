@@ -265,7 +265,10 @@ function lookMaps(dir) {
   maps.sort((a, b) => (a.name < b.name ? -1 : 1));
   // The maps' ambience and music, read while they play.
   const sounds = [path.join(dir, SOUNDS), path.join(dir, 'dist', 'xenon', SOUNDS)].find(isFile) || null;
-  return { dir, maps, sounds, name: plain(note.name, 48) || (maps.length === 1 ? maps[0].name : 'Map pack'),
+  // What the game loads with a weapon that only the maps have, when somebody carries it.
+  const arms = [path.join(dir, 'async', 'weapon'), path.join(dir, 'dist', 'xenon', 'async', 'weapon')].find(isDir);
+  const weapons = arms ? fs.readdirSync(arms).filter((n) => /^(bf1943|bfbc1)_[a-z0-9_]+-00\.fbrb$/i.test(n)).map((n) => path.join(arms, n)) : [];
+  return { dir, maps, sounds, weapons, name: plain(note.name, 48) || (maps.length === 1 ? maps[0].name : 'Map pack'),
     id: String(note.id || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || maps.map((m) => m.id).sort()[0].toLowerCase() };
 }
 const mapsStore = (root, id) => path.join(root, 'Games', id, 'maps');
@@ -775,6 +778,8 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
     try {
       for (const m of pack.maps) await fs.promises.cp(m.folder, path.join(incoming, 'levels', m.id), { recursive: true });
       if (pack.sounds) await fs.promises.copyFile(pack.sounds, path.join(incoming, SOUNDS));
+      if (pack.weapons.length) fs.mkdirSync(path.join(incoming, 'async', 'weapon'), { recursive: true });
+      for (const w of pack.weapons) await fs.promises.copyFile(w, path.join(incoming, 'async', 'weapon', path.basename(w).toLowerCase()));
     } catch (e) {
       rmrf(incoming);
       throw e;

@@ -860,3 +860,68 @@ Wanted: all normal maps and modes, hosted in this game and in the background. Ne
 - NOT the link's: the converted levels have no shaders. Oasis has Levels/BC1_Oasis_CQ/shaders.dbx and Shaders/Single.res (9 MB) in its level bundle, all its materials' programs; the tool drops
   the 1.0 database (version 117, the game wants 120) and writes none. The level bundle also lacks the _description.dbx that Oasis has in both level and loader. Expect a crash or no ground
   until the tool makes these.
+
+## 23 Dec, 16:10: first test of Wake Island crashed while loading; converted data fixed
+
+Log 054: access violation in TU6 82BBAA80 <- 82FDA3F8 (reads a `Wave` resource): BF1943's sound files have the 1.0 layout.
+Every other resource type was then compared between files both games ship. Fixed in the **Map Conversion Tool**
+(`bfconvert/payloads.py`, `waves.py`, `havok.py`, `shader_merge.py`, `bc2_content.py`; rules are at the top of each file):
+
+- `Wave`: other header, XMA frames laid out again (one packet a block). 426 sounds come out equal to BC2's own files.
+- `HavokPhysicsData`: Havok 4.6.1 -> 5.5.0. Field offsets are from the hkClass tables in both programs.
+- `RigidMeshSet` (+1 byte a LOD), `TerrainHeightfield` (+4 bytes at 0x28), `WeatherSystem` (0x46 -> 0x48).
+- What BC2 ships itself (soldiers, weapons, vehicles, animations, effects, sounds, AI, teams) is no longer replaced by the
+  1.0 version: 1579 references of BC2's kits led nowhere before, none now. Vehicle entries use BC2's input maps.
+- The level's shader database also gets BC2's programs for soldiers, weapons, vehicles and effects (from Oasis).
+
+In the recomp (not built yet):
+
+- `bfbc2_map_packs.cpp/.h`, `bfbc2_install.cpp`, `Launcher/lib/dlc.js`: a pack can have `streaming_sounds-00.fbrb` (ambience,
+  music). It is added as one more BundleTarget of the game's own streaming_sounds-00.fbrb.
+- `bfbc2_starter.cpp`: start page button "Add a map pack (folder)".
+- `bfbc2_pc_pages.cpp`: host page filters "Battlefield 1943" and "Bad Company 1".
+
+Not tested in the game. Aeroplanes (Corsair, Zero) have no pilot seat: their entry type has no counterpart in BC2.
+
+16:30, second test (log 056): "Disc Read Error" while loading: `levels/<map>/vo/en-00.fbrb` was not in the packs' bundle list.
+`bfbc2_map_packs.cpp` now lists the voice bundles of all 7 languages with the targets Oasis has (mp2_common, mp_common). The list
+then has the same 11 bundles for a map as the official one. Not built yet; the pack itself did not change.
+
+## 23 Dec, 18:30: third test (logs 058, 059) ran out of memory; Map Conversion Tool only, no recomp change
+
+- Cause: a converted map kept all of mp_common + mp2_common beside its own files: 684 MB, 476 MB of it textures, meshes and sounds. The console's memory for those is 512 MB: a texture of
+  720 KB got none and the copy went to address 0. Official maps switch off 5000-7000 shared files with "deleted" entries.
+- Fixed: `cook.py` + `rules/bc2_core.json`: only what the map reaches and what every official map has. Now 280-370 MB (official 290-352).
+- Also new in the converter: match rules from Oasis (1943 = Conquest, Bad Company = Rush), teams, spawns, flags/crates, announcements (`gamemode.py`); vehicle seats, animations and input,
+  pilot seats of the aeroplanes, bomber of the air raid (`tidy.py`); particles (`emitters.py`, `atlas.py`); hits, steps and damage on 1.0 materials (`materials.py`); sound wiring (`soundgraph.py`).
+- Checked by reading the files as the game stacks them: no missing instance, no missing texture of a material, no missing streamed sound; 23 unit tests pass. NOT run in the game.
+- To test: add `output\pack_loose` again on Game files, restart the game. No build.
+- Not ported: 1943's own soldiers and hand weapons, radar dish, repair stations, jeep radio and horn.
+
+## 23 Dec, 20:00: 1943's soldiers and weapons in the converted maps; Wake Island hung on the loading page (recomp syntax-checked, NOT built, NOT run)
+
+- Hang (log 061): the terrain names two undergrowth meshes that were not in the pack. The first request fails and leaves the resource marked as "not loaded yet"; the second one waits for that mark for ever
+  (sub_82BA54B0, flag 0x20 at +0x25). The converter took models from 1943's shared archive without their data. Fixed for all maps, and its validator now reports it. Bad Company's maps lacked the wall
+  materials of the houses (`*_matmaskmesh_lod0_data`) for the same reason.
+- Converter: soldiers, kits, 17 hand weapons, engine sounds, radio (D-pad left, key 3), radar dish, flags, repair stations; the MEC's uniforms on Final Ignition. See its README, 16 and 17. No horn.
+- Recomp: `bfbc2_map_packs.*`, `bfbc2_install.cpp`, `Launcher/lib/dlc.js`: a pack can have `async/weapon/bf1943_*-00.fbrb`; they are linked beside the game's own and listed in map_packs.mft.
+  `bfbc2_pack_weapons.h`: names and pictures for weapons that the game's list (menu/shared_config) does not know. `bfbc2_bots.cpp`: bots know those weapons' use (rocket, launcher, C4, repair).
+- To test: build BC2, add `output\pack_loose` again on Game files, restart the game.
+- Open: Kristian reports missing pieces of ground on Bad Company maps. The terrain's files are complete and laid out as Oasis'; a picture of the place is needed.
+
+## 23 Dec, 21:05: Wake Island crash and invisible weapon, other pictures under BFBC2's names, weapon pictures (recomp syntax-checked, NOT built, NOT run)
+
+- Crash while loading (log 064, sub_82D14918 reads the Mesh of a StaticModelEntityData, null + 0x39): 1943 keeps the payload of
+  a few meshes in the level's archive and their description in levels-common. The converter took what it had by name only and
+  missed the other half (trenches/straight_18m, cliff_01, cliff_02, fill_tree, godray02). `importer.py` `lacks()`; the validator
+  now has an error for an object whose model is in no bundle. The user confirmed at 20:46 that Wake Island loads.
+- Hands without a weapon (first kit, M1 Garand): m1garand_mesh was in the level (1943's) AND in BFBC2's async/weapon/m1garand
+  bundle. No official level has anything a weapon bundle has. `BFBC2Base.with_weapons`, `kits.LENT`. Likely, not confirmed.
+- Textures of the same name but another picture (edgemodels_occlusion = the edges of broken walls, watertile_t01_c = Wake's
+  water, normal maps in another format): the level's own programs now use the source's under another name of the same length
+  (`shader_merge.rename_textures`). Possible reason for the "number texture" on breaking walls and the too blue water; not confirmed.
+- Air raid bomb gets the trail of the fighters' bombs, Coral Sea's 24 road decals without a spline are off, minimap editor lists empty.
+- Weapon pictures: `pictures.py` draws 1943's weapons from their models; they are in async/weapon/bf1943_pictures-00.fbrb (stored
+  uncompressed, installed with the weapon bundles, not in the game's list). Recomp: `Pack.pictures`, `pack_weapons::Picture`.
+  Blades and grenades have ids of their own now (US_LongKnife, Shingunto, US_Bayonet, JAP_Bayonet, US_Pineapple, JAP_Type97).
+- Open: voices (Japanese, MEC), jeep horn, missing ground pieces on the BFBC1 maps (terrain files are complete; needs a screenshot).

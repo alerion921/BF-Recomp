@@ -5,6 +5,8 @@
 //   Games\bfbc2\maps\<pack>\pack.json
 //   Games\bfbc2\maps\<pack>\levels\<MAP>\level-00.fbrb, loader-00.fbrb, terrain-00.fbrb, ingame-00.fbrb
 //   Games\bfbc2\maps\<pack>\streaming_sounds-00.fbrb   the maps' ambience and music, read while they play (or none)
+//   Games\bfbc2\maps\<pack>\async\weapon\bf1943_<weapon>-00.fbrb   what the game loads with one of the pack's own weapons
+//                                                                    when somebody carries it (or none)
 // A file named "off" in the folder switches the pack off. Nothing of the game's own files is changed, and none of this is
 // among what the game takes for its own content (dlc): PS Restored and the store's packs know nothing of it.
 //
@@ -41,6 +43,8 @@ struct Pack {
   std::string id, name;
   std::filesystem::path folder;
   std::filesystem::path sounds;   // streaming_sounds-00.fbrb, or empty
+  std::vector<std::filesystem::path> weapons;   // async/weapon/bf1943_..-00.fbrb
+  std::filesystem::path pictures;   // async/weapon/bf1943_pictures-00.fbrb: those weapons for the PC menus, or empty
   std::vector<Map> maps;
 };
 

@@ -733,6 +733,9 @@ Tool ToolOf(std::string_view name) {
       {"rpg7", Tool::kRocket},     {"carlgustaf", Tool::kRocket}, {"m136", Tool::kRocket},     {"_rgl_", Tool::kLauncher},
       {"at_mine", Tool::kMine},    {"defib", Tool::kDefibrillator}, {"ammobox", Tool::kAmmo},  {"medkit", Tool::kMedkit},
       {"powertool", Tool::kRepair}, {"motionsensor", Tool::kSensor}, {"c4_explosives", Tool::kC4}, {"mortarstrike", Tool::kMortar},
+      // The converted maps' own (Battlefield 1943)
+      {"bf1943_m18", Tool::kRocket}, {"bf1943_type5grenade", Tool::kLauncher}, {"bf1943_m1garandgrenade", Tool::kLauncher},
+      {"bf1943_wrench", Tool::kRepair}, {"bf1943_expack", Tool::kC4},
   };
   for (const auto& [part, tool] : kTools) {
     if (name.find(part) != std::string_view::npos) return tool;
@@ -803,7 +806,18 @@ bool ChooseKit(Bot& bot) {
     if (place == 0) first = one->name;
     if (place == 2) second = one->name;
   }
-  bot.slow = first.find("_sni_") != std::string::npos;
+  // The kits of the converted maps have little to choose: what the kit itself carries (its nine places, the weapon's file
+  // at each) is what the soldier gets.
+  const auto carried = [&](uint32_t place) {
+    const uint32_t places = Word(kit + 0x1AC + 0xC), list = Word(kit + 0x1AC + 0x10);
+    const uint32_t weapon = list && place < places && places <= 16 ? Word(list + 4 * place) : 0;
+    std::string name = weapon ? Small(Text(weapon + 0xC)) : std::string();
+    name.erase(0, name.find_last_of('/') + 1);
+    return name;
+  };
+  if (first.empty()) first = carried(0);
+  if (second.empty() && std::ranges::none_of(choices, [](const Choice& c) { return c.place == 2; })) second = carried(2);
+  bot.slow = first.find("_sni_") != std::string::npos || first == "bf1943_springfield" || first == "bf1943_k98";
   bot.close = first.find("_shg_") != std::string::npos;
   // Under an assault rifle its own launcher: people get it with the rifle, and here every upgrade is there.
   constexpr static std::pair<const char*, const char*> kLaunchers[] = {
@@ -826,6 +840,7 @@ bool ChooseKit(Bot& bot) {
   for (const Choice& c : choices) {
     if (c.place == 5 && ToolOf(c.name) != Tool::kNone) bot.fifth = ToolOf(c.name);
   }
+  if (bot.fifth == Tool::kNone) bot.fifth = ToolOf(carried(5));
   Store(vector, pairs);
   Store(vector + 4, pairs + 8 * chosen);
   Store(vector + 8, pairs + 8 * chosen);
@@ -1430,6 +1445,7 @@ struct Gun {
 // after those of its thing, 64 bytes each.
 Gun GunOf(const Ride& ride, int seat) {
   Gun gun;
+  if (seat == 0 && ride.kind == Ride::kCar) return gun;  // what a jeep's driver of 1943 fires is the horn
   const uint32_t entry = Word(Word(ride.entity + 0x90) + 4 * uint32_t(seat));
   const uint32_t begin = entry ? Word(entry + 0xFC) : 0, end = entry ? Word(entry + 0x100) : 0, one = entry ? Word(entry + 0xF4) : 0;
   if (!begin || one >= 16 || begin + 4 * one + 4 > end) return gun;

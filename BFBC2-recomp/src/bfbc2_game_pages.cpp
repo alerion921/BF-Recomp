@@ -5,6 +5,8 @@
 #include <mutex>
 #include <utility>
 
+#include "bfbc2_pack_weapons.h"
+
 namespace bfbc2::pages {
 namespace {
 
@@ -179,8 +181,9 @@ struct Builder {
   }
 
   // Texts, bars and counts.
-  uint32_t WeaponData(const std::string& id) {
-    if (id.empty()) return 0;
+  uint32_t WeaponData(const std::string& weapon) {
+    if (weapon.empty()) return 0;
+    const std::string id = pack_weapons::Listed(weapon);
     const uint32_t data = Game("unlockWeaponData$" + id);
     if (apt.Length(data) > 0) return data;
     return Game("weaponData$" + id);
@@ -199,6 +202,7 @@ struct Builder {
     const uint32_t data = WeaponData(id);
     std::string name = Text(apt, data, 10), picture = Text(apt, data, 3);
     if (name.empty()) name = Text(apt, data, 0);
+    if (const auto* pack = pack_weapons::Find(id)) name = pack->name, picture = pack_weapons::Picture(*pack);
     apt.Release(mark);
     if (name.empty() && picture.empty()) return kNone;
     return known.emplace(id, std::pair(std::move(name), std::move(picture))).first->second;
@@ -209,16 +213,18 @@ struct Builder {
   void Weapon(const std::string& id, bool text = true, float weight = 1, int words = 12) {
     const uint32_t data = WeaponData(id);
     if (apt.Length(data) < 8) return;
-    const std::string own = Text(apt, data, 10);
+    const auto* pack = pack_weapons::Find(id);
+    const std::string own = pack ? std::string(pack->name) : Text(apt, data, 10);
     out.Panel(own.empty() ? Text(apt, data, 0) : own, weight);
-    out.Image(Text(apt, data, 3), 96);
+    out.Image(pack ? pack_weapons::Picture(*pack) : Text(apt, data, 3), 96);
     const double damage = Value(apt, data, 7), accuracy = Value(apt, data, 4), rate = Value(apt, data, 5);
     if (damage > 0 || accuracy > 0 || rate > 0) {
       out.Bar("@STAT_DAMAGE", damage);
       out.Bar("@STAT_ACCURACY", accuracy);
       out.Bar("@STAT_RATE_OF_FIRE", rate);
     }
-    if (const std::string about = text ? Text(apt, data, words) : std::string(); !about.empty()) out.Line({"text", about});
+    // The words are about the weapon that lends its numbers.
+    if (const std::string about = text && !pack ? Text(apt, data, words) : std::string(); !about.empty()) out.Line({"text", about});
   }
   void Stats(uint32_t stats, int most) {
     for (int i = 0; i < std::min(apt.Length(stats), most); ++i) {

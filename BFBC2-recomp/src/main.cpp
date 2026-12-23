@@ -643,6 +643,10 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
         folders.push_back(archive.parent_path());
         pictures.push_back(archive.parent_path() / "async" / "ondemand_awards-00.fbrb");
       }
+      // And the packs' maps those of their own weapons.
+      for (const auto& pack : bfbc2::map_packs::Installed(bfbc2::install::GetLayout().maps)) {
+        if (!pack.pictures.empty()) pictures.push_back(pack.pictures);
+      }
       bfbc2::game_images::Install(std::move(pictures));
       // What is installed over the disc comes first: its levels are the newer ones.
       bfbc2::level_movie::Install({folders.rbegin(), folders.rend()});
