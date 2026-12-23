@@ -110,6 +110,7 @@ int StepOf(std::initializer_list<int> values, int now, int by) {
 // The modes of the host page's list, by the words the levels' labels start with.
 struct Kind {
   const char *name, *mode, *map;
+  const char *ids = "", *more = "";  // or by the level's own name: maps that came from another game
 };
 constexpr Kind kKinds[] = {{"All", "", ""},
                            {"Conquest", "Conquest", ""},
@@ -117,7 +118,14 @@ constexpr Kind kKinds[] = {{"All", "", ""},
                            {"Squad rush", "Squad Rush", ""},
                            {"Squad deathmatch", "Squad Deathmatch", ""},
                            {"Onslaught", "Onslaught", ""},
-                           {"Vietnam", "", "Vietnam"}};
+                           {"Vietnam", "", "Vietnam"},
+                           {"Battlefield 1943", "", "", "BF1943_"},
+                           {"Bad Company 1", "", "", "BFBC1_", "BC1_"}};  // the pack's, and the game's own two
+bool Shows(const Kind& kind, const std::string& id, std::string_view mode, std::string_view map) {
+  if (*kind.mode && mode != kind.mode) return false;
+  if (*kind.ids && !id.starts_with(kind.ids) && !(*kind.more && id.starts_with(kind.more))) return false;
+  return map.starts_with(kind.map);
+}
 
 // "Conquest - Vietnam / Hill 137": the mode and the map of a level's label.
 std::pair<std::string, std::string> Parts(const std::string& label) {
@@ -1140,13 +1148,20 @@ void PcPages::DrawHost(const Shown& c) {
   const auto& levels = online_.private_levels();
   if (const int by = form_.Value("kind", mx, 124, mw, "Maps", kKinds[map_kind_].name)) {
     const int n = int(std::size(kKinds));
-    map_kind_ = (map_kind_ + by + n) % n;
+    // Not to one that has nothing: no map pack, no Update 3.
+    for (int i = 0; i < n; ++i) {
+      map_kind_ = (map_kind_ + by + n) % n;
+      if (std::ranges::any_of(levels, [&](const PrivateLevel& level) {
+            const auto [mode, map] = Parts(level.label);
+            return Shows(kKinds[map_kind_], level.id, mode, map);
+          })) break;
+    }
     map_row_ = 0;
   }
   std::vector<const PrivateLevel*> shown;
   for (const PrivateLevel& level : levels) {
     const auto [mode, map] = Parts(level.label);
-    if ((!*kKinds[map_kind_].mode || mode == kKinds[map_kind_].mode) && map.starts_with(kKinds[map_kind_].map)) shown.push_back(&level);
+    if (Shows(kKinds[map_kind_], level.id, mode, map)) shown.push_back(&level);
   }
   const bool running = server.running;
   const float maps_end = (running ? 384.f : 500.f) - 66;

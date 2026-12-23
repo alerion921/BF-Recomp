@@ -351,13 +351,13 @@ class Recipe {
 
 // ---- Choosing files
 
-std::vector<std::string> Choose(HWND window, const wchar_t* title, bool several, bool disc) {
+std::vector<std::string> Choose(HWND window, const wchar_t* title, bool several, bool disc, bool folder = false) {
   std::vector<std::string> out;
   IFileOpenDialog* dialog = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return out;
   FILEOPENDIALOGOPTIONS options = 0;
   dialog->GetOptions(&options);
-  dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | (several ? FOS_ALLOWMULTISELECT : 0));
+  dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | (several ? FOS_ALLOWMULTISELECT : 0) | (folder ? FOS_PICKFOLDERS : 0));
   dialog->SetTitle(title);
   const COMDLG_FILTERSPEC images[] = {{L"Disc image or default.xex", L"*.iso;*.xex"}, {L"All files", L"*.*"}};
   if (disc) dialog->SetFileTypes(2, images);
@@ -467,6 +467,14 @@ Installed LookAt(const Folders& f) {
     if (JsonValue(note, "update") == "3") out.update3 = true;
     else if (const std::string name = JsonValue(note, "name"); !name.empty()) out.others += (out.others.empty() ? "" : ", ") + name;
   }
+  // Map packs (bfbc2_map_packs.h)
+  int maps = 0;
+  error.clear();
+  for (fs::directory_iterator it(game / "maps", error), end; !error && it != end; it.increment(error)) {
+    std::error_code inside;
+    for (fs::directory_iterator level(it->path() / "levels", inside), last; !inside && level != last; level.increment(inside)) maps += Exists(level->path() / "level-00.fbrb");
+  }
+  if (maps) out.others += (out.others.empty() ? "" : ", ") + std::to_string(maps) + " added maps";
   return out;
 }
 
@@ -571,7 +579,16 @@ class FilesPage {
       if (ready_ && form_.Button("play", kLeft + half + 8, y + 50, half, "Start the game", !runtime_there_, 'c', 46)) start_ = true;
       y += 108;
       if (ready_) {
-        if (form_.Button("shortcut", kLeft, y - 4, w, shortcut_ ? "The shortcut is on the desktop" : "Make a shortcut on the desktop", shortcut_, 'c', 36)) {
+        // A pack of maps is a folder, which the files' dialog does not take. It needs no part of the game built again.
+        if (form_.Button("maps", kLeft, y - 4, half, "Add a map pack (folder)", false, 'c', 36)) {
+          if (const auto folders = Choose(window, L"The map pack's folder (pack_loose or pack_dlc)", false, false, true); !folders.empty()) {
+            std::erase(packages_, folders[0]);
+            packages_.push_back(folders[0]);
+            note_ = "\"" + NameOf(folders[0]) + "\" is chosen. Press \"Add them to the game\".";
+            form_.Choose("go");
+          }
+        }
+        if (form_.Button("shortcut", kLeft + half + 8, y - 4, half, shortcut_ ? "The shortcut is on the desktop" : "Make a shortcut on the desktop", shortcut_, 'c', 36)) {
           shortcut_ = MakeShortcut();
           note_ = shortcut_ ? "" : "The shortcut could not be made.";
         }
