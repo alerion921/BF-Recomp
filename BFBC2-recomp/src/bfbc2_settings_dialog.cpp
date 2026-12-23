@@ -1370,14 +1370,15 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
       }
       const bool direct = IsLiveSetting("mnk_raw_aim") &&
                           rex::cvar::Query<bool>("mnk_raw_aim");
-      if (direct && IsLiveSetting("mnk_ads_sensitivity")) {
+      if (direct) DrawBool("mnk_ads_linked", "Same sensitivity when aiming");
+      if (direct && !rex::cvar::Query<bool>("mnk_ads_linked") && IsLiveSetting("mnk_ads_sensitivity")) {
         float ads = static_cast<float>(rex::cvar::Query<double>("mnk_ads_sensitivity"));
-        if (ImGui::SliderFloat("1:1 ADS sensitivity", &ads, 0.05f, 2.0f,
-                               "%.2fx", ImGuiSliderFlags_AlwaysClamp)) {
+        if (ImGui::SliderFloat("Mouse sensitivity when aiming", &ads, 0.1f, 5.0f,
+                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
           Apply("mnk_ads_sensitivity", std::to_string(ads));
         }
         if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("1.00x keeps the hip-fire turn distance while zoomed.");
+          ImGui::SetTooltip("The same scale as the mouse sensitivity.");
         }
       }
       if (!direct && IsLiveSetting("mnk_aim_deadzone")) {

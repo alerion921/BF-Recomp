@@ -68,6 +68,22 @@ size_t Read(const uint8_t* data, size_t size) {
   return read;
 }
 
+// Who runs the online games now, and what they run on. Only whole names: the credits keep theirs.
+void Rename() {
+  constexpr std::pair<std::string_view, std::string_view> kNew[] = {
+      {"EA ONLINE", "PS RESTORED"},           {"EA Online", "PS Restored"},
+      {"XBOX LIVE", "PS RESTORED"},           {"Xbox LIVE", "PS Restored"},
+      {"EA ACCOUNT", "PS RESTORED ACCOUNT"},  {"EA Account", "PS Restored account"},
+      {"EA account", "PS Restored account"},  {"XBOX 360 CONSOLE", "PC"},
+      {"XBOX 360 CONTROLLER", "CONTROLLER"},  {"XBOX 360 MEMORY UNIT", "DRIVE"},
+      {"XBOX 360 GUIDE", "MENU"}};
+  for (auto& [key, text] : g_texts) {
+    for (const auto& [from, to] : kNew) {
+      for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) text.replace(at, from.size(), to);
+    }
+  }
+}
+
 void Load(const std::vector<std::filesystem::path>& archives) {
   size_t total = 0;
   for (const auto& path : archives) {
@@ -87,6 +103,7 @@ void Load(const std::vector<std::filesystem::path>& archives) {
       break;
     }
   }
+  Rename();
   if (total) REXLOG_INFO("[GameText] {} of the game's texts are ready for the menus", g_texts.size());
   else REXLOG_WARN("[GameText] the game's texts were not found; the menus use their own");
   g_ready.store(total != 0, std::memory_order_release);

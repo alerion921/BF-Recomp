@@ -40,7 +40,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr wchar_t kStopName[] = L"Local\\bfbc2-recomp-server-stop";
-constexpr const char* kDefaultMaster = "https://masterserver.dankelsoft.dk/api.php";
 
 const char* RuleText(Rule rule) { return rule == Rule::kOn ? "on" : rule == Rule::kOff ? "off" : "game"; }
 Rule RuleOf(std::string_view text) { return text == "on" ? Rule::kOn : text == "off" ? Rule::kOff : Rule::kGame; }
@@ -63,7 +62,7 @@ void Limit(Plan& p) {
   p.players = std::clamp(p.players, 2, 24);
   p.start = std::clamp(p.start, 1, p.players);
   p.tickets = std::clamp(p.tickets, 10, 1000);
-  p.rate = std::clamp(p.rate, 0, 60);
+  p.rate = p.rate > 30 ? 60 : std::max(p.rate, 0);
   p.kicks = std::clamp(p.kicks, 0, 50);
   std::erase_if(p.maps, [](const std::string& m) { return !GoodMap(m); });
   if (p.maps.size() > 32) p.maps.resize(32);
@@ -93,14 +92,79 @@ std::string CleanServerName(std::string_view name) {
   return out.empty() ? std::string("BC2 Server") : out;
 }
 
+// "192.168.1.5", "lists.example.com" or a whole address of an api.php.
+std::string MasterAddress(std::string typed) {
+  if (typed == kNoMaster) return {};
+  std::erase_if(typed, [](unsigned char c) { return c <= 32 || c >= 127 || c == '"' || c == '|'; });
+  if (typed.empty()) return {};
+  if (!typed.starts_with("http://") && !typed.starts_with("https://")) typed = "http://" + typed;
+  const size_t from = typed.find("//") + 2, path = typed.find('/', from);
+  if (path == std::string::npos) typed += "/api.php";
+  else if (path + 1 == typed.size()) typed += "api.php";
+  if (const size_t query = typed.find_first_of("?#"); query != std::string::npos) typed.resize(query);
+  return typed;
+}
+
+// What the host page keeps (its file is read once, and written through Save).
+static std::mutex g_master_mutex;
+static std::string g_master;
+static bool g_master_read = false;
+
 std::string MasterUrl() {
-  std::string url = rex::cvar::GetFlagByName("online_master");
-  std::erase_if(url, [](unsigned char c) { return c <= 32 || c == '"'; });
-  if (url == "off") return {};
-  return url.empty() ? kDefaultMaster : url;
+  // The address on the host page comes first, then the setting: the launcher's or the options'.
+  std::string url;
+  if (ServerMode()) {
+    if (ServerPlan().master == kNoMaster) return {};
+    url = MasterAddress(ServerPlan().master);
+  } else {
+    const bool read = [] {
+      std::lock_guard lock(g_master_mutex);
+      return std::exchange(g_master_read, true);
+    }();
+    if (!read) {
+      const std::string kept = Load(PlanFile()).master;
+      std::lock_guard lock(g_master_mutex);
+      g_master = kept;
+    }
+    std::lock_guard lock(g_master_mutex);
+    if (g_master == kNoMaster) return {};
+    if (const std::string own = MasterAddress(g_master); !own.empty()) url = own;
+  }
+  if (!url.empty()) return url;
+  const std::string set = rex::cvar::GetFlagByName("online_master");
+  if (set != "off") url = MasterAddress(set);
+  return url.empty() ? MasterAddress(kUsualMaster) : url;
+}
+
+std::string MasterName(const std::string& url) {
+  const size_t at = url.find("//"), from = at == std::string::npos ? 0 : at + 2;
+  return url.substr(from, url.find('/', from) - from);
 }
 
 std::filesystem::path PlanFile() { return install::GetLayout().root / "host.txt"; }
+
+static std::filesystem::path MastersFile() { return install::GetLayout().root / "masters.txt"; }
+
+std::vector<std::string> Masters() {
+  std::error_code error;
+  // Until somebody changes the list. An empty file is a list that was emptied.
+  if (!std::filesystem::exists(MastersFile(), error)) return {kUsualMaster};
+  std::vector<std::string> out;
+  std::ifstream in(MastersFile());
+  for (std::string line; std::getline(in, line) && out.size() < 30;) {
+    while (!line.empty() && static_cast<unsigned char>(line.back()) <= 32) line.pop_back();
+    if (!line.empty() && line.size() <= 120 && std::ranges::find(out, line) == out.end()) out.push_back(std::move(line));
+  }
+  return out;
+}
+
+void SaveMasters(const std::vector<std::string>& masters) {
+  std::ofstream out(MastersFile(), std::ios::trunc);
+  for (const std::string& master : masters) out << master << '\n';
+}
+
+bool Onslaught(const Plan& p) { return !p.maps.empty() && p.maps.front().starts_with("ONS_"); }
+int PlayersOf(const Plan& p) { return Onslaught(p) ? std::min(p.players, 4) : p.players; }
 
 Plan Load(const std::filesystem::path& file) {
   Plan p;
@@ -123,6 +187,7 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "tickets") p.tickets = number;
     else if (key == "rate") p.rate = number;
     else if (key == "sky") p.sky = value;
+    else if (key == "master") p.master = value.substr(0, 120);
     else if (key == "destruction") p.destruction = RuleOf(value);
     else if (key == "spotting") p.spotting = RuleOf(value);
     else if (key == "unlocks") p.unlocks = RuleOf(value);
@@ -136,8 +201,14 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
   Plan p = plan;
   Limit(p);
   std::error_code error;
+  if (file == PlanFile()) {
+    std::lock_guard lock(g_master_mutex);
+    g_master = p.master;
+    g_master_read = true;
+  }
   std::filesystem::create_directories(file.parent_path(), error);
   std::ofstream out(file, std::ios::trunc);
+  out << "master=" << p.master << '\n';
   out << "name=" << p.name << '\n';
   for (const std::string& map : p.maps) out << "map=" << map << '\n';
   out << "dedicated=" << int(p.dedicated) << "\nwhere=" << int(p.where) << "\nport=" << p.port << "\nbeacon=" << p.beacon
@@ -157,7 +228,8 @@ Plan PlanFromSettings() {
   p.beacon = rex::cvar::Query<int32_t>("online_beacon_port");
   p.players = rex::cvar::Query<int32_t>("online_max_players");
   // The launcher gives no address when the match is for the own network only.
-  p.where = rex::cvar::GetFlagByName("online_master").empty() ? Where::kLan : Where::kInternet;
+  const std::string master = rex::cvar::GetFlagByName("online_master");
+  p.where = master.empty() || master == "off" ? Where::kLan : Where::kInternet;
   Limit(p);
   return p;
 }
@@ -166,8 +238,9 @@ std::vector<std::string> Directives(const Plan& p) {
   std::vector<std::string> out;
   if (!p.maps.empty()) out.push_back("Server.Level Levels/" + p.maps.front());
   out.push_back("Network.ServerPort " + std::to_string(p.port));
+  // Not Game.MaxPlayerCount: both sides make their network objects by it, the player's when the program starts. With
+  // another number on the server every object after them is taken for a different one, and the player's side crashes.
   out.push_back("Network.MaxClientCount " + std::to_string(p.players));
-  out.push_back("Game.MaxPlayerCount " + std::to_string(p.players));
   out.push_back("Server.PlayerCountNeededForMultiplayer " + std::to_string(p.start));
   if (!p.maps.empty() && p.maps.front().starts_with("ONS_")) out.push_back("Server.IsOnslaught true");
   if (p.rate) out.push_back("Server.OutgoingFrequency " + std::to_string(p.rate) + ".0");
@@ -194,6 +267,8 @@ void Publish(const Plan& p) {
   hosting.round = 0;
   hosting.port = p.port;
   hosting.tickets = p.tickets;
+  hosting.only_here = p.where == Where::kThisPc;
+  if (ServerMode()) GetUiBridge().tick_rate = p.rate > 30 ? p.rate : 0;
   hosting.on = true;
 }
 
@@ -272,6 +347,7 @@ bool StartServer(const Plan& plan, std::string& error) {
   std::error_code ec;
   std::filesystem::create_directories(user, ec);
   std::filesystem::remove(folder / "status.txt", ec);
+  std::filesystem::remove(folder / "master.txt", ec);
   if (!Save(folder / "plan.txt", plan) || !install::PrepareServerData(user)) {
     error = "The server's folder could not be written: " + Utf8(folder);
     return false;
@@ -325,6 +401,11 @@ void StopServer() {
 #endif
 }
 
+void SetListing(const std::string& text) {
+  if (!ServerMode()) return;
+  std::ofstream(ServerFolder() / "master.txt", std::ios::trunc) << text << '\n';
+}
+
 const ServerState& Server() {
   const auto now = Clock::now();
   if (now - g_read < std::chrono::milliseconds(500)) return g_state;
@@ -346,6 +427,10 @@ const ServerState& Server() {
   } else if (g_state.state.empty()) {
     g_state.state = "starting";
   }
+  g_state.seconds = g_started == Clock::time_point{} ? 0 : std::chrono::duration<double>(now - g_started).count();
+  g_state.listing.clear();
+  std::ifstream master(ServerFolder() / "master.txt");
+  std::getline(master, g_state.listing);
   return g_state;
 }
 
@@ -383,6 +468,28 @@ void UpdateSky(bool in_level, bool in_menu) {
     g_sky_on = false;
     g_sky = nullptr;
   }
+}
+
+// ---- The rate
+
+namespace {
+bool g_rate_on = false;  // the match that it was set for has begun
+Clock::time_point g_rate_at{};
+}  // namespace
+
+void WantRate(int rate) {
+  const int now = rate > 30 ? rate : 0;
+  g_rate_on = false;
+  g_rate_at = Clock::now();
+  if (GetUiBridge().tick_rate.exchange(now) != now) REXLOG_INFO("[Host] the next match runs at {} steps a second", now ? now : 30);
+}
+
+void UpdateRate(bool in_level, bool in_menu) {
+  auto& rate = GetUiBridge().tick_rate;
+  if (ServerMode() || !rate.load()) return;
+  if (in_level) g_rate_on = true;
+  // Back in the menu, or it never began: the game's own again, before anything else is joined.
+  else if (in_menu && (g_rate_on || Clock::now() - g_rate_at > std::chrono::seconds(60))) WantRate(0);
 }
 
 }  // namespace bfbc2::host

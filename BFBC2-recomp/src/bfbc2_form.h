@@ -21,7 +21,7 @@ class Form {
   void Choose(std::string_view id) { here_ = id; }
 
   bool Button(std::string_view id, float x, float y, float w, const std::string& text, bool off = false, char align = 'c',
-              float h = look::kPlate + 2);
+              float h = look::kPlate + 2, bool alarm = false);
   // A value with its arrows: -1 or 1 when it is changed. Enter and a click on it are 1.
   int Value(std::string_view id, float x, float y, float w, const std::string& name, const std::string& value, bool less = true,
             bool more = true);

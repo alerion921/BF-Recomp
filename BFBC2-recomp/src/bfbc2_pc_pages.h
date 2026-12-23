@@ -25,7 +25,7 @@ class OnlineMode;
 
 class PcPages {
  public:
-  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits };
+  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits, kTogether, kCompare, kMasters };
 
   explicit PcPages(OnlineMode& online) : online_(online) {}
   void Open(Page page);
@@ -64,14 +64,31 @@ class PcPages {
                        const std::string& mode, int players, int most, const std::vector<std::string>& lines);
   void DrawHost(const Shown& c);
   void DrawFriends(const Shown& c);
+  // The friends to play with, where they play, and the servers to meet on.
+  void DrawTogether(const Shown& c);
+  // The own record beside the friends'.
+  void DrawCompare(const Shown& c);
+  // The master servers that are kept: added, changed, deleted, and the one that is used.
+  void DrawMasters(const Shown& c);
+  void DrawFriendRow(const Shown& c, const net::Player& f, float x, float y, bool here, ImU32 ink, bool busy);
   void DrawProfile(const Shown& c);
   void DrawFiles(const Shown& c);
   // Who made this version, and whose work it stands on.
   void DrawCredits(const Shown& c);
   void DrawQuit(ImGuiIO& io, const Shown& c);
   void Note(std::string text, bool bad = false);
+  // A question over the page; done gets the number of the button. The last one is the way out.
+  // The master server's address with how it answers; on the host page and beside the matches.
+  void MasterField(const Shown& c, float x, float y, float w);
+  void ReadPlan();
+  void UseMaster(const std::string& master);
+  void AskMatches();
+  void SaveAdded();
+  void StartHosting(bool listed);
+  void Question(std::string title, std::string text, std::vector<std::string> buttons, std::function<void(int)> done);
+  void DrawQuestion(ImGuiIO& io, const Shown& c);
   void Back();
-  void JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name);
+  void JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate);
   void JoinPsRestored(const std::string& server);
   std::string MapName(const std::string& id) const;
   std::string LevelOf(const std::string& map, const std::string& mode) const;
@@ -87,6 +104,12 @@ class PcPages {
   std::string note_;
   bool note_bad_ = false;
   double note_at_ = -100;
+  struct Asked {
+    std::string title, text;
+    std::vector<std::string> buttons;
+    std::function<void(int)> done;
+  } ask_;
+  Form ask_form_;
 
   // Servers
   int tab_ = 0;               // 0 PS Restored, 1 players' matches
@@ -95,12 +118,22 @@ class PcPages {
   bool sort_down_ = true, hide_empty_ = false;
   std::string row_name_;
   net::MatchList matches_;
+  std::vector<std::string> added_;      // servers by address, Games\bfbc2\servers.txt
+  bool added_read_ = false;
+  std::string new_server_, master_asked_;
+  std::vector<std::string> masters_;    // to choose from, Games\bfbc2\masters.txt
+  net::MasterCheck master_check_;
+  Page masters_from_ = Page::kHost;     // where the list of them was opened
+  std::string master_text_, master_old_;  // what is typed; the one that it changes, or empty for a new one
+  int master_row_ = 0;
+  double masters_at_ = -100;
   net::LiveFeed feed_;       // PS Restored's servers with their players
   net::Live live_;
   uint32_t live_version_ = 0;
   double asked_ = -100;
   // What is joined: first the game's pages behind have to close.
   std::string join_server_, join_address_, join_map_, join_sky_, join_name_;
+  int join_rate_ = 0;
   double join_at_ = 0, joined_at_ = -100, browser_at_ = -100;
   std::string playing_on_;
   // A server that was chosen: not in its match yet, and whether its map began to load.
@@ -123,9 +156,22 @@ class PcPages {
   net::Friends me_;          // the own page there, kept nowhere
   uint32_t met_version_ = 0;
 
+  // Playing together
+  int together_row_ = 0, compare_row_ = 0;
+  double refused_at_ = -1;   // PS Restored refused the name: since when its box is gone
+  bool refused_ = false;     // in this run, with the key that is in use
+  int key_look_ = 0;         // 1: the other installations are looked through; 2: what they have was shown
+  size_t key_at_ = 0;        // the one that is asked about
+  bool compare_on_ = false;  // two records side by side
+  std::string place_;        // the server chosen to play on
+
   // Profile
-  std::string name_;
-  bool name_changed_ = false;
+  std::string name_, tag_;
+  bool name_changed_ = false, tag_read_ = false;
+  std::vector<std::string> names_;
+  net::Friends taken_;       // whether PS Restored has a player with the name that is typed
+  std::string taken_name_, key_name_;
+  double typed_at_ = 0;
 
   // Files
   int part_row_ = 0;

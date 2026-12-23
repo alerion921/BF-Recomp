@@ -656,6 +656,34 @@ struct Builder {
       return std::string(at == sorted ? "*" : "") + name + rest;
     };
     const std::string mine = Text(apt, own, 0);
+    if (!waiting && apt.Length(own) > 9 && apt.Number(owner, "isCompare", 0) != 0 && (selected < count)) {
+      // Its key Compare only moved a picture of the game's: the own numbers beside the chosen player's.
+      const uint32_t other = apt.At(data, selected);
+      out.List(0, "", true, 1, {"#:0.3:r", "@PC_NAME:1.2:", "*@PC_SCORE:0.7:r"});
+      for (int i = 0; i < count; ++i) {
+        const uint32_t line = apt.At(data, i);
+        out.Row(i, std::string(i == selected ? "s" : "") + (Text(apt, line, 0) == mine && Text(apt, line, 1) == Text(apt, own, 1) ? "m" : ""),
+                {Text(apt, line, 0), Text(apt, line, 1), Text(apt, line, 3)});
+      }
+      struct Line {
+        const char* name;
+        int at;
+        bool time;
+      };
+      constexpr Line kBattle[] = {{"@PC_SCORE", 3, false}, {"@PC_SQUAD_SCORE", 8, false}, {"@MP_KILLS", 6, false}, {"@PC_SKILL", 5, false}, {"@PC_TIME", 9, true}};
+      constexpr Line kCoop[] = {{"@PC_SCORE", 3, false}, {"@MENU_DIFFICULTY_EASY", 8, false}, {"@MENU_DIFFICULTY_NORMAL", 6, false},
+                                {"@MENU_DIFFICULTY_HARD", 5, false}, {"@DIFFICULTY_LEVEL_3", 9, false}};
+      out.List(1, "", false, 1, {":0.9:", Text(apt, own, 1) + ":1:r", Text(apt, other, 1) + ":1:r", "+/-:0.8:r"});
+      out.Row(0, "x", {"#", Text(apt, own, 0), Text(apt, other, 0), ""});
+      int at = 1;
+      for (const Line& line : coop ? kCoop : kBattle) {
+        const double left = Value(apt, own, line.at), right = Value(apt, other, line.at), more = left - right;
+        const std::string size = line.time ? Hours(std::abs(more)) : Whole(std::abs(more));
+        out.Row(at++, more > 0 ? "mx" : "x", {line.name, line.time ? Hours(left) : Text(apt, own, line.at), line.time ? Hours(right) : Text(apt, other, line.at),
+                                              more == 0 ? "0" : (more > 0 ? "+" : "-") + size});
+      }
+      return true;
+    }
     if (coop) {
       out.List(0, "", true, 1, {"#:0.35:r", "@PC_NAME:1.6:", column(1, "@PC_SCORE", "::r"), column(2, "@MENU_DIFFICULTY_EASY", "::r"),
                                 column(3, "@MENU_DIFFICULTY_NORMAL", "::r"), column(4, "@MENU_DIFFICULTY_HARD", "::r"),

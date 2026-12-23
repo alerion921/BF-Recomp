@@ -23,8 +23,9 @@ struct Plan {
   int port = 19567, beacon = 19432;
   int players = 24, start = 1;     // at most; and how many a round waits for
   int tickets = 100;               // of the map's own, in percent
-  int rate = 0;                    // updates a second to each player, 0: the game's
+  int rate = 0;                    // updates a second to each player, 0: the game's; 60: the match itself runs at 60 then
   std::string sky = "map";         // kSkies
+  std::string master;              // the master server that lists it, as it was typed; empty: the usual one
   Rule destruction = Rule::kGame, spotting = Rule::kGame, unlocks = Rule::kGame;
   int kicks = 0;                   // team kills until a kick, 0: the game's
 };
@@ -42,7 +43,17 @@ bool Save(const std::filesystem::path& file, const Plan& plan);
 std::filesystem::path PlanFile();        // the host page's
 Plan PlanFromSettings();                 // --online_host_map and the rest of the launcher's
 std::string CleanServerName(std::string_view name);
-std::string MasterUrl();                 // the list on the internet that own servers are on
+std::string MasterUrl();                 // the list for servers of players (PS Restored takes none); empty: none is used
+std::string MasterName(const std::string& url);  // its machine alone, to show
+inline constexpr const char* kUsualMaster = "127.0.0.1:27787";  // for whoever typed none; empty: none
+inline constexpr const char* kNoMaster = "none";                // Plan::master when none is wanted
+std::string MasterAddress(std::string typed);    // the whole address of its api.php; empty: none
+// The ones that are kept to choose from, Games\bfbc2\masters.txt.
+std::vector<std::string> Masters();
+void SaveMasters(const std::vector<std::string>& masters);
+// Onslaught is for four.
+int PlayersOf(const Plan& plan);
+bool Onslaught(const Plan& plan);
 
 // The settings file's lines for a plan.
 std::vector<std::string> Directives(const Plan& plan);
@@ -61,14 +72,21 @@ void StopServer();
 struct ServerState {
   bool running = false;
   std::string state, map;
+  std::string listing;             // the master server's answer: "listed" (for the internet), "listed in the network", or why not
   int players = 0, round = 0;
+  double seconds = 0;              // since this run of the game started it
   Plan plan;
 };
+// How the master server took the match that this process hosts.
+void SetListing(const std::string& text);
 // Read again at most twice a second.
 const ServerState& Server();
 
 // The light of a match, on while a level is there; once a frame on the UI thread.
 void WantSky(std::string_view id);
 void UpdateSky(bool in_level, bool in_menu);
+// The same for a server's own rate (UiBridge::tick_rate): 0 or 30 is the game's.
+void WantRate(int rate);
+void UpdateRate(bool in_level, bool in_menu);
 
 }  // namespace bfbc2::host

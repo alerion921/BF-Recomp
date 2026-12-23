@@ -70,7 +70,10 @@ bool Private(std::string_view ip) {
   return second >= 16 && second <= 31;
 }
 
-// "BBC2!name|map|port|players|most|sky=dusk"
+// "60", "60hz": the only one there is beside the game's own.
+int RateOf(const std::string& text) { return std::atoi(text.c_str()) == 60 ? 60 : 0; }
+
+// "BBC2!name|map|port|players|most|sky=dusk|hz=60|on=1", on: a master server has it with an address of the internet
 bool ReadBeacon(std::string_view text, Match& m) {
   if (!text.starts_with("BBC2!")) return false;
   const auto f = Split(text.substr(5), '|');
@@ -81,6 +84,8 @@ bool ReadBeacon(std::string_view text, Match& m) {
   if (f.size() >= 5) m.players = std::atoi(f[3].c_str()), m.most = std::atoi(f[4].c_str());
   for (const std::string& more : f) {
     if (more.starts_with("sky=")) m.sky = Clean(more.substr(4), 12);
+    if (more == "on=1") m.online = true;
+    if (more.starts_with("hz=")) m.rate = RateOf(more.substr(3));
   }
   return m.port > 0 && m.port < 65536;
 }
@@ -122,7 +127,7 @@ void AskBeacons(std::vector<Match>& list) {
     freeaddrinfo(found);
   }
   for (const Match& m : list) {
-    if (sent.emplace(m.address, Seconds()).second) ask(m.address.c_str());
+    if (!m.address.empty() && sent.emplace(m.address, Seconds()).second) ask(m.address.c_str());
   }
   while (Seconds() - start < 1.3) {
     fd_set readable{};
@@ -142,25 +147,56 @@ void AskBeacons(std::vector<Match>& list) {
     const auto when = sent.find(m.address);
     m.ping = int((Seconds() - (when != sent.end() ? when->second : start)) * 1000 + 0.5);
     m.lan = Private(m.address);
+    if (!m.lan) m.online = true;
     const auto same = std::ranges::find_if(list, [&](const Match& o) {
       // This PC answers on more than one of its addresses.
-      return o.port == m.port && (o.address == m.address || (o.lan && m.lan && o.name == m.name && o.map == m.map));
+      if (!o.port) return o.address == m.address;  // typed without one: whatever answers there
+      if (o.port != m.port) return false;
+      if (o.address == m.address) return true;
+      // The same one from inside and from outside: it says itself that it is on the internet too.
+      return o.name == m.name && o.map == m.map && ((o.lan && m.lan) || (o.lan != m.lan && o.online && m.online));
     });
     if (same == list.end()) {
       list.push_back(std::move(m));
       continue;
     }
     m.listed = same->listed;
+    m.online = m.online || same->online;
+    if (!m.rate) m.rate = same->rate;
     m.mode = same->mode;
-    if (same->address != m.address && m.address == "127.0.0.1") m.address = same->address;
+    m.added = same->added;
+    // From inside it is reached by its address there; a router often lets nobody out and in again.
+    if (same->lan && (!m.lan || m.address == "127.0.0.1")) {
+      m.address = same->address;
+      if (!m.lan && same->ping >= 0) m.ping = same->ping;
+      m.lan = true;
+    }
     *same = std::move(m);
   }
   closesocket(sock);
   WSACleanup();
 }
+
+// The IPv4 address of a name; empty: there is none.
+std::string AddressOf(const std::string& name) {
+  WSADATA wsa{};
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return {};
+  std::string out;
+  addrinfo hints{}, *found = nullptr;
+  hints.ai_family = AF_INET;
+  if (getaddrinfo(name.c_str(), nullptr, &hints, &found) == 0 && found) {
+    char text[32];
+    if (inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(found->ai_addr)->sin_addr, text, sizeof(text))) out = text;
+    freeaddrinfo(found);
+  }
+  WSACleanup();
+  return out;
+}
 #else
 void AskBeacons(std::vector<Match>&) {}
+std::string AddressOf(const std::string& name) { return name; }
 #endif
+constexpr int kUsualPort = 19567;
 
 }  // namespace
 
@@ -178,30 +214,88 @@ uint32_t MatchList::version() const {
   std::lock_guard lock(mutex_);
   return version_;
 }
-std::vector<Match> MatchList::Get(std::string& note) const {
+std::vector<Match> MatchList::Get() const {
   std::lock_guard lock(mutex_);
-  note = note_;
   return list_;
 }
+Link MatchList::link() const {
+  std::lock_guard lock(mutex_);
+  return link_;
+}
 
-void MatchList::Refresh() {
+namespace {
+Link AskMaster(const std::string& master, std::string& body) {
+  const bool read = HttpGet(master + "?a=list&game=bfbc2&format=lines", body, 6000, 1u << 18);
+  return read && !body.starts_with('<') ? Link::kGood : body.empty() ? Link::kSilent : Link::kOther;
+}
+}  // namespace
+
+MasterCheck::~MasterCheck() {
+  {
+    std::lock_guard lock(mutex_);
+    stop_ = true;
+  }
+  if (thread_.joinable()) thread_.join();
+}
+
+bool MasterCheck::busy() const {
+  std::lock_guard lock(mutex_);
+  return busy_;
+}
+
+Link MasterCheck::Of(const std::string& address) const {
+  std::lock_guard lock(mutex_);
+  const auto at = std::ranges::find(known_, address, &std::pair<std::string, Link>::first);
+  return at == known_.end() ? Link::kAsking : at->second;
+}
+
+void MasterCheck::Ask(std::vector<std::string> addresses) {
   {
     std::lock_guard lock(mutex_);
     if (busy_) return;
     busy_ = true;
   }
   if (thread_.joinable()) thread_.join();
-  thread_ = std::thread([this] { Run(); });
+  thread_ = std::thread([this, addresses = std::move(addresses)] {
+    for (const std::string& address : addresses) {
+      {
+        std::lock_guard lock(mutex_);
+        if (stop_) break;
+      }
+      std::string body;
+      const std::string master = host::MasterAddress(address);
+      const Link link = master.empty() ? Link::kNone : AskMaster(master, body);
+      std::lock_guard lock(mutex_);
+      std::erase_if(known_, [&](const auto& k) { return k.first == address; });
+      known_.emplace_back(address, link);
+    }
+    std::lock_guard lock(mutex_);
+    busy_ = false;
+  });
 }
 
-void MatchList::Run() {
+void MatchList::Refresh(std::vector<std::string> added) {
+  {
+    std::lock_guard lock(mutex_);
+    if (busy_) return;
+    busy_ = true;
+  }
+  if (thread_.joinable()) thread_.join();
+  thread_ = std::thread([this, added = std::move(added)] { Run(added); });
+}
+
+void MatchList::Run(const std::vector<std::string>& added) {
   std::vector<Match> list;
-  std::string note, body;
-  if (const std::string master = host::MasterUrl(); master.empty()) {
-    note = "The list on the internet is switched off: only your own network is shown.";
-  } else if (!HttpGet(master + "?a=list&game=bfbc2&format=lines", body, 6000, 1u << 18)) {
-    note = "The list on the internet does not answer: only your own network is shown.";
-  } else {
+  std::string body;
+  Link link = Link::kNone;
+  if (const std::string master = host::MasterUrl(); !master.empty()) {
+    {
+      std::lock_guard lock(mutex_);
+      if (link_ == Link::kNone) link_ = Link::kAsking;
+    }
+    link = AskMaster(master, body);
+  }
+  if (link == Link::kGood) {
     // address, port, name, map, players, most, mode, version, locked, hardcore
     for (std::string& line : Split(body, '\n')) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -215,17 +309,33 @@ void MatchList::Run() {
       m.players = std::atoi(f[4].c_str());
       if (f.size() > 5) m.most = std::atoi(f[5].c_str());
       if (f.size() > 6) m.mode = Clean(f[6], 24);
+      if (f.size() > 7 && f[7].starts_with("pc-")) m.rate = RateOf(f[7].substr(3));
       m.listed = true;
+      m.lan = Private(m.address);
+      m.online = !m.lan;
       if (m.port > 0 && m.port < 65536 && list.size() < 200) list.push_back(std::move(m));
     }
   }
+  for (const std::string& typed : added) {
+    const size_t colon = typed.rfind(':');
+    Match m;
+    m.added = m.name = typed;
+    m.address = AddressOf(typed.substr(0, colon));
+    if (colon != std::string::npos) m.port = std::atoi(typed.c_str() + colon + 1);
+    const auto same = std::ranges::find_if(list, [&](const Match& o) { return !m.address.empty() && o.address == m.address && (!m.port || o.port == m.port); });
+    if (same != list.end()) same->added = typed;
+    else list.push_back(std::move(m));
+  }
   AskBeacons(list);
+  for (Match& m : list) {
+    if (!m.port) m.port = kUsualPort;
+  }
   std::ranges::stable_sort(list, [](const Match& a, const Match& b) {
     return a.players != b.players ? a.players > b.players : a.lan > b.lan;
   });
   std::lock_guard lock(mutex_);
   list_ = std::move(list);
-  note_ = std::move(note);
+  link_ = link;
   busy_ = false;
   ++version_;
 }

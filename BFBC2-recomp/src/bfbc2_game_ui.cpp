@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,7 +34,10 @@
 
 #include <rex/hid/input_system.h>
 #include <rex/input_keys.h>
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include "bfbc2_apt.h"
 #include "bfbc2_game_hud.h"
@@ -51,6 +55,10 @@
 #endif
 #include <windows.h>
 #endif
+
+REX_EXTERN(sub_82CED8F0);
+REX_EXTERN(sub_82D70C40);
+REX_EXTERN(sub_82D70AD8);
 
 namespace {
 
@@ -375,6 +383,8 @@ struct State {
   Clock::time_point entered{};   // the level's movie came
   Clock::time_point waits{};     // since when a server is waited for
   bool score = false;            // the scoreboard is up for its key
+  bool score_hidden = false;     // the game's own of it is not drawn
+  Clock::time_point score_at{};  // the key went down or up
   Clock::time_point lost{};      // the main menu stands there without its keys, since when
   // What was clicked on a page of ours: its list and row are stepped to, then code is pressed (0: only chosen).
   struct {
@@ -1035,6 +1045,16 @@ void StepTab(Apt& apt, uint32_t ui, const bfbc2::pages::Place& place, Clock::tim
 // The page of a multiplayer level that loads (loading_mp). Its keys answer the question about a squad, and that enters
 // the match as soon as the map is there. Here the answer is only chosen, Enter takes it along: true when the key is done.
 bool LoadingKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t root, uint32_t code) {
+  // The leaderboards: the game knows no friends, the list of ours does. Escape leaves a comparison, not the page.
+  if (code == kStart && g.page_text.starts_with("page\t@VERTICAL_MULTIPLAYER\t@MENU_MP_LEADERBOARDS")) {
+    PlaySound(apt, ui, bfbc2::kSoundSelect);
+    bridge.compare_asked = true;
+    return true;
+  }
+  if (code == kB && g.page_text.starts_with("page\t") && g.page_text.find("\t+/-:0.8:r") != std::string::npos) {
+    apt.Press(ui, kA);
+    return true;
+  }
   if (g.level_page != "loading" || !apt.Defined(apt.Member(root, "jsquestion"))) return false;
   const bool asks = apt.Number(apt.Member(root, "showSquadQuestion"), 0) != 0 && !apt.Defined(apt.Member(root, "squadDecision"));
   if (code == kA) {
@@ -1052,7 +1072,6 @@ bool LoadingKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t root, u
     g.squad = now;
     PlaySound(apt, ui, bfbc2::kSoundMove);
   }
-  (void)bridge;
   return true;
 }
 
@@ -1142,6 +1161,51 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
     }
     default: break;
   }
+}
+
+// Gives the game a clan tag, as its own page does with what was typed (sub_82D733E0): two messages, one for the
+// servers and one for the profile. False while the game is not signed in for online games: it takes none then.
+bool SendClanTag(PPCContext& ctx, uint8_t* base, const std::string& tag) {
+  const auto word = [base](uint32_t at) {
+    const uint8_t* p = base + at;
+    return at ? uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]) : 0;
+  };
+  const auto call = [&](PPCFunc& function, uint32_t a, uint32_t b, uint32_t c) {
+    PPCContext own = ctx;
+    own.r3.u64 = a;
+    own.r4.u64 = b;
+    own.r5.u64 = c;
+    own.f1.f64 = 0;
+    function(own, base);
+    return own.r3.u32;
+  };
+  const uint32_t online = call(sub_82CED8F0, 0, 0, 0);
+  if (!online || !word(online + 0x54)) return false;
+  const uint32_t queue = word(online + 0x18), table = word(queue), slot = word(table ? table + 0x24 : 0);
+  PPCFunc* post = slot >= 0x82000000 && slot < 0x84000000 ? rex::ppc::ResolveFunction(slot) : nullptr;
+  static uint32_t place = 0;
+  if (!place) {
+    if (auto* memory = REX_GUEST_MEMORY()) {
+      if (auto made = memory->Allocate(4096, 4096, rex::kernel::GuestProtect::kReadWrite, rex::kernel::GuestHeap::kSystem)) place = *made;
+    }
+  }
+  if (!post || !place || tag.size() > 8) return false;
+  // The game's strings: begin, end, end of the room; the letters behind them.
+  const auto text = [&](uint32_t at, std::string_view letters) {
+    const uint32_t begin = at + 16, words[] = {begin, begin + uint32_t(letters.size()), begin + uint32_t(letters.size()) + 1};
+    for (uint32_t i = 0; i < 3; ++i) {
+      for (uint32_t k = 0; k < 4; ++k) base[at + 4 * i + k] = uint8_t(words[i] >> (24 - 8 * k));
+    }
+    std::memcpy(base + begin, letters.data(), letters.size());
+    base[begin + letters.size()] = 0;
+    return at;
+  };
+  constexpr uint32_t kProfileMessage = 0x25;
+  const uint32_t value = text(place, tag), name = text(place + 64, "ClanTag");
+  if (const uint32_t message = call(sub_82D70C40, value, 0, 0)) call(*post, queue, kProfileMessage, message);
+  if (const uint32_t message = call(sub_82D70AD8, name, value, 0)) call(*post, queue, kProfileMessage, message);
+  REXLOG_INFO("[GameUI] the clan tag was given to the game ({} letters)", tag.size());
+  return true;
 }
 
 void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
@@ -1241,12 +1305,22 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
         const uint32_t movie = apt.Member(root, "mcMenu"), game = Extern(apt);
         const bool over = apt.Number(apt.Member(game, "hudState"), -1) == apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
         if (score && !menu_up && !over && apt.Number(apt.Member(game, "singleplayer"), 0) == 0) {
+          // The game's own scoreboard is not seen: it would stand there until ours is read from it.
+          apt.Hide(movie, true);
+          g.score_hidden = true;
           apt.InvokeOn(movie, "gotoPageMenu", {apt.Make("lightboard")});
         } else if (!score && place.level_page == "lightboard") {
           apt.InvokeOn(movie, "exitPageMenu", {});
         }
         g.score = score;
+        g.score_at = now;
         g.built = {};
+      }
+      if (g.score_hidden) {
+        // Until its page is gone again, with the frames that it takes to fade out.
+        const bool gone = !score && place.level_page != "lightboard" && now - g.score_at > milliseconds(250);
+        apt.Hide(apt.Member(root, "mcMenu"), !gone);
+        g.score_hidden = !gone;
       }
       // The scores while their key is held: the soldier keeps the keys.
       up = up && (menu_up || hud_up) && place.level_page != "lightboard";
@@ -1293,6 +1367,17 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     const bool main_up = main != 0 && !place.browser;
     if (!main_up) bridge->main_menu = 0;
     else if (!bridge->main_menu.load() && ReadEntries(apt, *bridge, main)) bridge->main_menu = 1;
+    if (main_up) {
+      uint32_t tag = 0;
+      const std::string text = apt.String(apt.Member(Extern(apt), "clanTag"));
+      for (size_t i = 0; i < text.size() && i < 4; ++i) tag |= uint32_t(uint8_t(text[i])) << (8 * i);
+      bridge->clan_now = tag;
+      if (const uint32_t want = bridge->clan_want.load(); want != bfbc2::UiBridge::kNoTag) {
+        std::string letters;
+        for (uint32_t left = want; left; left >>= 8) letters += char(left & 0xFF);
+        if (SendClanTag(ctx, base, letters)) bridge->clan_want = bfbc2::UiBridge::kNoTag;
+      }
+    }
     // The music and the skin go with the heading that is chosen in ours. The same again does nothing.
     if (const int mod = bridge->menu_mod.load(); main_up && mod && now - g.mod_at > milliseconds(400) &&
         (apt.String(apt.Member(Extern(apt), "mod")) == "VIETNAM") != (mod == 2)) {
@@ -1312,6 +1397,17 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     std::string question = dialog ? bfbc2::pages::Dialog(apt, raw) : std::string();
     // While a level loads its page stands alone, without "Starting the game, please wait" over it.
     if (in_level && !level_there && question.starts_with("dialog") && question.find("\nbutton\t") == std::string::npos) question.clear();
+    // It has no friends to compare with: it is told that this is fine, and the page of ours opens.
+    static bool compared = false;
+    if (question.find("DIALOG_NO_FRIENDS_RANKED") != std::string::npos) {
+      question.clear();
+      if (!std::exchange(compared, true)) {
+        bridge->compare_asked = true;
+        Answer(apt, ui, kA);
+      }
+    } else if (!dialog) {
+      compared = false;
+    }
     if (question != g.dialog_text) {
       Publish(bridge->dialog_sheet, g.dialog_text, std::move(question));
       const std::vector<uint32_t> codes = DialogCodes();
@@ -1580,6 +1676,19 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
 }
 
 }  // namespace
+
+// Whether a clan tag can be used: only letters and digits. The game also asks the console's word list
+// (XStringVerify) and reads its answer without looking whether there is one: there is none here, and it crashed.
+REX_HOOK_RAW(sub_82D68328) {
+  const auto word = [base](uint32_t at) {
+    const uint8_t* p = base + at;
+    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]);
+  };
+  const uint32_t from = ctx.r4.u32 ? word(ctx.r4.u32) : 0, to = ctx.r4.u32 ? word(ctx.r4.u32 + 4) : 0;
+  bool good = to >= from && to - from < 64;
+  for (uint32_t at = from; good && at != to; ++at) good = std::isalnum(static_cast<unsigned char>(base[at])) != 0;
+  ctx.r3.u64 = good ? 1 : 0;
+}
 
 // The UI's update, once a frame on the game's thread: in the main menu, while a level loads and in a level.
 REX_EXTERN(__imp__sub_82E98258);

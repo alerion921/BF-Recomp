@@ -439,6 +439,14 @@ void StartHangWatch(std::function<Beat()> beat) {
           const size_t slash = path.find_last_of(L"\\/");
           path = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"bfbc2_hang_report.txt";
           FILE* file = nullptr;
+          // The report of a run before stays, as bfbc2_hang_report.1.txt to .4.txt.
+          if (!reports) {
+            const std::wstring stem = path.substr(0, path.size() - 4);
+            for (int i = 4; i > 0; --i) {
+              const std::wstring from = i == 1 ? path : stem + L"." + std::to_wstring(i - 1) + L".txt";
+              MoveFileExW(from.c_str(), (stem + L"." + std::to_wstring(i) + L".txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+          }
           if (_wfopen_s(&file, path.c_str(), reports ? L"a" : L"w") == 0 && file) {
             std::fputs(report.c_str(), file);
             std::fclose(file);

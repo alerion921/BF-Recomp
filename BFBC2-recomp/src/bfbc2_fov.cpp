@@ -73,6 +73,7 @@ void Bfbc2CameraFov(PPCRegister& degrees) {
     value = std::min(value + extra * std::clamp((value - kScope) / (kPlain - kScope), 0.0, 1.0), 130.0);
   }
   degrees.f64 = Bfbc2SmoothFov(0, value);
+  bfbc2::g_aim_motion.view_fov.store(degrees.f64, std::memory_order_relaxed);
 }
 
 // f0: a scope's field of view in degrees.

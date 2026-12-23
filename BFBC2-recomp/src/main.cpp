@@ -39,6 +39,7 @@
 #ifdef _WIN32
 #include "bfbc2_host_diagnostics.h"
 #endif
+#include "bfbc2_compass.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
 #include "bfbc2_level_movie.h"
@@ -59,6 +60,11 @@
 #include <native_x_renderer/native_x_renderer.h>
 #include "native_x_renderer_bfbc2.h"
 #endif
+// Before anything of the program opens a file or a window.
+[[maybe_unused]] static const bool g_alone = [] {
+  bfbc2::install::WaitForThatBefore();
+  return true;
+}();
 REXCVAR_DEFINE_STRING(campaign_level, "", "BFBC2/Debug",
                       "Start this single-player level instead of SP_01, e.g. SP_02 "
                       "(also selects the matching package overlay)");
@@ -153,7 +159,8 @@ REXCVAR_DEFINE_BOOL(mnk_capture_mouse, true, "BFBC2/Input", "Capture mouse durin
 REXCVAR_DEFINE_BOOL(show_fps_counter, false, "BFBC2/Graphics", "Show rendered and presented FPS and active graphics effects");
 REXCVAR_DEFINE_STRING(user_profile_name, "", "BFBC2/Online", "Launcher player name");
 REXCVAR_DEFINE_STRING(user_profile_given, "", "BFBC2/Online", "The name that the launcher gave, when another one was chosen in the game");
-REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 0.65, "BFBC2/Input", "Aim-down-sights multiplier")
+REXCVAR_DEFINE_BOOL(mnk_ads_linked, true, "BFBC2/Input", "The mouse turns as far while aiming as it does otherwise");
+REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 1.0, "BFBC2/Input", "Mouse sensitivity while aiming, counted as mnk_sensitivity is, when mnk_ads_linked is off")
     .range(0.0, 5.0);
 REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "BFBC2/Input", "Invert mouse pitch");
 REXCVAR_DEFINE_BOOL(mnk_raw_aim, true, "BFBC2/Input", "Use raw infantry mouse aim");
@@ -607,6 +614,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
       bfbc2::game_images::Install(std::move(pictures));
       // What is installed over the disc comes first: its levels are the newer ones.
       bfbc2::level_movie::Install({folders.rbegin(), folders.rend()});
+      bfbc2::compass::Install({folders.rbegin(), folders.rend()});
       bfbc2::SetShaderArchiveRoots(std::move(folders));
     }
     bfbc2::profiler::Start();                // the sampling profiler, if bfbc2_profile asks for it

@@ -443,8 +443,9 @@ void SetRules(PPCContext& ctx, uint8_t* base, const host::Plan& plan) {
   const auto rule = [&](const char* name, host::Rule r) {
     if (r != host::Rule::kGame) set(name, kBoolType, r == host::Rule::kOn);
   };
+  // Never Game.MaxPlayerCount: this process's player's side has made its network objects by the one from the start
+  // (bfbc2_host.cpp, Directives).
   set("Network.MaxClientCount", kIntType, uint32_t(plan.players));
-  set("Game.MaxPlayerCount", kIntType, uint32_t(plan.players));
   set("Server.PlayerCountNeededForMultiplayer", kIntType, uint32_t(plan.start));
   if (plan.rate) set("Server.OutgoingFrequency", kFloatType, std::bit_cast<uint32_t>(float(plan.rate)));
   rule("Server.IsDestructionEnabled", plan.destruction);
@@ -989,9 +990,9 @@ std::vector<std::string> OnlineSettingsDirectives() {
                                   "Client.LoadedTimeout 90.0",
                                   "Server.LoadingTimeout 90.0"};
   if (host::ServerMode()) {
-    // The server steps 30 times a second by itself; more frames than that only cost.
+    // The server steps once a frame; more frames than the rate only cost.
     for (std::string& line : host::Directives(host::ServerPlan())) out.push_back(std::move(line));
-    out.push_back("Game.MaxFps 30.0");
+    out.push_back(host::ServerPlan().rate > 30 ? "Game.MaxFps " + std::to_string(host::ServerPlan().rate) + ".0" : "Game.MaxFps 30.0");
     return out;
   }
   const std::string map = HostMap();
@@ -1079,7 +1080,7 @@ void OnlineMode::Start(rex::kernel::TitleRuntime* runtime, const EffectivePackag
     stop_ = false;
     host::Publish(host::ServerPlan());
     host::WatchForStop();
-    StartServices(host::ServerPlan());
+    if (host::ServerPlan().where != host::Where::kThisPc) StartServices(host::ServerPlan());
     return;
   }
   g.trace = REXCVAR_GET(online_trace);
@@ -1216,6 +1217,9 @@ void OnlineMode::Trigger() {
   g.trigger = true;
 }
 
+// The master server has the match with an address of the internet; one in the own network lists it for that alone.
+static std::atomic<bool> g_on_internet{false};
+
 void OnlineMode::StartServices(const host::Plan& plan) {
 #ifdef _WIN32
   // The ones of the match before have ended, or end now.
@@ -1226,6 +1230,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
     }
   }
   services_stop_ = false;
+  g_on_internet = false;
   const int port = plan.port, max = plan.players;
   // The map that is played and how many play it, as the server has them now.
   const auto map_now = [first = plan.maps.empty() ? std::string() : plan.maps.front()] {
@@ -1235,7 +1240,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
   // Whoever hosts from the game plays too, and its own traffic counts then.
   const auto players_now = [max] { return std::clamp(GetUiBridge().players_seen.load(), host::ServerMode() ? 0 : 1, max); };
 
-  beacon_ = std::thread([this, name = host::CleanServerName(plan.name), sky = plan.sky, port, max, beacon_port = plan.beacon,
+  beacon_ = std::thread([this, name = host::CleanServerName(plan.name), sky = plan.sky, rate = plan.rate, port, max, beacon_port = plan.beacon,
                          map_now, players_now] {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -1274,6 +1279,8 @@ void OnlineMode::StartServices(const host::Plan& plan) {
         std::string reply = "BBC2!" + name + "|" + map_now() + "|" + std::to_string(port) + "|" +
                             std::to_string(players_now()) + "|" + std::to_string(max);
         if (sky != "map") reply += "|sky=" + sky;
+        if (rate > 30) reply += "|hz=" + std::to_string(rate);
+        if (g_on_internet) reply += "|on=1";
         sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,
                reinterpret_cast<sockaddr*>(&from), from_size);
       }
@@ -1287,7 +1294,9 @@ void OnlineMode::StartServices(const host::Plan& plan) {
     Announce("master server: not published (only this network can see this game)");
     return;
   }
-  master_ = std::thread([this, master, port, max, map_now] {
+  // Who joins has to run at the same rate, also when the beacon does not reach him.
+  const std::string version = plan.rate > 30 ? "pc-" + std::to_string(plan.rate) + "hz" : "pc";
+  master_ = std::thread([this, master, port, max, map_now, version] {
     bool listed = false, first = true;
     auto next = Clock::now() + std::chrono::seconds(5);
     while (!stop_ && !services_stop_) {
@@ -1295,14 +1304,22 @@ void OnlineMode::StartServices(const host::Plan& plan) {
         next = Clock::now() + std::chrono::seconds(30);
         std::string body;
         const bool ok = HttpGet(master + "?a=announce&game=bfbc2&port=" + std::to_string(port) + "&max=" + std::to_string(max) +
-                                    "&mode=" + ModeName(map_now()) + "&v=pc", body);
+                                    "&mode=" + ModeName(map_now()) + "&v=" + version, body);
         const bool now_listed = ok && body.find("\"listed\":true") != std::string::npos;
-        if (first || now_listed != listed || !ok) {
+        // "local" is left out when it was asked a moment ago.
+        const bool outside = now_listed && (body.find("\"local\":false") != std::string::npos ||
+                                            (g_on_internet && body.find("\"local\":true") == std::string::npos));
+        const bool moved = g_on_internet.exchange(outside) != outside;
+        if (first || moved || now_listed != listed || !ok) {
           const std::string reply =
               body.empty() ? "no answer from " + master : master + " answered " + body;
           REXLOG_INFO("[Online] master server: {}", reply);
+          std::string why = "it does not answer";
+          if (const size_t at = body.find("\"error\":\""); at != std::string::npos) why = body.substr(at + 9, body.find('"', at + 9) - at - 9);
+          else if (!body.empty()) why = "it answers, but not as a master server";
+          host::SetListing(outside ? "listed" : now_listed ? "listed in the network" : why);
           Announce("master server: " +
-                   (now_listed ? std::string("this game is listed on the internet") : reply));
+                   (outside ? std::string("this game is listed on the internet") : now_listed ? std::string("this game is listed in this network") : reply));
         }
         listed = now_listed;
         first = false;

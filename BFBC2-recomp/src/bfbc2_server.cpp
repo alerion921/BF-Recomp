@@ -7,6 +7,10 @@
 //   it leaves the player's side out and starts ServerMain on Server.Level at once: --bfbc2.server=true.
 // - A console's dedicated server expects EA's backend object (params +44 = 2). The one of a match on the own machine (1)
 //   needs none: it is what a match hosted from the menu has.
+// - The player's side also loads what both need: "async/startup" when it is made (the soldiers' kits, awards and points),
+//   and a level's own "loader" with its loading page (the level's description). Without them the server's level never
+//   gets ready, and whoever joins looks at the loading page forever. So the server loads them itself: the first before
+//   ServerMain (sub_82BE2530), the second before the level's other bundles (sub_82CDC680).
 // - At a round's end the level's Mission entity asks for the next level with sub_82C4C3D8(level name, 0, 1), an empty
 //   name for this level again. The next map of the list goes there, and the players stay.
 // - A team's tickets are its ServerTicketCounterEntity's: the level's InitialTicketCount (data +148), read when it is
@@ -139,7 +143,7 @@ struct Players {
   std::map<uint64_t, Clock::time_point> heard;
   Clock::time_point told{};
 } g_players;
-std::atomic<bool> g_listens{false};
+std::atomic<bool> g_listens{false}, g_loaded{false};
 
 void Count(Clock::time_point now) {  // the lock is held
   g_players.told = now;
@@ -164,7 +168,7 @@ void Report() {
         std::lock_guard lock(g_players.mutex);
         Count(Clock::now());
       }
-      WriteStatus(g_listens ? "playing" : "starting");
+      WriteStatus(g_listens && g_loaded ? "playing" : "starting");
       std::this_thread::sleep_for(std::chrono::seconds(2));
     }
   }).detach();
@@ -203,6 +207,83 @@ REX_HOOK_RAW(sub_82C035E8) {
   __imp__sub_82C035E8(ctx, base);
 }
 
+// One of the game's bundles, as the player's side asks for them: (name, put together at once, 1).
+REX_EXTERN(sub_82B90820);
+REX_EXTERN(sub_82B89578);
+static void LoadBundle(PPCContext& from, uint8_t* base, const std::string& name) {
+  static uint32_t place = 0;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || name.empty() || name.size() > 120) return;
+  if (!place) {
+    auto made = memory->Allocate(4096, 4096, rex::kernel::GuestProtect::kReadWrite, rex::kernel::GuestHeap::kSystem);
+    if (!made) return;
+    place = *made;
+  }
+  std::memcpy(base + place, name.c_str(), name.size() + 1);
+  const auto start = Clock::now();
+  PPCContext ctx = from;
+  ctx.r1.u64 = (from.r1.u32 - 256) & ~15u;
+  ctx.r3.u64 = place;
+  ctx.r4.u64 = 1;
+  ctx.r5.u64 = 1;
+  sub_82B90820(ctx, base);
+  REXLOG_INFO("[Server] {} is loaded ({} ms)", name, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+}
+
+REX_EXTERN(__imp__sub_82BE2530);
+REX_HOOK_RAW(sub_82BE2530) {
+  if (Dedicated()) {
+    LoadBundle(ctx, base, "async/startup");
+    // What the player's side does with it then.
+    constexpr uint32_t kResources = 0x83672D34;
+    const uint32_t resources = Word(kResources), function = resources ? Word(Word(resources) + 0x58) : 0;
+    if (function) {
+      PPCContext call = ctx;
+      call.r1.u64 = (ctx.r1.u32 - 256) & ~15u;
+      call.r3.u64 = resources;
+      call.ctr.u64 = function;
+      PPCContext& own = call;
+      [&](PPCContext& ctx) { REX_CALL_INDIRECT_FUNC(function); }(own);
+      sub_82B89578(call, base);
+    }
+  }
+  __imp__sub_82BE2530(ctx, base);
+}
+
+// The bundles of a level: r4 is its name, "Levels/MP_008".
+REX_EXTERN(__imp__sub_82CDC680);
+REX_HOOK_RAW(sub_82CDC680) {
+  if (Dedicated() && ctx.r4.u32) {
+    const uint32_t begin = Word(ctx.r4.u32), end = Word(ctx.r4.u32 + 4);
+    if (begin && end > begin && end - begin < 100) {
+      std::string name(reinterpret_cast<const char*>(base + begin), end - begin);
+      std::ranges::transform(name, name.begin(), [](unsigned char c) { return char(c >= 'A' && c <= 'Z' ? c + 32 : c); });
+      LoadBundle(ctx, base, name + "/loader");
+    }
+  }
+  __imp__sub_82CDC680(ctx, base);
+}
+
+// An option of the command line: (name, what to answer without it, null); null when it is not there. A dedicated server
+// only loads its level's bundles when it was started with "dedicated"; else it takes the level's files as developers had
+// them, which no disc has, and stands still there.
+REX_EXTERN(__imp__sub_82BB14E8);
+REX_HOOK_RAW(sub_82BB14E8) {
+  constexpr uint32_t kLevelAsks = 0x82C2738C;
+  if (Dedicated() && uint32_t(ctx.lr) == kLevelAsks) return;  // r3, the name: there
+  __imp__sub_82BB14E8(ctx, base);
+}
+
+// The whole loading of a level on the server.
+REX_EXTERN(__imp__sub_82D79C40);
+REX_HOOK_RAW(sub_82D79C40) {
+  const auto start = Clock::now();
+  __imp__sub_82D79C40(ctx, base);
+  if (!Dedicated()) return;
+  g_loaded = true;
+  REXLOG_INFO("[Server] the level is ready ({} ms)", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+}
+
 // The server is made: (this, 39, 16, params).
 REX_EXTERN(__imp__sub_82D8B3D0);
 REX_HOOK_RAW(sub_82D8B3D0) {
@@ -222,9 +303,11 @@ REX_HOOK_RAW(sub_82BA7220) {
   if (Dedicated() && ctx.r4.u32) {
     const uint32_t address = ctx.r4.u32 + 4;
     if ((Word(address) & 0xFFFF) == uint32_t(Port()) && Word(address + 4) == 0x7F000001) {
-      Store(address + 4, 0);
+      const auto* bridge = bfbc2::GameUiBridge();
+      const bool only_here = bridge && bridge->hosting.only_here.load();
+      if (!only_here) Store(address + 4, 0);
       ours = true;
-      REXLOG_INFO("[Server] listens on UDP port {}", Port());
+      REXLOG_INFO("[Server] listens on UDP port {}{}", Port(), only_here ? ", for this PC only" : "");
     }
   }
   __imp__sub_82BA7220(ctx, base);

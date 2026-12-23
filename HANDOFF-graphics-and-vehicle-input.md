@@ -642,3 +642,65 @@ Read from the test install's logs 010-015 and its profile run (log 015, 185 fps,
   ("is locked") and the game signed in as B13EBABEBABEBABE. The id is now locked once. The key was never changed.
 - **23:50, crash on joining** (log 020, read of 0x4 in the sub_82D98BA0 hook): `WatchKills` asked players for their side by the soldier's
   interface (+60, function 4). A player has it as a number at +0x30 (sub_82D59958). Every multiplayer match would have crashed.
+
+## 23 Dec: Kristian's list of 00:39 / 07:38 (Claude; syntax-checked, pages previewed, NOT built or run)
+- **Host in the background loaded forever** (logs 025/026): a dedicated server never loads what only the player's side loads: `async/startup`
+  (ClientMain's constructor sub_82C02D28) and `<level>/loader` (the loading page, sub_82D72918). Seen as failed loose reads of mp_template.dbx,
+  mp_awards.dbx and levels\mp_008.dbx. `bfbc2_server.cpp` loads them (sub_82B90820): the first before sub_82BE2530, the second before
+  sub_82CDC680. Its log says "[Server] ... is loaded" and "the level is ready"; status.txt says "playing" only after that (Join is off until then).
+- **PS Restored first** (Kristian, 08:09-08:18): friends, online play and its server list go through PS Restored alone. It has no known way to list a server of a
+  player (site, plugin 3.0, updates page: nothing). BF1943 Reborn does not use it. The game sends invitations through Xbox Live, not PS Restored: no invitations are built.
+- **Master server**: only for hosted games, only after Yes to the question at the start of one (`PcPages::Question` -> `StartHosting(listed)`). `host::kUsualMaster` =
+  127.0.0.1:27787 (Kristian's own, C:\Program Files\Alerions-Master-Server; it knows bfbc2: beacon BBC2, UDP 19432; its api.php is used as it is). `MasterField`
+  shows how it answers (`net::Link`); a dedicated server writes master.txt ("listed" or the reason) -> `ServerState::listing`. dankelsoft.dk is gone from the game
+  (Launcher/lib/servers.js still has it as its default). Added servers (IP or domain, port): Games\bfbc2\servers.txt, tab Players' matches.
+- **The dedicated server never signs in to PS Restored**: --bfbc2.psrestored=false, name Server, its own user folder.
+- **Friends**: `Page::kTogether` (own list; join the friend's server or another of PS Restored's). `Page::kCompare` is the leaderboards' friends view: Tab on the game's
+  leaderboard opens it (`LoadingKey`), Enter puts two records side by side; records from PS Restored's site. Enter on the global board: the game's isCompare is shown
+  as a second list (`Leaderboards`), Escape leaves it.
+- **Clan tag**: the crash was XStringVerify, which the SDK answers without a result: sub_82D68328 is replaced. My profile sets the tag with the game's
+  two messages (`SendClanTag`, from sub_82D733E0) while signed in; UiBridge::clan_now/clan_want.
+- **Profile page**: laid out anew; `PcPages::Question` (any page); `install::ForgetPlayer` (key and save go to save-backups\names), `KeyFor` (an
+  imported key goes to the name in the field; before, it replaced the key of whoever was playing); a typed name is looked up on PS Restored first.
+- **Texts**: `game_text::Rename`: EA Online / Xbox LIVE -> PS Restored, Xbox 360 console -> PC (our pages; what the game draws itself is unchanged).
+- **Hit marker**: "uCHit" waits for the server (HUD compares soldier +0x94, +0x90). Now sub_82CF1388 (a client bullet's contact: body at +0x20, entity at
+  +0x0C, class 83D18780 = ClientSoldierEntity) counts at once, and the fall of a soldier that was struck within 0.7 s is a kill. Side: +0x3C fn 4.
+- **Old scoreboard**: mcMenu is hidden (_alpha 0) before its page opens until 250 ms after it is gone.
+- **Vietnam map**: mapInfo1_NAM and its hardcore twin hidden, our head stands over the ring (y 430); `bfbc2_compass.*` makes nam_MinimapCompass
+  (nam_common/ingame-00.fbrb, DXT5 tiled, XXH3 BD849D2598F8282D) larger and sharp at the start, from the player's files.
+- **Options**: tab UI (Match display, Frame rate display), aim assist gone, FOV shown as 55 + extra (55-110). `Bfbc2CameraFov` fades the extra out
+  from 55 to 25 degrees: a scope has the console's zoom.
+- **Campaign freeze: OPEN.** The report of 00:15 was overwritten by the next run; reports are kept now (bfbc2_hang_report.1-4.txt). Stops 16-17 s after
+  the cut to black behind the boat scene (logs 016, 023), client frames and all.
+- **Hair with white marks: OPEN**, nothing looked at but the list; needs the mission and a picture.
+- **Alerion refused again (08:53, log 030)**: same profile id in both installations, but the test one made its own key for the name (23 Dec 00:05 local); PS Restored
+  last saw Alerion about when the project installation was last online. So: the project's console.key has to be brought over. After the refusal's box My profile
+  now opens by itself with the key button chosen (`UiBridge::login_refused`, `PcPages::refused_`). Syntax-checked, NOT built.
+
+## 23 Dec 2026, 09:01-09:40: own servers (syntax-checked and the pages drawn, NOT built)
+
+- **Crash on joining ONS_MP_002**: see the next section; the guard that was put in first (`CheckedUnlocks`) is out again.
+- **Host page**: "Who can join" for the background too (Only me: `hosting.only_here`, the socket stays on 127.0.0.1, no beacon, no list). Onslaught: 4 players at most.
+- **Master servers**: Games\bfbc2\masters.txt, `Page::kMasters` (add, edit, delete, status), arrows on the host page and Players' matches; `Plan::master` "none" = none.
+- **60 updates a second** (`bfbc2_tick_rate.cpp`, only for own servers; `UiBridge::tick_rate`, 0 everywhere else, PS Restored included). The steps come from Game.MaxFps
+  (sub_82CD2AF8); the switch uses the game's own timer reset sub_82CCCB80. Corrected as in BF1943 Reborn: movement share, jump, weapon lag and springs, recoil, turret
+  push, send rate. Not carried over: getting out of water (their sub_8252FB10) and the input queue's lengths (their net_rate.cpp). The beacon says |hz=60, the
+  announce v=pc-60hz; who joins takes it. An older build joining a 60 server stays at 30: wrong speed for him.
+- **Mouse**: `mnk_ads_linked` (on): aiming turns as far as not aiming. Off: `mnk_ads_sensitivity`, now a value on the mouse sensitivity's scale (it was multiplied with it).
+- **LAN / online** in Players' matches (column WHERE): `Match::lan` (private address), `Match::online` (public address, or the beacon's |on=1, which a host adds when the
+  master server answered "local":false). The LAN answer and the public entry of one server become one row, joined by the inside address. Kristian's master server
+  maps this PC to his public address (app/config.php) and asks the server from inside, so "online" there does not prove that the router lets others in.
+  master.txt: "listed" / "listed in the network".
+
+## 23 Dec 2026, 10:31-11:20 (syntax-checked, NOT built)
+
+- **Crash of every match hosted "in this game"** (logs 015, 032, 036): our host page set Game.MaxPlayerCount. ClientMain's constructor makes the player's side's
+  network objects by it when the program starts (82C031A4 -> sub_82D11F30: one a player, one more for each eight), the server its own when the match starts
+  (82D6A50C -> sub_82C1ECD0). Another number moves every object after them: garbage is read (unlock bits, an entity id that nobody knows -> sub_82DBEF10 on null).
+  Never set it. Network.MaxClientCount alone is the limit of who gets in (BF1943 Reborn's frame_rate.cpp says the same).
+- **Background server never ready** (logs 026, 037): with a dedicated server sub_82C27030 loads the level's bundles only when the command line has "dedicated"
+  (sub_82BB14E8 at 82C27388); without it the level's .dbx was looked for, which no disc has. The option is answered with yes there. NOT proven further than that.
+- **Scopes**: `ZoomShare` (bfbc2_mouse_look.cpp): the turn times tan(view / 2) / tan(view without aiming / 2), from Bfbc2CameraFov.
+- **Restart**: `install::Restart`: the new run starts at once and waits (BFBC2_WAIT_FOR) for this one, which ends itself after 5 s at the latest.
+- **Refused name**: `install::LookForKeys` goes through the fixed drives for other installations' userdata; My profile offers each key that differs (Yes: taken,
+  restart). Kristian's Alerion belongs to the console.key of the project's own installation (signed in with it on 22 Dec, its logs).

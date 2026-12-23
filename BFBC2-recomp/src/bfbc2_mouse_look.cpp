@@ -4,6 +4,7 @@
 // the game's own wrap, stance constraints and weapon limits.
 #include "bfbc2_recomp_init.h"
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 
@@ -15,6 +16,23 @@
 #include <rex/kernel/guest_memory.h>
 
 bfbc2::AimMotion bfbc2::g_aim_motion;
+
+namespace {
+// How much smaller the picture's piece of the world is than without aiming. A turn times this moves the picture as far
+// on the screen as the same movement of the mouse does without a scope; the plain turn is far too fast in one.
+double ZoomShare(bfbc2::AimMotion& aim, bool zoomed) {
+  const double view = aim.view_fov.load(std::memory_order_relaxed);
+  const bool good = view > 1.0 && view < 170.0;
+  if (!zoomed) {
+    if (good) aim.plain_fov.store(view, std::memory_order_relaxed);
+    return 1.0;
+  }
+  const double plain = aim.plain_fov.load(std::memory_order_relaxed);
+  if (!good || plain <= 1.0) return 1.0;
+  constexpr double kHalf = std::numbers::pi / 360.0;
+  return std::clamp(std::tan(view * kHalf) / std::tan(plain * kHalf), 0.02, 1.0);
+}
+}  // namespace
 
 void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
                     PPCRegister& input) {
@@ -40,10 +58,10 @@ void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
   const auto motion = controls->TakeMotion();
 
   constexpr double kRadiansPerCount = 0.07 * std::numbers::pi / 180.0;
-  double scale = kRadiansPerCount * bfbc2::ReadSetting<double>("hid.mnk_sensitivity", 1.0);
-  if (zoom != 0) {
-    scale *= bfbc2::ReadSetting<double>("bfbc2.mnk_ads_sensitivity", 1.0);
-  }
+  // While aiming: the same, or a sensitivity of its own on the same scale. Both go by the zoom.
+  const double scale = kRadiansPerCount * ZoomShare(aim, zoom != 0) * (zoom != 0 && !bfbc2::ReadSetting<bool>("bfbc2.mnk_ads_linked", true)
+                                               ? bfbc2::ReadSetting<double>("bfbc2.mnk_ads_sensitivity", 1.0)
+                                               : bfbc2::ReadSetting<double>("hid.mnk_sensitivity", 1.0));
   const double pitch_scale = bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false) ? scale : -scale;
   // For the view between ticks (bfbc2_smooth_view.cpp).
   aim.yaw_scale.store(scale, std::memory_order_relaxed);

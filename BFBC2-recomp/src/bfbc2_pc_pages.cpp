@@ -13,10 +13,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <fstream>
 #include <utility>
 
 #include <imgui_internal.h>
@@ -128,20 +130,46 @@ std::pair<std::string, std::string> Parts(const std::string& label) {
 
 // ---- Opening, and what goes on behind a page
 
+void PcPages::ReadPlan() {
+  if (plan_read_) return;
+  plan_read_ = true;
+  plan_ = host::Load(host::PlanFile());
+  masters_ = host::Masters();
+  if (plan_.master.empty()) plan_.master = masters_.empty() ? host::kNoMaster : masters_.front();
+  if (plan_.master != host::kNoMaster && std::ranges::none_of(masters_, [&](const std::string& m) { return Same(m, plan_.master); })) {
+    masters_.push_back(plan_.master);
+    host::SaveMasters(masters_);
+  }
+}
+
 void PcPages::Open(Page page) {
   if (page == page_) return;
   page_ = page;
   leaving_ = 0;
   fade_ = 0;
   note_.clear();
+  ask_ = {};
   form_.Reset();
   switch (page) {
     case Page::kServers:
       form_.Reset(tab_ ? "matches" : "servers");
       asked_ = -100;
+      ReadPlan();
+      break;
+    case Page::kMasters:
+      ReadPlan();
+      form_.Reset("masters");
+      master_text_.clear();
+      master_old_.clear();
+      masters_at_ = -100;
+      master_row_ = 0;
+      for (size_t i = 0; i < masters_.size(); ++i) {
+        if (Same(masters_[i], plan_.master)) master_row_ = int(i);
+      }
       break;
     case Page::kHost:
-      if (!plan_read_) plan_ = host::Load(host::PlanFile()), plan_read_ = true;
+      asked_ = -100;
+      ReadPlan();
       port_text_ = std::to_string(plan_.port);
       form_.Reset("where_runs");
       break;
@@ -149,9 +177,18 @@ void PcPages::Open(Page page) {
       form_.Reset("friends");
       friends_.Refresh(false);
       break;
+    case Page::kTogether:
+    case Page::kCompare:
+      form_.Reset(page == Page::kTogether ? "friends" : "compare");
+      compare_on_ = false;
+      friends_.Refresh(page == Page::kCompare);
+      if (const std::string me = rex::cvar::GetFlagByName("user_profile_name"); !me.empty() && !me_.Has(me)) me_.Add(me);
+      me_.Refresh(false);
+      break;
     case Page::kProfile:
       name_ = rex::cvar::GetFlagByName("user_profile_name");
-      name_changed_ = false;
+      names_ = install::KnownPlayers();
+      name_changed_ = tag_read_ = false;
       if (!name_.empty() && !me_.Has(name_)) me_.Add(name_);
       me_.Refresh(true);
       form_.Reset("name");
@@ -178,10 +215,12 @@ void PcPages::OpenMatches() {
 void PcPages::HostFailed() {
   Open(Page::kHost);
   Note("The match could not be started. The log has the reason ([Online]).", true);
+  host::WantRate(0);
 }
 
 void PcPages::Close() {
   page_ = Page::kNone;
+  ask_ = {};
   leaving_ = 0;
   form_.Reset();
 }
@@ -238,8 +277,9 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
   return out;
 }
 
-void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name) {
+void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate) {
   join_server_.clear();
+  join_rate_ = rate;
   join_address_ = address + ":" + std::to_string(port);
   join_map_ = map;
   join_sky_ = sky;
@@ -250,6 +290,7 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
 
 void PcPages::JoinPsRestored(const std::string& server) {
   join_address_.clear();
+  host::WantRate(0);  // theirs is the game's own
   join_server_ = join_name_ = server;
   join_at_ = ImGui::GetTime();
   Note("Joining " + server + " ...");
@@ -264,7 +305,23 @@ void PcPages::Update(bool in_menu, bool dialog) {
     friends_read_ = true;
   }
   host::UpdateSky(phase == 2, in_menu);
-  if (page_ == Page::kServers || page_ == Page::kFriends) feed_.Refresh(10);
+  host::UpdateRate(phase == 2, in_menu);
+  // A refused name is put right on My profile; another try that works needs nothing.
+  if (bridge.login_refused.load()) {
+    if (bridge.server_state.load() > 0) bridge.login_refused = false, refused_at_ = -1;
+    else if (!in_menu || dialog || phase == 2) refused_at_ = -1;
+    else if (refused_at_ < 0) refused_at_ = now;
+    else if (now - refused_at_ > 1.5) {
+      bridge.login_refused = false;
+      refused_at_ = -1;
+      refused_ = true;
+      if (page_ == Page::kServers) bridge.browse_back = true;
+      Open(Page::kProfile);
+      form_.Choose("key");
+    }
+  }
+  if (page_ == Page::kServers || page_ == Page::kFriends || page_ == Page::kTogether) feed_.Refresh(10);
+  if (bridge.compare_asked.exchange(false) && page_ == Page::kNone) Open(Page::kCompare);
   if (const uint32_t version = feed_.version(); version != live_version_) {
     live_version_ = version;
     live_ = feed_.Get();
@@ -347,6 +404,7 @@ void PcPages::Update(bool in_menu, bool dialog) {
       if (now - browser_at_ > 1.5) bridge.browse_back = true, browser_at_ = now;
     } else if (in_menu && online_.JoinServer(join_address_, join_map_)) {
       host::WantSky(join_sky_);
+      host::WantRate(join_rate_);
       playing_on_.clear();
       join_address_.clear();
       joined_at_ = now;
@@ -394,6 +452,14 @@ void PcPages::Back() {
     rex::app::RequestShutdown(0);
     return;
   }
+  if (page_ == Page::kTogether) {
+    Open(Page::kFriends);
+    return;
+  }
+  if (page_ == Page::kMasters) {
+    Open(masters_from_);
+    return;
+  }
   if (page_ == Page::kHost) host::Save(host::PlanFile(), plan_);
   if (page_ == Page::kServers) bridge.browse_back = true;  // also when it still opens
   if (page_ == Page::kServers && bridge.browser_up.load()) leaving_ = ImGui::GetTime();
@@ -426,7 +492,7 @@ void PcPages::Draw(ImGuiIO& io, MenuBackdrop* backdrop, bool interactive) {
     backdrop->Draw(s.list, io.DisplaySize, 1);
   }
   s.list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(8, 8, 8, backdrop ? 208 : 0));
-  form_.Begin(s, io, interactive && leaving_ == 0);
+  form_.Begin(s, io, interactive && leaving_ == 0 && ask_.buttons.empty());
   switch (page_) {
     case Page::kServers: DrawServers(c); break;
     case Page::kHost: DrawHost(c); break;
@@ -434,16 +500,54 @@ void PcPages::Draw(ImGuiIO& io, MenuBackdrop* backdrop, bool interactive) {
     case Page::kProfile: DrawProfile(c); break;
     case Page::kFiles: DrawFiles(c); break;
     case Page::kCredits: DrawCredits(c); break;
+    case Page::kTogether: DrawTogether(c); break;
+    case Page::kCompare: DrawCompare(c); break;
+    case Page::kMasters: DrawMasters(c); break;
     default: break;
   }
-  constexpr const char* kPlaces[] = {"", "servers", "host", "friends", "profile", "files", "", "credits"};
+  constexpr const char* kPlaces[] = {"", "servers", "host", "friends", "profile", "files", "", "credits", "together", "compare", "masters"};
   look::Hint(s, "", MenuHint(std::string(kPlaces[size_t(page_)]) + "/" + form_.pointed()));
   if (!note_.empty() && (ImGui::GetTime() - note_at_ < 9 || !join_address_.empty() || !join_server_.empty())) {
     c.Fit(kLeft + 420, 84, kFull - 420, note_, 18, note_bad_ ? c.red : c.note, 'r');
   }
   form_.End();
   if (form_.back()) Back();
+  if (!ask_.buttons.empty()) DrawQuestion(io, c);
   ImGui::End();
+}
+
+void PcPages::Question(std::string title, std::string text, std::vector<std::string> buttons, std::function<void(int)> done) {
+  ask_ = {std::move(title), std::move(text), std::move(buttons), std::move(done)};
+  ask_form_.Reset("ask" + std::to_string(ask_.buttons.size() - 1));
+}
+
+void PcPages::DrawQuestion(ImGuiIO& io, const Shown& c) {
+  const int n = int(ask_.buttons.size());
+  constexpr float w = 620, in = 640 - w * 0.5f + 28, iw = w - 56;
+  // As high as its words.
+  ImFont* font = Stage::Font(false);
+  const float words = font->CalcTextSizeA(18 * c.s.scale, FLT_MAX, iw * c.s.scale, ask_.text.c_str()).y / c.s.scale;
+  const float h = 28 + 42 + words + 24 + 42 + 28, y = 360 - h * 0.5f;
+  c.s.list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, c.s.Color(0, 0, 0, 170));
+  c.s.Box(640 - w * 0.5f, y, w, h, c.s.Color(16, 16, 16, 255));
+  c.s.Box(640 - w * 0.5f, y, w, 3, c.orange);
+  c.Fit(in, y + 26, iw, Upper(ask_.title), 26, c.orange);
+  c.s.WriteWrapped(in, y + 70, iw + 2, ask_.text, 18, c.white);
+  ask_form_.Begin(c.s, io, true);
+  int pressed = -1;
+  const float bw = (iw - 10 * float(n - 1)) / float(n);
+  for (int i = 0; i < n; ++i) {
+    if (ask_form_.Button("ask" + std::to_string(i), in + float(i) * (bw + 10), y + h - 70, bw, ask_.buttons[size_t(i)], false, 'c', 42)) pressed = i;
+  }
+  ask_form_.End();
+  if (ask_form_.back()) {
+    ask_ = {};
+    GetUiBridge().sound = kSoundBack;
+  } else if (pressed >= 0) {
+    // What it does may ask the next one.
+    const auto done = std::exchange(ask_, {}).done;
+    if (done) done(pressed);
+  }
 }
 
 // ---- The servers
@@ -649,21 +753,177 @@ void PcPages::DrawPsRestored(const Shown& c, float top) {
   if ((chosen >= 0 || key == 0) && !all.empty() && join_server_.empty()) JoinPsRestored(all[size_t(chosen >= 0 ? chosen : row_)].name);
 }
 
+void PcPages::AskMatches() {
+  if (!added_read_) {
+    added_read_ = true;
+    std::ifstream in(install::GetLayout().root / "servers.txt");
+    for (std::string line; std::getline(in, line) && added_.size() < 50;) {
+      while (!line.empty() && static_cast<unsigned char>(line.back()) <= 32) line.pop_back();
+      if (!line.empty() && line.size() < 80) added_.push_back(std::move(line));
+    }
+  }
+  if (matches_.busy()) return;
+  asked_ = ImGui::GetTime();
+  master_asked_ = plan_.master;
+  matches_.Refresh(added_);
+}
+
+void PcPages::SaveAdded() {
+  std::ofstream out(install::GetLayout().root / "servers.txt", std::ios::trunc);
+  for (const std::string& server : added_) out << server << '\n';
+}
+
+namespace {
+const char* LinkText(net::Link link) {
+  return link == net::Link::kGood     ? "CONNECTED"
+         : link == net::Link::kSilent ? "NO ANSWER"
+         : link == net::Link::kOther  ? "DOES NOT LIST THIS GAME"
+         : link == net::Link::kAsking ? "CONNECTING ..."
+                                      : "NOT USED";
+}
+bool MasterChar(char ch) { return ch > 32 && ch < 127 && ch != '"' && ch != '|'; }
+}  // namespace
+
+// The one that lists and is asked from now on.
+void PcPages::UseMaster(const std::string& master) {
+  plan_.master = master;
+  host::Save(host::PlanFile(), plan_);  // MasterUrl goes by it
+  asked_ = -100;
+}
+
+void PcPages::MasterField(const Shown& c, float x, float y, float w) {
+  constexpr float kEdit = 74;
+  const int n = int(masters_.size());
+  int at = n;  // none
+  for (int i = 0; i < n; ++i) {
+    if (Same(masters_[size_t(i)], plan_.master)) at = i;
+  }
+  c.Fit(x, y, w * 0.5f, "MASTER SERVER", 14, c.grey);
+  if (const int by = form_.Value("master", x, y + 24, w - kEdit - 6, "", at == n ? "None" : masters_[size_t(at)], n > 0, n > 0)) {
+    at = (at + by + n + 1) % (n + 1);
+    UseMaster(at == n ? std::string(host::kNoMaster) : masters_[size_t(at)]);
+  }
+  if (form_.Button("masters", x + w - kEdit, y + 23, kEdit, "Edit", false, 'c', 34)) {
+    if (page_ == Page::kHost) host::Save(host::PlanFile(), plan_);
+    masters_from_ = page_;
+    Open(Page::kMasters);
+    return;
+  }
+  const bool changed = plan_.master != master_asked_;
+  if (changed || ImGui::GetTime() - asked_ > 20) AskMatches();
+  const net::Link link = at == n ? net::Link::kNone : changed ? net::Link::kAsking : matches_.link();
+  c.Fit(x + w * 0.4f, y, w * 0.6f, LinkText(link), 14,
+        link == net::Link::kGood ? c.s.Color(130, 210, 100) : link == net::Link::kSilent || link == net::Link::kOther ? c.red : c.grey, 'r');
+}
+
+void PcPages::DrawMasters(const Shown& c) {
+  look::Title(c.s, MenuText("MAINMENU_MP"), "MASTER SERVERS", 620);
+  constexpr float w = 660, sx = kLeft + w + 24, sw = kRight - sx, half = (sw - 8) * 0.5f;
+  if (ImGui::GetTime() - masters_at_ > 15 && !master_check_.busy()) {
+    masters_at_ = ImGui::GetTime();
+    master_check_.Ask(masters_);
+  }
+  c.Fit(kLeft + 46, 126, 380, "ADDRESS", 14, c.grey);
+  c.Fit(kLeft + w - 250, 126, 226, "STATUS", 14, c.grey, 'r');
+  const int chosen = form_.Table("masters", kLeft, 150, w, kBottom - 150, int(masters_.size()), master_row_, [&](int i, float x, float y, float rw, bool here, ImU32 ink) {
+    const std::string& master = masters_[size_t(i)];
+    const net::Link link = master_check_.Of(master);
+    look::Tick(c.s, x + 12, y + 7, Same(master, plan_.master), here);
+    look::Words(c.s, x + 46, y, rw - 310, look::kPlate, master, ink);
+    look::Words(c.s, x + rw - 256, y, 240, look::kPlate, LinkText(link),
+                here ? ink : link == net::Link::kGood ? c.s.Color(130, 210, 100) : link == net::Link::kSilent || link == net::Link::kOther ? c.red : c.grey, 'r', 15);
+  });
+  if (masters_.empty()) c.s.WriteWrapped(kLeft + 14, 166, w - 28, "No master server is kept. Add one at the right: its IP address or domain name, with :port behind it.", 19, c.white);
+  const std::string* row = masters_.empty() ? nullptr : &masters_[size_t(master_row_)];
+
+  bool done = false;
+  form_.Text("address", sx, 124, sw, master_old_.empty() ? "Add a master server (IP or domain, :port)" : "Change " + master_old_, master_text_, 120,
+             host::kUsualMaster, MasterChar, false, &done);
+  const bool save = form_.Button("save", sx, 190, master_old_.empty() ? sw : half, master_old_.empty() ? "Add" : "Save", master_text_.empty(), 'c', 38);
+  if (!master_old_.empty() && form_.Button("leave", sx + half + 8, 190, half, "Leave it", false, 'c', 38)) {
+    master_old_.clear();
+    master_text_.clear();
+    form_.Choose("masters");
+  }
+  if ((save || done) && !master_text_.empty()) {
+    const auto taken = std::ranges::find_if(masters_, [&](const std::string& m) { return Same(m, master_text_); });
+    if (host::MasterAddress(master_text_).empty()) {
+      Note("Type an address like 1.2.3.4:27787 or list.example.com.", true);
+    } else if (taken != masters_.end() && !Same(*taken, master_old_)) {
+      Note(master_text_ + " is on the list already.", true);
+    } else {
+      const auto old = std::ranges::find(masters_, master_old_);
+      if (old != masters_.end()) {
+        const bool used = Same(*old, plan_.master);
+        *old = master_text_;
+        if (used) UseMaster(master_text_);
+      } else if (masters_.size() < 30) {
+        masters_.push_back(master_text_);
+        master_row_ = int(masters_.size()) - 1;
+        if (plan_.master == host::kNoMaster) UseMaster(master_text_);
+      }
+      host::SaveMasters(masters_);
+      Note(master_text_ + " is saved.");
+      master_old_.clear();
+      master_text_.clear();
+      masters_at_ = -100;
+      form_.Choose("masters");
+    }
+    return;
+  }
+
+  c.Fit(sx, 252, sw, "THE CHOSEN ONE", 14, c.grey);
+  const bool used = row && Same(*row, plan_.master);
+  const bool use = form_.Button("use", sx, 274, sw, used ? "This one is used" : "Use this one", !row || used, 'c', 38);
+  bool edit = form_.Button("edit", sx, 318, half, "Edit", !row, 'c', 38);
+  bool remove = form_.Button("delete", sx + half + 8, 318, half, "Delete", !row, 'c', 38);
+  if (form_.Button("none", sx, 362, sw, plan_.master == host::kNoMaster ? "No master server is used" : "Use none", plan_.master == host::kNoMaster, 'c', 38)) {
+    UseMaster(host::kNoMaster);
+  }
+  c.s.WriteWrapped(sx, 420, sw, "A master server lists the matches that players host. The one with the tick lists yours and fills Players' matches. PS Restored's own servers are not part of it.", 16, c.grey);
+
+  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "USE", row != nullptr},
+                              {ImGuiKey_E, "E", "EDIT", row != nullptr},
+                              {ImGuiKey_Delete, "DEL", "DELETE", row != nullptr},
+                              {ImGuiKey_R, "R", master_check_.busy() ? "ASKING ..." : "REFRESH"},
+                              {ImGuiKey_Escape, "ESC", "BACK"}});
+  edit = edit || key == 1;
+  remove = remove || key == 2;
+  if (key == 3) masters_at_ = -100;
+  if (key == 4) {
+    Back();
+    return;
+  }
+  if (!row) return;
+  if ((use || chosen >= 0) && !used) {
+    UseMaster(*row);
+    Note(*row + " is used now.");
+  } else if (edit) {
+    master_old_ = master_text_ = *row;
+    form_.Choose("address");
+  } else if (remove) {
+    const std::string gone = *row;
+    Question("Delete this master server?", gone + " is taken off your list.", {"Delete", "Keep it"}, [this, gone](int button) {
+      if (button) return;
+      std::erase(masters_, gone);
+      host::SaveMasters(masters_);
+      master_old_.clear();
+      master_text_.clear();
+      if (Same(gone, plan_.master)) UseMaster(masters_.empty() ? std::string(host::kNoMaster) : masters_.front());
+    });
+  }
+}
+
+// PS Restored's own servers are on the tab before this one. Here: what it does not list.
 void PcPages::DrawMatches(const Shown& c, float top) {
   constexpr float w = 782;
-  const double now = ImGui::GetTime();
-  if (now - asked_ > 20) {
-    asked_ = now;
-    matches_.Refresh();
-  }
   constexpr struct {
     const char* name;
     float x, w;
     char align;
-  } columns[] = {{"SERVER", 14, 280, 'l'}, {"MAP", 304, 180, 'l'}, {"MODE", 492, 110, 'l'}, {"PING", 610, 60, 'r'}, {"PLAYERS", 684, 84, 'r'}};
+  } columns[] = {{"SERVER", 14, 226, 'l'}, {"MAP", 250, 160, 'l'}, {"MODE", 418, 104, 'l'}, {"WHERE", 532, 112, 'l'}, {"PING", 646, 44, 'r'}, {"PLAYERS", 700, 68, 'r'}};
   for (const auto& column : columns) c.Fit(kLeft + column.x, top, column.w, column.name, 14, c.grey, column.align);
-  std::string note;
-  const std::vector<net::Match> list = matches_.Get(note);
+  const std::vector<net::Match> list = matches_.Get();
   const auto mode_of = [&](const net::Match& m) {
     for (const PrivateLevel& level : online_.private_levels()) {
       if (level.id == m.map) return Parts(level.label).first;
@@ -671,40 +931,72 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     return m.mode;
   };
   const float rows = top + 24;
-  const int chosen = form_.Table("matches", kLeft, rows, w, kBottom - rows - (note.empty() ? 0 : 30), int(list.size()), match_row_,
-                                 [&](int i, float x, float y, float, bool, ImU32 ink) {
+  const int chosen = form_.Table("matches", kLeft, rows, w, kBottom - rows - 72, int(list.size()), match_row_,
+                                 [&](int i, float x, float y, float, bool here, ImU32 ink) {
     const net::Match& m = list[size_t(i)];
-    look::Words(c.s, x + 14, y, 280, look::kPlate, m.name.empty() ? m.address : m.name, ink);
-    look::Words(c.s, x + 304, y, 180, look::kPlate, MapName(m.map), ink);
-    look::Words(c.s, x + 492, y, 110, look::kPlate, mode_of(m), ink);
-    look::Words(c.s, x + 610, y, 60, look::kPlate, m.ping < 0 ? "-" : std::to_string(m.ping), ink, 'r');
-    look::Words(c.s, x + 684, y, 84, look::kPlate, m.players < 0 ? "?" : std::to_string(m.players) + " / " + std::to_string(m.most), ink, 'r');
+    look::Words(c.s, x + 14, y, 226, look::kPlate, m.name.empty() ? m.address : m.name, ink);
+    look::Words(c.s, x + 250, y, 160, look::kPlate, MapName(m.map), ink);
+    look::Words(c.s, x + 418, y, 104, look::kPlate, mode_of(m), ink);
+    look::Words(c.s, x + 532, y, 112, look::kPlate, m.lan && m.online ? "LAN + ONLINE" : m.online ? "ONLINE" : m.lan ? "LAN" : "-",
+                here ? ink : m.online ? c.s.Color(130, 210, 100) : m.lan ? c.s.Color(120, 170, 220) : c.grey, 'l', 15);
+    look::Words(c.s, x + 646, y, 44, look::kPlate, m.ping < 0 ? "-" : std::to_string(m.ping), ink, 'r');
+    look::Words(c.s, x + 700, y, 68, look::kPlate, m.players < 0 ? "?" : std::to_string(m.players) + " / " + std::to_string(m.most), ink, 'r');
   });
   if (list.empty()) {
     c.s.WriteWrapped(kLeft + 14, rows + 14, w - 28,
-                     matches_.busy() ? "Looking for matches on your network and on the internet ..."
-                                     : "No player hosts a match now. Host one yourself: it is shown here for everybody who can reach it.",
+                     matches_.busy() ? "Looking for matches ..."
+                                     : "No player hosts a match now. Host one yourself, or add a server by its IP address or domain name below.",
                      19, c.white);
     if (matches_.busy()) look::Progress(c.s, kLeft + 14, rows + 72, 300, -1);
   } else {
     const net::Match& m = list[size_t(match_row_)];
-    std::vector<std::string> lines = {m.lan ? "On your own network" : "On the internet", m.address + ":" + std::to_string(m.port)};
-    if (m.ping < 0) lines.push_back("It did not answer: its owner's router may not let others in.");
+    std::vector<std::string> lines = {m.lan && m.online ? "In your network, and online for everybody" : m.lan ? "Only in your network (LAN)"
+                                      : m.listed ? "Online, on the master server's list" : m.online ? "Online, added by you" : "Added by you",
+                                      m.address.empty() ? "This name leads to no address." : m.address + ":" + std::to_string(m.port)};
+    if (m.ping < 0 && !m.address.empty()) lines.push_back("It did not answer: it is off, or its owner's router lets nobody in (UDP " + std::to_string(m.port) + " and 19432).");
+    if (m.rate) lines.push_back(std::to_string(m.rate) + " updates a second");
     for (const host::Sky& sky : host::Skies()) {
       if (m.sky == sky.id) lines.push_back(std::string("Time of day: ") + sky.name);
     }
     DrawServerPanel(c, top, m.name.empty() ? m.address : m.name, MapName(m.map), Picture(m.map), mode_of(m), m.players, m.most, lines);
   }
-  if (!note.empty()) c.Fit(kLeft, kBottom - 22, w, note, 16, c.note);
+  constexpr float kOwn = 330, kAdd = 70;
+  bool done = false;
+  form_.Text("new_server", kLeft, kBottom - 58, kOwn, "Add a server (IP or domain, :port)", new_server_, 70, "1.2.3.4 or play.example.com",
+             [](char ch) { return Digit(ch) || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == '-' || ch == ':'; }, false, &done);
+  if (form_.Button("add_server", kLeft + kOwn + 6, kBottom - 35, kAdd, "Add", new_server_.empty(), 'c', 34) || (done && !new_server_.empty())) {
+    const size_t colon = new_server_.find(':');
+    const int port = colon == std::string::npos ? 19567 : std::atoi(new_server_.c_str() + colon + 1);
+    if (colon == 0 || new_server_.find('.') == std::string::npos || port < 1 || port > 65535) {
+      Note("Type an address like 1.2.3.4 or play.example.com, with :port behind it when it is not 19567.", true);
+    } else {
+      if (std::ranges::none_of(added_, [&](const std::string& a) { return Same(a, new_server_); }) && added_.size() < 50) {
+        added_.push_back(new_server_);
+        SaveAdded();
+      }
+      Note(new_server_ + " is on your list.");
+      new_server_.clear();
+      asked_ = -100;
+    }
+  }
+  MasterField(c, kLeft + kOwn + kAdd + 24, kBottom - 58, w - kOwn - kAdd - 24);
+  if (page_ != Page::kServers) return;
   const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "JOIN", !list.empty()},
                               {ImGuiKey_R, "R", "REFRESH"},
                               {ImGuiKey_H, "H", "HOST GAME"},
-                              {ImGuiKey_Escape, "ESC", "BACK"}});
-  if (key == 1) asked_ = now, matches_.Refresh();
+                              {ImGuiKey_Escape, "ESC", "BACK"},
+                              {ImGuiKey_Delete, "DEL", "REMOVE", !list.empty() && !list[size_t(match_row_)].added.empty()}});
+  if (key == 1) AskMatches();
+  if (key == 4) {
+    std::erase(added_, list[size_t(match_row_)].added);
+    SaveAdded();
+    AskMatches();
+  }
   if (key == 3) Back();
   if ((chosen >= 0 || key == 0) && !list.empty() && join_address_.empty()) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
-    JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name);
+    if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
+    else JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -713,6 +1005,26 @@ void PcPages::DrawMatches(const Shown& c, float top) {
 }
 
 // ---- Hosting
+
+void PcPages::StartHosting(bool listed) {
+  host::Plan& p = plan_;
+  if (p.where != host::Where::kThisPc) p.where = listed ? host::Where::kInternet : host::Where::kLan;
+  host::Save(host::PlanFile(), p);
+  host::Plan now = p;
+  now.players = host::PlayersOf(p);
+  now.start = std::min(now.start, now.players);
+  if (p.dedicated) {
+    std::string error;
+    if (host::StartServer(now, error)) Note("Your server starts. It is ready in a moment.");
+    else Note(error, true);
+  } else if (online_.HostMatch(now)) {
+    host::WantSky(p.sky);
+    host::WantRate(p.rate);
+    Close();
+  } else {
+    Note("The game's main menu is not ready yet.", true);
+  }
+}
 
 void PcPages::DrawHost(const Shown& c) {
   host::Plan& p = plan_;
@@ -733,20 +1045,21 @@ void PcPages::DrawHost(const Shown& c) {
   y += 66;
   if (value("where_runs", "Runs", p.dedicated ? "In the background" : "In this game")) {
     p.dedicated = !p.dedicated;
-    if (p.dedicated && p.where == host::Where::kThisPc) p.where = host::Where::kLan;
   }
-  constexpr const char* kWhere[] = {"Only me", "My network", "The internet's list"};
-  if (const int by = value("where", "Who can join", kWhere[int(p.where)])) {
-    const int least = p.dedicated ? 1 : 0, n = 3 - least;
-    p.where = static_cast<host::Where>(least + (int(p.where) - least + by + n) % n);
+  if (value("where", "Who can join", p.where == host::Where::kThisPc ? "Only me" : "Others too")) {
+    p.where = p.where == host::Where::kThisPc ? host::Where::kLan : host::Where::kThisPc;
   }
-  if (const int by = value("players", "Players at most", std::to_string(p.players))) p.players = StepOf({2, 4, 8, 12, 16, 20, 24}, p.players, by);
-  if (const int by = value("first", "Round starts with", p.start == 1 ? "1 player" : std::to_string(p.start) + " players")) p.start = std::clamp(p.start + by, 1, p.players);
-  p.start = std::min(p.start, p.players);
+  if (host::Onslaught(p)) {
+    if (const int by = value("players", "Players at most", std::to_string(host::PlayersOf(p)) + " (Onslaught)")) p.players = StepOf({1, 2, 3, 4}, host::PlayersOf(p), by);
+  } else if (const int by = value("players", "Players at most", std::to_string(p.players))) {
+    p.players = StepOf({2, 4, 8, 12, 16, 20, 24}, p.players, by);
+  }
+  if (const int by = value("first", "Round starts with", p.start == 1 ? "1 player" : std::to_string(p.start) + " players")) p.start = std::clamp(p.start + by, 1, host::PlayersOf(p));
+  p.start = std::min(p.start, host::PlayersOf(p));
   if (const int by = value("tickets", "Round length (tickets)", std::to_string(p.tickets) + "%")) {
     p.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, p.tickets, by);
   }
-  if (const int by = value("rate", "Updates a second", p.rate ? std::to_string(p.rate) : "Game's own")) p.rate = StepOf({0, 10, 15, 20, 30}, p.rate, by);
+  if (const int by = value("rate", "Updates a second", p.rate > 30 ? "60 (experimental)" : p.rate ? std::to_string(p.rate) : "Game's own")) p.rate = StepOf({0, 10, 15, 20, 30, 60}, p.rate, by);
   if (const int by = value("sky", "Time of day", [&] {
         for (const host::Sky& sky : host::Skies()) {
           if (p.sky == sky.id) return sky.name;
@@ -784,7 +1097,7 @@ void PcPages::DrawHost(const Shown& c) {
     if ((!*kKinds[map_kind_].mode || mode == kKinds[map_kind_].mode) && map.starts_with(kKinds[map_kind_].map)) shown.push_back(&level);
   }
   const bool running = server.running;
-  const float maps_end = running ? 408.f : 500.f;
+  const float maps_end = (running ? 384.f : 500.f) - 66;
   const int chosen = form_.Table("maps", mx, 162, mw - 10, maps_end - 162, int(shown.size()), map_row_, [&](int i, float rx, float ry, float rw, bool here, ImU32 ink) {
     const PrivateLevel& level = *shown[size_t(i)];
     const auto [mode, map] = Parts(level.label);
@@ -805,7 +1118,9 @@ void PcPages::DrawHost(const Shown& c) {
       if (p.maps.size() < 32) p.maps.push_back(id);
     }
   }
-  y = maps_end + 8;
+  MasterField(c, mx, maps_end + 6, mw);
+  if (page_ != Page::kHost) return;  // to their list
+  y = maps_end + 74;
   if (levels.empty()) {
     c.s.WriteWrapped(mx, 176, mw, "The maps are there when Multiplayer Update 3 is installed. The page \"Game files\" shows what is missing.", 18, c.white);
   }
@@ -814,20 +1129,24 @@ void PcPages::DrawHost(const Shown& c) {
   c.Fit(mx, y, mw, p.maps.empty() ? "Choose at least one map." : p.maps.size() == 1 ? "Played again and again: " + turn : "In turn: " + turn, 16, p.maps.empty() ? c.note : c.grey);
   y += 30;
   if (running) {
-    c.s.Box(mx, y, mw, 78, c.s.Color(0, 0, 0, 130));
-    c.s.Box(mx, y, 4, 78, c.orange);
-    c.Fit(mx + 18, y + 8, mw - 36, Upper(server.plan.name) + (server.state == "playing" ? "  IS RUNNING" : "  IS STARTING"), 20, c.orange);
+    c.s.Box(mx, y, mw, 102, c.s.Color(0, 0, 0, 130));
+    c.s.Box(mx, y, 4, 102, c.orange);
+    c.Fit(mx + 18, y + 8, mw - 36, Upper(server.plan.name) + (server.state == "playing" ? "  IS RUNNING" : server.seconds > 90 ? "  DOES NOT GET READY: STOP IT" : "  IS STARTING"), 20,
+          server.state != "playing" && server.seconds > 90 ? c.red : c.orange);
     c.Fit(mx + 18, y + 36, mw - 36, "Map: " + (server.map.empty() ? "-" : MapName(server.map)) + "     Players: " + std::to_string(server.players) + " of " +
                                         std::to_string(server.plan.players) + "     Port: " + std::to_string(server.plan.port), 17, c.white);
-    if (server.state != "playing") look::Progress(c.s, mx + 18, y + 64, mw - 36, -1);
-    y += 86;
+    const bool wanted = server.plan.where == host::Where::kInternet, there = server.listing.starts_with("listed");
+    c.Fit(mx + 18, y + 60, mw - 36, !wanted ? "Not on a master server's list" : there ? server.listing == "listed" ? "Online: on the master server's list" : "LAN only: the master server has your network's address" :
+          server.listing.empty() ? "Asking the master server ..." : "Not listed: " + server.listing, 16, there ? c.s.Color(130, 210, 100) : wanted && !server.listing.empty() ? c.red : c.grey);
+    if (server.state != "playing") look::Progress(c.s, mx + 18, y + 90, mw - 36, -1);
+    y += 110;
   }
   const bool ready = online_.PrivateReady();
   const bool can = !p.maps.empty() && port_good && !levels.empty() && (p.dedicated ? !running : ready);
   constexpr float half = (mw - 8) * 0.5f;
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
-      JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name);
+      JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate);
     }
     if (form_.Button("stop", mx + half + 8, y, half, "Stop your server", false, 'c', 40)) {
       host::StopServer();
@@ -837,15 +1156,23 @@ void PcPages::DrawHost(const Shown& c) {
   }
   if (form_.Button("start", mx, y, mw, p.dedicated ? running ? "The server is running" : "Start the server" : "Start the match", !can, 'c', 40)) {
     host::Save(host::PlanFile(), p);
-    if (p.dedicated) {
-      std::string error;
-      if (host::StartServer(p, error)) Note("Your server starts. It is ready in a moment.");
-      else Note(error, true);
-    } else if (online_.HostMatch(p)) {
-      host::WantSky(p.sky);
-      Close();
+    if (p.where == host::Where::kThisPc) {
+      StartHosting(false);
     } else {
-      Note("The game's main menu is not ready yet.", true);
+      const std::string master = host::MasterUrl();
+      Question("Add it to the master server?",
+               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Yes needs a master server: choose one on this page.")
+                                                                             : "Yes: everybody who uses " + host::MasterName(master) + " sees yours.") +
+                   " No: others add your address to their list.",
+               {"Yes", "No", "Cancel"}, [this, master](int button) {
+                 if (button == 2) return;
+                 if (button == 0 && master.empty()) {
+                   Note("Choose a master server first, or add one with Edit.", true);
+                   form_.Choose(masters_.empty() ? "masters" : "master");
+                   return;
+                 }
+                 StartHosting(button == 0);
+               });
     }
   }
   if (!port_good) c.Fit(x + 346, 184, w - 346, "1024 to 65535", 13, c.red);
@@ -886,6 +1213,178 @@ float PcPages::DrawRecord(const Shown& c, float x, float y, float w, const net::
   return y;
 }
 
+void PcPages::DrawFriendRow(const Shown& c, const net::Player& f, float x, float y, bool here, ImU32 ink, bool busy) {
+  constexpr float h = 42;
+  c.s.Box(x + 11, y + 17, 8, 8, f.online ? c.s.Color(130, 210, 100) : c.s.Color(110, 110, 106));
+  if (!c.Picture(RankPicture(f.rank), x + 26, y + 4, 34, 34)) c.s.Box(x + 34, y + 20, 18, 2, c.faint);
+  look::Words(c.s, x + 66, y, 188, h, f.name, ink);
+  const std::string where = f.online ? "Playing on " + f.server
+                            : f.known && f.platform.empty() ? "PS Restored does not know this name"
+                            : !live_.there && busy ? "..."
+                                                   : "Not playing";
+  const std::string more = f.online ? f.map + (live_.ping < 0 ? "" : "     Ping " + std::to_string(live_.ping)) : f.server.empty() ? "" : "Last seen on " + f.server;
+  look::Words(c.s, x + 262, more.empty() ? y : y - 9, 384, h, where, here ? ink : f.online ? c.white : c.grey, 'l', 17);
+  look::Words(c.s, x + 262, y + 10, 384, h, more, here ? ink : c.faint, 'l', 14);
+}
+
+// ---- Playing together
+
+// Only PS Restored's own servers, and only joining them the way its list does: it has no invitations to send.
+void PcPages::DrawTogether(const Shown& c) {
+  look::Title(c.s, MenuText("MAINMENU_MP"), "PLAY WITH FRIENDS", 620);
+  friends_.Refresh(false);
+  std::vector<net::Player> list = friends_.Get();
+  std::ranges::stable_sort(list, [](const net::Player& a, const net::Player& b) { return a.online > b.online; });
+  constexpr float w = 660, sx = kLeft + w + 24, sw = kRight - sx;
+  const bool busy = friends_.busy() || feed_.busy();
+  c.Fit(kLeft + 66, 126, 220, "PLAYER", 14, c.grey);
+  c.Fit(kLeft + 262, 126, 380, "WHERE", 14, c.grey);
+  const int chosen = form_.Table("friends", kLeft, 150, w, kBottom - 150, int(list.size()), together_row_, [&](int i, float x, float y, float, bool here, ImU32 ink) {
+    DrawFriendRow(c, list[size_t(i)], x, y, here, ink, busy);
+  }, false, 44);
+  if (list.empty()) c.s.WriteWrapped(kLeft + 14, 166, w - 28, "Nobody is on your list yet. Add players on the page before this one.", 19, c.white);
+  const net::Player* f = list.empty() ? nullptr : &list[size_t(std::clamp(together_row_, 0, int(list.size()) - 1))];
+  const bool can = f && f->online && join_server_.empty();
+
+  c.Fit(sx, 126, sw, "WHERE THE FRIEND PLAYS", 14, c.grey);
+  const bool join = form_.Button("join", sx, 150, sw, f && f->online ? "Play where " + f->name + " plays" : "Play where the friend plays", !can, 'c', 40);
+  float y = 204;
+  if (const net::LiveServer* at = f && f->online ? live_.Find(f->server) : nullptr) {
+    const std::string picture = Picture(at->map);
+    if (!c.Picture(picture, sx, y, 176, 100)) c.s.Box(sx, y, 176, 100, c.s.Color(0, 0, 0, 120));
+    c.Fit(sx + 190, y, sw - 190, at->name, 18, c.orange);
+    c.Fit(sx + 190, y + 28, sw - 190, at->map_name, 17, c.white);
+    c.Fit(sx + 190, y + 52, sw - 190, at->mode, 16, c.grey);
+    c.Fit(sx + 190, y + 76, sw - 190, std::to_string(at->players) + " of " + std::to_string(at->most) + " players", 16, c.grey);
+  } else {
+    c.s.WriteWrapped(sx, y, sw, f ? f->name + " does not play now." : "Choose a friend at the left.", 17, c.grey);
+  }
+
+  // Everybody goes to the same one: the fullest that still has room comes first.
+  std::vector<const net::LiveServer*> open;
+  for (const net::LiveServer& s : live_.servers) {
+    if (!s.down && s.open) open.push_back(&s);
+  }
+  std::ranges::stable_sort(open, [](const net::LiveServer* a, const net::LiveServer* b) {
+    const bool af = a->most && a->players >= a->most, bf = b->most && b->players >= b->most;
+    return af != bf ? bf : a->players > b->players;
+  });
+  c.Fit(sx, 326, sw, "OR MEET ON A SERVER", 14, c.grey);
+  int at = 0;
+  for (int i = 0; i < int(open.size()); ++i) {
+    if (open[size_t(i)]->name == place_) at = i;
+  }
+  const int server = form_.Table("place", sx, 350, sw - 8, kBottom - 350, int(open.size()), at, [&](int i, float x, float y2, float rw, bool here, ImU32 ink) {
+    const net::LiveServer& s = *open[size_t(i)];
+    look::Words(c.s, x + 12, y2, rw - 90, look::kPlate, s.name, ink);
+    look::Words(c.s, x + rw - 78, y2, 66, look::kPlate, std::to_string(s.players) + " / " + std::to_string(s.most), here ? ink : c.grey, 'r', 16);
+  });
+  if (open.empty()) c.s.WriteWrapped(sx, 354, sw, busy ? "Asking PS Restored for its servers ..." : "No server answers now.", 17, c.grey);
+  else place_ = open[size_t(std::clamp(at, 0, int(open.size()) - 1))]->name;
+
+  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "JOIN"}, {ImGuiKey_R, "R", busy ? "ASKING ..." : "REFRESH"}, {ImGuiKey_Escape, "ESC", "BACK"}});
+  if (key == 1) feed_.Refresh(0), friends_.Refresh(true);
+  if (key == 2) {
+    Back();
+    return;
+  }
+  if ((join || chosen >= 0) && can) JoinPsRestored(f->server);
+  else if (server >= 0 && server < int(open.size()) && join_server_.empty()) JoinPsRestored(open[size_t(server)]->name);
+}
+
+// ---- The own record beside the friends'
+
+void PcPages::DrawCompare(const Shown& c) {
+  look::Title(c.s, MenuText("MAINMENU_MP"), "LEADERBOARDS", 760);
+  friends_.Refresh(false);
+  const std::string me = rex::cvar::GetFlagByName("user_profile_name");
+  std::vector<net::Player> list;
+  for (net::Player& p : me_.Get()) {
+    if (Same(p.name, me)) list.push_back(std::move(p));
+  }
+  const size_t own = list.size();
+  for (net::Player& p : friends_.Get()) {
+    if (!Same(p.name, me)) list.push_back(std::move(p));
+  }
+  const auto value = [](const net::Player& p, std::string_view name) {
+    for (const auto& [key, text] : p.record) {
+      if (key == name) return text;
+    }
+    return std::string("-");
+  };
+  // "6,673,995", "2.70", "18.2%", "345 h": what it counts; below 0: nothing.
+  const auto number = [&](const net::Player& p, std::string_view name) {
+    std::string digits;
+    for (const char ch : value(p, name)) {
+      if (Digit(ch) || ch == '.') digits += ch;
+    }
+    return digits.empty() ? -1.0 : std::strtod(digits.c_str(), nullptr);
+  };
+  std::ranges::stable_sort(list, [&](const net::Player& a, const net::Player& b) { return number(a, "Score") > number(b, "Score"); });
+  const bool busy = friends_.busy() || me_.busy();
+  const net::Player* mine = nullptr;
+  for (const net::Player& p : list) {
+    if (Same(p.name, me)) mine = &p;
+  }
+  const float w = compare_on_ ? 420.f : kFull;
+  c.Fit(kLeft, 126, 400, "FRIENDS", 15, c.orange);
+  c.Fit(kLeft + 14, 152, 48, "#", 14, c.grey, 'r');
+  c.Fit(kLeft + 116, 152, 220, "NAME", 14, c.grey);
+  constexpr std::pair<const char*, float> kColumns[] = {{"Score", 520}, {"Kills", 636}, {"Deaths", 752}, {"K/D", 836}, {"Wins", 930}, {"Accuracy", 1034}, {"Time played", 1140}};
+  if (compare_on_) c.Fit(kLeft + w - 134, 152, 120, "SCORE", 14, c.orange, 'r');
+  else {
+    for (const auto& [name, right] : kColumns) c.Fit(kLeft + right - 130, 152, 124, Upper(name), 14, name == kColumns[0].first ? c.orange : c.grey, 'r');
+  }
+  const int chosen = form_.Table("compare", kLeft, 176, w, kBottom - 206, int(list.size()), compare_row_, [&](int i, float x, float y, float rw, bool here, ImU32 ink) {
+    const net::Player& p = list[size_t(i)];
+    const ImU32 color = here ? ink : Same(p.name, me) ? c.orange : c.white;
+    look::Words(c.s, x + 4, y, 58, 42, p.place.starts_with('#') ? p.place.substr(1) : "-", color, 'r', 17);
+    if (!c.Picture(RankPicture(p.rank), x + 72, y + 4, 34, 34)) c.s.Box(x + 80, y + 20, 18, 2, c.faint);
+    look::Words(c.s, x + 116, y, compare_on_ ? 170 : 270, 42, p.name, color);
+    if (compare_on_) look::Words(c.s, x + rw - 134, y, 120, 42, value(p, "Score"), color, 'r', 17);
+    else for (const auto& [name, right] : kColumns) look::Words(c.s, x + right - 130, y, 124, 42, value(p, name), color, 'r', 17);
+  }, false, 44);
+  if (list.size() == own) c.s.WriteWrapped(kLeft + 14, 266, 700, "Nobody is on your friends' list yet. Add players under Multiplayer > Friends.", 19, c.white);
+
+  if (compare_on_ && !list.empty()) {
+    // The own record beside the chosen one's: the better number is the orange one.
+    const net::Player& other = list[size_t(std::clamp(compare_row_, 0, int(list.size()) - 1))];
+    constexpr float x = kLeft + 444, pw = kRight - x, in = x + 18, iw = pw - 36;
+    c.Panel(x, 126, pw, kBottom - 156, {});
+    const float a = in + iw * 0.36f, b = in + iw * 0.70f, cw = iw * 0.30f;
+    const auto head = [&](const net::Player* p, const std::string& name, float hx) {
+      if (p && p->rank) (void)c.Picture(RankPicture(p->rank), hx + cw - 46, 138, 46, 46);
+      c.Fit(hx, 188, cw, name, 19, c.orange, 'r');
+    };
+    head(mine, me, a);
+    if (!mine || !Same(other.name, me)) head(&other, other.name, b);
+    constexpr const char* kLines[] = {"Score", "Kills", "Deaths", "K/D", "Wins", "Losses", "Rounds", "Accuracy", "Dog tags taken", "Dog tags lost", "Time played"};
+    float y = 220;
+    for (const char* line : kLines) {
+      c.s.Box(in, y, iw, 28, c.s.Color(255, 255, 255, 12));
+      c.Fit(in + 10, y + 5, iw * 0.34f, line, 16, c.grey);
+      const bool less = std::string_view(line) == "Deaths" || std::string_view(line) == "Losses" || std::string_view(line) == "Dog tags lost";
+      const double left = mine ? number(*mine, line) : -1, right = number(other, line);
+      const bool both = left >= 0 && right >= 0 && left != right;
+      c.Fit(a, y + 4, cw - 8, mine ? value(*mine, line) : "-", 17, both && (left > right) != less ? c.orange : c.white, 'r');
+      if (!mine || !Same(other.name, me)) c.Fit(b, y + 4, cw - 8, value(other, line), 17, both && (right > left) != less ? c.orange : c.white, 'r');
+      y += 30;
+    }
+  }
+  c.Fit(kLeft, kBottom - 24, kFull, busy ? "Asking PS Restored for the records ..." : "The records are from PS Restored's site.", 15, c.grey);
+  const bool in_level = rex::cvar::Query<int32_t>("client_phase") == 2;
+  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", compare_on_ ? "LIST" : "COMPARE", !list.empty()},
+                              {ImGuiKey_Escape, "ESC", "BACK"},
+                              {ImGuiKey_R, "R", "REFRESH"},
+                              {ImGuiKey_F, "F", "MY FRIENDS", !in_level},
+                              {ImGuiKey_Tab, "TAB", "GLOBAL"}});
+  if (key == 0 || chosen >= 0) compare_on_ = !compare_on_;
+  if (key == 2) friends_.Refresh(true), me_.Refresh(true);
+  if (key == 1 && compare_on_) compare_on_ = false;
+  else if (key == 1 || (key == 4 && fade_ >= 1)) Back();  // not the press that opened it
+  if (key == 3) Open(Page::kFriends);
+}
+
 void PcPages::DrawFriends(const Shown& c) {
   look::Title(c.s, MenuText("MAINMENU_MP"), "FRIENDS", 520);
   friends_.Refresh(false);
@@ -896,18 +1395,7 @@ void PcPages::DrawFriends(const Shown& c) {
   c.Fit(kLeft + 262, 126, 380, "WHERE", 14, c.grey);
   const bool busy = friends_.busy() || feed_.busy();
   const int chosen = form_.Table("friends", kLeft, 150, w, kBottom - 150, int(list.size()), friend_row_, [&](int i, float x, float y, float, bool here, ImU32 ink) {
-    const net::Player& f = list[size_t(i)];
-    constexpr float h = kHeight - 2;
-    c.s.Box(x + 11, y + 17, 8, 8, f.online ? c.s.Color(130, 210, 100) : c.s.Color(110, 110, 106));
-    if (!c.Picture(RankPicture(f.rank), x + 26, y + 4, 34, 34)) c.s.Box(x + 34, y + 20, 18, 2, c.faint);
-    look::Words(c.s, x + 66, y, 188, h, f.name, ink);
-    const std::string where = f.online ? "Playing on " + f.server
-                              : f.known && f.platform.empty() ? "PS Restored does not know this name"
-                              : !live_.there && busy ? "..."
-                                                     : "Not playing";
-    const std::string more = f.online ? f.map + (live_.ping < 0 ? "" : "     Ping " + std::to_string(live_.ping)) : f.server.empty() ? "" : "Last seen on " + f.server;
-    look::Words(c.s, x + 262, more.empty() ? y : y - 9, 384, h, where, here ? ink : f.online ? c.white : c.grey, 'l', 17);
-    look::Words(c.s, x + 262, y + 10, 384, h, more, here ? ink : c.faint, 'l', 14);
+    DrawFriendRow(c, list[size_t(i)], x, y, here, ink, busy);
   }, false, kHeight);
   if (list.empty()) {
     c.s.WriteWrapped(kLeft + 14, 166, w - 28, "Nobody is on your list yet. Type a player's name at the right, or take one of the players below it. In the server browser a click on a player adds him too.", 19, c.white);
@@ -951,9 +1439,8 @@ void PcPages::DrawFriends(const Shown& c) {
   }
   const bool can = f && !f->server.empty();
   const bool join = form_.Button("join", sx, 554, sw, f && !f->online ? "Go to the last server" : "Play with this friend", !can, 'c', 38);
-  if (form_.Button("lobby", sx, 598, sw, "The game's own lobby", !has_entry || !has_entry("mp-custom"), 'c', 38)) {
-    entry_ = "mp-custom";
-    Close();
+  if (form_.Button("together", sx, 598, sw, "Play with friends", false, 'c', 38)) {
+    Open(Page::kTogether);
     return;
   }
   const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "JOIN", can},
@@ -1015,62 +1502,142 @@ void PcPages::DrawCredits(const Shown& c) {
 
 void PcPages::DrawProfile(const Shown& c) {
   look::Title(c.s, "BAD COMPANY 2", "MY PROFILE", 520);
-  constexpr float w = 520;
-  const std::string now = rex::cvar::GetFlagByName("user_profile_name");
-  bool done = false;
-  if (form_.Text("name", kLeft, 130, w, "Player name", name_, 15, "Your name", NameChar, false, &done)) name_changed_ = false;
-  const std::string clean = install::CleanPlayerName(name_);
-  const bool can = !clean.empty() && clean != now && !name_changed_;
-  c.s.WriteWrapped(kLeft, 196, w, "Up to 15 letters, numbers, spaces, - and _. Your campaign and settings stay with the profile. PS Restored keeps a player by the name and this PC's key: a new name starts there as a new player, and an earlier one stays yours.", 16, c.grey);
-  if (form_.Button("save", kLeft, 256, 256, "Save the name", !can, 'c', 38) || (done && can)) {
-    if (install::ChooseName(clean, rex::cvar::GetFlagByName("user_profile_given"))) {
-      name_ = clean;
+  constexpr float w = 520, half = 256;
+  const std::string now = rex::cvar::GetFlagByName("user_profile_name"), given = rex::cvar::GetFlagByName("user_profile_given");
+  const double time = ImGui::GetTime();
+  const auto use = [this, given](const std::string& name) {
+    if (install::ChooseName(name, given)) {
+      name_ = name;
       name_changed_ = true;
       form_.Choose("restart");
     } else {
       Note("The name could not be saved.", true);
     }
+  };
+
+  // The name, and whether it can be used.
+  bool done = false;
+  if (form_.Text("name", kLeft, 124, w - 132, "Player name", name_, 15, "Your name", NameChar, false, &done)) name_changed_ = false, typed_at_ = time;
+  const std::string clean = install::CleanPlayerName(name_);
+  const bool can = !clean.empty() && clean != now && !name_changed_;
+  if (can && !Same(clean, now) && !install::HasKey(clean) && !Same(clean, taken_name_) && time - typed_at_ > 0.8 && !taken_.busy()) {
+    if (!taken_name_.empty()) taken_.Remove(taken_name_);
+    for (const net::Player& p : taken_.Get()) taken_.Remove(p.name);
+    taken_name_ = clean;
+    taken_.Add(clean);
+    taken_.Refresh(false);
+  }
+  bool taken = false, asking = false;
+  if (can && Same(clean, taken_name_)) {
+    for (const net::Player& p : taken_.Get()) taken = taken || (p.known && !p.platform.empty());
+    asking = taken_.busy();
+  }
+  const bool save = form_.Button("save", kLeft + w - 124, 147, 124, "Save", !can, 'c', 34) || (done && can);
+  if (save && !taken) use(clean);
+  if (save && taken) {
+    Question("This name is taken", "PS Restored has a player named " + clean + " already. Without that player's console.key you cannot play online with this name. Use it anyway?",
+             {"Yes", "No"}, [use, clean](int button) { if (button == 0) use(clean); });
   }
   if (name_changed_) {
-    c.s.WriteWrapped(kLeft, 306, w, "Saved. The game and the online servers use the new name after a restart.", 18, c.note);
-    if (form_.Button("restart", kLeft + 264, 256, 256, "Restart the game now", false, 'c', 38)) rex::app::RequestRestart();
+    c.Fit(kLeft, 192, w, "Saved. The new name is used after a restart.", 17, c.note);
+    if (form_.Button("restart", kLeft, 218, w, "Restart the game now", false, 'c', 36)) install::Restart();
+  } else if (refused_ && Same(clean, now)) {
+    c.s.WriteWrapped(kLeft, 192, w, "PS Restored refused " + now + ": this installation has another console.key than the one the name was first used with. " +
+                                        (key_look_ == 1 ? "Looking for that one on this PC ..." : "Choose that one with the button below, or take another name."), 15, c.red);
+    if (!key_look_) {
+      key_look_ = 1;
+      key_at_ = 0;
+      install::LookForKeys(now);
+    } else if (key_look_ == 1 && !install::LookingForKeys() && ask_.buttons.empty()) {
+      const std::vector<install::FoundKey> found = install::FoundKeys();
+      if (key_at_ >= found.size()) {
+        key_look_ = 2;
+        if (found.empty()) Note("No other installation on this PC has a console.key for " + now + ".", true);
+      } else {
+        const install::FoundKey& one = found[key_at_++];
+        Question(now + "'s key was found",
+                 one.folder + " has a console.key of " + one.day + (one.named ? " that belongs to " + now : " that may be " + now + "'s") + ". Use it here? The game starts again then.",
+                 {"Yes", "No"}, [this, now, file = one.file](int button) {
+                   if (button) return;
+                   key_look_ = 2;
+                   key_name_ = now;
+                   install::TakeFoundKey(now, file);
+                   const int taken = install::KeyTaken();
+                   if (taken > 0) install::Restart();
+                   else Note("That key could not be used.", true);
+                 });
+      }
+    }
+  } else if (taken) {
+    c.s.WriteWrapped(kLeft, 192, w, "PS Restored has a player with this name already. It lets you in only with that player's console.key: take another name, or bring the key with the button below.", 15, c.red);
+  } else {
+    c.s.WriteWrapped(kLeft, 192, w, asking ? "Asking PS Restored whether this name is free ..." : "Up to 15 letters, numbers, spaces, - and _. On PS Restored each name is a player of its own, and belongs to the key that it was first used with.", 15, c.grey);
   }
-  if (const int taken = install::KeyTaken()) {
-    if (taken > 0) {
-      name_changed_ = true;
-      form_.Choose("restart");
+  if (const int key = install::KeyTaken()) {
+    if (key > 0) {
+      if (key_name_.empty() || Same(key_name_, now)) name_changed_ = true, form_.Choose("restart");
+      else use(key_name_);
     } else {
       Note("That file is not a console.key.", true);
     }
   }
-  float y = 352;
+
+  // The clan tag.
+  UiBridge& bridge = GetUiBridge();
+  const uint32_t want = bridge.clan_want.load(), tag_now = want != UiBridge::kNoTag ? want : bridge.clan_now.load();
+  std::string tag;
+  if (tag_now != UiBridge::kNoTag) {
+    for (uint32_t left = tag_now; left; left >>= 8) tag += char(left & 0xFF);
+    if (!tag_read_) tag_ = tag, tag_read_ = true;
+  }
+  bool tag_done = false;
+  form_.Text("tag", kLeft, 268, 124, "Clan tag", tag_, 3, "ABC", [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) != 0; }, false, &tag_done);
+  if (form_.Button("set_tag", kLeft + 132, 291, 124, "Apply", tag_ == tag, 'c', 34) || (tag_done && tag_ != tag)) {
+    uint32_t packed = 0;
+    for (size_t i = 0; i < tag_.size(); ++i) packed |= uint32_t(uint8_t(tag_[i])) << (8 * i);
+    bridge.clan_want = packed;
+  }
+  c.Fit(kLeft + 276, 276, w - 276, tag.empty() ? now : "[" + tag + "] " + now, 20, c.white);
+  c.s.WriteWrapped(kLeft + 276, 302, w - 276, want != UiBridge::kNoTag ? "Waits until you are signed in to PS Restored." : tag.empty() ? "No tag now. Three letters or numbers." : "This is how others see you.", 14, want != UiBridge::kNoTag ? c.note : c.grey);
+
+  // The names from before, and a name's key from another installation.
+  float y = 342;
+  c.Fit(kLeft, y, w, "Names on this PC", 15, c.grey);
+  y += 21;
+  int at = 0;
+  for (const std::string& name : names_) {
+    if (Same(name, now) || at == 4) continue;
+    if (form_.Button("name" + std::to_string(at), kLeft + float(at % 2) * (half + 8), y + float(at / 2) * 38, half, name, name_changed_, 'c', 34)) {
+      Question(name, "What do you want to do with this name?", {"Import", "Delete", "Cancel"}, [this, use, name](int button) {
+        if (button == 0) {
+          Question("Import " + name, "Play as " + name + " from the next start on, with its own console.key?", {"Yes", "No"}, [use, name](int yes) { if (yes == 0) use(name); });
+        } else if (button == 1) {
+          Question("Delete " + name, "Take " + name + " off this PC? Its console.key and its save are put away in the folder save-backups. Without them it cannot play on PS Restored.", {"Yes", "No"},
+                   [this, name](int yes) {
+                     if (yes != 0) return;
+                     if (install::ForgetPlayer(name)) Note(name + " was deleted.");
+                     else Note(name + " could not be deleted.", true);
+                     names_ = install::KnownPlayers();
+                   });
+        }
+      });
+    }
+    ++at;
+  }
+  if (!at) c.Fit(kLeft, y + 6, w, "No other name yet.", 16, c.white);
+  y = 442;
+  const std::string whose = clean.empty() ? now : clean;
+  if (form_.Button("key", kLeft, y, w, "Bring " + whose + "'s console.key from another installation", name_changed_ || install::GetProgress().picking, 'c', 34)) {
+    key_name_ = whose;
+    install::KeyFor(whose);
+    install::Browse(install::Pick::kKey, Window());
+  }
+  y = 500;
   if (form_.Button("stats", kLeft, y, w, MenuText("MENU_MP_STATS"), false, 'l', 36)) entry_ = "mp-stats", Close();
   if (form_.Button("unlocks", kLeft, y + 40, w, MenuText("MENU_MP_WNG"), false, 'l', 36)) entry_ = "mp-unlocks", Close();
   if (form_.Button("friends", kLeft, y + 80, w, "Friends", false, 'l', 36)) {
     Open(Page::kFriends);
     return;
-  }
-  // The names from before, and a name's key from another installation.
-  y += 124;
-  static const std::vector<std::string> kNames = install::KnownPlayers();
-  c.Fit(kLeft, y, w, "Names on this PC", 15, c.grey);
-  y += 22;
-  int at = 0;
-  for (const std::string& name : kNames) {
-    if (name == now || at == 4) continue;
-    const float px = kLeft + float(at % 2) * 264, py = y + float(at / 2) * 40;
-    if (form_.Button("name" + std::to_string(at), px, py, 256, name, name_changed_, 'c', 34) &&
-        install::ChooseName(name, rex::cvar::GetFlagByName("user_profile_given"))) {
-      name_ = name;
-      name_changed_ = true;
-      form_.Choose("restart");
-    }
-    ++at;
-  }
-  if (!at) c.s.WriteWrapped(kLeft, y, w, "No other name yet.", 16, c.white);
-  y += at ? float((at + 1) / 2) * 40 + 6 : 34;
-  if (form_.Button("key", kLeft, y, w, "Bring this name's console.key from another installation", name_changed_ || install::GetProgress().picking, 'c', 34)) {
-    install::Browse(install::Pick::kKey, Window());
   }
   constexpr float x = 640, pw = kRight - x, in = x + 16, iw = pw - 32;
   c.Panel(x, 130, pw, kBottom - 130, now.empty() ? "No name yet" : now);
@@ -1165,13 +1732,24 @@ void PcPages::DrawFiles(const Shown& c) {
   }
   if (progress.restart && !progress.running) {
     c.s.WriteWrapped(px, 470, pw, only_files_ ? "The game can start now." : "What was installed is used after a restart.", 18, c.note);
-    if (missing >= 0 && form_.Button("restart", px, 514, pw, only_files_ ? "Start the game" : "Restart the game now", false, 'c', 42)) rex::app::RequestRestart();
+    if (missing >= 0 && form_.Button("restart", px, 514, pw, only_files_ ? "Start the game" : "Restart the game now", false, 'c', 42)) install::Restart();
   }
   // Given away without the game's code (bfbc2_starter.cpp): an update with a program of its own goes through the starter,
   // which builds it in.
   if (install::HasStarter() && !progress.running && !progress.restart) {
     c.s.WriteWrapped(px, 470, pw, "Title Update 6, Multiplayer Update 3 and the plugin have to be built into the game. The game closes for that.", 16, c.grey);
-    if (form_.Button("starter", px, 520, pw, "Add them to the game", progress.picking, 'c', 42) && install::OpenStarter()) rex::app::RequestShutdown(0);
+    // Nothing is missing: only for whoever has just put something new there.
+    if (form_.Button("starter", px, 520, pw, "Add them to the game", progress.picking, 'c', 42, all)) {
+      const auto add = [] {
+        if (install::OpenStarter()) rex::app::RequestShutdown(0);
+      };
+      if (all) {
+        Question("Did you add something new?", "Everything that the game needs is built in already. Only choose Yes when you have added new files to the game since then: it closes and builds them in, which takes a while.",
+                 {"Yes", "No"}, [add](int button) { if (button == 0) add(); });
+      } else {
+        add();
+      }
+    }
   }
   const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_Escape, "ESC", only_files_ ? "QUIT" : "BACK"}});
   if (key == 1) Back();

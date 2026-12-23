@@ -42,18 +42,6 @@ extern "C" __declspec(dllexport) bfbc2::UiBridge* Bfbc2UiBridge() { return &bfbc
 namespace bfbc2 {
 namespace {
 
-// The list on the internet: the known one, none, or the player's own from the launcher.
-std::vector<std::string> MasterValues() {
-  std::vector<std::string> values = {"", "off"};
-  if (std::string own = rex::cvar::GetFlagByName("online_master"); !own.empty() && own != "off") values.push_back(std::move(own));
-  return values;
-}
-std::vector<std::string> MasterNames() {
-  std::vector<std::string> names = {"The usual one", "None"};
-  if (MasterValues().size() > 2) names.push_back("Your own");
-  return names;
-}
-
 // The page, in stage units (1280 x 720, as the game's movies).
 constexpr float kLeft = look::kLeft, kRight = look::kRight, kTabsY = look::kTop - 6, kRowsTop = look::kTop + 42,
                 kRowHeight = look::kRow, kValueX = 700;
@@ -269,9 +257,12 @@ void OptionsScreen::BuildControls() {
   Toggle("mnk_mode", "Keyboard and mouse", "Off: the game is played with a controller only.");
   Slider("mnk_sensitivity", "Mouse sensitivity", "How far the soldier turns for a movement of the mouse.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
-  Slider("mnk_ads_sensitivity", "Aiming sensitivity",
-         "The part of the mouse sensitivity used while aiming down the sights. 1.00 keeps it the same.", Save::kLive, 0.05,
-         2.0, 0.05, "%.2f");
+  Toggle("mnk_ads_linked", "Same sensitivity when aiming",
+         "On: with sights and scopes the picture moves as fast as without, however far they zoom. Off: aiming has a slider of its own.");
+  if (!rex::cvar::Query<bool>("mnk_ads_linked")) {
+    Slider("mnk_ads_sensitivity", "Mouse sensitivity when aiming",
+           "The same scale as the mouse sensitivity: with the same number it feels the same, also in a scope.", Save::kLive, 0.1, 5.0, 0.05, "%.2f");
+  }
   Toggle("mnk_invert_y", "Invert mouse", "Moving the mouse forward looks down.");
   Slider("bfbc2_vehicle_mouse_sensitivity", "Vehicle mouse sensitivity", "Turrets, cameras and helicopters.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
@@ -371,8 +362,6 @@ void OptionsScreen::BuildGameplay() {
   Toggle("skip_splash", "Skip the intro", "The main menu comes at once and the game loads behind it.", Save::kNative);
   Toggle("psrestored", "PS Restored", "Signs in to their servers for online games. Off: only matches of your own and of other players here.",
          Save::kNative);
-  Choice("online_master", "List for hosted matches", "Where matches that players host are listed. The launcher can set an address of your own.",
-         Save::kNative, MasterValues(), MasterNames());
 }
 
 void OptionsScreen::BuildSound() {
@@ -659,6 +648,10 @@ void OptionsScreen::Set(const Row& row, const std::string& value) {
       break;
     }
   }
+  // The slider of its own begins where the shared one is.
+  if (key == "mnk_ads_linked" && value == "false") {
+    store_.Apply("mnk_ads_sensitivity", Format("%.4f", rex::cvar::Query<double>("mnk_sensitivity")));
+  }
   if (key == "mnk_mode" && value == "false") store_.Apply("mnk_capture_mouse", "false");
   if (key == "mnk_mode" && value == "true") store_.Apply("mnk_capture_mouse", "true");
   stale_ = true;
@@ -704,7 +697,7 @@ void OptionsScreen::Accept(const Row& row) {
     if (row.key == "restart") {
       if (InMatch()) return;
       Sound(kSoundSelect);
-      rex::app::RequestRestart();
+      install::Restart();
       return;
     }
     Sound(kSoundSelect);

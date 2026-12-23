@@ -104,11 +104,18 @@ void Form::End() {
   }
 }
 
-bool Form::Button(std::string_view id, float x, float y, float w, const std::string& text, bool off, char align, float h) {
+bool Form::Button(std::string_view id, float x, float y, float w, const std::string& text, bool off, char align, float h, bool alarm) {
   const bool over = off ? false : Add(id, x, y, w, h, false, false);
   const bool here = !off && here_ == id;
-  look::Plate(s_, x, y, w, h, here, true, over);
-  look::Words(s_, x + 14, y, w - 28, h, Upper(text), look::On(s_, here, true, off), align);
+  if (alarm && !off) {
+    // Red: not to be pressed without a reason.
+    s_.Box(x, y, w, h, here ? s_.Color(214, 58, 44) : s_.Color(214, 58, 44, 110));
+    if (here || over) s_.Box(x, y, 4, h, look::InkOf(s_).white);
+    look::Words(s_, x + 14, y, w - 28, h, Upper(text), look::InkOf(s_).white, align);
+  } else {
+    look::Plate(s_, x, y, w, h, here, true, over);
+    look::Words(s_, x + 14, y, w - 28, h, Upper(text), look::On(s_, here, true, off), align);
+  }
   if (off || !((here && accept_) || (over && click_))) return false;
   Sound(kSoundSelect);
   return true;
@@ -120,7 +127,8 @@ int Form::Value(std::string_view id, float x, float y, float w, const std::strin
   const bool over = Add(id, x, y, w, h, true, false), here = here_ == id;
   look::Plate(s_, x, y, w, h, here, true, over);
   const ImU32 ink = look::On(s_, here, true, false);
-  const float vx = x + w * 0.5f, vw = w * 0.5f - 6;
+  const bool alone = name.empty();  // the value has the whole row
+  const float vx = alone ? x : x + w * 0.5f, vw = (alone ? w : w * 0.5f) - 6;
   look::Words(s_, x + 14, y, w * 0.5f - 18, h, Upper(name), ink);
   look::Words(s_, vx + 24, y, vw - 48, h, Upper(value), ink, 'c');
   const auto arrow = [&](bool can, bool hot) {

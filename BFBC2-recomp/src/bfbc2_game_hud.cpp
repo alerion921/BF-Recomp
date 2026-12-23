@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -726,7 +727,8 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   const uint32_t timer = apt.Member(shared, "onslaught_timer"), order = apt.Member(mode, "adhint");
   for (const uint32_t clip : {hint, notice, counter, last_man, revived, lock, award, found, maps, health, timer, order}) apt.Hide(clip, on);
   const uint32_t squads = apt.Member(mode, "fBars");
-  // Vietnam's round map with what stands around it stays the game's own.
+  // Vietnam's round map stays the game's own. What it writes on it is there twice, once for the hardcore servers, and
+  // the game never takes one of them away: ours stands over the map instead (bfbc2_hud_view.cpp).
   const bool vietnam = apt.String(apt.Member(game, "mod")) == "VIETNAM", map_on = on && !vietnam;
   if (vietnam) BrightVietnam(apt, root, on);
   if (apt.Defined(squads) && !vietnam) {
@@ -741,12 +743,14 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   if (killed) apt.Hide(apt.ChildWith(shared, "killedGametipHeader"), on);  // the clip with all of that screen has no name
   // Onslaught has conquest's map frame, under its round's time.
   if (conquest || apt.String(apt.Member(game, "gameModeID")) == "onslaught") {
-    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_NAM_HC", "mmFrame"}) apt.Hide(apt.Member(mode, name), map_on);
+    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_NAM_HC"}) apt.Hide(apt.Member(mode, name), on);
+    apt.Hide(apt.Member(mode, "mmFrame"), map_on);
   }
   const uint32_t objective = alone || conquest ? 0 : apt.Member(apt.Member(mode, "mapInfo1"), "reinf");
   const bool rush = apt.Defined(objective);
   if (rush) {
-    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_HC_NAM", "mmFrame"}) apt.Hide(apt.Member(mode, name), map_on);
+    for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_HC_NAM"}) apt.Hide(apt.Member(mode, name), on);
+    apt.Hide(apt.Member(mode, "mmFrame"), map_on);
   }
   // What the use key does here: the words and the bar are ours, a picture beside them (a weapon, a kit) stays.
   const uint32_t use = apt.Member(shared, "interactives"), types = apt.Member(use, "types");
@@ -986,17 +990,60 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
 // Who killed whom comes as a message of its own, behind the server's other ones: with a real server that is a good while
 // after the enemy fell. The hit and the enemy's fall come with the state of the world, in the same update. So an enemy
 // who falls in the moment that a hit of ours is told is ours, and the message about it later is not shown again.
+//
+// "uCHit" itself is late by the way to the server and back, too: the server tells the soldier when and whom he hit last,
+// and the HUD looks at that. But the own bullets fly on this side as well, and the game knows here at once what each one
+// runs into (sub_82CF1388): an enemy soldier is a hit then, and he is the one whose fall is ours.
 namespace bfbc2::hud {
 struct KillWatch {
   using Clock = std::chrono::steady_clock;
   static constexpr auto kTogether = std::chrono::milliseconds(120);
   struct Player {
-    uint32_t object = 0;
+    uint32_t object = 0, soldier = 0;
     bool alive = false;
   };
   std::array<Player, 64> players{};
   Clock::time_point polled{}, hit{}, fell{}, told{};
   int early = 0;  // shown before their message
+  // The soldiers that own bullets ran into, and when.
+  struct Struck {
+    uint32_t soldier = 0;
+    Clock::time_point at{};
+  };
+  std::array<Struck, 8> struck{};
+  Clock::time_point seen{};  // the last of them
+  std::mutex mutex;          // bullets fly in another step of the game than the one that draws the HUD
+
+  void Strike(uint32_t soldier) {
+    std::lock_guard lock(mutex);
+    const auto now = Clock::now();
+    seen = now;
+    Struck* to = &struck[0];
+    for (Struck& s : struck) {
+      if (s.soldier == soldier) {
+        to = &s;
+        break;
+      }
+      if (s.at < to->at) to = &s;
+    }
+    *to = {soldier, now};
+    if (g_bridge) g_bridge->sight_hits.fetch_add(1);
+  }
+  bool TakeStruck(uint32_t soldier, Clock::time_point now) {
+    std::lock_guard lock(mutex);
+    for (Struck& s : struck) {
+      if (!soldier || s.soldier != soldier) continue;
+      const bool ours = now - s.at < std::chrono::milliseconds(700);
+      s = {};
+      return ours;
+    }
+    return false;
+  }
+  // The server's word on hits that were shown already.
+  bool Known() {
+    std::lock_guard lock(mutex);
+    return Clock::now() - seen < std::chrono::milliseconds(500);
+  }
 
   void Kill(Clock::time_point now) {
     hit = fell = {};
@@ -1050,7 +1097,7 @@ static void WatchKills(PPCContext& from, uint8_t* base) {
   for (uint32_t i = 0; i < count; ++i) {
     auto& player = watch.players[i];
     const uint32_t object = Word(base, all + 4 * i);
-    if (object != player.object) player = {object, false};
+    if (object != player.object) player = {object, 0, false};
     if (!object || object == own) continue;
     const uint32_t soldier = call(object, 0x34);
     bool alive = false;
@@ -1061,17 +1108,60 @@ static void WatchKills(PPCContext& from, uint8_t* base) {
     }
     if (player.alive && !alive && Word(base, object + 0x30) != side) {
       watch.fell = now;
-      if (now - watch.hit < watch.kTogether) watch.Kill(now);
+      if (watch.TakeStruck(player.soldier, now) || now - watch.hit < watch.kTogether) watch.Kill(now);
     }
     player.alive = alive;
+    if (alive) player.soldier = soldier;
   }
+}
+
+// What a bullet of this side runs into: r3 the bullet (ClientBulletEntity), r4 the contact, with the body at +0x20 and the
+// body's owner at +0x0C. An entity gives its class by the function at 8; the soldier's is 83D18780. The bullet's player as
+// sub_82CEBAD8 finds him: a link at +0x12C to who fired (4 bytes on), function 0 of that, function 4 of what it gives. A
+// player's soldier: function 0x34. A soldier's side: function 4 of what is at +0x3C; his health: function 8 of +0x2C.
+static uint32_t StruckEnemy(PPCContext& from, uint8_t* base) {
+  using bfbc2::hud::Word;
+  constexpr uint32_t kSoldierClass = 0x83D18780;
+  const uint32_t bullet = from.r3.u32, body = from.r4.u32 ? Word(base, from.r4.u32 + 0x20) : 0;
+  const uint32_t entity = body ? Word(base, body + 0x0C) : 0, link = bullet ? Word(base, bullet + 0x12C) : 0;
+  const uint32_t shooter = link ? Word(base, link) : 0;
+  if (!entity || shooter < 0x10000) return 0;
+  PPCContext ctx = from;
+  ctx.r1.u64 = (from.r1.u32 - 512) & ~15u;
+  const auto call = [&](uint32_t object, uint32_t slot) -> uint32_t {
+    ctx.r3.u64 = object;
+    const uint32_t functions = object ? Word(base, object) : 0, function = functions ? Word(base, functions + slot) : 0;
+    if (!function) return 0;
+    ctx.ctr.u64 = function;
+    REX_CALL_INDIRECT_FUNC(function);
+    return ctx.r3.u32;
+  };
+  if (call(entity, 8) != kSoldierClass) return 0;
+  ctx.r3.u64 = 0;
+  sub_82CED8F0(ctx, base);
+  const uint32_t list = ctx.r3.u32 ? Word(base, ctx.r3.u32 + 0x2C) : 0, own = list ? Word(base, list + 0xB4) : 0;
+  const uint32_t owner = call(shooter - 4, 0);
+  if (!own || !owner || call(owner, 4) != own) return 0;
+  const uint32_t me = call(own, 0x34);
+  if (!me || me == entity || call(me + 0x3C, 4) == call(entity + 0x3C, 4)) return 0;
+  ctx.f1.f64 = 0;
+  (void)call(entity + 0x2C, 8);
+  return ctx.f1.f64 > 0 ? entity : 0;
+}
+
+REX_EXTERN(__imp__sub_82CF1388);
+REX_HOOK_RAW(sub_82CF1388) {
+  if (bfbc2::hud::g_bridge && !bfbc2::hud::g_bridge->campaign.load(std::memory_order_relaxed)) {
+    if (const uint32_t soldier = StruckEnemy(ctx, base)) bfbc2::hud::g_kills.Strike(soldier);
+  }
+  __imp__sub_82CF1388(ctx, base);
 }
 
 REX_EXTERN(__imp__sub_82EA5290);
 REX_HOOK_RAW(sub_82EA5290) {
   constexpr uint32_t kHitEvent = 0x82A1542C;  // the name itself, which only that caller has
   if (ctx.r4.u32 == kHitEvent && bfbc2::hud::g_bridge) {
-    bfbc2::hud::g_bridge->sight_hits.fetch_add(1);
+    if (!bfbc2::hud::g_kills.Known()) bfbc2::hud::g_bridge->sight_hits.fetch_add(1);
     bfbc2::hud::g_kills.Hit();
   }
   __imp__sub_82EA5290(ctx, base);

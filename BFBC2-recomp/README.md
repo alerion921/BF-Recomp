@@ -155,8 +155,9 @@ Update 6. Other builds fall back to the keyboard pad.
 
 **1:1 infantry mouse aim** is enabled by default. Use mouse capture for raw
 relative movement. At `mnk_sensitivity = 1.0`, each mouse count turns the view
-by 0.07 degrees on foot. The default `mnk_ads_sensitivity = 1.0` keeps the same
-turn distance when zoomed. Lower it for finer adjustments.
+by 0.07 degrees on foot. `mnk_ads_linked = true` (the default) keeps the same
+turn distance when zoomed. With it off, `mnk_ads_sensitivity` is used while
+aiming, on the same scale.
 `mnk_invert_y` reverses vertical movement. The game still applies its own
 pitch limits and aim assist. Controller input stays on the original path.
 

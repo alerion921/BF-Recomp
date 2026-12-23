@@ -39,7 +39,8 @@ using Clock = std::chrono::steady_clock;
 using GuestMatrix = std::array<rex::be_f32, 16>;
 using bfbc2::Matrix;
 
-constexpr double kTicksPerSecond = 30.0;
+// The simulation's steps a second: the timer's own rate, 60 on a player's server that runs at it.
+constexpr uint32_t kTimerRate = 0x2c;
 
 struct Axis {
   // How far the camera turned for what the mouse fed, learned from the ticks:
@@ -95,10 +96,12 @@ double TickFraction(rex::kernel::GuestMemory& memory) {
   const uint32_t base = *timer;
   const auto tick = memory.Load<rex::be_u32>(base + 0x30);
   if (!tick) return 1;
-  const double ticks = number(base + 24) * number(base + 96) * number(base + 104) * kTicksPerSecond;
+  const auto own_rate = memory.Load<rex::be_u32>(base + kTimerRate);
+  const double rate = own_rate && static_cast<uint32_t>(*own_rate) == 60 ? 60.0 : 30.0;
+  const double ticks = number(base + 24) * number(base + 96) * number(base + 104) * rate;
   const double passed = ticks - double(static_cast<uint32_t>(*tick));
   if (passed >= 0 && passed < 1) return passed;
-  return std::clamp(number(base + 160) * kTicksPerSecond, 0.0, 1.0);
+  return std::clamp(number(base + 160) * rate, 0.0, 1.0);
 }
 
 void TurnYaw(Matrix& m, double angle) {

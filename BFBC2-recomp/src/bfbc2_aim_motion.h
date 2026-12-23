@@ -15,6 +15,8 @@ struct AimMotion {
   std::atomic<double> yaw_scale{0}, pitch_scale{0};
   // The player drives or fires a vehicle's gun: the mouse is not the soldier's (bfbc2_vehicle_input.cpp).
   std::atomic<bool> mounted{false};
+  // The camera's field of view in degrees as it is shown now (bfbc2_fov.cpp), and the last one without aiming.
+  std::atomic<double> view_fov{0}, plain_fov{0};
 };
 
 extern AimMotion g_aim_motion;

@@ -62,7 +62,7 @@
         "mnk_mode": "true",
         "mnk_capture_mouse": "true",
         "mnk_raw_aim": "true",
-        "mnk_ads_sensitivity": "0.65"
+        "mnk_ads_sensitivity": "1.0"
       }
     }
   ],
@@ -579,9 +579,9 @@
       "when": { "mnk_mode": "true" }
     },
     {
-      "id": "ads_sensitivity", "label": "1:1 ADS sensitivity", "group": "Controls",
-      "help": "Multiplier when aiming down sights. Set to 1.0 for the same turn distance as hip fire.",
-      "slider": { "key": "mnk_ads_sensitivity", "min": 0.05, "max": 2, "step": 0.05, "format": "%.2f" },
+      "id": "ads_sensitivity", "label": "Mouse sensitivity when aiming", "group": "Controls",
+      "help": "The same scale as the mouse sensitivity. Used when the game's option \"Same sensitivity when aiming\" is off.",
+      "slider": { "key": "mnk_ads_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
       "defaults": { "mnk_ads_sensitivity": "1.0" },
       "when": { "mnk_mode": "true", "mnk_raw_aim": "true" }
     },

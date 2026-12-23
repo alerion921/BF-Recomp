@@ -18,26 +18,49 @@ namespace bfbc2::net {
 struct Match {
   std::string address, name, map, mode, sky;
   int port = 0, players = -1, most = 0, ping = -1;  // -1: not known
-  bool lan = false, listed = false;                 // answered on the own network; is on the internet's list
+  int rate = 0;                                     // its own steps a second, 0: the game's
+  bool lan = false, online = false;                 // in the own network; and for everybody on the internet
+  bool listed = false;                              // on the master server's list
+  std::string added;                                // as the player typed it: "1.2.3.4", "play.example.com:19567"
+};
+
+// How the master server answered.
+enum class Link { kNone, kAsking, kGood, kSilent, kOther };  // kNone: no address; kOther: it does not know this game
+
+// Asks each of some master servers whether it is there.
+class MasterCheck {
+ public:
+  ~MasterCheck();
+  void Ask(std::vector<std::string> addresses);
+  bool busy() const;
+  Link Of(const std::string& address) const;
+
+ private:
+  mutable std::mutex mutex_;
+  std::thread thread_;
+  bool busy_ = false, stop_ = false;
+  std::vector<std::pair<std::string, Link>> known_;
 };
 
 class MatchList {
  public:
   ~MatchList();
-  void Refresh();
+  // added: servers of the player's own list, asked too.
+  void Refresh(std::vector<std::string> added);
   bool busy() const;
+  Link link() const;
   // Counted at each change.
   uint32_t version() const;
-  std::vector<Match> Get(std::string& note) const;
+  std::vector<Match> Get() const;
 
  private:
-  void Run();
+  void Run(const std::vector<std::string>& added);
   mutable std::mutex mutex_;
   std::thread thread_;
   bool busy_ = false;
   uint32_t version_ = 0;
   std::vector<Match> list_;
-  std::string note_;  // why the internet's list is not there
+  Link link_ = Link::kNone;
 };
 
 // ---- PS Restored, from its site: every server with who plays on it (the data that its own page asks for)

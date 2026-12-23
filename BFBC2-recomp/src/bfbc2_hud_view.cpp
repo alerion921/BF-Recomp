@@ -132,16 +132,22 @@ void Squad(const Pen& p, const Hud& hud) {
 
 void Map(const Pen& p, const Hud& hud) {
   // The game's map with its frame; its picture is the game's.
-  constexpr float x = 96, w = 166, head = 32, bottom = 668, edge = 3;  // the map's picture is from 502 on
-  const float y = hud.map ? 473.f : bottom - head;  // hardcore has no map, only its head
+  constexpr float w = 166, head = 32, bottom = 668, edge = 3;  // the map's picture is from 502 on
+  // Vietnam's is the game's own round one: the head stands over it and not on it.
+  const bool round = hud.own_map && hud.map;
+  const float x = round ? 190 - w * 0.5f : 96;
+  const float y = round ? 430.f : hud.map ? 473.f : bottom - head;  // hardcore has no map, only its head
   const Stage& s = p.s;
   const ImU32 frame = s.Color(10, 10, 10, 255);
   const bool headed = hud.conquest || hud.rush;
   const float side = headed ? y + head : 502;
-  if (hud.map) s.Box(x, side, edge, bottom - side, frame);
-  if (hud.map) s.Box(x + w - edge, side, edge, bottom - side, frame);
-  if (hud.map) s.Box(x, bottom - edge, w, edge, frame);
+  if (hud.map && !round) {
+    s.Box(x, side, edge, bottom - side, frame);
+    s.Box(x + w - edge, side, edge, bottom - side, frame);
+    s.Box(x, bottom - edge, w, edge, frame);
+  }
   if (!headed) {
+    if (round) return;
     s.Box(x, 500, w, 2, p.orange);
     return;
   }
@@ -862,7 +868,7 @@ void DrawHud(ImGuiIO& io, bool menus) {
   if (!menus) crosshair::Draw(pen.s, sight, bridge.sight_hits, bridge.sight_kills, bridge.campaign);
   if (match) {
     SmoothFades(hud, io.DeltaTime);
-    if (!hud.own_map && (hud.map || (hud.hardcore && (hud.conquest || hud.rush)))) Map(pen, hud);
+    if ((hud.map || (hud.hardcore && (hud.conquest || hud.rush)))) Map(pen, hud);
     if (hud.deathmatch) Deathmatch(pen, hud);
     if (hud.timer[0]) Timer(pen, hud);
     if (hud.vehicle.shown) Vehicle(pen, hud);

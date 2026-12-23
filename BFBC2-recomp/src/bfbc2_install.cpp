@@ -33,6 +33,7 @@
 #include <winioctl.h>
 #endif
 
+#include <rex/app/app.h>
 #include <rex/logging.h>
 
 #ifndef BFBC2_DIGEST_DEFAULT
@@ -1143,11 +1144,21 @@ Progress GetProgress() {
 
 namespace {
 std::atomic<int> g_key_taken{0};
+std::string g_key_name;  // under g_mutex
 
-// A key from another installation: this PC's own is kept beside it.
+// A key from another installation, for the name that it was picked for: the one there was is kept beside it. The present
+// player's is console.key itself, the others' wait in keys (UseKey).
 void TakeKey(const fs::path& file) {
   std::error_code ec;
-  const fs::path active = g_layout.user / "plugins" / "454108A8" / "console.key";
+  std::string name;
+  {
+    std::lock_guard lock(g_mutex);
+    name = g_key_name;
+  }
+  const std::vector<std::string> players = KnownPlayers();
+  const bool other = !name.empty() && !players.empty() && Lower(players.front()) != Lower(name);
+  const fs::path folder = g_layout.user / "plugins" / "454108A8";
+  const fs::path active = other ? folder / "keys" / ("player " + Lower(name) + ".key") : folder / "console.key";
   // As large as each one that the plugin makes.
   if (fs::file_size(file, ec) != 33 || ec) {
     g_key_taken = -1;
@@ -1172,6 +1183,187 @@ void TakeKey(const fs::path& file) {
 }  // namespace
 
 int KeyTaken() { return g_key_taken.exchange(0); }
+
+void KeyFor(const std::string& name) {
+  std::lock_guard lock(g_mutex);
+  g_key_name = CleanPlayerName(name);
+}
+
+void TakeFoundKey(const std::string& name, const std::filesystem::path& file) {
+  KeyFor(name);
+  TakeKey(file);
+}
+
+// ---- Keys of other installations
+
+namespace {
+std::atomic<bool> g_looking{false};
+std::vector<FoundKey> g_found;  // under g_mutex
+
+std::string FileBytes(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+std::string DayOf(const fs::path& file) {
+#ifdef _WIN32
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  SYSTEMTIME utc{}, local{};
+  if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &data) || !FileTimeToSystemTime(&data.ftLastWriteTime, &utc) ||
+      !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) return {};
+  char text[16];
+  std::snprintf(text, sizeof(text), "%02u.%02u.%04u", local.wDay % 100u, local.wMonth % 100u, local.wYear % 10000u);
+  return text;
+#else
+  (void)file;
+  return {};
+#endif
+}
+
+// user: an installation's userdata. What it has for the name, if anything that is not here already.
+void KeyIn(const fs::path& user, const std::string& name, const std::vector<std::string>& mine, std::vector<FoundKey>& out) {
+  std::error_code ec;
+  const fs::path keys = user / "plugins" / "454108A8";
+  FoundKey found;
+  found.file = keys / "keys" / ("player " + Lower(name) + ".key");
+  found.named = fs::is_regular_file(found.file, ec);
+  if (!found.named) {
+    found.file = keys / "console.key";
+    // players.txt has the present player first, and console.key is his. An older version has no such file.
+    std::ifstream in(user.parent_path() / "players.txt");
+    std::string line;
+    if (std::getline(in, line)) {
+      if (Lower(line.substr(0, line.find('\t'))) != Lower(name)) return;
+      found.named = true;
+    }
+  }
+  if (fs::file_size(found.file, ec) != 33 || ec) return;
+  const std::string bytes = FileBytes(found.file);
+  if (std::ranges::find(mine, bytes) != mine.end()) return;
+  for (const FoundKey& other : out) {
+    if (FileBytes(other.file) == bytes) return;
+  }
+  found.folder = Utf8(user.parent_path());
+  found.day = DayOf(found.file);
+  out.push_back(std::move(found));
+}
+
+void Look(const std::string& name) {
+  std::vector<FoundKey> out;
+#ifdef _WIN32
+  const fs::path own = g_layout.user / "plugins" / "454108A8";
+  const std::vector<std::string> mine = {FileBytes(own / "console.key"), FileBytes(own / "keys" / ("player " + Lower(name) + ".key"))};
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+  // A level at a time, so what lies near the top of a drive comes first.
+  std::vector<fs::path> level, next;
+  const DWORD drives = GetLogicalDrives();
+  for (int i = 0; i < 26; ++i) {
+    const wchar_t root[] = {wchar_t(L'A' + i), L':', L'\\', 0};
+    if ((drives >> i & 1) && GetDriveTypeW(root) == DRIVE_FIXED) level.emplace_back(root);
+  }
+  static constexpr const wchar_t* kSkip[] = {L"windows", L"program files", L"program files (x86)", L"programdata", L"appdata", L"node_modules",
+                                             L"system volume information", L"cmakefiles", L"thirdparty", L"third_party", L"_deps", L"steamapps"};
+  for (int depth = 0; depth < 9 && !level.empty(); ++depth) {
+    next.clear();
+    for (const fs::path& folder : level) {
+      if (std::chrono::steady_clock::now() > end) break;
+      WIN32_FIND_DATAW data{};
+      const HANDLE find = FindFirstFileExW((folder / L"*").c_str(), FindExInfoBasic, &data, FindExSearchLimitToDirectories, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+      if (find == INVALID_HANDLE_VALUE) continue;
+      do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const wchar_t* folder_name = data.cFileName;
+        if (folder_name[0] == L'.' || folder_name[0] == L'$') continue;
+        if (std::ranges::any_of(kSkip, [&](const wchar_t* skip) { return _wcsicmp(skip, folder_name) == 0; })) continue;
+        const fs::path inside = folder / folder_name;
+        if (_wcsicmp(folder_name, L"userdata") == 0) {
+          std::error_code ec;
+          if (!fs::equivalent(inside, g_layout.user, ec)) KeyIn(inside, name, mine, out);
+        } else {
+          next.push_back(inside);
+        }
+      } while (FindNextFileW(find, &data));
+      FindClose(find);
+    }
+    level.swap(next);
+  }
+#endif
+  std::ranges::stable_sort(out, [](const FoundKey& a, const FoundKey& b) { return a.named > b.named; });
+  REXLOG_INFO("[Player] {} other installations on this PC have a key that may be this name's", out.size());
+  {
+    std::lock_guard lock(g_mutex);
+    g_found = std::move(out);
+  }
+  g_looking = false;
+}
+}  // namespace
+
+void LookForKeys(const std::string& name) {
+  if (g_looking.exchange(true)) return;
+  {
+    std::lock_guard lock(g_mutex);
+    g_found.clear();
+  }
+  std::thread(Look, name).detach();
+}
+bool LookingForKeys() { return g_looking; }
+std::vector<FoundKey> FoundKeys() {
+  std::lock_guard lock(g_mutex);
+  return g_found;
+}
+
+// ---- Starting again
+
+namespace {
+constexpr const wchar_t* kBefore = L"BFBC2_WAIT_FOR";
+}
+
+// The game's own threads do not all end when they are told to, and the SDK starts the new run only when everything is
+// gone: that took up to seven seconds, and nothing came when something stood still. So the new run is started at once,
+// waits for this one, and this one has a limit.
+void Restart() {
+  static std::atomic<bool> once{false};
+  if (once.exchange(true)) return;
+#ifdef _WIN32
+  wchar_t program[32768];
+  const DWORD length = GetModuleFileNameW(nullptr, program, DWORD(std::size(program)));
+  std::wstring command = GetCommandLineW();
+  SetEnvironmentVariableW(kBefore, std::to_wstring(GetCurrentProcessId()).c_str());
+  STARTUPINFOW start{};
+  start.cb = sizeof(start);
+  PROCESS_INFORMATION made{};
+  const bool started = length && length < std::size(program) &&
+                       CreateProcessW(program, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &start, &made);
+  SetEnvironmentVariableW(kBefore, nullptr);
+  if (started) {
+    AllowSetForegroundWindow(made.dwProcessId);
+    CloseHandle(made.hThread);
+    CloseHandle(made.hProcess);
+    REXLOG_INFO("[Restart] the next run waits for this one");
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(5));
+      TerminateProcess(GetCurrentProcess(), 0);
+    }).detach();
+    rex::app::RequestShutdown(0);
+    return;
+  }
+  REXLOG_ERROR("[Restart] Windows could not start the program (error {}); the SDK does it", GetLastError());
+#endif
+  rex::app::RequestRestart();
+}
+
+void WaitForThatBefore() {
+#ifdef _WIN32
+  wchar_t text[16] = {};
+  const DWORD length = GetEnvironmentVariableW(kBefore, text, DWORD(std::size(text)));
+  if (!length || length >= std::size(text)) return;
+  SetEnvironmentVariableW(kBefore, nullptr);
+  if (const HANDLE before = OpenProcess(SYNCHRONIZE, FALSE, DWORD(_wtoi(text)))) {
+    WaitForSingleObject(before, 10000);
+    CloseHandle(before);
+  }
+#endif
+}
 
 void Browse(Pick pick, void* window) {
 #ifdef _WIN32
@@ -1442,6 +1634,38 @@ std::vector<std::string> KnownPlayers() {
   std::vector<std::string> out;
   for (const auto& player : ReadPlayers()) out.push_back(player.first);
   return out;
+}
+
+bool HasKey(const std::string& name) {
+  std::error_code ec;
+  return fs::is_regular_file(KeyOf(name), ec);
+}
+
+bool ForgetPlayer(const std::string& name) {
+  auto players = ReadPlayers();
+  const auto known = std::ranges::find_if(players, [&](const auto& p) { return Lower(p.first) == Lower(name); });
+  // The first one is who plays now.
+  if (known == players.end() || known == players.begin()) return false;
+  const std::string id = known->second;
+  players.erase(known);
+  const bool shared = std::ranges::any_of(players, [&](const auto& p) { return p.second == id; });
+  std::error_code ec;
+  const fs::path kept = g_layout.root / "save-backups" / "names" / CleanPlayerName(name);
+  fs::create_directories(kept, ec);
+  const auto keep = [&](const fs::path& from) {
+    if (!fs::exists(from, ec)) return true;
+    const fs::path to = kept / from.filename();
+    fs::remove_all(to, ec);
+    fs::rename(from, to, ec);
+    if (ec) REXLOG_ERROR("[Player] {} could not be put away: {}", Utf8(from.filename()), ec.message());
+    return !ec;
+  };
+  if (!keep(KeyOf(name))) return false;
+  if (!shared && id.size() == 16) (void)keep(g_layout.user / id);
+  std::ofstream out(g_layout.root / "players.txt", std::ios::trunc);
+  for (const auto& [who, theirs] : players) out << who << '\t' << theirs << '\n';
+  REXLOG_INFO("[Player] a name was taken off the list; its key and save are in save-backups");
+  return bool(out.flush());
 }
 
 bool ChooseName(const std::string& name, const std::string& given) {

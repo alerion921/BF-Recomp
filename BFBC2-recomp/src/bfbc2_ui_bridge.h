@@ -156,8 +156,12 @@ struct UiBridge {
     std::atomic<int> port{0};               // the server's own UDP port
     std::atomic<int> tickets{100};          // of the level's own, in percent
     std::atomic<int> round{0};              // counted at each change of the map
+    std::atomic<bool> only_here{false};     // nobody but this PC gets in
   };
   Hosting hosting;
+  // Steps a second of the match's simulation when a player's own server runs at another rate than the game's 30 (60);
+  // 0: the game's. On PS Restored and everywhere else it stays 0 (bfbc2_tick_rate.cpp).
+  std::atomic<int> tick_rate{0};
   std::atomic<int> players_seen{0};         // addresses that sent the server something in the last seconds
 
   // The names on the scoreboard of the match (for the friends page), \n between them.
@@ -331,6 +335,13 @@ struct UiBridge {
   // Counted at each update of the game's interface.
   std::atomic<uint32_t> back_sheet{0};  // the page's sheet that Back was pressed on: until another one comes it loads
   std::atomic<uint32_t> updates{0};
+  // The game was asked to compare with friends: it knows none, the page of ours does.
+  std::atomic<bool> compare_asked{false};
+  // PS Restored refused the player's name and key: the box that says so was shown.
+  std::atomic<bool> login_refused{false};
+  // The clan tag, its letters in one number (0: none): the one that the game has, and one to give it.
+  static constexpr uint32_t kNoTag = 0xFFFFFFFF;
+  std::atomic<uint32_t> clan_now{kNoTag}, clan_want{kNoTag};
   // What the pointer is over in the game's menu, in stage units (1280 x 720).
   std::atomic<bool> hover{false};
   std::atomic<float> hover_x{0}, hover_y{0}, hover_w{0}, hover_h{0};

@@ -974,9 +974,10 @@ void PageView::DrawDialog(ImGuiIO& io) {
   std::string text = FieldText(Field(head, 2));
   if (Field(head, 2).find("DIALOG_LOGIN_FAILED") != std::string::npos || Field(head, 2).find("CREATE_ACCOUNT") != std::string::npos ||
       Field(head, 2).find("DIALOG_CONNECTION_LOST_AUTH") != std::string::npos) {
+    bridge.login_refused = true;
     text += "\n\nPS Restored did not let " + rex::cvar::GetFlagByName("user_profile_name") +
             " in. A name there belongs to the console key that it was first used with. If the name is new, someone may have it already: take "
-            "another one in My profile, go back to an earlier one, or bring this name's console.key from your other installation.";
+            "another one, go back to an earlier one, or choose this name's console.key from your other installation. Cancel takes you there.";
   }
   const bool busy = Field(head, 3) == "1";
   std::string picture;

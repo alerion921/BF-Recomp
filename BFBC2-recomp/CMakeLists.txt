@@ -72,6 +72,8 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp src/bfbc2_game_hud.cpp)
     # The game's own server for hosted matches, and as a program of its own (--bfbc2.server=true).
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_server.cpp)
+    # A player's own server at 60 steps a second.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_tick_rate.cpp)
 endif()
 
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
@@ -141,6 +143,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_host.cpp
     src/bfbc2_hud_view.cpp
     src/bfbc2_icon_atlas.cpp
+    src/bfbc2_compass.cpp
     src/bfbc2_icons.cpp
     src/bfbc2_install.cpp
     src/bfbc2_standard_settings.cpp

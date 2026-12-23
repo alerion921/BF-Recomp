@@ -42,6 +42,8 @@ enum class Pick { kDisc, kFiles, kFolder, kKey };
 // The system's own dialog on a thread of its own; what is chosen is installed.
 void Browse(Pick pick, void* window);
 bool Install(std::vector<std::filesystem::path> sources);
+// Whose console.key is picked next (kKey); it is used when this one plays.
+void KeyFor(const std::string& name);
 // A console.key that was picked (kKey): 1 it is used from the next start, -1 it could not be used, 0 nothing new.
 int KeyTaken();
 void Cancel();
@@ -81,6 +83,26 @@ std::string UsePlayer(const std::string& name, const std::string& given_id);
 // The names that were used here, the present one first.
 std::vector<std::string> KnownPlayers();
 std::string CleanPlayerName(std::string_view name);
+// Whether this name has a key of its own here: then PS Restored may know it already.
+bool HasKey(const std::string& name);
+// Ends the game and starts it again, also when something in it does not end.
+void Restart();
+// At the very start of a program that Restart started: waits until the one before is gone.
+void WaitForThatBefore();
+// The console.key files of other installations on this PC that may be this name's, looked for on a thread of its own.
+struct FoundKey {
+  std::filesystem::path file;
+  std::string folder;        // the installation, to show
+  std::string day;           // since when the key is there: "21.12.2026"
+  bool named = false;        // that installation says that it is the name's
+};
+void LookForKeys(const std::string& name);
+bool LookingForKeys();
+std::vector<FoundKey> FoundKeys();
+// Takes one of them, as KeyFor and a picked file do (KeyTaken).
+void TakeFoundKey(const std::string& name, const std::filesystem::path& file);
+// Takes a name that is not the present one off the list. Its key and its save go to save-backups\\names.
+bool ForgetPlayer(const std::string& name);
 
 // The name that was chosen in the game (player.txt beside the user data). It counts until the launcher gives another
 // one than it gave then.
