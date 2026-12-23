@@ -4,6 +4,7 @@
 // place by the Game files page (bfbc2_install.cpp) or the launcher (Launcher/lib/dlc.js). Each has a folder of its own:
 //   Games\bfbc2\maps\<pack>\pack.json
 //   Games\bfbc2\maps\<pack>\levels\<MAP>\level-00.fbrb, loader-00.fbrb, terrain-00.fbrb, ingame-00.fbrb
+//   Games\bfbc2\maps\<pack>\streaming_sounds-00.fbrb   the maps' ambience and music, read while they play (or none)
 // A file named "off" in the folder switches the pack off. Nothing of the game's own files is changed, and none of this is
 // among what the game takes for its own content (dlc): PS Restored and the store's packs know nothing of it.
 //
@@ -39,6 +40,7 @@ struct Map {
 struct Pack {
   std::string id, name;
   std::filesystem::path folder;
+  std::filesystem::path sounds;   // streaming_sounds-00.fbrb, or empty
   std::vector<Map> maps;
 };
 

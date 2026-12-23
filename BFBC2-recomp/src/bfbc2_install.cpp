@@ -920,6 +920,11 @@ void InstallMaps(const map_packs::Pack& from, Found& found) {
       for (const map_packs::Map& map : pack.maps) {
         CopyFolder(map.folder, incoming / "levels" / map.id, "Installing the map " + map.name + " (" + std::to_string(++at) + " of " + std::to_string(pack.maps.size()) + ")", false);
       }
+      if (!pack.sounds.empty()) {
+        Say("Installing the maps' sounds");
+        fs::copy_file(pack.sounds, incoming / "streaming_sounds-00.fbrb", fs::copy_options::overwrite_existing, ec);
+        if (ec) Fail("Cannot copy " + Utf8(pack.sounds) + " (" + ec.message() + ").");
+      }
       const std::string note = map_packs::Note(pack);
       WriteFile(incoming / "pack.json", note.data(), note.size());
     } catch (...) {

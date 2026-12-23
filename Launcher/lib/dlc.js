@@ -244,6 +244,7 @@ function modeOf(text) {
 function mapName(id) {
   return id.replace(/^(BF1943|BFBC1)_/, '').replace(/_S$/, '').toLowerCase().replace(/_/g, ' ').replace(/(^| )[a-z]/g, (c) => c.toUpperCase());
 }
+const SOUNDS = 'streaming_sounds-00.fbrb';
 // The pack in a folder, as the tool writes it (dist/xenon/levels or levels) or as it is installed; null: there is none.
 function lookMaps(dir) {
   // The disc and the store's own packs have levels too.
@@ -262,7 +263,9 @@ function lookMaps(dir) {
   }
   if (!maps.length) return null;
   maps.sort((a, b) => (a.name < b.name ? -1 : 1));
-  return { dir, maps, name: plain(note.name, 48) || (maps.length === 1 ? maps[0].name : 'Map pack'),
+  // The maps' ambience and music, read while they play.
+  const sounds = [path.join(dir, SOUNDS), path.join(dir, 'dist', 'xenon', SOUNDS)].find(isFile) || null;
+  return { dir, maps, sounds, name: plain(note.name, 48) || (maps.length === 1 ? maps[0].name : 'Map pack'),
     id: String(note.id || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || maps.map((m) => m.id).sort()[0].toLowerCase() };
 }
 const mapsStore = (root, id) => path.join(root, 'Games', id, 'maps');
@@ -771,6 +774,7 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
     const timer = setInterval(() => { const n = dirSize(incoming); job.progress(total ? Math.min(0.99, n / total) : null, `${pack.name}: copying ${fmtBytes(n)} of ${fmtBytes(total)}`); }, 700);
     try {
       for (const m of pack.maps) await fs.promises.cp(m.folder, path.join(incoming, 'levels', m.id), { recursive: true });
+      if (pack.sounds) await fs.promises.copyFile(pack.sounds, path.join(incoming, SOUNDS));
     } catch (e) {
       rmrf(incoming);
       throw e;

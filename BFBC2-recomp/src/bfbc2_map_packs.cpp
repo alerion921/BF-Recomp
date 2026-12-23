@@ -21,6 +21,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::array<std::string_view, 4> kBundles = {"level-00.fbrb", "loader-00.fbrb", "terrain-00.fbrb", "ingame-00.fbrb"};
+constexpr std::string_view kSounds = "streaming_sounds-00.fbrb";
 constexpr std::string_view kMapsDevice = "\\Device\\Bfbc2MapPacks", kListDevice = "\\Device\\Bfbc2MapPackList";
 constexpr std::string_view kListName = "GAME:\\map_packs.mft";
 
@@ -126,6 +127,9 @@ Pack Look(const fs::path& folder) {
   if (pack.maps.empty()) return pack;
   std::ranges::sort(pack.maps, {}, &Map::name);
   pack.folder = folder;
+  for (const fs::path& at : {folder / kSounds, folder / "dist" / "xenon" / kSounds}) {
+    if (pack.sounds.empty() && fs::is_regular_file(at, ec)) pack.sounds = at;
+  }
   pack.name = Clean(note["name"].text, 48);
   pack.id = Lower(note["id"].text);
   std::erase_if(pack.id, [](unsigned char c) { return !std::isalnum(c) && c != '_' && c != '-'; });
@@ -196,7 +200,17 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
 
   std::string list = "Signature " + std::string(40, '0') + "\r\n";
   std::vector<Map> maps;
+  // The game's own streamed sounds and those of the packs make one archive, the game's first.
+  std::string sounds;
   for (const Pack& pack : packs) {
+    if (!pack.sounds.empty()) {
+      std::string inside = Utf8(pack.sounds.lexically_relative(store));
+      std::ranges::replace(inside, '/', '\\');
+      const std::string name = "map_packs/" + pack.id + "/" + std::string(kSounds);
+      if (link("game:\\dist\\xenon\\map_packs\\" + pack.id + "\\" + std::string(kSounds), std::string(kMapsDevice) + "\\" + inside)) {
+        sounds += "BundleTarget game:" + name + "\r\n";
+      }
+    }
     for (const Map& map : pack.maps) {
       if (std::ranges::find(maps, map.id, &Map::id) != maps.end()) continue;
       std::string inside = Utf8(map.folder.lexically_relative(store)), lines;
@@ -220,6 +234,7 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
     }
   }
   if (maps.empty()) return;
+  if (!sounds.empty()) list += "BundleSource game:" + std::string(kSounds) + "\r\n" + sounds;
   std::error_code ec;
   const fs::path folder = cache / "bfbc2_map_packs";
   fs::create_directories(folder, ec);
