@@ -422,9 +422,17 @@ void ResolvedTextures::ApplyInvalidations() {
       if (cpu_write) break;
     }
     if (!cpu_write && !other) continue;
+    if (!cpu_write && texture.unsettled) {
+      texture.unsettled_frame = frame_;
+      continue;
+    }
     if (!cpu_write && HashGuest(texture) == texture.guest_hash) {
       // Allocated, released or reprotected, with its data unchanged: as on the console, the memory still holds
-      // the resolve. Watched again, so that the CPU's next write is reported (D74).
+      // the resolve (D74). Not marked valid and watched here, as it was before: memory that was just released cannot
+      // be watched (EnableAccessCallbacks leaves out what is not committed) and nothing tells when it is allocated
+      // again. Its pages stayed valid without a watch, and the next level's vertex data there (BC2: smoke, dust, trees)
+      // was drawn as it had been, flickering as CheckGeometryRange renewed a page now and then. They are watched when
+      // something asks for them: a draw's own request, or this texture (StillThere).
       ++kept_;
       if (logged_kept_ < 32) {
         ++logged_kept_;
@@ -435,12 +443,15 @@ void ResolvedTextures::ApplyInvalidations() {
                     range_first, range_last, frame_ - texture.last_resolve_frame,
                     logged_kept_ == 32 ? " (not logged again)" : "");
       }
-      memory_->ResolveWritten(texture.address, texture.guest_bytes, /*rearm=*/true);
-      texture.watched = true;
+      texture.unsettled = true;
+      texture.unsettled_frame = frame_;
+      texture.watched = false;
+      ReleasePages(texture.address, texture.guest_bytes);
+      ++generation_;
       continue;
     }
     texture.invalidated = true;
-    texture.watched = false;
+    texture.watched = texture.unsettled = false;
     ReleasePages(texture.address, texture.guest_bytes);  // D147: its memory is the game's again
     ++generation_;
     ++invalidated_;
@@ -458,13 +469,35 @@ void ResolvedTextures::ApplyInvalidations() {
   applying_.clear();
 }
 
+bool ResolvedTextures::StillThere(ResolvedTexture& texture) {
+  if (!texture.unsettled) return true;
+  bool same = HashGuest(texture) == texture.guest_hash;
+  // Draws from before the release may still be on their way: only looked at in the first frames.
+  if (same && frame_ - texture.unsettled_frame < 8) return true;
+  if (same) {
+    memory_->ResolveWritten(texture.address, texture.guest_bytes, /*rearm=*/true);
+    texture.watched = true;
+    texture.unsettled = false;
+    same = HashGuest(texture) == texture.guest_hash;  // written before the watch was there
+    if (same) return true;
+  }
+  const bool release = texture.watched;
+  texture.invalidated = true;
+  texture.watched = texture.unsettled = false;
+  if (release) ReleasePages(texture.address, texture.guest_bytes);
+  ++generation_;
+  ++invalidated_;
+  NoteGone(texture, false);
+  return false;
+}
+
 void ResolvedTextures::Touch(ResolvedTexture* texture, uint32_t guest_bytes) {
   ApplyInvalidations();  // what happened before this resolve
   texture->last_resolve = ++counter_;
   ++generation_;
   texture->last_used = frame_;
   texture->last_resolve_frame = frame_;
-  texture->invalidated = false;
+  texture->invalidated = texture->unsettled = false;
   gone_.erase(texture->address);
   // Marking the pages again each resolve walks them in three heaps; nothing unwatches them without the watch
   // reporting it, which clears `watched`.
@@ -598,7 +631,7 @@ ResolvedTexture* ResolvedTextures::FindNewest(uint32_t address) {
        it != textures_.end() && std::get<0>(it->first) == address; ++it) {
     if (it->second.texture && (!newest || it->second.last_resolve > newest->last_resolve)) newest = &it->second;
   }
-  return newest && !newest->invalidated ? newest : nullptr;
+  return newest && !newest->invalidated && StillThere(*newest) ? newest : nullptr;
 }
 
 ResolvedTexture* ResolvedTextures::FindNewest(uint32_t address, bool cube) {
@@ -611,7 +644,7 @@ ResolvedTexture* ResolvedTextures::FindNewest(uint32_t address, bool cube) {
       newest = &it->second;
     }
   }
-  return newest && !newest->invalidated ? newest : nullptr;
+  return newest && !newest->invalidated && StillThere(*newest) ? newest : nullptr;
 }
 
 ResolvedTexture* ResolvedTextures::ParticleLight() {
@@ -628,7 +661,7 @@ ResolvedTexture* ResolvedTextures::FindNewestVolume(uint32_t address) {
       newest = &it->second;
     }
   }
-  return newest && !newest->invalidated ? newest : nullptr;
+  return newest && !newest->invalidated && StillThere(*newest) ? newest : nullptr;
 }
 
 uint64_t TextureBytes(const TextureDesc& desc) {

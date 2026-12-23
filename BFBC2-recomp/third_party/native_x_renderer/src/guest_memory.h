@@ -267,7 +267,7 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   static constexpr uint8_t kHostOnly = 1, kParticleMirror = 2;
   std::vector<uint8_t> resolve_marked_;
   std::vector<uint32_t> geometry_checked_;
-  uint32_t geometry_reports_ = 0;
+  uint32_t geometry_reports_ = 0, lost_watch_reports_ = 0;
   uint64_t copy_committed_bytes_ = 0;
   bool compare_unwatched_ = false;
   // MapAhead's thread, and the flag that stops it early (the destructor).

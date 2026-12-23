@@ -753,3 +753,12 @@ Read from the test install's logs 010-015 and its profile run (log 015, 185 fps,
   a hit that only the server saw is marked there too. Falls told this way are not marked again (`Settled`). The log says "by the server's update".
   Score and kill feed still wait for the server's message. If it must be faster than the way to the server and back: the client's bullet
   computes the server's damage itself (sub_82CD7058 at 82CF1810), but a server that disagrees would make a false kill mark. NOT done.
+- 12:31: **Smoke, dust and trees flicker from the second map on: cause FOUND, in the code** (log 047, syntax-checked, NOT built or run). At a level's end the
+  game releases its memory. `ResolvedTextures::ApplyInvalidations` found the resolves' data there unchanged ("kept", 176 of them at 12:30:14) and
+  called ResolveWritten: pages valid and watched. But released memory cannot be watched (SDK `EnableAccessCallbacks`: not committed, nothing
+  armed, and Alloc arms nothing), so the pages stayed valid with no watch. The next level's dynamic vertex data there was never uploaded, only by
+  `CheckGeometryRange`, one page in 128 frames: flicker. A session's first map has no such pages. Now a kept texture is `unsettled`: its pages are
+  the game's again, and `StillThere` compares and watches when it is asked for (not in the first 8 frames). And `CheckGeometryRange` sets the
+  watch again when it finds a page that lost it ("[nxr-geometry] the write watch of ... was lost": should not appear any more).
+- 12:27: kill marks by the server's update: 24-90 ms after the bullet (log 047); the message comes 1000 ms after the kill, always.
+- Next, asked at 12:33: bots in own hosted matches, all normal maps and modes, both kinds of hosting.

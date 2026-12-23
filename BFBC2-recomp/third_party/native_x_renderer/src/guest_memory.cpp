@@ -496,6 +496,18 @@ void GuestMemory::CheckGeometryRange(uint32_t start, uint32_t length) {
       REXLOG_INFO("[nxr-geometry] refreshing {} mirror pages at {:#x}, frame {}, resolve={}",
                   run_count, run_first << shift, frame_, resolve_marked_[run_first] != 0);
     }
+    // Valid with other data than the game's: its writes there were not reported, so there is no watch. Without one the
+    // page would stay a check behind for as long as it is drawn.
+    bool lost = false;
+    for (uint32_t page = run_first; page < run_first + run_count; ++page) {
+      if (resolve_marked_[page] != kHostOnly) lost = true;
+      MakeValid(page, 1, page_writes_[page].watching == Watching::kAlways);
+    }
+    if (lost && lost_watch_reports_ < 8) {
+      ++lost_watch_reports_;
+      REXLOG_INFO("[nxr-geometry] the write watch of {} pages at {:#x} was lost, set again at frame {}", run_count,
+                  run_first << shift, frame_);
+    }
     Upload(run_first, run_count);
     run_count = 0;
   };

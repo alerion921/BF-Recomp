@@ -218,6 +218,10 @@ struct ResolvedTexture {
   bool linear_written = false;
   Diligent::ITextureView* LinearView() const { return linear_view_; }
   Diligent::ITexture* LinearTexture(Diligent::IRenderDevice* device);  // created on first use
+  // Its memory was allocated, released or reprotected with its data unchanged, and is not watched since: looked at when
+  // the texture is asked for next (ResolvedTextures::StillThere).
+  bool unsettled = false;
+  uint64_t unsettled_frame = 0;
   // The guest's data in the memory it covers, as of the resolve that started watching it (D74).
   uint64_t guest_hash = 0;
 
@@ -318,6 +322,8 @@ class ResolvedTextures {
   // frames. Each frame's pass goes on from it.
   void NoteParticleLight(const ResolvedTexture& table) { particle_light_ = table.address; }
   ResolvedTexture* ParticleLight();
+  // Whether an unsettled texture still stands for its memory; watched again then.
+  bool StillThere(ResolvedTexture& texture);
   bool Recent(const ResolvedTexture& texture) const { return frame_ - texture.last_resolve_frame <= 4; }
   // The k_32_32_32_32_FLOAT 2D texture, valid and resolved this frame or the last, whose guest memory overlaps
   // [start, start + length) (a draw's vertex fetch range, D140); nullptr if none.
