@@ -203,6 +203,10 @@ void PcPages::Open(Page page) {
 
 void PcPages::OpenHost() {
   Open(Page::kHost);
+  // Maps of a pack that is gone: they are not in the list any more, so nobody could take them out.
+  if (const auto& levels = online_.private_levels(); !levels.empty()) {
+    std::erase_if(plan_.maps, [&](const std::string& id) { return std::ranges::find(levels, id, &PrivateLevel::id) == levels.end(); });
+  }
   // The multiplayer maps that Onslaught took the place of.
   if (host::Onslaught(plan_) && !match_maps_.empty()) {
     plan_.maps = std::exchange(match_maps_, {});
@@ -296,6 +300,13 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
 }
 
 void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate) {
+  // A map of a pack that is not installed here: the game would wait for files that do not come.
+  const auto& levels = online_.private_levels();
+  const bool own = map.starts_with("MP_") || map.starts_with("NAM_") || map.starts_with("ONS_") || map.starts_with("BC1_") || map.find('_') == std::string::npos;
+  if (!own && !levels.empty() && std::ranges::none_of(levels, [&](const PrivateLevel& level) { return Same(level.id, map); })) {
+    Note("This server plays " + map + ", a map of a pack that you do not have. Install the same map pack on the Game files page.", true);
+    return;
+  }
   join_server_.clear();
   join_rate_ = rate;
   join_address_ = address + ":" + std::to_string(port);
@@ -1766,7 +1777,7 @@ void PcPages::DrawFiles(const Shown& c) {
     const ImU32 light = good ? c.s.Color(130, 210, 100) : extra || part.state == Part::kIncluded ? c.s.Color(110, 110, 106) : c.red;
     c.s.Box(x + 14, y + 14, 10, 10, light);
     look::Words(c.s, x + 38, y, 300, 38, part.name, ink);
-    look::Words(c.s, x + 340, y, 110, 38, part.required ? "REQUIRED" : "NOT NEEDED", here ? ink : c.grey, 'l', 14);
+    look::Words(c.s, x + 340, y, 110, 38, part.required ? "REQUIRED" : part.id == Part::kMaps ? "EXTRA" : "NOT NEEDED", here ? ink : c.grey, 'l', 14);
     const char* state = good ? "INSTALLED" : part.state == Part::kIncluded ? "IN UPDATE 3" : part.state == Part::kWrong ? "WRONG FILE" : extra ? "-" : "MISSING";
     look::Words(c.s, x + rw - 170, y, 156, 38, state, here ? ink : good ? c.s.Color(150, 214, 120) : extra ? c.grey : c.red, 'r', 16);
   }, false, 40);
@@ -1783,6 +1794,11 @@ void PcPages::DrawFiles(const Shown& c) {
       y += c.s.WriteWrapped(px + 16, y, pw - 32, part.source, 17, c.white) + 12;
     }
     if (!part.detail.empty()) c.s.WriteWrapped(px + 16, y, pw - 32, part.detail, 15, part.state == Part::kWrong ? c.red : c.grey);
+    if (part.id == Part::kMaps && part.state == Part::kInstalled && !progress.running &&
+        form_.Button("remove_maps", px + 16, 408, pw - 32, "Remove the map packs", progress.picking, 'c', 34)) {
+      Question("Remove the map packs?", "Their maps are deleted from the game's folder. The game's own maps stay, and what you installed them from stays too.", {"Yes", "No"},
+               [](int button) { if (button == 0) install::RemoveMapPacks(); });
+    }
   }
 
   // Choosing files, or how far they are.

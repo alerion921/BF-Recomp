@@ -43,6 +43,7 @@
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
 #include "bfbc2_level_movie.h"
+#include "bfbc2_map_packs.h"
 #include "bfbc2_game_text.h"
 #include "bfbc2_host.h"
 #include "bfbc2_install.h"
@@ -373,6 +374,25 @@ REX_HOOK_RAW(sub_82010940) {
               skip == IntroSkip::kDlc ? "DLC" : "disc");
 }
 
+// Default.xex reads a package's package.mft: (record, path, launcher, what to take of it, 1), whether it could. 2 is the
+// one package that the game runs with: its bundles count. The map packs' list comes after it, with a record of its own.
+REX_HOOK_RAW(sub_82011400) {
+  const PPCContext call = ctx;
+  __imp__sub_82011400(ctx, base);
+  const std::string& list = bfbc2::map_packs::List();
+  if (call.r6.u32 != 2 || !(ctx.r3.u32 & 0xFF) || list.empty() || list.size() > 60) return;
+  PPCContext own = call;
+  const uint32_t place = (call.r1.u32 - 0x400) & ~15u;  // the record has 0x268 bytes
+  for (uint32_t i = 0; i <= list.size(); ++i) REX_STORE_U8(place + 0x300 + i, i < list.size() ? uint8_t(list[i]) : 0);
+  REX_STORE_U32(place, call.r1.u32);
+  own.r1.u64 = place;
+  own.r3.u64 = place + 0x60;
+  own.r4.u64 = place + 0x300;
+  __imp__sub_82011400(own, base);
+  if (own.r3.u32 & 0xFF) REXLOG_INFO("[Maps] the game knows {} more maps", bfbc2::map_packs::Maps().size());
+  else REXLOG_ERROR("[Maps] the game could not read the list of the map packs");
+}
+
 namespace {
 
 rex::SettingLayer LayerOf(const char* name) {
@@ -607,6 +627,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   if (!bfbc2::RegisterPackageManifestAliases(files, game_root, paths.user_root.Get(),
           paths.cache_root.Get(), has_module, &package_view_))
     return fail("Cannot register BFBC2 package-manifest aliases");
+  bfbc2::map_packs::Register(files, bfbc2::install::GetLayout().maps, paths.cache_root.Get(), package_view_);
   bfbc2::RegisterPsRestored(files, game_root, paths.user_root.Get(), package_view_);
   if (!bfbc2::pc_text::Install(files, game_root, error))
     REXLOG_WARN("PC prompt text overlay unavailable: {}", error);

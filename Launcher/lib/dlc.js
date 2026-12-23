@@ -32,6 +32,10 @@ const PLUGIN = { bfbc2: { file: 'psrestored-bfbc2.xex', folder: ['plugins', '454
 const PLUGIN_ID = 'psr:plugin';
 const HDD_DEVICE = 1;
 const TITLES = { bfbc2: 0x454108A8 };
+// Map packs: maps that the game never had, made with the Battlefield Map Conversion Tool. They are not marketplace
+// content: each has a folder Games\<id>\maps\<pack> with pack.json and levels\<MAP>, which the game reads itself
+// (BFBC2-recomp/src/bfbc2_map_packs.cpp, which has the same rules). A file "off" in it switches it off.
+const MAPS_PREFIX = 'maps:';
 
 const hex8 = (n) => n.toString(16).toUpperCase().padStart(8, '0');
 const exists = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
@@ -225,6 +229,54 @@ function isLooseDlc(dir) {
     return /^\s*Version\s+\d+/m.test(mft) && /^\s*BundleTarget\s+package:/m.test(mft);
   } catch { return false; }
 }
+
+// ---- Map packs
+
+const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+const plain = (s, most) => String(s || '').replace(/[^\x20-\x7e]|["\\]/g, '').replace(/ - /g, ' ').trim().slice(0, most).trim();
+function modeOf(text) {
+  const m = String(text || '').toLowerCase();
+  if (m === 'rush' || m === 'goldrush' || m === 'gold rush') return 'Rush';
+  if (m.startsWith('squad') && m.endsWith('rush')) return 'Squad Rush';
+  return m.startsWith('squad') || m === 'tdm' || m === 'sdm' ? 'Squad Deathmatch' : 'Conquest';
+}
+function mapName(id) {
+  return id.replace(/^(BF1943|BFBC1)_/, '').replace(/_S$/, '').toLowerCase().replace(/_/g, ' ').replace(/(^| )[a-z]/g, (c) => c.toUpperCase());
+}
+// The pack in a folder, as the tool writes it (dist/xenon/levels or levels) or as it is installed; null: there is none.
+function lookMaps(dir) {
+  // The disc and the store's own packs have levels too.
+  if (['default.xex', 'Default.xex', 'game.xex', 'game.xex.orig'].some((x) => fs.existsSync(path.join(dir, x)))) return null;
+  const levels = [path.join(dir, 'levels'), path.join(dir, 'dist', 'xenon', 'levels')].find(isDir);
+  if (!levels) return null;
+  let note = readJson(path.join(dir, 'pack.json'), null);
+  if (!note || typeof note !== 'object') note = readJson(path.join(dir, 'install.json'), null) || {};
+  const maps = [];
+  for (const name of fs.readdirSync(levels)) {
+    const id = name.toUpperCase(), folder = path.join(levels, name);
+    if (!/^[A-Z0-9_]{1,23}$/.test(id) || /^(MP|MP1|MP2|SP|NAM|ONS|BC1)_/.test(id)) continue;
+    if (!isFile(path.join(folder, 'level-00.fbrb')) || !isFile(path.join(folder, 'loader-00.fbrb'))) continue;
+    const say = (note.levels || {})[id] || (note.levels || {})[name] || {};
+    maps.push({ id, folder, name: plain(say.display_name, 32) || mapName(id), mode: modeOf(say.game_mode), base: say.base === 'none' ? 'none' : 'common' });
+  }
+  if (!maps.length) return null;
+  maps.sort((a, b) => (a.name < b.name ? -1 : 1));
+  return { dir, maps, name: plain(note.name, 48) || (maps.length === 1 ? maps[0].name : 'Map pack'),
+    id: String(note.id || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || maps.map((m) => m.id).sort()[0].toLowerCase() };
+}
+const mapsStore = (root, id) => path.join(root, 'Games', id, 'maps');
+function mapPacks(root, id) {
+  const store = mapsStore(root, id);
+  let names = [];
+  try { names = fs.readdirSync(store).filter((n) => !n.startsWith('.') && isDir(path.join(store, n))); } catch { /* none */ }
+  return names.map((n) => ({ ...lookMaps(path.join(store, n)), folder: n, on: !fs.existsSync(path.join(store, n, 'off')) })).filter((p) => p.maps);
+}
+const mapsFolder = (root, id, pkg) => {
+  const name = pkg.slice(MAPS_PREFIX.length);
+  if (!mapPacks(root, id).some((p) => p.folder === name)) throw new Error('That map pack is not installed.');
+  return path.join(mapsStore(root, id), name);
+};
 
 // The SDK's XCONTENT_AGGREGATE_DATA (0x148 bytes) plus the license mask.
 function headerBytes(id, pkg, nameBe, licenseMask) {
@@ -531,6 +583,11 @@ function setPlugin(root, id, on) {
 
 function setEnabled(root, id, pkg, on) {
   if (pkg === PLUGIN_ID) { setPlugin(root, id, on); return list(root, id); }
+  if (pkg && pkg.startsWith(MAPS_PREFIX)) {
+    const off = path.join(mapsFolder(root, id, pkg), 'off');
+    if (on) rmrf(off); else fs.writeFileSync(off, '');
+    return list(root, id);
+  }
   if (pkg && pkg.startsWith(UPDATE_PREFIX)) { setUpdate(root, id, pkg.slice(UPDATE_PREFIX.length), on); return list(root, id); }
   if (on) { enable(root, id, pkg); return list(root, id); }
   disable(root, id, pkg);
@@ -560,6 +617,10 @@ function remove(root, id, pkg) {
     // Only the program: console.key is the plugin's identity on PS Restored and stays.
     const p = pluginPaths(root, id);
     if (p) { rmrf(p.on); rmrf(p.off); }
+    return list(root, id);
+  }
+  if (pkg && pkg.startsWith(MAPS_PREFIX)) {
+    rmrf(mapsFolder(root, id, pkg));
     return list(root, id);
   }
   if (pkg && pkg.startsWith(UPDATE_PREFIX)) {
@@ -695,6 +756,41 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
     res.done.push(pkg);
   };
 
+  // A map is in one pack only: the newest that has it.
+  const got = new Set();
+  const addMaps = async (pack) => {
+    const store = mapsStore(root, id);
+    if (path.resolve(path.dirname(pack.dir)).toLowerCase() === path.resolve(store).toLowerCase()) return;
+    // The tool writes the same maps in more than one form: once is enough.
+    if (pack.maps.every((m) => got.has(m.id))) return;
+    job.log(`Adding the map pack ${pack.name} (${pack.maps.map((m) => m.name).join(', ')})`);
+    const total = pack.maps.reduce((n, m) => n + dirSize(m.folder), 0), free = freeSpace(store);
+    if (free != null && free < total + 256 * 1024 * 1024) throw new Error(`Not enough disk space for ${pack.name}: it needs about ${fmtBytes(total)} and the drive has ${fmtBytes(free)}.`);
+    const incoming = path.join(store, '.incoming-pack');
+    rmrf(incoming);
+    const timer = setInterval(() => { const n = dirSize(incoming); job.progress(total ? Math.min(0.99, n / total) : null, `${pack.name}: copying ${fmtBytes(n)} of ${fmtBytes(total)}`); }, 700);
+    try {
+      for (const m of pack.maps) await fs.promises.cp(m.folder, path.join(incoming, 'levels', m.id), { recursive: true });
+    } catch (e) {
+      rmrf(incoming);
+      throw e;
+    } finally {
+      clearInterval(timer);
+    }
+    writeJson(path.join(incoming, 'pack.json'), { id: pack.id, name: pack.name,
+      levels: Object.fromEntries(pack.maps.map((m) => [m.id, { display_name: m.name, game_mode: m.mode.toLowerCase(), base: m.base }])) });
+    rmrf(path.join(store, pack.id));
+    for (const other of mapPacks(root, id)) {
+      const left = other.maps.filter((m) => !pack.maps.some((n) => n.id === m.id));
+      for (const m of other.maps) if (!left.includes(m)) rmrf(m.folder);
+      if (!left.length) rmrf(other.dir);
+    }
+    fs.renameSync(incoming, path.join(store, pack.id));
+    pack.maps.forEach((m) => got.add(m.id));
+    job.log(`Installed the map pack ${pack.name}. Its maps are on the game's "Host a game" page.`);
+    res.done.push(pack.id);
+  };
+
   const visit = async (src, nest, depth) => {
     job.check();
     let st;
@@ -702,6 +798,8 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
     if (st.isDirectory()) {
       if (path.resolve(src).toLowerCase() === path.resolve(D.store).toLowerCase()) return;
       if (isLooseDlc(src)) return addLoose(src);
+      const maps = lookMaps(src);
+      if (maps) return addMaps(maps);
       if (depth > 8) return;
       const entries = fs.readdirSync(src, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) if (e.isDirectory() || e.isFile()) await visit(path.join(src, e.name), nest, depth + 1);
@@ -762,7 +860,12 @@ function overview(root, id) {
     about: 'Online play on PS Restored\'s servers. Requires Update 3 and Title Update 6, then Build DLC support. '
       + 'Its console.key (in userdata\\plugins\\454108A8) is your identity there: keep it safe and never share it.',
   }] : [];
-  return { packs: [...s.packs, ...tus, ...plugin], built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };
+  const maps = mapPacks(root, id).map((p) => ({
+    id: `${MAPS_PREFIX}${p.folder}`, name: p.name, package: p.folder, update: null, size: dirSize(p.dir), installed: null,
+    enabled: p.on, canEnable: true, why: '', maps: p.maps.map((m) => m.name),
+    about: 'A map pack. Its maps are on the game\'s "Host a game" page. Requires Update 3; who joins needs the same pack.',
+  }));
+  return { packs: [...s.packs, ...tus, ...plugin, ...maps], built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };
 }
 
 module.exports = { TITLES, list, overview, install, setEnabled, enableBuilt, checkPlayable, syncLicenses, remove, findPackages, readPackage, headerBytes, newestXex, xexSha, updates, pluginXex };

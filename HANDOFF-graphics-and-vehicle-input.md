@@ -849,3 +849,14 @@ Wanted: all normal maps and modes, hosted in this game and in the background. Ne
   control of one kind in a level: that kind is left alone. Rockets by the gun's own axes (GunOf seat 0). Guests without a gun are set down 35-65 m before the goal.
 - Boats (Steer): rays for water (0x18 stops at it, 0x1A goes through), 13 headings every 0.35 s, ashore within 85 m of the goal. Three per side, only when it helps (GoesByWater).
 - Falling faster than 9 m/s: parachute (action 17).
+
+## 23 Dec, 14:39: map packs as DLC (WRITTEN, syntax-checked, NOT built, NOT run)
+- For the maps of C:\Users\krist\Desktop\Battlefield Map Conversion Tool (BF1943 and BFBC1 maps, 10). Installed on the Game files page like DLC (folder or zip of pack_loose/pack_dlc),
+  kept in Games\bfbc2\maps\<pack>\{pack.json, levels\<MAP>}, NOT in dlc: the game's own content and PS Restored's side know nothing of it. Format: src/bfbc2_map_packs.h.
+- How the game finds them: Default.xex sub_82011400(record, path, launcher, mode, 1) reads a package.mft; mode 2 is the running package's, whose BundleSource/BundleTarget lines count
+  (82011088 -> 82010FD8: hash lists that grow, at most 16 targets a source). The hook in main.cpp reads GAME:\map_packs.mft (cache\bfbc2_map_packs) with mode 2 after it. "game:" is
+  /data/dist/xenon/, linked to the pack's files. Targets as Oasis has them: own, package:levels/mp2_common, game:levels/mp_common ("base": "none": own only).
+- Launcher/lib/dlc.js has the same rules (tried with a small made-up pack in node). A file "off" in a pack switches it off. Host page: from map_packs::Maps() through InstalledLevels.
+- NOT the link's: the converted levels have no shaders. Oasis has Levels/BC1_Oasis_CQ/shaders.dbx and Shaders/Single.res (9 MB) in its level bundle, all its materials' programs; the tool drops
+  the 1.0 database (version 117, the game wants 120) and writes none. The level bundle also lacks the _description.dbx that Oasis has in both level and loader. Expect a crash or no ground
+  until the tool makes these.

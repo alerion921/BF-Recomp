@@ -161,6 +161,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_net_list.cpp
     src/bfbc2_news.cpp
     src/bfbc2_online.cpp
+    src/bfbc2_map_packs.cpp
     src/bfbc2_menu_stage.cpp
     src/bfbc2_options_screen.cpp
     src/bfbc2_page_view.cpp

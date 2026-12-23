@@ -3,6 +3,7 @@
 // Xbox 360 package reader follows the public format description (Free60) as BF1943 Reborn's game_install.cpp does:
 // the file table, each file's chain of blocks through the hash tables, every block checked against its SHA1.
 #include "bfbc2_install.h"
+#include "bfbc2_map_packs.h"
 
 #include <algorithm>
 #include <array>
@@ -813,6 +814,7 @@ void PlacePlugin() {
 
 struct Found {
   std::vector<std::string> done, skipped;
+  std::set<std::string> maps;  // of map packs, in this run
   bool game = false;
 };
 
@@ -905,6 +907,44 @@ void InstallPackage(const fs::path& file, uint32_t type, Found& found) {
   }
 }
 
+// A pack of maps that were made for the game. A map is in one pack only: the newest that has it.
+void InstallMaps(const map_packs::Pack& from, Found& found) {
+  map_packs::Pack pack = from;
+  std::error_code ec;
+  if (!fs::equivalent(from.folder.parent_path(), g_layout.maps, ec)) {
+    const fs::path incoming = g_layout.maps / ".incoming-pack", to = g_layout.maps / pack.id;
+    Remove(incoming);
+    try {
+      NeedSpace(g_layout.maps, FolderSize(from.folder), "The map pack");
+      int at = 0;
+      for (const map_packs::Map& map : pack.maps) {
+        CopyFolder(map.folder, incoming / "levels" / map.id, "Installing the map " + map.name + " (" + std::to_string(++at) + " of " + std::to_string(pack.maps.size()) + ")", false);
+      }
+      const std::string note = map_packs::Note(pack);
+      WriteFile(incoming / "pack.json", note.data(), note.size());
+    } catch (...) {
+      Remove(incoming);
+      throw;
+    }
+    Remove(to);
+    for (const map_packs::Pack& other : map_packs::Installed(g_layout.maps, true)) {
+      if (other.folder.filename() == ".incoming-pack") continue;
+      size_t left = other.maps.size();
+      for (const map_packs::Map& map : other.maps) {
+        if (std::ranges::find(pack.maps, map.id, &map_packs::Map::id) == pack.maps.end()) continue;
+        Remove(map.folder);
+        --left;
+      }
+      if (!left) Remove(other.folder);
+    }
+    ec.clear();
+    fs::rename(incoming, to, ec);
+    if (ec) Fail("Cannot write " + Utf8(to) + " (" + ec.message() + "). Close the game's other copies and try again.");
+  }
+  for (const map_packs::Map& map : pack.maps) found.maps.insert(map.id);
+  found.done.push_back("the map pack \"" + pack.name + "\" (" + std::to_string(pack.maps.size()) + (pack.maps.size() == 1 ? " map)" : " maps)"));
+}
+
 void Visit(const fs::path& source, int archives, int depth, Found& found) {
   Say("Looking in " + Utf8(source.filename()));
   std::error_code ec;
@@ -922,6 +962,11 @@ void Visit(const fs::path& source, int archives, int depth, Found& found) {
       const auto wide = WideName("Battlefield Bad Company 2 Update #" + std::to_string(version));
       Record(name, "Update " + std::to_string(version), source, wide, 0, 0);
       found.done.push_back("Update " + std::to_string(version));
+      return;
+    }
+    if (const map_packs::Pack pack = map_packs::Look(source); !pack.maps.empty()) {
+      // The tool writes the same maps in more than one form: once is enough.
+      if (!std::ranges::all_of(pack.maps, [&](const map_packs::Map& map) { return found.maps.contains(map.id); })) InstallMaps(pack, found);
       return;
     }
     if (!FindFile(source, "default.xex").empty()) {
@@ -997,7 +1042,7 @@ void Run(std::vector<fs::path> sources) {
   bool stopped = false;
   try {
     std::error_code ec;
-    for (const fs::path& folder : {g_layout.files, g_layout.dlc, g_layout.updates, g_layout.user}) fs::create_directories(folder, ec);
+    for (const fs::path& folder : {g_layout.files, g_layout.dlc, g_layout.updates, g_layout.user, g_layout.maps}) fs::create_directories(folder, ec);
     for (const fs::path& source : sources) Visit(source, 0, 0, found);
     if (!found.done.empty()) {
       Say("Finishing");
@@ -1051,6 +1096,7 @@ Layout DefaultLayout() {
   l.files = l.root / "files";
   l.dlc = l.root / "dlc";
   l.updates = l.root / "title-update";
+  l.maps = l.root / "maps";
   l.user = l.root / "userdata";
   return l;
 }
@@ -1084,6 +1130,8 @@ const std::vector<Part>& Overview(bool refresh) {
        "psrestored-bfbc2.xex from psrestored.online, or the zip it comes in.", {}},
       {Part::kUpdate2, Part::kMissing, false, "Update 2", "Onslaught. Not needed: Update 3 has it.", "The package 454108A800000002.", {}},
       {Part::kUpdate1, Part::kMissing, false, "Update 1", "More modes for the first maps. Not needed: Update 3 has them.", "The Map Pack package.", {}},
+      {Part::kMaps, Part::kMissing, false, "Map packs", "More maps to host: Battlefield 1943's and Bad Company's, or others that were made for the game. They are on the page \"Host a game\". Who joins needs the same pack.",
+       "A folder or an archive that the Battlefield Map Conversion Tool made (pack_loose or pack_dlc). Multiplayer Update 3 has to be installed.", {}},
   };
   const Layout l = g_layout;
   if (FindFile(l.files, "default.xex").empty()) {
@@ -1113,6 +1161,13 @@ const std::vector<Part>& Overview(bool refresh) {
     parts[3].state = right ? Part::kInstalled : Part::kWrong;
     parts[3].detail = right ? Utf8(plugin) : "Another version than the one this build has.";
   }
+  for (const map_packs::Pack& pack : map_packs::Installed(l.maps)) {
+    Part& part = parts.back();
+    part.state = Part::kInstalled;
+    if (!part.detail.empty()) part.detail += "\n";
+    part.detail += pack.name + ": ";
+    for (size_t i = 0; i < pack.maps.size(); ++i) part.detail += (i ? ", " : "") + pack.maps[i].name;
+  }
   g_parts = std::move(parts);
   return g_parts;
 }
@@ -1136,6 +1191,24 @@ bool Install(std::vector<std::filesystem::path> sources) {
   return true;
 }
 void Cancel() { g_cancel = true; }
+
+bool RemoveMapPacks() {
+  if (g_busy.exchange(true)) return false;
+  Remove(g_layout.maps);
+  std::error_code ec;
+  const bool gone = !fs::exists(g_layout.maps, ec);
+  {
+    std::lock_guard lock(g_mutex);
+    g_progress.restart = true;
+    g_progress.finished = true;
+    g_progress.failed = !gone;
+    g_progress.result = gone ? "The map packs were removed." : "Not all of the maps could be removed: the game or its server uses one. Restart the game and try again.";
+    g_parts_read = false;
+    ++g_progress.version;
+  }
+  g_busy = false;
+  return gone;
+}
 
 Progress GetProgress() {
   std::lock_guard lock(g_mutex);

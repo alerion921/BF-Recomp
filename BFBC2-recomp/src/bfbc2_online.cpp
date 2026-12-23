@@ -25,6 +25,7 @@
 
 #include "bfbc2_online.h"
 #include "bfbc2_host.h"
+#include "bfbc2_map_packs.h"
 #include "bfbc2_package_manifest.h"
 #include "bfbc2_ui_bridge.h"
 
@@ -316,6 +317,11 @@ std::string ModeName(const std::string& map) {
     return map.size() > suffix.size() &&
            map.compare(map.size() - suffix.size(), suffix.size(), suffix) == 0;
   };
+  if (const map_packs::Map* own = map_packs::Find(map)) {
+    std::string mode = own->mode;
+    if (const size_t space = mode.find(' '); space != std::string::npos) mode.replace(space, 1, "%20");
+    return mode;
+  }
   if (map.rfind("ONS_", 0) == 0) return "Onslaught";
   if (ends("SDM")) return "Squad%20Deathmatch";
   if (ends("SR")) return "Squad%20Rush";
@@ -871,6 +877,7 @@ std::vector<PrivateLevel> InstalledLevels(rex::kernel::TitleRuntime& runtime,
       add(id, mode + " - " + name);
     }
   }
+  for (const map_packs::Map& map : map_packs::Maps()) levels.push_back({map.id, map.mode + " - " + map.name});
   return levels;
 }
 

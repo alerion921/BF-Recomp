@@ -16,6 +16,7 @@ struct Layout {
   std::filesystem::path files;    // the disc's files
   std::filesystem::path dlc;      // unpacked packs, and title updates beside them
   std::filesystem::path updates;
+  std::filesystem::path maps;     // map packs (bfbc2_map_packs.h)
   std::filesystem::path user;     // the user data the game runs with
 };
 Layout DefaultLayout();
@@ -26,7 +27,7 @@ const Layout& GetLayout();
 bool GameInstalled(const std::filesystem::path& files);
 
 struct Part {
-  enum Id { kGame, kUpdate3, kTitleUpdate, kPlugin, kUpdate2, kUpdate1, kVip, kParts } id;
+  enum Id { kGame, kUpdate3, kTitleUpdate, kPlugin, kUpdate2, kUpdate1, kVip, kMaps, kParts } id;
   enum State { kMissing, kWrong, kInstalled, kIncluded } state = kMissing;
   bool required = false;       // to play at all (the disc), or online (the rest of them)
   const char* name;
@@ -47,6 +48,8 @@ void KeyFor(const std::string& name);
 // A console.key that was picked (kKey): 1 it is used from the next start, -1 it could not be used, 0 nothing new.
 int KeyTaken();
 void Cancel();
+// Takes the installed map packs away again. False when the game has one of their files open.
+bool RemoveMapPacks();
 
 struct Progress {
   bool running = false, picking = false;

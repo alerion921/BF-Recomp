@@ -1,0 +1,62 @@
+#pragma once
+
+// Maps that the game never had, as downloadable content: packs that the Battlefield Map Conversion Tool makes, put in
+// place by the Game files page (bfbc2_install.cpp) or the launcher (Launcher/lib/dlc.js). Each has a folder of its own:
+//   Games\bfbc2\maps\<pack>\pack.json
+//   Games\bfbc2\maps\<pack>\levels\<MAP>\level-00.fbrb, loader-00.fbrb, terrain-00.fbrb, ingame-00.fbrb
+// A file named "off" in the folder switches the pack off. Nothing of the game's own files is changed, and none of this is
+// among what the game takes for its own content (dlc): PS Restored and the store's packs know nothing of it.
+//
+// The game finds a level by the list of bundles that Default.xex reads from the running package's package.mft: a
+// BundleSource (what it asks for) and its BundleTargets (the files that make it, the first one wins). Our maps get a list
+// of the same kind, kept beside the overlays, which Default.xex reads right after the package's own (main.cpp,
+// sub_82011400).
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace rex::filesystem {
+class IFileSystem;
+}
+
+namespace bfbc2 {
+struct EffectivePackageView;
+}
+
+namespace bfbc2::map_packs {
+
+struct Map {
+  std::string id;                 // the level's folder, BF1943_WAKE_ISLAND_S
+  std::string name;               // Wake Island
+  std::string mode;               // Conquest, Rush, Squad Rush or Squad Deathmatch, as the host page has them
+  std::filesystem::path folder;   // its bundles
+  // The game's common multiplayer bundles lie under the map's own, as for its own levels: what the map does not have
+  // itself (soldiers, weapons, vehicles, effects) comes from there. "base": "none" in pack.json: only its own.
+  bool common = true;
+};
+struct Pack {
+  std::string id, name;
+  std::filesystem::path folder;
+  std::vector<Map> maps;
+};
+
+// A folder that holds such a pack, as the tool writes it (dist/xenon/levels or levels, with its install.json) or as it
+// is installed. Without maps: it is none.
+Pack Look(const std::filesystem::path& folder);
+// The packs that are installed, by name. all: those that are switched off too.
+std::vector<Pack> Installed(const std::filesystem::path& store, bool all = false);
+// What is written beside an installed pack's levels.
+std::string Note(const Pack& pack);
+
+// At the game's start: the maps' files under the names that the game asks for, and their list. Needs Update 3.
+void Register(rex::filesystem::IFileSystem& files, const std::filesystem::path& store, const std::filesystem::path& cache,
+              const EffectivePackageView& packages);
+// The maps of this run.
+const std::vector<Map>& Maps();
+const Map* Find(const std::string& id);
+// The list's name for the game, empty without any maps.
+const std::string& List();
+
+}  // namespace bfbc2::map_packs
