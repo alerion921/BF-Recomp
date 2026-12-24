@@ -906,7 +906,7 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     // The clip's part for this: the kits from 8 (assault, demolition, recon, specialist, support), the
     // weapons that lie there from 13, a vehicle at 18 and 20.
     const int part = int(apt.Number(types, "_currentframe", 1));
-    constexpr int8_t kKits[] = {0, 1, 2, -1, 4};
+    constexpr int8_t kKits[] = {0, 1, 2, 3, 4};
     if (part >= 8 && part <= 12) now.item_kit = kKits[part - 8];
     if (part >= 13 && part <= 15) {
       const uint32_t things = apt.Member(game, "weaponPickups");

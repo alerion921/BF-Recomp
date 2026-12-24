@@ -3,6 +3,10 @@
 #include <atomic>
 
 namespace bfbc2 {
+struct UiBridge;
+// The executable's shared bridge, or null before it is there.
+UiBridge* GameUiBridge();
+
 // Once per drawn frame, on the client's thread: the keys of the match are looked at more often than the game's 30 steps
 // a second take them (bfbc2_vehicle_input.cpp).
 void WatchKeys();

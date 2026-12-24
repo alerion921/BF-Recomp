@@ -14,8 +14,10 @@
 #include <rex/filesystem/mount.h>
 #include <rex/logging.h>
 
+#include "bfbc2_kits.h"
 #include "bfbc2_map_packs.h"
 #include "bfbc2_package_manifest.h"
+#include "bfbc2_ui_bridge.h"
 
 namespace bfbc2::armory {
 namespace {
@@ -166,11 +168,12 @@ void Select(std::string_view id) {
   std::string next(id.empty() ? "maps" : std::string(id));
   if (next != "maps" && next != "bc2" && next != "bc1" && next != "bf1943" && next != "all") next = "maps";
   g_current = next;
+  GetUiBridge().kit_set.store(kits::SetNumber(g_current), std::memory_order_relaxed);
   if (g_cache.empty()) return;
   WriteSelected(g_current);
 }
 
-std::string_view Current() {
+std::string Current() {
   std::lock_guard lock(g_mutex);
   return g_current;
 }

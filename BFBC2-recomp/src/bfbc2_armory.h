@@ -4,6 +4,7 @@
 // weapons of Bad Company 2, Bad Company, Battlefield 1943, or all of them together (bfbc2_armory.cpp).
 
 #include <filesystem>
+#include <string>
 #include <string_view>
 
 namespace rex::filesystem {
@@ -23,7 +24,7 @@ void Install(rex::filesystem::IFileSystem& files, const std::filesystem::path& c
 // Whose kits the next level load gets: "maps", "bc2", "bc1", "bf1943" or "all".
 void Select(std::string_view id);
 // The one that is selected now.
-std::string_view Current();
+std::string Current();
 
 }  // namespace armory
 }  // namespace bfbc2

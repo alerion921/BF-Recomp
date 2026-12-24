@@ -91,7 +91,8 @@ void Words(const Stage& s, float x, float y, float w, float h, const std::string
 float KeyCap(const Stage& s, float x, float y, const std::string& key, bool lit = false);
 float KeyWidth(const Stage& s, const std::string& key);
 void Arrow(const Stage& s, float x, float y, bool right, ImU32 color);
-// A kit's sign around its middle, 12 units high at size 1: 0 assault, 1 engineer, 2 recon, 4 medic, below 0 a cross for dead.
+// A kit's sign around its middle, 12 units high at size 1: 0 assault, 1 demolition/engineer, 2 recon, 3 specialist,
+// 4 support/medic, below 0 a cross for dead.
 void KitSign(const Stage& s, float x, float y, int kit, ImU32 color, float size = 1);
 // A line to type into, with its name above it. hint: shown while it is empty. edit: where in it one is, while it has the
 // keys.

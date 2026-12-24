@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "bfbc2_game_images.h"
 #include "bfbc2_icons.h"
 #include "bfbc2_keybinds.h"
+#include "bfbc2_kits.h"
 #include "bfbc2_menu_stage.h"
 #include "bfbc2_ui_bridge.h"
 
@@ -27,6 +29,19 @@ namespace bfbc2 {
 namespace {
 
 using Hud = UiBridge::Hud;
+
+std::string_view ActiveSet() {
+  UiBridge& bridge = GetUiBridge();
+  const std::string_view set = kits::SetName(bridge.kit_set.load(std::memory_order_relaxed));
+  if (set != "maps") return set;
+  char level[64]{};
+  while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
+  std::memcpy(level, bridge.loading_level, sizeof(level));
+  bridge.loading_lock.clear(std::memory_order_release);
+  size_t length = 0;
+  while (length < sizeof(level) && level[length]) ++length;
+  return kits::SetForLevel(set, std::string_view(level, length));
+}
 
 struct Pen : look::Ink {
   Stage s;
@@ -290,9 +305,9 @@ void Killer(const Pen& p, const Hud& hud) {
         s.Box(at + 14, words + 6, cw - 28, 5, s.Color(255, 255, 255, 46));
         s.Box(at + 14, words + 6, (cw - 28) * k.health, 5, color);
       } else if (i == 2) {
-        if (k.kit == 0 || k.kit == 1 || k.kit == 2 || k.kit == 4) {
+        if (k.kit >= 0 && k.kit <= 4) {
           look::KitSign(s, middle, top + pictures * 0.5f, k.kit, p.white, 2.3f);
-          under(MenuText(k.kit == 0 ? "KIT_ASSAULT" : k.kit == 1 ? "KIT_ENGINEER" : k.kit == 2 ? "KIT_RECON" : "KIT_MEDIC"), at, cw);
+          under(MenuText(kits::LabelKey(k.kit, ActiveSet())), at, cw);
         }
       } else if (i == 3) {
         Picture(s, k.weapon_picture, at + 10, top, cw - 20, pictures);

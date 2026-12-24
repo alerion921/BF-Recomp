@@ -1,16 +1,34 @@
 #include "bfbc2_game_pages.h"
 
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
 
+#include "bfbc2_game_ui.h"
+#include "bfbc2_kits.h"
 #include "bfbc2_pack_weapons.h"
+#include "bfbc2_ui_bridge.h"
 
 namespace bfbc2::pages {
 namespace {
 
 using apt::Apt;
+
+std::string_view ActiveSet() {
+  UiBridge* bridge = GameUiBridge();
+  if (!bridge) return "maps";
+  const std::string_view set = kits::SetName(bridge->kit_set.load(std::memory_order_relaxed));
+  if (set != "maps") return set;
+  char level[64]{};
+  while (bridge->loading_lock.test_and_set(std::memory_order_acquire)) {}
+  std::memcpy(level, bridge->loading_level, sizeof(level));
+  bridge->loading_lock.clear(std::memory_order_release);
+  size_t length = 0;
+  while (length < sizeof(level) && level[length]) ++length;
+  return kits::SetForLevel(set, std::string_view(level, length));
+}
 
 std::string Key(std::string_view key) { return key.empty() ? std::string() : "@" + std::string(key); }
 
@@ -73,13 +91,17 @@ std::string Hours(double seconds) {
   std::snprintf(text, sizeof(text), "%lld:%02lld:%02lld", s / 3600, s / 60 % 60, s % 60);
   return text;
 }
+// Bad Company 2's own four classes in the order its unlock and stats data keep them.
 std::string KitName(int kit) {
   constexpr const char* kNames[] = {"@KIT_ASSAULT", "@KIT_ENGINEER", "@KIT_MEDIC", "@KIT_RECON"};
   return kit >= 0 && kit < 4 ? kNames[kit] : "@MP_KIT_UNKNOWN";
 }
 
-// A squad mate's: the pictures that the game's movies show for it are assault, engineer, recon, none, medic.
-std::string SquadKit(int kit) { return kit == 2 ? "@KIT_RECON" : kit == 4 ? "@KIT_MEDIC" : KitName(kit == 3 ? -1 : kit); }
+// A squad mate's normalized sign, named for the set whose kits are selected.
+std::string SquadKit(int kit) {
+  if (kit < 0 || kit > 4) return "@MP_KIT_UNKNOWN";
+  return "@" + std::string(kits::LabelKey(kit, ActiveSet()));
+}
 
 struct Builder {
   Apt& apt;
@@ -894,6 +916,7 @@ struct Builder {
     nav.focus = int(apt.Number(owner, "curSlot", 0));
     std::string chosen;
     const bool vietnam = apt.String(Game("mod")) == "VIETNAM";
+    const std::string_view set = ActiveSet();
     for (int c = 0; c < columns; ++c) {
       const uint32_t slot = apt.At(slots, c), data = apt.Member(slot, "_data");
       const int selected = int(apt.Number(slot, "_cur_sel", 0));
@@ -921,21 +944,20 @@ struct Builder {
         if (crate || c) {
           out.Row(i, flags, {name, WeaponPicture(id)});
         } else {
-          // The kits, each as two of the four, in Vietnam as one; the sign's number is a squad row's.
-          constexpr int kSigns[] = {0, 1, 4, 2};
-          const int kit = int(Value(apt, row, 1)), sign = std::clamp(vietnam ? kit : kit / 2, 0, 3);
-          out.Row(i, flags, {name, "", std::to_string(kSigns[sign])});
+          const int kit = int(Value(apt, row, 1));
+          const int sign = std::max(kits::SignFor(name, kit, set, vietnam), 0);
+          out.Row(i, flags, {name, "", std::to_string(sign)});
         }
       }
     }
     if (!crate && nav.focus == 0) {
-      // The kit itself, with the game's own words for its class.
-      constexpr const char* kWords[] = {"@KIT_ASSAULT_DESC", "@KIT_ENGINEER_DESC", "@KIT_MEDIC_DESC", "@KIT_RECON_DESC"};
+      // The kit itself, with the words for the class its row names.
       if (const uint32_t row = Chosen(apt.At(slots, 0))) {
         const int kit = int(Value(apt, row, 1));
+        const std::string name = Text(apt, row, 0);
         out.Line({"below"});
-        out.Panel(Text(apt, row, 0));
-        out.Line({"text", kWords[std::clamp(vietnam ? kit : kit / 2, 0, 3)]});
+        out.Panel(name);
+        out.Line({"text", kits::DescriptionKey(name, kit, set, vietnam)});
       }
     } else if (!chosen.empty()) {
       out.Line({"below"});

@@ -166,6 +166,8 @@ struct UiBridge {
     std::atomic<bool> only_here{false};     // nobody but this PC gets in
   };
   Hosting hosting;
+  // The kits that armory::Select put in for the next level load: 0 the map's own, 1 BC2, 2 BC1, 3 BF1943, 4 all.
+  std::atomic<int> kit_set{0};
   // Steps a second of the match's simulation when a player's own server runs at another rate than the game's 30 (60);
   // 0: the game's. On PS Restored and everywhere else it stays 0 (bfbc2_tick_rate.cpp).
   std::atomic<int> tick_rate{0};
@@ -190,7 +192,7 @@ struct UiBridge {
   struct Hud {
     struct Mate {
       char name[32];
-      int8_t kit;            // 0 assault, 1 engineer, 2 recon, 4 medic; -1: dead
+      int8_t kit;            // 0 assault, 1 demolition/engineer, 2 recon, 3 specialist, 4 support/medic; -1: dead
       bool leader, vehicle;
     };
     bool ammo, low;          // the ammunition is shown; little is left in the magazine
@@ -237,7 +239,7 @@ struct UiBridge {
       char tip[2][600];      // its heading, its words
     } killer;
     bool killed;             // the screen after a death is up; the squad is at another place on it
-    // Under what the use key does: up to two things that lie there, or the kit (a mate's number; -1: none).
+    // Under what the use key does: up to two things that lie there, or the kit (a mate's sign; -1: none).
     struct Item {
       char name[52], picture[96];
     } item[2];

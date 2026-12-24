@@ -7,6 +7,7 @@
 #include <imgui_internal.h>
 
 #include "bfbc2_game_text.h"
+#include "bfbc2_kits.h"
 
 namespace bfbc2 {
 namespace {
@@ -301,6 +302,7 @@ std::string MenuText(std::string_view key) {
   for (const auto& [name, text] : kNames) {
     if (key == name) return text;
   }
+  if (std::string text = kits::DescribeKey(key); !text.empty()) return text;
   // A key this does not know: its last words.
   for (std::string_view prefix : {"MAINMENU_", "MENU_SP_", "MENU_MP_", "MENU_COOP_", "MENU_EXTRAS_", "MENU_",
                                   "TCR_", "DIALOG_", "BUTTON_"}) {
@@ -443,6 +445,9 @@ void KitSign(const Stage& s, float x, float y, int kit, ImU32 color, float size)
     list->AddLine(at(-4, 4), at(2, -2), color, 2.4f * unit);
     list->PathArcTo(at(2.6f, -2.6f), 3 * unit, -0.1f, 4.8f);
     list->PathStroke(color, 0, 2 * unit);
+  } else if (kit == 3) {  // specialist: a lightning bolt
+    list->AddTriangleFilled(at(2.6f, -6.2f), at(-2.8f, 0.4f), at(0.6f, 0.4f), color);
+    list->AddTriangleFilled(at(-2.6f, 6.2f), at(2.8f, -0.4f), at(-0.6f, -0.4f), color);
   } else {  // assault: a bolt
     const ImVec2 upper[] = {at(2, -6.4f), at(0.3f, -1), at(0.6f, 1), at(-3.6f, 1)}, lower[] = {at(-2, 6.4f), at(-0.3f, 1), at(-0.6f, -1), at(3.6f, -1)};
     list->AddTriangleFilled(upper[0], upper[1], upper[3], color);
