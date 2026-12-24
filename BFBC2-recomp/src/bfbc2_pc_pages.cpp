@@ -307,7 +307,7 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
   return out;
 }
 
-void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate) {
+void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate, const std::string& weapons) {
   // A map of a pack that is not installed here: the game would wait for files that do not come.
   const auto& levels = online_.private_levels();
   const bool own = map.starts_with("MP_") || map.starts_with("NAM_") || map.starts_with("ONS_") || map.starts_with("BC1_") || map.find('_') == std::string::npos;
@@ -320,6 +320,7 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
   join_address_ = address + ":" + std::to_string(port);
   join_map_ = map;
   join_sky_ = sky;
+  join_weapons_ = weapons;
   join_name_ = name;
   join_at_ = ImGui::GetTime();
   Note("Joining " + name + " ...");
@@ -328,6 +329,7 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
 void PcPages::JoinPsRestored(const std::string& server) {
   join_address_.clear();
   host::WantRate(0);  // theirs is the game's own
+  host::WantWeapons("maps");
   join_server_ = join_name_ = server;
   join_at_ = ImGui::GetTime();
   Note("Joining " + server + " ...");
@@ -343,6 +345,7 @@ void PcPages::Update(bool in_menu, bool dialog) {
   }
   host::UpdateSky(phase == 2, in_menu);
   host::UpdateRate(phase == 2, in_menu);
+  host::UpdateWeapons(phase == 2, in_menu);
   // A refused name is put right on My profile; another try that works needs nothing.
   if (bridge.login_refused.load()) {
     if (bridge.server_state.load() > 0) bridge.login_refused = false, refused_at_ = -1;
@@ -450,7 +453,9 @@ void PcPages::Update(bool in_menu, bool dialog) {
   if (!join_address_.empty()) {
     if (browser) {
       if (now - browser_at_ > 1.5) bridge.browse_back = true, browser_at_ = now;
-    } else if (in_menu && online_.JoinServer(join_address_, join_map_)) {
+    } else if (in_menu) {
+      host::WantWeapons(join_weapons_);
+      if (!online_.JoinServer(join_address_, join_map_)) return;
       host::WantSky(join_sky_);
       host::WantRate(join_rate_);
       playing_on_.clear();
@@ -1006,6 +1011,9 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     for (const host::Sky& sky : host::Skies()) {
       if (m.sky == sky.id) lines.push_back(std::string("Time of day: ") + sky.name);
     }
+    for (const host::WeaponSet& ws : host::WeaponSets()) {
+      if (m.weapons == ws.id) lines.push_back(std::string("Weapons: ") + ws.name);
+    }
     DrawServerPanel(c, top, m.name.empty() ? m.address : m.name, MapName(m.map), Picture(m.map), mode_of(m), m.players, m.most, lines);
   }
   constexpr float kOwn = 330, kAdd = 70;
@@ -1044,7 +1052,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   if ((chosen >= 0 || key == 0) && !list.empty() && join_address_.empty()) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
     if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
-    else JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate);
+    else JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -1065,12 +1073,15 @@ void PcPages::StartHosting(bool listed) {
     std::string error;
     if (host::StartServer(now, error)) Note("Your server starts. It is ready in a moment.");
     else Note(error, true);
-  } else if (online_.HostMatch(now)) {
-    host::WantSky(p.sky);
-    host::WantRate(p.rate);
-    Close();
   } else {
-    Note("The game's main menu is not ready yet.", true);
+    host::WantWeapons(p.weapons);
+    if (online_.HostMatch(now)) {
+      host::WantSky(p.sky);
+      host::WantRate(p.rate);
+      Close();
+    } else {
+      Note("The game's main menu is not ready yet.", true);
+    }
   }
 }
 
@@ -1133,6 +1144,20 @@ void PcPages::DrawHost(const Shown& c) {
       if (p.sky == skies[size_t(i)].id) at = i;
     }
     p.sky = skies[size_t((at + by + n) % n)].id;
+  }
+  if (const int by = value("weapons", "Weapons", [&] {
+        for (const host::WeaponSet& ws : host::WeaponSets()) {
+          if (p.weapons == ws.id) return ws.name;
+        }
+        return "";
+      }())) {
+    const auto& sets = host::WeaponSets();
+    const int n = int(sets.size());
+    int at = 0;
+    for (int i = 0; i < n; ++i) {
+      if (p.weapons == sets[size_t(i)].id) at = i;
+    }
+    p.weapons = sets[size_t((at + by + n) % n)].id;
   }
   const auto rule = [&](const char* id, const char* name, host::Rule& r) {
     constexpr const char* kRules[] = {"Game's own", "On", "Off"};
@@ -1213,7 +1238,7 @@ void PcPages::DrawHost(const Shown& c) {
   constexpr float half = (mw - 8) * 0.5f;
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
-      JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate);
+      JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
     }
     if (form_.Button("stop", mx + half + 8, y, half, "Stop your server", false, 'c', 40)) {
       host::StopServer();

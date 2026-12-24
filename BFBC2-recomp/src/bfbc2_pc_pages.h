@@ -89,7 +89,8 @@ class PcPages {
   void Question(std::string title, std::string text, std::vector<std::string> buttons, std::function<void(int)> done);
   void DrawQuestion(ImGuiIO& io, const Shown& c);
   void Back();
-  void JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate);
+  void JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate,
+                 const std::string& weapons);
   void JoinPsRestored(const std::string& server);
   std::string MapName(const std::string& id) const;
   std::string LevelOf(const std::string& map, const std::string& mode) const;
@@ -133,7 +134,7 @@ class PcPages {
   uint32_t live_version_ = 0;
   double asked_ = -100;
   // What is joined: first the game's pages behind have to close.
-  std::string join_server_, join_address_, join_map_, join_sky_, join_name_;
+  std::string join_server_, join_address_, join_map_, join_sky_, join_name_, join_weapons_;
   int join_rate_ = 0;
   double join_at_ = 0, joined_at_ = -100, browser_at_ = -100;
   std::string playing_on_;

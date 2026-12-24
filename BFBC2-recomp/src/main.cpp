@@ -43,6 +43,7 @@
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
 #include "bfbc2_level_movie.h"
+#include "bfbc2_armory.h"
 #include "bfbc2_map_packs.h"
 #include "bfbc2_game_text.h"
 #include "bfbc2_host.h"
@@ -628,6 +629,8 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
           paths.cache_root.Get(), has_module, &package_view_))
     return fail("Cannot register BFBC2 package-manifest aliases");
   bfbc2::map_packs::Register(files, bfbc2::install::GetLayout().maps, paths.cache_root.Get(), package_view_);
+  bfbc2::armory::Install(files, paths.cache_root.Get(), bfbc2::install::GetLayout().maps, package_view_);
+  if (bfbc2::host::ServerMode()) bfbc2::armory::Select(bfbc2::host::ServerPlan().weapons);
   bfbc2::RegisterPsRestored(files, game_root, paths.user_root.Get(), package_view_);
   if (!bfbc2::pc_text::Install(files, game_root, error))
     REXLOG_WARN("PC prompt text overlay unavailable: {}", error);

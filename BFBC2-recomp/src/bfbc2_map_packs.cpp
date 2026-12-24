@@ -255,7 +255,9 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
         if (!fs::is_regular_file(map.folder / bundle, ec)) continue;
         const std::string name = "levels/" + level + "/" + std::string(bundle);
         ok &= link("game:\\dist\\xenon\\levels\\" + level + "\\" + std::string(bundle), std::string(kMapsDevice) + "\\" + inside + "\\" + std::string(bundle));
-        lines += "BundleSource game:" + name + "\r\nBundleTarget game:" + name + "\r\n";
+        lines += "BundleSource game:" + name + "\r\n";
+        if (bundle == "level-00.fbrb") lines += "BundleTarget game:armory/level-00.fbrb\r\n";
+        lines += "BundleTarget game:" + name + "\r\n";
         if (!map.common) continue;
         lines += "BundleTarget package:levels/mp2_common/" + std::string(bundle) + "\r\n";
         // The disc's common levels have no terrain bundle.

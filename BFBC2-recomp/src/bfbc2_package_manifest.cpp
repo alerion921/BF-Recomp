@@ -1154,6 +1154,8 @@ bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
     effective_view->sources = std::move(effective_sources);
     effective_view->dlc_version = dlc_version;
     effective_view->title_update = title_update;
+    effective_view->manifest_path = manifest_path;
+    effective_view->manifest_dlc = dlc;
   }
 
   REXLOG_INFO(

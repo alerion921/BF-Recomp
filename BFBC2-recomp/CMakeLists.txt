@@ -150,6 +150,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_level_movie.cpp
     src/bfbc2_game_text.cpp
     src/bfbc2_host.cpp
+    src/bfbc2_armory.cpp
     src/bfbc2_hud_view.cpp
     src/bfbc2_icon_atlas.cpp
     src/bfbc2_compass.cpp

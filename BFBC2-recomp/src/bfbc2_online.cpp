@@ -1247,7 +1247,8 @@ void OnlineMode::StartServices(const host::Plan& plan) {
   // Whoever hosts from the game plays too, and its own traffic counts then.
   const auto players_now = [max] { return std::clamp(GetUiBridge().players_seen.load(), host::ServerMode() ? 0 : 1, max); };
 
-  beacon_ = std::thread([this, name = host::CleanServerName(plan.name), sky = plan.sky, rate = plan.rate, port, max, beacon_port = plan.beacon,
+  beacon_ = std::thread([this, name = host::CleanServerName(plan.name), sky = plan.sky, rate = plan.rate,
+                         weapons = plan.weapons, port, max, beacon_port = plan.beacon,
                          map_now, players_now] {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -1286,6 +1287,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
         std::string reply = "BBC2!" + name + "|" + map_now() + "|" + std::to_string(port) + "|" +
                             std::to_string(players_now()) + "|" + std::to_string(max);
         if (sky != "map") reply += "|sky=" + sky;
+        if (weapons != "maps") reply += "|w=" + weapons;
         if (rate > 30) reply += "|hz=" + std::to_string(rate);
         if (g_on_internet) reply += "|on=1";
         sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,

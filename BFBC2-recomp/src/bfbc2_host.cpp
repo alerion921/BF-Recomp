@@ -30,6 +30,7 @@
 #include <rex/path_settings.h>
 
 #include "bfbc2_install.h"
+#include "bfbc2_armory.h"
 #include "bfbc2_ui_bridge.h"
 
 REXCVAR_DEFINE_BOOL(server, false, "BFBC2/Online", "Run as a dedicated server: no picture, sound or player (the host page starts it)");
@@ -69,6 +70,7 @@ void Limit(Plan& p) {
   p.enemy_health = std::clamp(p.enemy_health, 25, 500);
   p.bots = std::clamp(p.bots, 0, 10);
   p.bot_skill = std::clamp(p.bot_skill, 0, 3);
+  if (std::ranges::find(WeaponSets(), p.weapons, [](const WeaponSet& s) { return std::string_view(s.id); }) == WeaponSets().end()) p.weapons = "maps";
   std::erase_if(p.maps, [](const std::string& m) { return !GoodMap(m); });
   if (p.maps.size() > 32) p.maps.resize(32);
   if (std::ranges::find(Skies(), p.sky, [](const Sky& s) { return std::string_view(s.id); }) == Skies().end()) p.sky = "map";
@@ -85,6 +87,17 @@ const std::vector<Sky>& Skies() {
       {"night", "Night", 0.08, 1.5, "off", "off", "on"},
   };
   return skies;
+}
+
+const std::vector<WeaponSet>& WeaponSets() {
+  static const std::vector<WeaponSet> sets = {
+      {"maps", "The map's own"},
+      {"bc2", "Battlefield: Bad Company 2"},
+      {"bc1", "Bad Company"},
+      {"bf1943", "Battlefield 1943"},
+      {"all", "All of them"},
+  };
+  return sets;
 }
 
 std::string CleanServerName(std::string_view name) {
@@ -192,6 +205,7 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "tickets") p.tickets = number;
     else if (key == "rate") p.rate = number;
     else if (key == "sky") p.sky = value;
+    else if (key == "weapons") p.weapons = value;
     else if (key == "master") p.master = value.substr(0, 120);
     else if (key == "destruction") p.destruction = RuleOf(value);
     else if (key == "spotting") p.spotting = RuleOf(value);
@@ -222,7 +236,7 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
   for (const std::string& map : p.maps) out << "map=" << map << '\n';
   out << "dedicated=" << int(p.dedicated) << "\nwhere=" << int(p.where) << "\nport=" << p.port << "\nbeacon=" << p.beacon
       << "\nplayers=" << p.players << "\nstart=" << p.start << "\ntickets=" << p.tickets << "\nrate=" << p.rate
-      << "\nsky=" << p.sky << "\ndestruction=" << RuleText(p.destruction) << "\nspotting=" << RuleText(p.spotting)
+      << "\nsky=" << p.sky << "\nweapons=" << p.weapons << "\ndestruction=" << RuleText(p.destruction) << "\nspotting=" << RuleText(p.spotting)
       << "\nunlocks=" << RuleText(p.unlocks) << "\nkicks=" << p.kicks
       << "\ndifficulty=" << p.difficulty << "\nenemy_health=" << p.enemy_health
       << "\nbots=" << p.bots << "\nbot_skill=" << p.bot_skill << '\n';
@@ -284,6 +298,7 @@ void Publish(const Plan& p) {
   hosting.bots = Onslaught(p) ? 0 : p.bots;
   hosting.bot_skill = p.bot_skill;
   std::snprintf(hosting.folder, sizeof(hosting.folder), "%s", Utf8(install::GetLayout().root).c_str());
+  std::snprintf(hosting.weapons, sizeof(hosting.weapons), "%s", p.weapons.c_str());
   hosting.only_here = p.where == Where::kThisPc;
   if (ServerMode()) GetUiBridge().tick_rate = p.rate > 30 ? p.rate : 0;
   hosting.on = true;
@@ -498,6 +513,7 @@ void UpdateSky(bool in_level, bool in_menu) {
 namespace {
 bool g_rate_on = false;  // the match that it was set for has begun
 Clock::time_point g_rate_at{};
+bool g_weapons_on = false;
 }  // namespace
 
 void WantRate(int rate) {
@@ -513,6 +529,17 @@ void UpdateRate(bool in_level, bool in_menu) {
   if (in_level) g_rate_on = true;
   // Back in the menu, or it never began: the game's own again, before anything else is joined.
   else if (in_menu && (g_rate_on || Clock::now() - g_rate_at > std::chrono::seconds(60))) WantRate(0);
+}
+
+void WantWeapons(std::string_view id) {
+  g_weapons_on = false;
+  armory::Select(id);
+}
+
+void UpdateWeapons(bool in_level, bool in_menu) {
+  if (ServerMode()) return;
+  if (in_level) g_weapons_on = true;
+  else if (in_menu && g_weapons_on) WantWeapons("maps");
 }
 
 }  // namespace bfbc2::host

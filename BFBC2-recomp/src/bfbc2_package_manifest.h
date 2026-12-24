@@ -31,6 +31,9 @@ struct EffectivePackageView {
   uint32_t dlc_version = 0;
   // Title Update 6's game_03.xex runs in place of the package's game.xex.
   bool title_update = false;
+  // The package manifest that describes the active game data, on this PC.
+  std::filesystem::path manifest_path;
+  bool manifest_dlc = false;
 
   const EffectivePackageSource *Find(std::string_view logical_path) const;
 };

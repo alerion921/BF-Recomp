@@ -25,6 +25,7 @@ struct Plan {
   int tickets = 100;               // of the map's own, in percent
   int rate = 0;                    // updates a second to each player, 0: the game's; 60: the match itself runs at 60 then
   std::string sky = "map";         // kSkies
+  std::string weapons = "maps";    // WeaponSets: who the kits and their weapons come from
   std::string master;              // the master server that lists it, as it was typed; empty: the usual one
   Rule destruction = Rule::kGame, spotting = Rule::kGame, unlocks = Rule::kGame;
   int difficulty = 1;              // Onslaught's: casual, normal, hard, hardcore
@@ -41,6 +42,13 @@ struct Sky {
   const char *clouds, *sky, *rain;
 };
 const std::vector<Sky>& Skies();
+
+// The armies and weapons that a hosted map can be played with: the map's own, and the sets of the games whose maps
+// can be hosted on it (bfbc2_armory.cpp).
+struct WeaponSet {
+  const char *id, *name;
+};
+const std::vector<WeaponSet>& WeaponSets();
 
 Plan Load(const std::filesystem::path& file);
 bool Save(const std::filesystem::path& file, const Plan& plan);
@@ -92,5 +100,8 @@ void UpdateSky(bool in_level, bool in_menu);
 // The same for a server's own rate (UiBridge::tick_rate): 0 or 30 is the game's.
 void WantRate(int rate);
 void UpdateRate(bool in_level, bool in_menu);
+// Whose kits and weapons the next level load gets (armory::Select).
+void WantWeapons(std::string_view id);
+void UpdateWeapons(bool in_level, bool in_menu);
 
 }  // namespace bfbc2::host

@@ -16,7 +16,7 @@
 namespace bfbc2::net {
 
 struct Match {
-  std::string address, name, map, mode, sky;
+  std::string address, name, map, mode, sky, weapons;
   int port = 0, players = -1, most = 0, ping = -1;  // -1: not known
   int rate = 0;                                     // its own steps a second, 0: the game's
   bool lan = false, online = false;                 // in the own network; and for everybody on the internet

@@ -161,6 +161,7 @@ struct UiBridge {
     std::atomic<int> bots{0};               // computer players fill each side up to so many (bfbc2_bots.cpp)
     std::atomic<int> bot_skill{1};          // 0 to 3
     char folder[1024]{};                    // Games\bfbc2, UTF-8: their walking maps are kept there
+    char weapons[16]{"maps"};               // whose kits the match uses (host::WeaponSets)
     std::atomic<int> round{0};              // counted at each change of the map
     std::atomic<bool> only_here{false};     // nobody but this PC gets in
   };
