@@ -29,7 +29,7 @@ constexpr std::string_view kArmoryFile = "level-00.fbrb";
 constexpr std::string_view kManifestFile = "package.mft";
 
 // An FbRB archive with no entries: the map's own soldiers stay when no other set is chosen.
-constexpr std::array<uint8_t, 57> kEmptyFbrb = {
+constexpr std::array<uint8_t, 56> kEmptyFbrb = {
     0x46, 0x62, 0x52, 0x42, 0x00, 0x00, 0x00, 0x1d, 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x63,
     0x60, 0x60, 0x60, 0x62, 0x80, 0x02, 0x46, 0x10, 0x01, 0x00, 0xa0, 0x1c, 0xe1, 0x15, 0x11, 0x00, 0x00, 0x00, 0x1f,
     0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
@@ -154,12 +154,9 @@ void Install(rex::filesystem::IFileSystem& files, const fs::path& cache, const f
     REXLOG_ERROR("[Armory] cannot write '{}'", Utf8(g_cache / kManifestFile));
     return;
   }
-  link("GAME:\\package.mft", std::string(kManifestFile));
-  for (uint32_t drive = 0; drive < 16; ++drive) {
-    char from[40];
-    std::snprintf(from, sizeof(from), "DLC%08X:\\package.mft", drive);
-    link(from, std::string(kManifestFile));
-  }
+  // Only the active package's own drive: a package.mft on another DLC drive makes Default.xex pick that drive.
+  const std::string manifest_drive = packages.manifest_dlc ? "DLC00000002" : "GAME";
+  link(manifest_drive + ":\\package.mft", std::string(kManifestFile));
   REXLOG_INFO("[Armory] the game reads '{}' with the armory bundle first in every level", Utf8(g_cache / kManifestFile));
 }
 
