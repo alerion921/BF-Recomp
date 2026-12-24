@@ -1088,12 +1088,12 @@ void PcPages::StartHosting(bool listed) {
 void PcPages::DrawHost(const Shown& c) {
   host::Plan& p = plan_;
   look::Title(c.s, MenuText(host::Onslaught(p) ? "MAINMENU_COOP" : "MAINMENU_MP"), "HOST GAME", 520);
-  constexpr float x = kLeft, w = 520;
+  constexpr float x = kLeft, w = 520, kRow = 32, kPlate = 30, kText = 16;
   const host::ServerState& server = host::Server();
   float y = 124;
   const auto value = [&](const char* id, const char* name, const std::string& text) {
-    const int by = form_.Value(id, x, y, w, name, text);
-    y += look::kRow;
+    const int by = form_.Value(id, x, y, w, name, text, true, true, kPlate, kText);
+    y += kRow;
     return by;
   };
   form_.Text("name", x, y, 336, "Name of the server", p.name, 40, "BC2 Server");

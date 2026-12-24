@@ -24,7 +24,7 @@ class Form {
               float h = look::kPlate + 2, bool alarm = false);
   // A value with its arrows: -1 or 1 when it is changed. Enter and a click on it are 1.
   int Value(std::string_view id, float x, float y, float w, const std::string& name, const std::string& value, bool less = true,
-            bool more = true);
+            bool more = true, float h = look::kPlate, float text = look::kText);
   // True when it was changed; done: Enter was pressed in it.
   bool Text(std::string_view id, float x, float y, float w, const std::string& name, std::string& text, size_t most,
             const std::string& hint = {}, bool (*allowed)(char) = nullptr, bool secret = false, bool* done = nullptr);

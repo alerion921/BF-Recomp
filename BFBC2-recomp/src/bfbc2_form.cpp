@@ -122,15 +122,14 @@ bool Form::Button(std::string_view id, float x, float y, float w, const std::str
 }
 
 int Form::Value(std::string_view id, float x, float y, float w, const std::string& name, const std::string& value, bool less,
-                bool more) {
-  constexpr float h = look::kPlate;
+                bool more, float h, float text) {
   const bool over = Add(id, x, y, w, h, true, false), here = here_ == id;
   look::Plate(s_, x, y, w, h, here, true, over);
   const ImU32 ink = look::On(s_, here, true, false);
   const bool alone = name.empty();  // the value has the whole row
   const float vx = alone ? x : x + w * 0.5f, vw = (alone ? w : w * 0.5f) - 6;
-  look::Words(s_, x + 14, y, w * 0.5f - 18, h, Upper(name), ink);
-  look::Words(s_, vx + 24, y, vw - 48, h, Upper(value), ink, 'c');
+  look::Words(s_, x + 14, y, w * 0.5f - 18, h, Upper(name), ink, 'l', text);
+  look::Words(s_, vx + 24, y, vw - 48, h, Upper(value), ink, 'c', text);
   const auto arrow = [&](bool can, bool hot) {
     const look::Ink all = look::InkOf(s_);
     return !can ? all.faint : hot && !here ? all.orange : ink;
