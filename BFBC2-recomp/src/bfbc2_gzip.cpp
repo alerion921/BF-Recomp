@@ -309,4 +309,39 @@ bool CompressGzip(std::span<const uint8_t> input, std::vector<uint8_t>& output,
   return true;
 }
 
+bool CompressGzipWithFlags(std::span<const uint8_t> input, std::vector<uint8_t>& output,
+                           int flags, std::string& error) {
+  output.clear();
+  if (input.size() > std::numeric_limits<uint32_t>::max()) {
+    error = "gzip input exceeds the supported size";
+    return false;
+  }
+
+  size_t compressed_size = 0;
+  void* compressed = tdefl_compress_mem_to_heap(input.data(), input.size(), &compressed_size, flags);
+  if (!compressed) {
+    error = "gzip deflate payload could not be compressed";
+    return false;
+  }
+
+  const uint8_t header[kGzipHeaderSize] = {0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF};
+  output.reserve(kGzipHeaderSize + compressed_size + kGzipTrailerSize);
+  output.insert(output.end(), std::begin(header), std::end(header));
+  const auto* compressed_bytes = static_cast<const uint8_t*>(compressed);
+  output.insert(output.end(), compressed_bytes, compressed_bytes + compressed_size);
+  mz_free(compressed);
+
+  const uint32_t crc = static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, input.data(), input.size()));
+  AppendU32LittleEndian(output, crc);
+  AppendU32LittleEndian(output, static_cast<uint32_t>(input.size()));
+  return true;
+}
+
+bool CompressGzipFast(std::span<const uint8_t> input, std::vector<uint8_t>& output,
+                      std::string& error) {
+  error.clear();
+  return CompressGzipWithFlags(input, output, int(TDEFL_GREEDY_PARSING_FLAG) | 32, error);
+}
+
 }  // namespace bfbc2
+

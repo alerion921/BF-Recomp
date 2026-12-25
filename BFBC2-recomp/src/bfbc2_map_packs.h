@@ -45,6 +45,7 @@ struct Pack {
   std::filesystem::path sounds;   // streaming_sounds-00.fbrb, or empty
   std::vector<std::filesystem::path> weapons;   // async/weapon/bf1943_..-00.fbrb
   std::filesystem::path pictures;   // async/weapon/bf1943_pictures-00.fbrb: those weapons for the PC menus, or empty
+  std::vector<std::filesystem::path> armory;   // armory/{bc2,bc1,bf1943,all}-00.fbrb
   std::vector<Map> maps;
 };
 
@@ -58,7 +59,10 @@ std::string Note(const Pack& pack);
 
 // At the game's start: the maps' files under the names that the game asks for, and their list. Needs Update 3.
 void Register(rex::filesystem::IFileSystem& files, const std::filesystem::path& store, const std::filesystem::path& cache,
-              const EffectivePackageView& packages);
+              const std::filesystem::path& game_root, const EffectivePackageView& packages);
+// Whether the maps unmask the common levels' content that their own bundles tombstone and the armory's kits name, so
+// that another game's kits (bfbc2_armory.cpp) find the soldiers and weapons that they reference.
+void ShowBaseContent(bool on);
 // The maps of this run.
 const std::vector<Map>& Maps();
 const Map* Find(const std::string& id);

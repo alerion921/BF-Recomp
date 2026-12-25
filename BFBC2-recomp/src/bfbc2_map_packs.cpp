@@ -3,15 +3,28 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <mutex>
+#include <span>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <rex/filesystem/file_system.h>
 #include <rex/filesystem/mount.h>
 #include <rex/logging.h>
 
+#include "bfbc2_dbx.h"
+#include "bfbc2_fbrb.h"
+#include "bfbc2_gzip.h"
 #include "bfbc2_json.h"
 #include "bfbc2_package_manifest.h"
 
@@ -27,10 +40,20 @@ constexpr std::array<std::string_view, 7> kVoices = {"en", "de", "es", "fr", "it
 constexpr std::string_view kSounds = "streaming_sounds-00.fbrb";
 constexpr std::string_view kPictures = "bf1943_pictures-00.fbrb";
 constexpr std::string_view kMapsDevice = "\\Device\\Bfbc2MapPacks", kListDevice = "\\Device\\Bfbc2MapPackList";
+constexpr std::string_view kCleanDevice = "\\Device\\Bfbc2MapClean";
 constexpr std::string_view kListName = "GAME:\\map_packs.mft";
 
 std::vector<Map> g_maps;
 std::string g_list;
+struct MapLink {
+  std::string path;      // game:\dist\xenon\levels\<map>\level-00.fbrb
+  std::string original;  // its own bundle
+  std::string cleaned;   // its own bundle with the common entries the kits name left visible
+};
+std::vector<MapLink> g_links;
+rex::filesystem::IFileSystem* g_files = nullptr;
+bool g_base_shown = false;
+std::mutex g_links_mutex;
 
 std::string Lower(std::string text) {
   for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -43,6 +66,574 @@ std::string Upper(std::string text) {
 std::string Utf8(const fs::path& path) {
   const auto text = path.u8string();
   return {text.begin(), text.end()};
+}
+
+void PutU32(std::vector<uint8_t>& out, uint32_t value) {
+  out.push_back(static_cast<uint8_t>(value >> 24));
+  out.push_back(static_cast<uint8_t>(value >> 16));
+  out.push_back(static_cast<uint8_t>(value >> 8));
+  out.push_back(static_cast<uint8_t>(value));
+}
+
+// A custom map's level bundle is a delta over the common levels and uses tombstones to hide the base game's content
+// that it does not need. Its own soldiers still work, but the armory teams name the base soldiers and weapons too. Only
+// the common entries that the armory's references reach are unmasked; unmasking every entry makes the map load the
+// whole base game and runs the guest out of memory.
+
+enum class Layer : uint8_t { kDisc, kDlc, kMap, kArmory };
+
+constexpr size_t kNoSlot = (std::numeric_limits<size_t>::max)();
+
+struct ArchiveSlot {
+  fs::path path;
+  FbrbArchive index;
+  std::vector<uint8_t> payload;
+  bool have_index = false;
+  bool have_payload = false;
+
+  bool LoadIndex(std::string& error) {
+    if (have_index) return true;
+    if (!ReadFbrbArchiveIndex(path, index, error)) return false;
+    have_index = true;
+    return true;
+  }
+  bool LoadPayload(std::string& error) {
+    if (have_payload) return true;
+    if (!LoadIndex(error)) return false;
+    if (!ReadFbrbPayload(index, index.uncompressed_payload_size, payload, error)) return false;
+    have_payload = true;
+    return true;
+  }
+};
+
+// The armory files and the common levels below the custom maps, shared by every map's clean bundle.
+struct BaseClosure {
+  std::deque<ArchiveSlot> slots;
+  std::vector<size_t> armory;
+  size_t dlc = kNoSlot;
+  size_t disc = kNoSlot;
+};
+
+bool RegularFile(const fs::path& path) {
+  std::error_code ec;
+  return !path.empty() && fs::is_regular_file(path, ec);
+}
+
+std::string LowerText(std::string_view text) {
+  std::string out(text.size(), '\0');
+  for (size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    out[i] = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  return out;
+}
+
+std::string_view TrimView(std::string_view text) {
+  const auto space = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+  while (!text.empty() && space(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+  while (!text.empty() && space(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+  return text;
+}
+
+std::string EntryStem(std::string text) {
+  text = LowerText(text);
+  if (text.ends_with(".dbx") || text.ends_with(".res")) text.resize(text.size() - 4);
+  return text;
+}
+
+bool IsGuid(std::string_view text) {
+  if (text.size() != 36) return false;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (c != '-') return false;
+    } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsPlainResource(std::string_view type) {
+  return type == "Wave" || type == "Dx9ShaderDatabase" || type == "MeshData" || type == "GrannyAnimation" ||
+         type == "BinkMemory" || type == "TerrainHeightfield" || type == "XenonTexture";
+}
+
+uint32_t ReadBe32(const uint8_t* data) {
+  return (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) | (uint32_t(data[2]) << 8) | uint32_t(data[3]);
+}
+
+// The converter's part_of rules: a mesh or terrain partition belongs to its owning partition.
+bool MeshOwner(std::string_view stem, std::string& owner) {
+  for (size_t i = 1; i < stem.size(); ++i) {
+    const std::string_view suffix = stem.substr(i);
+    bool match = false;
+    if (suffix.starts_with("_lod")) {
+      size_t at = 4, digits = 0;
+      while (at < suffix.size() && suffix[at] >= '0' && suffix[at] <= '9') {
+        ++at;
+        ++digits;
+      }
+      match = digits != 0 && at < suffix.size() && suffix[at] == '_' && at + 1 < suffix.size();
+    } else if (suffix == "_occludermesh" || suffix == "_irradiance" || suffix.starts_with("_instancing")) {
+      match = true;
+    }
+    if (match) {
+      owner.assign(stem.substr(0, i));
+      return true;
+    }
+  }
+  return false;
+}
+
+bool TerrainOwner(std::string_view stem, std::string& owner) {
+  constexpr std::string_view prefix = "terrains/";
+  if (!stem.starts_with(prefix)) return false;
+  const size_t slash = stem.find('/', prefix.size());
+  if (slash == std::string_view::npos || slash == prefix.size()) return false;
+  const std::string_view rest = stem.substr(slash + 1);
+  for (size_t length = 1; length < rest.size(); ++length) {
+    const char c = rest[length - 1];
+    if (c == '/' || c == '.') return false;
+    const std::string_view remainder = rest.substr(length);
+    if ((!remainder.empty() && remainder.front() == '.') || remainder == "-materialmap") {
+      owner.assign(prefix);
+      owner.append(stem.substr(prefix.size(), slash - prefix.size()));
+      owner.push_back('/');
+      owner.append(rest.substr(0, length));
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PathFirst(uint8_t c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool PathRest(uint8_t c) { return PathFirst(c) || c == ' ' || c == '&' || c == '-' || c == '.' || c == '/'; }
+
+fs::path PackageFile(const EffectivePackageView& packages, std::string_view logical, const fs::path& fallback) {
+  if (const EffectivePackageSource* source = packages.Find(logical)) {
+    if (RegularFile(source->host_path)) return source->host_path;
+  }
+  return RegularFile(fallback) ? fallback : fs::path{};
+}
+
+BaseClosure BuildClosure(const std::vector<Pack>& packs, const EffectivePackageView& packages, const fs::path& game_root) {
+  BaseClosure base;
+  std::vector<fs::path> armory, all;
+  for (const Pack& pack : packs) {
+    for (const fs::path& file : pack.armory) {
+      if (!RegularFile(file)) continue;
+      const std::string key = LowerText(Utf8(file.lexically_normal()));
+      if (std::ranges::any_of(armory, [&](const fs::path& other) { return LowerText(Utf8(other.lexically_normal())) == key; })) continue;
+      armory.push_back(file);
+      if (LowerText(Utf8(file.filename())) == "all-00.fbrb") all.push_back(file);
+    }
+  }
+  // The "all" armory file holds every entry of the other sets and the team documents that name all of them.
+  if (!all.empty()) armory = std::move(all);
+  std::ranges::sort(armory, [](const fs::path& a, const fs::path& b) { return LowerText(Utf8(a)) < LowerText(Utf8(b)); });
+  for (const fs::path& file : armory) {
+    ArchiveSlot slot;
+    slot.path = file;
+    base.armory.push_back(base.slots.size());
+    base.slots.push_back(std::move(slot));
+  }
+  const auto add = [&](const fs::path& file) {
+    ArchiveSlot slot;
+    slot.path = file;
+    base.slots.push_back(std::move(slot));
+    return base.slots.size() - 1;
+  };
+  const fs::path disc = PackageFile(packages, "levels/mp_common/level-00.fbrb",
+                                    game_root / "dist" / "xenon" / "levels" / "mp_common" / "level-00.fbrb");
+  const fs::path dlc = PackageFile(packages, "levels/mp2_common/level-00.fbrb",
+                                   packages.manifest_dlc && !packages.manifest_path.empty()
+                                       ? packages.manifest_path.parent_path() / "levels" / "mp2_common" / "level-00.fbrb"
+                                       : fs::path{});
+  if (!disc.empty()) base.disc = add(disc);
+  if (!dlc.empty()) base.dlc = add(dlc);
+  return base;
+}
+
+struct RestoreSource {
+  size_t slot = kNoSlot;
+  size_t entry = kNoSlot;
+};
+
+// The converter's closure: start at every armory partition and follow DBX references and resource names through the
+// effective archive stack (armory over map over mp2_common over mp_common). The base entries this reaches that the map
+// tombstones are the ones to restore.
+bool ComputeRestorePaths(ArchiveSlot& map_slot, BaseClosure& base, std::unordered_map<std::string, RestoreSource>& restore,
+                         uint64_t& restored_bytes, std::string& error) {
+  restore.clear();
+  restored_bytes = 0;
+  error.clear();
+  for (size_t index : base.armory) {
+    if (!base.slots[index].LoadIndex(error)) return false;
+  }
+  if (base.dlc != kNoSlot && !base.slots[base.dlc].LoadIndex(error)) return false;
+  if (base.disc != kNoSlot && !base.slots[base.disc].LoadIndex(error)) return false;
+
+  struct Item {
+    Layer layer;
+    size_t slot;
+    size_t entry;
+  };
+  const size_t map_slot_index = base.slots.size();
+  std::unordered_map<std::string, Item> effective;
+  const auto add_archive = [&](Layer layer, size_t slot, const FbrbArchive& archive) {
+    for (size_t i = 0; i < archive.entries.size(); ++i) {
+      const FbrbEntry& entry = archive.entries[i];
+      if (!entry.active) continue;
+      effective[LowerText(entry.path)] = Item{layer, slot, i};
+    }
+  };
+  if (base.disc != kNoSlot) add_archive(Layer::kDisc, base.disc, base.slots[base.disc].index);
+  if (base.dlc != kNoSlot) add_archive(Layer::kDlc, base.dlc, base.slots[base.dlc].index);
+  add_archive(Layer::kMap, map_slot_index, map_slot.index);
+  for (size_t slot : base.armory) add_archive(Layer::kArmory, slot, base.slots[slot].index);
+
+  std::unordered_set<std::string> tombstones;
+  for (const FbrbEntry& entry : map_slot.index.entries) {
+    if (!entry.active) tombstones.insert(LowerText(entry.path));
+  }
+  if (tombstones.empty()) return true;
+
+  std::unordered_map<std::string, std::vector<std::string>> stems;
+  stems.reserve(effective.size());
+  for (const auto& [name, item] : effective) {
+    (void)item;
+    stems[EntryStem(name)].push_back(name);
+  }
+
+  std::unordered_map<std::string, std::unordered_set<std::string>> parts;
+  for (const auto& [stem, names] : stems) {
+    (void)names;
+    std::string owner;
+    if (MeshOwner(stem, owner)) parts[owner].insert(stem);
+    if (TerrainOwner(stem, owner)) parts[owner].insert(stem);
+  }
+
+  std::deque<std::string> todo;
+  for (size_t slot : base.armory) {
+    for (const FbrbEntry& entry : base.slots[slot].index.entries) {
+      if (entry.active) todo.push_back(EntryStem(entry.path));
+    }
+  }
+  std::unordered_set<std::string> seen;
+  while (!todo.empty()) {
+    std::string stem = std::move(todo.back());
+    todo.pop_back();
+    if (seen.contains(stem)) continue;
+    const auto found_stem = stems.find(stem);
+    if (found_stem == stems.end()) continue;
+    seen.insert(stem);
+    if (const auto found_parts = parts.find(stem); found_parts != parts.end()) {
+      for (const std::string& child : found_parts->second) {
+        if (!seen.contains(child)) todo.push_back(child);
+      }
+    }
+    for (const std::string& name : found_stem->second) {
+      const Item item = effective.find(name)->second;
+      ArchiveSlot& slot = item.slot == map_slot_index ? map_slot : base.slots[item.slot];
+      const FbrbEntry& entry = slot.index.entries[item.entry];
+      if ((item.layer == Layer::kDlc || item.layer == Layer::kDisc) && tombstones.contains(name)) {
+        if (restore.emplace(name, RestoreSource{item.slot, item.entry}).second) restored_bytes += entry.payload_size;
+      }
+      if (!name.ends_with(".dbx") && !name.ends_with(".res")) continue;
+      if (!slot.LoadPayload(error)) return false;
+      if (uint64_t(entry.payload_offset) + entry.payload_size > slot.payload.size()) {
+        error = "the payload of '" + entry.path + "' is outside '" + Utf8(slot.path) + "'";
+        return false;
+      }
+      static constexpr uint8_t kEmptyByte = 0;
+      const uint8_t* data = slot.payload.empty() ? &kEmptyByte : slot.payload.data() + entry.payload_offset;
+      const size_t size = entry.payload_size;      if (name.ends_with(".dbx")) {
+        DbxDocument document;
+        std::string parse_error;
+        if (!ParseDbx(std::span<const uint8_t>(data, size), document, parse_error)) {
+          error = "cannot read '" + entry.path + "' from '" + Utf8(slot.path) + "': " + parse_error;
+          return false;
+        }
+        for (const DbxNode& node : document.nodes) {
+          for (const DbxAttribute& attribute : node.attributes) {
+            if (document.String(attribute.name_index) != "ref") continue;
+            const std::string_view raw = document.String(attribute.value_index);
+            size_t at = 0;
+            while (at <= raw.size()) {
+              const size_t comma = raw.find(',', at);
+              const std::string_view token = TrimView(raw.substr(at, comma == std::string_view::npos ? std::string_view::npos : comma - at));
+              if (!token.empty() && LowerText(token) != "null") {
+                const size_t slash = token.rfind('/');
+                std::string target = slash == std::string_view::npos ? stem : LowerText(token.substr(0, slash));
+                if (!target.empty() && !seen.contains(target)) todo.push_back(std::move(target));
+              }
+              if (comma == std::string_view::npos) break;
+              at = comma + 1;
+            }
+          }
+        }
+        continue;
+      }
+      const auto add_target = [&](std::string target) {
+        if (!target.empty() && !seen.contains(target)) todo.push_back(std::move(target));
+      };
+      if (size >= 8 && std::memcmp(data, "{binary}", 8) == 0) {
+        if (size < 24) continue;
+        const uint32_t area = ReadBe32(data + 16);
+        const uint32_t count = ReadBe32(data + 20);
+        const uint64_t start = 24 + uint64_t(count) * 4;
+        const uint64_t end = 24 + uint64_t(area);
+        if (start > end || end > size) continue;
+        const size_t start_at = static_cast<size_t>(start);
+        const size_t end_at = static_cast<size_t>(end);
+        size_t chunk = start_at;
+        for (size_t at = start_at; at <= end_at; ++at) {
+          if (at != end_at && data[at] != 0) continue;
+          if (at > chunk) {
+            const std::string_view raw(reinterpret_cast<const char*>(data + chunk), at - chunk);
+            if (raw.find('/') != std::string_view::npos) {
+              size_t token_at = 0;
+              while (token_at <= raw.size()) {
+                const size_t comma = raw.find(',', token_at);
+                const std::string token = LowerText(TrimView(raw.substr(token_at, comma == std::string_view::npos ? std::string_view::npos : comma - token_at)));
+                if (!token.empty()) {
+                  const size_t slash = token.rfind('/');
+                  if (slash != std::string::npos) {
+                    const std::string path = token.substr(0, slash);
+                    const std::string_view last = std::string_view(token).substr(slash + 1);
+                    if (!path.empty()) {
+                      if (IsGuid(last)) add_target(path);
+                      else add_target(EntryStem(token));
+                    }
+                  }
+                }
+                if (comma == std::string_view::npos) break;
+                token_at = comma + 1;
+              }
+            }
+          }
+          chunk = at + 1;
+        }
+      } else if (!IsPlainResource(entry.resource_type)) {
+        for (size_t at = 0; at < size;) {
+          if (!PathFirst(data[at])) {
+            ++at;
+            continue;
+          }
+          const size_t limit = (std::min)(size, at + 201);
+          size_t end = at + 1;
+          while (end < limit && PathRest(data[end])) ++end;
+          if (end - (at + 1) < 4) {
+            ++at;
+            continue;
+          }
+          bool slash = false;
+          for (size_t k = at; k < end; ++k) {
+            if (data[k] == '/') {
+              slash = true;
+              break;
+            }
+          }
+          if (slash) add_target(EntryStem(std::string(reinterpret_cast<const char*>(data + at), end - at)));
+          at = end;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool CleanLevel(const fs::path& source, const fs::path& folder, const std::string& level, BaseClosure& base, fs::path& clean,
+                std::string& error) {
+  clean.clear();
+  error.clear();
+  std::error_code ec;
+  const uintmax_t source_size = fs::file_size(source, ec);
+  if (ec) {
+    error = "cannot inspect '" + Utf8(source) + "'";
+    return false;
+  }
+  const auto source_time = fs::last_write_time(source, ec);
+  if (ec) {
+    error = "cannot inspect the time of '" + Utf8(source) + "'";
+    return false;
+  }
+  uint64_t fingerprint = 14695981039346656037ULL;
+  const auto mix = [&fingerprint](uint64_t value) {
+    fingerprint ^= value;
+    fingerprint *= 1099511628211ULL;
+  };
+  const auto mix_text = [&mix](std::string_view text) {
+    mix(text.size());
+    for (const unsigned char c : text) mix(c);
+  };
+  // Change when the restoration logic changes so old clean bundles are not reused.
+  mix(4);
+  mix(source_size);
+  mix(static_cast<uint64_t>(source_time.time_since_epoch().count()));
+  for (const ArchiveSlot& slot : base.slots) {
+    std::error_code slot_error;
+    const uintmax_t size = fs::file_size(slot.path, slot_error);
+    if (slot_error) {
+      error = "cannot inspect '" + Utf8(slot.path) + "'";
+      return false;
+    }
+    const auto time = fs::last_write_time(slot.path, slot_error);
+    if (slot_error) {
+      error = "cannot inspect the time of '" + Utf8(slot.path) + "'";
+      return false;
+    }
+    mix(size);
+    mix(static_cast<uint64_t>(time.time_since_epoch().count()));
+    mix_text(LowerText(Utf8(slot.path)));
+  }
+  char name[96];
+  std::snprintf(name, sizeof(name), "clean-%s-%016llx.fbrb", level.c_str(), static_cast<unsigned long long>(fingerprint));
+  const fs::path cached = folder / name;
+  if (fs::is_regular_file(cached, ec) && fs::file_size(cached, ec) > 12) {
+    clean = cached;
+    return true;
+  }
+  REXLOG_INFO("[Maps] '{}': preparing the common entries its kits name", level);
+
+  ArchiveSlot map_slot;
+  map_slot.path = source;
+  if (!ReadFbrbArchiveIndex(source, map_slot.index, error)) return false;
+  map_slot.have_index = true;
+  const bool tombstones = std::ranges::any_of(map_slot.index.entries, [](const FbrbEntry& entry) { return entry.active == 0; });
+  if (!tombstones) return false;
+
+  std::unordered_map<std::string, RestoreSource> restore;
+  uint64_t restored_bytes = 0;
+  if (!ComputeRestorePaths(map_slot, base, restore, restored_bytes, error)) return false;
+  if (restore.empty()) return false;
+
+  if (!map_slot.LoadPayload(error)) return false;
+  std::vector<uint8_t> payload = std::move(map_slot.payload);
+  if (uint64_t(payload.size()) + restored_bytes > std::numeric_limits<uint32_t>::max()) {
+    error = "the restored payload of '" + Utf8(source) + "' is too large";
+    return false;
+  }
+  payload.reserve(static_cast<size_t>(uint64_t(payload.size()) + restored_bytes));
+
+  std::vector<uint8_t> strings;
+  std::unordered_map<std::string, uint32_t> offsets;
+  const auto intern = [&](const std::string& value, uint32_t& offset) {
+    const auto found = offsets.find(value);
+    if (found != offsets.end()) {
+      offset = found->second;
+      return true;
+    }
+    offset = static_cast<uint32_t>(strings.size());
+    strings.insert(strings.end(), value.begin(), value.end());
+    strings.push_back(0);
+    offsets.emplace(value, offset);
+    return true;
+  };
+  struct Row {
+    uint32_t path, active, payload, size, alternate, type;
+  };
+  std::vector<Row> rows;
+  rows.reserve(map_slot.index.entries.size());
+  for (const FbrbEntry& entry : map_slot.index.entries) {
+    Row row{};
+    const auto restored = entry.active ? restore.end() : restore.find(LowerText(entry.path));
+    if (restored == restore.end()) {
+      intern(entry.path, row.path);
+      intern(entry.resource_type, row.type);
+      row.active = entry.active;
+      row.payload = entry.payload_offset;
+      row.size = entry.payload_size;
+      row.alternate = entry.alternate_size;
+      rows.push_back(row);
+      continue;
+    }
+    const RestoreSource origin = restored->second;
+    ArchiveSlot& origin_slot = base.slots[origin.slot];
+    if (!origin_slot.LoadPayload(error)) return false;
+    const FbrbEntry& origin_entry = origin_slot.index.entries[origin.entry];
+    if (uint64_t(origin_entry.payload_offset) + origin_entry.payload_size > origin_slot.payload.size()) {
+      error = "the payload of '" + origin_entry.path + "' is outside '" + Utf8(origin_slot.path) + "'";
+      return false;
+    }
+    intern(origin_entry.path, row.path);
+    intern(origin_entry.resource_type, row.type);
+    row.active = kFbrbActiveEntry;
+    row.payload = static_cast<uint32_t>(payload.size());
+    row.size = origin_entry.payload_size;
+    row.alternate = origin_entry.alternate_size;
+    const auto begin = origin_slot.payload.begin() + origin_entry.payload_offset;
+    payload.insert(payload.end(), begin, begin + origin_entry.payload_size);
+    rows.push_back(row);
+  }
+  std::vector<uint8_t> metadata;
+  metadata.reserve(8 + strings.size() + 4 + rows.size() * 24 + 5);
+  PutU32(metadata, kFbrbVersion);
+  PutU32(metadata, static_cast<uint32_t>(strings.size()));
+  metadata.insert(metadata.end(), strings.begin(), strings.end());
+  PutU32(metadata, static_cast<uint32_t>(rows.size()));
+  for (const Row& row : rows) {
+    PutU32(metadata, row.path);
+    PutU32(metadata, row.active);
+    PutU32(metadata, row.payload);
+    PutU32(metadata, row.size);
+    PutU32(metadata, row.alternate);
+    PutU32(metadata, row.type);
+  }
+  metadata.push_back(1);
+  PutU32(metadata, static_cast<uint32_t>(payload.size()));
+  std::vector<uint8_t> compressed;
+  std::string gzip_error;
+  if (!CompressGzip(metadata, compressed, gzip_error)) {
+    error = "cannot compress its bundle: " + gzip_error;
+    return false;
+  }
+  std::vector<uint8_t> compressed_payload;
+  if (!CompressGzipFast(payload, compressed_payload, gzip_error)) {
+    error = "cannot compress its bundle payload: " + gzip_error;
+    return false;
+  }
+  std::vector<uint8_t>().swap(payload);
+
+  fs::create_directories(folder, ec);
+  if (ec) {
+    error = "cannot create '" + Utf8(folder) + "'";
+    return false;
+  }
+  const fs::path temporary = cached.string() + ".tmp";
+  std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    error = "cannot write '" + Utf8(temporary) + "'";
+    return false;
+  }
+  const std::array<uint8_t, 4> magic = {'F', 'b', 'R', 'B'};
+  out.write(reinterpret_cast<const char*>(magic.data()), magic.size());
+  std::array<uint8_t, 4> size_bytes = {static_cast<uint8_t>(compressed.size() >> 24), static_cast<uint8_t>(compressed.size() >> 16),
+                                        static_cast<uint8_t>(compressed.size() >> 8), static_cast<uint8_t>(compressed.size())};
+  out.write(reinterpret_cast<const char*>(size_bytes.data()), size_bytes.size());
+  out.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+  out.write(reinterpret_cast<const char*>(compressed_payload.data()), static_cast<std::streamsize>(compressed_payload.size()));
+  out.close();
+  if (!out) {
+    fs::remove(temporary, ec);
+    error = "cannot write the payload of '" + Utf8(cached) + "'";
+    return false;
+  }
+  fs::rename(temporary, cached, ec);
+  if (ec) {
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
+    error = "cannot save '" + Utf8(cached) + "' (" + ec.message() + ")";
+    return false;
+  }
+  REXLOG_INFO("[Maps] '{}': shows {} common entries ({:.1f} MB) that its tombstones hid for the kits", level, restore.size(),
+              double(restored_bytes) / (1024.0 * 1024.0));
+  clean = cached;
+  return true;
 }
 
 // As the host page and its server take a map (bfbc2_host.cpp).
@@ -59,6 +650,11 @@ bool OwnLevel(std::string_view id) {
 bool PackWeapon(const std::string& file) {
   constexpr std::string_view end = "-00.fbrb";
   return (file.starts_with("bf1943_") || file.starts_with("bfbc1_")) && file.ends_with(end) && file.size() < 64 &&
+         std::ranges::all_of(file.substr(0, file.size() - end.size()), [](unsigned char c) { return std::islower(c) || std::isdigit(c) || c == '_'; });
+}
+bool PackArmory(const std::string& file) {
+  constexpr std::string_view end = "-00.fbrb";
+  return file.ends_with(end) && file.size() > end.size() && file.size() < 64 &&
          std::ranges::all_of(file.substr(0, file.size() - end.size()), [](unsigned char c) { return std::islower(c) || std::isdigit(c) || c == '_'; });
 }
 
@@ -153,6 +749,15 @@ Pack Look(const fs::path& folder) {
   for (const fs::path& weapon : pack.weapons) {
     if (Lower(Utf8(weapon.filename())) == kPictures) pack.pictures = weapon;
   }
+  for (const fs::path& at : {folder / "armory", folder / "dist" / "xenon" / "armory"}) {
+    if (!pack.armory.empty()) break;
+    std::error_code none;
+    for (fs::directory_iterator it(at, none), end; !none && it != end; it.increment(none)) {
+      std::error_code one;
+      if (PackArmory(Lower(Utf8(it->path().filename()))) && it->is_regular_file(one)) pack.armory.push_back(it->path());
+    }
+  }
+  std::ranges::sort(pack.armory);
   pack.name = Clean(note["name"].text, 48);
   pack.id = Lower(note["id"].text);
   std::erase_if(pack.id, [](unsigned char c) { return !std::isalnum(c) && c != '_' && c != '-'; });
@@ -193,7 +798,14 @@ const Map* Find(const std::string& id) {
 }
 const std::string& List() { return g_list; }
 
-void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const fs::path& cache, const EffectivePackageView& packages) {
+void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const fs::path& cache, const fs::path& game_root,
+              const EffectivePackageView& packages) {
+  {
+    std::lock_guard lock(g_links_mutex);
+    g_links.clear();
+    g_files = &files;
+    g_base_shown = false;
+  }
   g_maps.clear();
   g_list.clear();
   const std::vector<Pack> packs = Installed(store);
@@ -220,6 +832,20 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   const auto has = [&](std::string_view path) { return packages.Find(path) != nullptr; };
   if (!has("levels/bc1_oasis_cq/level-00.fbrb")) REXLOG_WARN("[Maps] this Update 3 has no Oasis: its common bundles may be missing too");
   if (!mount(kMapsDevice, store)) return;
+  const fs::path clean_folder = cache / "bfbc2_map_packs" / "clean";
+  bool clean_ready = false;
+  BaseClosure base;
+  if (std::ranges::any_of(packs, [](const Pack& pack) { return !pack.armory.empty(); })) {
+    std::error_code ec;
+    fs::create_directories(clean_folder, ec);
+    clean_ready = !ec && mount(kCleanDevice, clean_folder);
+    if (clean_ready) {
+      base = BuildClosure(packs, packages, game_root);
+      if (base.armory.empty()) REXLOG_WARN("[Maps] none of the installed armory bundles can be read");
+      if (base.disc == kNoSlot) REXLOG_WARN("[Maps] cannot find the disc common level bundle for the kit sets under '{}'", Utf8(game_root));
+      if (base.dlc == kNoSlot) REXLOG_WARN("[Maps] cannot find the Update 3 common level bundle for the kit sets");
+    }
+  }
 
   std::string list = "Signature " + std::string(40, '0') + "\r\n";
   std::vector<Map> maps;
@@ -249,14 +875,31 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
       std::string inside = Utf8(map.folder.lexically_relative(store)), lines;
       std::ranges::replace(inside, '/', '\\');
       const std::string level = Lower(map.id);
+      fs::path clean;
+      if (!pack.armory.empty() && clean_ready) {
+        std::string clean_error;
+        if (!CleanLevel(map.folder / kBundles[0], clean_folder, level, base, clean, clean_error) && !clean_error.empty()) {
+          REXLOG_WARN("[Maps] cannot show the base game's content under '{}': {}", map.id, clean_error);
+        }
+      }
+      MapLink level_link;
       bool ok = true;
       for (const std::string_view bundle : kBundles) {
         std::error_code ec;
         if (!fs::is_regular_file(map.folder / bundle, ec)) continue;
         const std::string name = "levels/" + level + "/" + std::string(bundle);
-        ok &= link("game:\\dist\\xenon\\levels\\" + level + "\\" + std::string(bundle), std::string(kMapsDevice) + "\\" + inside + "\\" + std::string(bundle));
+        const std::string guest = "game:\\dist\\xenon\\levels\\" + level + "\\" + std::string(bundle);
+        const std::string original = std::string(kMapsDevice) + "\\" + inside + "\\" + std::string(bundle);
+        ok &= link(guest, original);
         lines += "BundleSource game:" + name + "\r\n";
-        if (bundle == "level-00.fbrb") lines += "BundleTarget game:armory/level-00.fbrb\r\n";
+        if (bundle == "level-00.fbrb") {
+          lines += "BundleTarget game:armory/level-00.fbrb\r\n";
+          if (!clean.empty()) {
+            level_link.path = guest;
+            level_link.original = original;
+            level_link.cleaned = std::string(kCleanDevice) + "\\" + Utf8(clean.filename());
+          }
+        }
         lines += "BundleTarget game:" + name + "\r\n";
         if (!map.common) continue;
         lines += "BundleTarget package:levels/mp2_common/" + std::string(bundle) + "\r\n";
@@ -264,6 +907,10 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
         if (bundle != "terrain-00.fbrb") lines += "BundleTarget game:levels/mp_common/" + std::string(bundle) + "\r\n";
       }
       if (!ok) continue;
+      if (!level_link.cleaned.empty()) {
+        std::lock_guard lock(g_links_mutex);
+        g_links.push_back(std::move(level_link));
+      }
       for (const std::string_view language : kVoices) {
         const std::string voice = "/vo/" + std::string(language) + "-00.fbrb\r\n";
         lines += "BundleSource game:levels/" + level + voice + "BundleTarget package:levels/mp2_common" + voice +
@@ -295,6 +942,30 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   g_maps = std::move(maps);
   g_list = kListName;
   for (const Pack& pack : packs) REXLOG_INFO("[Maps] pack '{}' ({} maps, {} weapons) from '{}'", pack.name, pack.maps.size(), pack.weapons.size(), Utf8(pack.folder));
+  size_t cleaned = 0;
+  {
+    std::lock_guard lock(g_links_mutex);
+    cleaned = g_links.size();
+  }
+  if (cleaned) REXLOG_INFO("[Maps] {} custom maps can show the common levels under their own when another kit set is chosen", cleaned);
+}
+
+void ShowBaseContent(bool on) {
+  std::lock_guard lock(g_links_mutex);
+  if (!g_files || g_links.empty() || g_base_shown == on) {
+    g_base_shown = on;
+    return;
+  }
+  for (const MapLink& level : g_links) {
+    auto unlinked = g_files->Unlink(level.path);
+    (void)unlinked;
+    auto result = g_files->Link(level.path, on ? level.cleaned : level.original);
+    if (!result) {
+      REXLOG_WARN("[Maps] cannot point '{}' to '{}': {}", level.path, on ? level.cleaned : level.original, result.error().GetDescription());
+    }
+  }
+  g_base_shown = on;
+  REXLOG_INFO("[Maps] {} base game content under the custom maps", on ? "showing" : "hiding");
 }
 
 }  // namespace bfbc2::map_packs

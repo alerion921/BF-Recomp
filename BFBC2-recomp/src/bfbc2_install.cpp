@@ -934,6 +934,15 @@ void InstallMaps(const map_packs::Pack& from, Found& found) {
           if (ec) Fail("Cannot copy " + Utf8(weapon) + " (" + ec.message() + ").");
         }
       }
+      if (!pack.armory.empty()) {
+        Say("Installing the maps' kits");
+        const fs::path armory = incoming / "armory";
+        fs::create_directories(armory, ec);
+        for (const fs::path& file : pack.armory) {
+          fs::copy_file(file, armory / file.filename(), fs::copy_options::overwrite_existing, ec);
+          if (ec) Fail("Cannot copy " + Utf8(file) + " (" + ec.message() + ").");
+        }
+      }
       const std::string note = map_packs::Note(pack);
       WriteFile(incoming / "pack.json", note.data(), note.size());
     } catch (...) {

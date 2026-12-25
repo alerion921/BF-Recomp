@@ -21,5 +21,6 @@ bool DecompressConcatenatedGzip(std::span<const uint8_t> input,
                                 std::vector<uint8_t>& output,
                                 std::string& error);
 bool CompressGzip(std::span<const uint8_t> input, std::vector<uint8_t>& output, std::string& error);
+bool CompressGzipFast(std::span<const uint8_t> input, std::vector<uint8_t>& output, std::string& error);
 
 }  // namespace bfbc2

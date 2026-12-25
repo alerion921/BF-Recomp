@@ -127,6 +127,7 @@ void Install(rex::filesystem::IFileSystem& files, const fs::path& cache, const f
   std::error_code ec;
   fs::create_directories(g_cache, ec);
   WriteSelected(g_current);
+  map_packs::ShowBaseContent(g_current != "maps");
 
   rex::filesystem::MountEntry entry;
   entry.path = kArmoryDevice;
@@ -166,6 +167,7 @@ void Select(std::string_view id) {
   if (next != "maps" && next != "bc2" && next != "bc1" && next != "bf1943" && next != "all") next = "maps";
   g_current = next;
   GetUiBridge().kit_set.store(kits::SetNumber(g_current), std::memory_order_relaxed);
+  map_packs::ShowBaseContent(g_current != "maps");
   if (g_cache.empty()) return;
   WriteSelected(g_current);
 }

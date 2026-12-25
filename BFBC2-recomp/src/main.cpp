@@ -628,7 +628,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
   if (!bfbc2::RegisterPackageManifestAliases(files, game_root, paths.user_root.Get(),
           paths.cache_root.Get(), has_module, &package_view_))
     return fail("Cannot register BFBC2 package-manifest aliases");
-  bfbc2::map_packs::Register(files, bfbc2::install::GetLayout().maps, paths.cache_root.Get(), package_view_);
+  bfbc2::map_packs::Register(files, bfbc2::install::GetLayout().maps, paths.cache_root.Get(), game_root, package_view_);
   bfbc2::armory::Install(files, paths.cache_root.Get(), bfbc2::install::GetLayout().maps, package_view_);
   if (bfbc2::host::ServerMode()) bfbc2::armory::Select(bfbc2::host::ServerPlan().weapons);
   bfbc2::RegisterPsRestored(files, game_root, paths.user_root.Get(), package_view_);
