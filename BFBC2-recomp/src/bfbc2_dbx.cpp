@@ -349,4 +349,143 @@ bool ParseDbx(std::span<const uint8_t> input, DbxDocument &document,
   return true;
 }
 
+namespace {
+
+void PutU32BigEndian(std::vector<uint8_t> &out, uint32_t value) {
+  out.push_back(static_cast<uint8_t>(value >> 24));
+  out.push_back(static_cast<uint8_t>(value >> 16));
+  out.push_back(static_cast<uint8_t>(value >> 8));
+  out.push_back(static_cast<uint8_t>(value));
+}
+
+void PutUleb128(std::vector<uint8_t> &out, uint64_t value) {
+  do {
+    uint8_t byte = static_cast<uint8_t>(value & 0x7F);
+    value >>= 7;
+    if (value != 0) byte |= 0x80;
+    out.push_back(byte);
+  } while (value != 0);
+}
+
+}  // namespace
+
+bool WriteDbx(const DbxDocument &document, std::vector<uint8_t> &output,
+              std::string &error) {
+  error.clear();
+  std::vector<uint8_t> blob;
+  std::vector<uint8_t> offsets;
+  for (const std::string &text : document.strings) {
+    if (blob.size() > std::numeric_limits<uint32_t>::max() ||
+        offsets.size() / 4 > std::numeric_limits<uint32_t>::max()) {
+      error = "DBX string table is too large";
+      return false;
+    }
+    PutU32BigEndian(offsets, static_cast<uint32_t>(blob.size()));
+    blob.insert(blob.end(), text.begin(), text.end());
+    blob.push_back(0);
+  }
+  const uint64_t area_size = uint64_t(offsets.size()) + blob.size();
+  if (area_size > std::numeric_limits<uint32_t>::max() ||
+      document.strings.size() > std::numeric_limits<uint32_t>::max()) {
+    error = "DBX string table is too large";
+    return false;
+  }
+
+  std::vector<uint8_t> body;
+  const auto write_node = [&](const auto &self, uint32_t index, uint32_t depth) -> bool {
+    if (index >= document.nodes.size()) {
+      error = "DBX node index is outside the document";
+      return false;
+    }
+    if (depth > 256) {
+      error = "DBX container depth is too deep";
+      return false;
+    }
+    const DbxNode &node = document.nodes[index];
+    PutUleb128(body, node.tag_index);
+    if (node.tag_index == 0) {
+      error = "DBX node has closing tag zero";
+      return false;
+    }
+    const uint8_t kind = node.descriptor >> 4;
+    if (node.attributes.size() > 15) {
+      error = "DBX node has more than 15 attributes";
+      return false;
+    }
+    body.push_back(static_cast<uint8_t>((kind << 4) | node.attributes.size()));
+    for (const DbxAttribute &attribute : node.attributes) {
+      PutUleb128(body, attribute.name_index);
+      PutUleb128(body, attribute.value_index);
+    }
+    switch (kind) {
+      case 0xA: {
+        const auto *container = std::get_if<DbxContainerValue>(&node.value);
+        if (!container) {
+          error = "DBX container node has another value";
+          return false;
+        }
+        body.push_back(container->marker);
+        for (uint32_t child : container->children) {
+          if (!self(self, child, depth + 1)) return false;
+        }
+        body.push_back(0);
+        return true;
+      }
+      case 0x2: {
+        const auto *text = std::get_if<DbxTextValue>(&node.value);
+        if (!text) {
+          error = "DBX text node has another value";
+          return false;
+        }
+        PutUleb128(body, text->string_index);
+        return true;
+      }
+      case 0x7: {
+        const auto *numeric = std::get_if<DbxNumericArrayValue>(&node.value);
+        if (!numeric) {
+          error = "DBX numeric node has another value";
+          return false;
+        }
+        if (numeric->bytes.size() != numeric->count * numeric->element_width) {
+          error = "DBX numeric array has inconsistent length";
+          return false;
+        }
+        PutUleb128(body, numeric->count);
+        PutUleb128(body, numeric->element_width);
+        body.insert(body.end(), numeric->bytes.begin(), numeric->bytes.end());
+        return true;
+      }
+      case 0x6: {
+        const auto *byte = std::get_if<DbxByteValue>(&node.value);
+        if (!byte) {
+          error = "DBX byte node has another value";
+          return false;
+        }
+        body.push_back(byte->marker);
+        body.push_back(byte->value);
+        return true;
+      }
+      default:
+        error = "DBX node kind cannot be written";
+        return false;
+    }
+  };
+  for (uint32_t root : document.roots) {
+    if (!write_node(write_node, root, 0)) return false;
+  }
+
+  std::vector<uint8_t> made;
+  made.reserve(24 + static_cast<size_t>(area_size) + body.size());
+  made.insert(made.end(), {0x7B, 0x62, 0x69, 0x6E, 0x61, 0x72, 0x79, 0x7D});
+  PutU32BigEndian(made, static_cast<uint32_t>(24 + area_size));
+  PutU32BigEndian(made, document.opaque_header_word);
+  PutU32BigEndian(made, static_cast<uint32_t>(area_size));
+  PutU32BigEndian(made, static_cast<uint32_t>(document.strings.size()));
+  made.insert(made.end(), offsets.begin(), offsets.end());
+  made.insert(made.end(), blob.begin(), blob.end());
+  made.insert(made.end(), body.begin(), body.end());
+  output = std::move(made);
+  return true;
+}
+
 } // namespace bfbc2

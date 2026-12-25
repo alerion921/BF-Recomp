@@ -4,8 +4,12 @@
 // which the menus and the HUD take names, pictures and the words of the kill messages, does not know them: here is what
 // they are called, and which of the game's own weapons lends its numbers (damage, accuracy, rate of fire). Their
 // pictures come with the pack (async/weapon/bf1943_pictures-00.fbrb).
+//
+// The stock weapons that the converted BF1943 teams carry and the Vietnam weapons/items of the NAM DLC are named and
+// pictured here too: the game's list does not reliably know their display names or their icon files.
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -15,6 +19,24 @@ namespace bfbc2::pack_weapons {
 struct Weapon {
   std::string_view id, name, like;
 };
+
+inline std::string Lower(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) out += c >= 'A' && c <= 'Z' ? char(c + 32) : c;
+  return out;
+}
+
+inline bool ContainsToken(const std::string& text, std::string_view token) {
+  if (token.empty()) return false;
+  for (size_t at = text.find(token); at != std::string::npos; at = text.find(token, at + 1)) {
+    const bool left = at == 0 || text[at - 1] == '/' || text[at - 1] == '_' || text[at - 1] == '\\';
+    const size_t end = at + token.size();
+    const bool right = end == text.size() || text[end] == '/' || text[end] == '.' || text[end] == '\\';
+    if (left && right) return true;
+  }
+  return false;
+}
 
 inline const Weapon* Find(std::string_view id) {
   static constexpr Weapon kWeapons[] = {
@@ -35,19 +57,144 @@ inline const Weapon* Find(std::string_view id) {
       {"US_Pineapple", "MK 2 GRENADE", "HG-2"},
       {"JAP_Type97", "TYPE 97 GRENADE", "HG-2"},
   };
-  const auto it = std::ranges::find(kWeapons, id, &Weapon::id);
-  return it == std::end(kWeapons) ? nullptr : it;
+  // A converted soldier refers to its weapon by the id the map conversion tool wrote; the armory repair renames those
+  // to the pack ids, but a few alternate spellings remain in the bundles.
+  static constexpr Weapon kAlternates[] = {
+      {"PowerTool", "WRENCH", "PWR-700"},
+      {"Expack", "EXPLOSIVES", "DTN-4"},
+      {"US_Pineapple_Gren", "MK 2 GRENADE", "HG-2"},
+      {"Type5_rgl", "RIFLE GRENADE", "40mmgl"},
+  };
+  const std::string key = Lower(id);
+  for (const Weapon& weapon : kWeapons) {
+    if (key == Lower(weapon.id)) return &weapon;
+  }
+  for (const Weapon& weapon : kAlternates) {
+    if (key == Lower(weapon.id)) return &weapon;
+  }
+  // Path and reference forms such as beach/m1garand/m1garand/... or objects/weapons/handheld/us_riflegrenade.
+  for (const Weapon& weapon : kWeapons) {
+    if (ContainsToken(key, Lower(weapon.id))) return &weapon;
+  }
+  for (const Weapon& weapon : kAlternates) {
+    if (ContainsToken(key, Lower(weapon.id))) return &weapon;
+  }
+  return nullptr;
 }
+
+// Names and icons for weapons and items that the game's list cannot name or picture. The key is matched case
+// insensitively against the id, and then as a path token (which covers the converted teams' reference strings). The
+// `data` id is what the game's weapon list should be asked for its numbers.
+struct Alias {
+  std::string_view key, name, picture, data;
+};
+
+inline const Alias* FindAlias(std::string_view id) {
+  static constexpr Alias kAliases[] = {
+      // The stock weapons of the converted BF1943 teams (their beach references resolve to these stock ids).
+      {"M1Garand", "M1 GARAND", "awards/images/weapons/size2/m1garand", "M1Garand"},
+      {"M1Garand_Assault", "M1 GARAND", "awards/images/weapons/size2/m1garand", "M1Garand_Assault"},
+      {"Thompson", "M1A1 THOMPSON", "awards/images/weapons/size2/m1a1thompson", "Thompson"},
+      {"Thompson_Assault", "M1A1 THOMPSON", "awards/images/weapons/size2/m1a1thompson", "Thompson_Assault"},
+      {"M1911A1", "M1911", "awards/images/weapons/size2/m1911colt45", "M1911A1"},
+      // Vietnam weapons: the armory's internal object ids and the catalog keys their Name fields use.
+      {"NAM_shg_870", "870MCS", "awards/images/weapons/vietnam/size2/870mcs", "870MCS"},
+      {"NAM_shg_870_Frag", "870MCS", "awards/images/weapons/vietnam/size2/870mcs", "870MCS"},
+      {"NAM_shg_870_Slug", "870MCS", "awards/images/weapons/vietnam/size2/870mcs", "870MCS"},
+      {"870MCS", "870MCS", "awards/images/weapons/vietnam/size2/870mcs", "870MCS"},
+      {"NAM_rif_AK47", "AK-47", "awards/images/weapons/vietnam/size2/ak47", "AK47V"},
+      {"AK47V", "AK-47", "awards/images/weapons/vietnam/size2/ak47", "AK47V"},
+      {"NAM_rif_M14", "M14", "awards/images/weapons/vietnam/size2/m14", "M14V"},
+      {"M14V", "M14", "awards/images/weapons/vietnam/size2/m14", "M14V"},
+      {"NAM_rif_M16A1", "M16A1", "awards/images/weapons/vietnam/size2/m16", "M16A1V"},
+      {"M16A1V", "M16A1", "awards/images/weapons/vietnam/size2/m16", "M16A1V"},
+      {"NAM_rif_M1Garand", "GARAND", "awards/images/weapons/vietnam/size2/m1_garand", "Garand"},
+      {"Garand", "GARAND", "awards/images/weapons/vietnam/size2/m1_garand", "Garand"},
+      {"NAM_smg_M1A1", "M1A1 THOMPSON", "awards/images/weapons/vietnam/size2/m1a2_thompson", "M1A1 Thompson"},
+      {"M1A1 Thompson", "M1A1 THOMPSON", "awards/images/weapons/vietnam/size2/m1a2_thompson", "M1A1 Thompson"},
+      {"NAM_smg_PPSh", "PPSh", "awards/images/weapons/vietnam/size2/ppsh", "PPShV"},
+      {"PPShV", "PPSh", "awards/images/weapons/vietnam/size2/ppsh", "PPShV"},
+      {"NAM_smg_MAC10", "MAC-10", "awards/images/weapons/vietnam/size2/mac10", "MAC10V"},
+      {"MAC10V", "MAC-10", "awards/images/weapons/vietnam/size2/mac10", "MAC10V"},
+      {"NAM_smg_UZI", "UZI", "awards/images/weapons/vietnam/size2/uzi", "UZIV"},
+      {"UZIV", "UZI", "awards/images/weapons/vietnam/size2/uzi", "UZIV"},
+      {"NAM_sni_M21", "M21", "awards/images/weapons/vietnam/size2/m21", "M21V"},
+      {"M21V", "M21", "awards/images/weapons/vietnam/size2/m21", "M21V"},
+      {"NAM_sni_M40", "M40", "awards/images/weapons/vietnam/size2/m40", "M40V"},
+      {"M40V", "M40", "awards/images/weapons/vietnam/size2/m40", "M40V"},
+      {"NAM_sni_SVD", "SVD", "awards/images/weapons/vietnam/size2/svd", "SVDV"},
+      {"SVDV", "SVD", "awards/images/weapons/vietnam/size2/svd", "SVDV"},
+      {"NAM_lmg_RPK", "RPK", "awards/images/weapons/vietnam/size2/rpk", "RPKV"},
+      {"RPKV", "RPK", "awards/images/weapons/vietnam/size2/rpk", "RPKV"},
+      {"NAM_lmg_M60", "M60", "awards/images/weapons/vietnam/size2/m60", "M60V"},
+      {"M60V", "M60", "awards/images/weapons/vietnam/size2/m60", "M60V"},
+      {"NAM_lmg_XM22", "XM22", "awards/images/weapons/vietnam/size2/xm22", "XM22V"},
+      {"XM22V", "XM22", "awards/images/weapons/vietnam/size2/xm22", "XM22V"},
+      {"NAM_hg_1911", "M1911", "awards/images/weapons/vietnam/size2/m1911", "M1911"},
+      {"M1911", "M1911", "awards/images/weapons/vietnam/size2/m1911", "M1911"},
+      {"NAM_hg_TT33", "TT-33", "awards/images/weapons/vietnam/size2/tt-33", "TT33V"},
+      {"TT33V", "TT-33", "awards/images/weapons/vietnam/size2/tt-33", "TT33V"},
+      {"NAM_Flamethower_M1", "M2 FLAMETHROWER", "awards/images/weapons/vietnam/size2/m2_flamethrower", "M2V"},
+      {"M2V", "M2 FLAMETHROWER", "awards/images/weapons/vietnam/size2/m2_flamethrower", "M2V"},
+      // Vietnam gadgets, launchers and explosives.
+      {"NAM_gl_M79", "M79", "awards/images/items/vietnam/size2/m79_thumper", "M79V"},
+      {"M79V", "M79", "awards/images/items/vietnam/size2/m79_thumper", "M79V"},
+      {"NAM_Handgrenade", "HG-2", "awards/images/items/vietnam/size2/grenade", "HG-2"},
+      {"HG-2", "HG-2", "awards/images/items/vietnam/size2/grenade", "HG-2"},
+      {"NAM_Knife_US", "KNIFE", "awards/images/items/vietnam/size2/knife", "KNV-1"},
+      {"KNV-1", "KNIFE", "awards/images/items/vietnam/size2/knife", "KNV-1"},
+      {"NAM_At_mine", "ATM-00", "awards/images/items/size2/atmine", "ATM-00"},
+      {"ATM-00", "ATM-00", "awards/images/items/size2/atmine", "ATM-00"},
+      {"NAM_at_RPG7", "RPG-7", "awards/images/items/vietnam/size2/rpg-7", "RPG7"},
+      {"RPG7", "RPG-7", "awards/images/items/vietnam/size2/rpg-7", "RPG7"},
+      {"NAM_gadget_Ammobox", "AMMO BOX", "awards/images/items/vietnam/size2/ammokit", "AMMOBOX-1"},
+      {"AMMOBOX-1", "AMMO BOX", "awards/images/items/vietnam/size2/ammokit", "AMMOBOX-1"},
+      {"NAM_gadget_Defib", "SYRINGE", "awards/images/items/vietnam/size2/syringe", "SYRINGEV"},
+      {"SYRINGEV", "SYRINGE", "awards/images/items/vietnam/size2/syringe", "SYRINGEV"},
+      {"NAM_gadget_Medkit", "MEDKIT", "awards/images/items/vietnam/size2/medkit", "MDK-112"},
+      {"MDK-112", "MEDKIT", "awards/images/items/vietnam/size2/medkit", "MDK-112"},
+      {"NAM_gadget_Mortar", "MORTAR STRIKE", "awards/images/items/vietnam/size2/mortar_strike", "MORTARV"},
+      {"MORTARV", "MORTAR STRIKE", "awards/images/items/vietnam/size2/mortar_strike", "MORTARV"},
+      {"NAM_gadget_TNT", "TNT", "awards/images/items/vietnam/size2/tnt_charge", "TNTV"},
+      {"TNTV", "TNT", "awards/images/items/vietnam/size2/tnt_charge", "TNTV"},
+      {"NAM_gadget_Wrench", "BLOWTORCH", "awards/images/items/vietnam/size2/blowtorch", "TORCHV"},
+      {"TORCHV", "BLOWTORCH", "awards/images/items/vietnam/size2/blowtorch", "TORCHV"},
+  };
+  const std::string key = Lower(id);
+  for (const Alias& alias : kAliases) {
+    if (key == Lower(alias.key)) return &alias;
+  }
+  for (const Alias& alias : kAliases) {
+    if (ContainsToken(key, Lower(alias.key))) return &alias;
+  }
+  return nullptr;
+}
+
 // The id to ask the game's list for.
 inline std::string Listed(const std::string& id) {
-  const Weapon* weapon = Find(id);
-  return weapon ? std::string(weapon->like) : id;
+  if (const Weapon* weapon = Find(id)) return std::string(weapon->like);
+  if (const Alias* alias = FindAlias(id); alias && !alias->data.empty()) return std::string(alias->data);
+  return id;
 }
+
 // Its picture's name for game_images::Find.
 inline std::string Picture(const Weapon& weapon) {
   std::string name = "/bf1943/size2/";
   for (const char c : weapon.id) name += c >= 'A' && c <= 'Z' ? char(c + 32) : c;
   return name;
+}
+
+// Fallback display name and icon path when the game's list has neither.
+inline std::string Name(std::string_view id) {
+  if (const Weapon* weapon = Find(id)) return std::string(weapon->name);
+  if (const Alias* alias = FindAlias(id)) return std::string(alias->name);
+  return {};
+}
+
+inline std::string PictureFor(std::string_view id) {
+  if (const Weapon* weapon = Find(id)) return Picture(*weapon);
+  if (const Alias* alias = FindAlias(id)) return std::string(alias->picture);
+  return {};
 }
 
 }  // namespace bfbc2::pack_weapons

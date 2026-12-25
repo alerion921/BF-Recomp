@@ -59,6 +59,7 @@ enum class XenonTextureStatus {
 bool ParseXenonTextureHeader(std::span<const uint8_t> input,
                              XenonTextureHeader &header, std::string &error,
                              XenonTextureStatus *status = nullptr);
+bool TrimXenonTextureMips(std::vector<uint8_t> &bytes, uint32_t max_dimension);
 bool DecodeXenonTexture(std::span<const uint8_t> input,
                         const XenonTextureHeader &header,
                         DecodedTexture &texture, std::string &error,

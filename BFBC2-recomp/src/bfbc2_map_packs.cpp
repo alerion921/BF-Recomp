@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <span>
 #include <string_view>
@@ -45,6 +46,8 @@ constexpr std::string_view kListName = "GAME:\\map_packs.mft";
 
 std::vector<Map> g_maps;
 std::string g_list;
+std::map<std::string, std::string> g_pack_targets;
+std::mutex g_pack_targets_mutex;
 struct MapLink {
   std::string path;      // game:\dist\xenon\levels\<map>\level-00.fbrb
   std::string original;  // its own bundle
@@ -134,6 +137,15 @@ std::string_view TrimView(std::string_view text) {
   while (!text.empty() && space(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
   return text;
 }
+std::string SourceKey(std::string_view path) {
+  std::string key = Lower(std::string(TrimView(path)));
+  std::ranges::replace(key, '\\', '/');
+  if (key.starts_with("game:")) key.erase(0, 5);
+  while (!key.empty() && key.front() == '/') key.erase(key.begin());
+  constexpr std::string_view kDistributionPrefix = "dist/xenon/";
+  if (key.starts_with(kDistributionPrefix)) key.erase(0, kDistributionPrefix.size());
+  return key;
+}
 
 std::string EntryStem(std::string text) {
   text = LowerText(text);
@@ -218,6 +230,21 @@ fs::path PackageFile(const EffectivePackageView& packages, std::string_view logi
     if (RegularFile(source->host_path)) return source->host_path;
   }
   return RegularFile(fallback) ? fallback : fs::path{};
+}
+
+bool TargetExists(const EffectivePackageView& packages, const fs::path& game_root, std::string_view target) {
+  constexpr std::string_view kGamePrefix = "game:";
+  constexpr std::string_view kPackagePrefix = "package:";
+  if (target.starts_with(kGamePrefix)) {
+    const std::string relative(target.substr(kGamePrefix.size()));
+    return RegularFile(game_root / "dist" / "xenon" / fs::path(relative));
+  }
+  if (target.starts_with(kPackagePrefix)) {
+    if (!packages.manifest_dlc || packages.manifest_path.empty()) return false;
+    const std::string relative(target.substr(kPackagePrefix.size()));
+    return RegularFile(packages.manifest_path.parent_path() / fs::path(relative));
+  }
+  return false;
 }
 
 BaseClosure BuildClosure(const std::vector<Pack>& packs, const EffectivePackageView& packages, const fs::path& game_root) {
@@ -657,6 +684,14 @@ bool PackArmory(const std::string& file) {
   return file.ends_with(end) && file.size() > end.size() && file.size() < 64 &&
          std::ranges::all_of(file.substr(0, file.size() - end.size()), [](unsigned char c) { return std::islower(c) || std::isdigit(c) || c == '_'; });
 }
+bool VoiceName(const std::string& file, std::string_view prefix, std::string& language) {
+  constexpr std::string_view end = "-00.fbrb";
+  if (!file.starts_with(prefix) || !file.ends_with(end) || file.size() <= prefix.size() + end.size()) return false;
+  const std::string_view lang = std::string_view(file).substr(prefix.size(), file.size() - prefix.size() - end.size());
+  if (lang.size() < 2 || lang.size() > 8 || !std::ranges::all_of(lang, [](unsigned char c) { return std::islower(c); })) return false;
+  language.assign(lang);
+  return true;
+}
 
 std::string Clean(std::string text, size_t most) {
   std::erase_if(text, [](unsigned char c) { return c < 32 || c > 126 || c == '"' || c == '\\'; });
@@ -712,9 +747,22 @@ Pack Look(const fs::path& folder) {
   fs::path levels = folder / "levels";
   if (!fs::is_directory(levels, ec)) levels = folder / "dist" / "xenon" / "levels";
   if (!fs::is_directory(levels, ec)) return pack;
+  const fs::path root = levels.parent_path();
   Json note = ReadJson(folder / "pack.json");
   if (note.kind != Json::kObject) note = ReadJson(folder / "install.json");
   const Json& about = note["levels"];
+  const auto voices_in = [&](const fs::path& dir, std::string_view prefix) {
+    std::vector<VoiceFile> found;
+    std::error_code none;
+    for (fs::directory_iterator it(dir, none), end; !none && it != end; it.increment(none)) {
+      std::error_code one;
+      if (!it->is_regular_file(one)) continue;
+      std::string language;
+      if (VoiceName(Lower(Utf8(it->path().filename())), prefix, language)) found.push_back({std::move(language), it->path()});
+    }
+    std::ranges::sort(found, {}, &VoiceFile::language);
+    return found;
+  };
   for (fs::directory_iterator it(levels, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code one;
     const std::string id = Upper(Utf8(it->path().filename()));
@@ -729,18 +777,20 @@ Pack Look(const fs::path& folder) {
     if (map.name.empty()) map.name = NameOf(id);
     map.mode = ModeOf((*say)["game_mode"].text);
     map.common = (*say)["base"].text != "none";
+    map.voices = voices_in(map.folder / "vo", "");
     pack.maps.push_back(std::move(map));
   }
   if (pack.maps.empty()) return pack;
   std::ranges::sort(pack.maps, {}, &Map::name);
   pack.folder = folder;
-  for (const fs::path& at : {folder / kSounds, folder / "dist" / "xenon" / kSounds}) {
-    if (pack.sounds.empty() && fs::is_regular_file(at, ec)) pack.sounds = at;
-  }
-  for (const fs::path& at : {folder / "async" / "weapon", folder / "dist" / "xenon" / "async" / "weapon"}) {
-    if (!pack.weapons.empty()) break;
+  if (RegularFile(root / kSounds)) pack.sounds = root / kSounds;
+  if (RegularFile(root / "vo-00.fbrb")) pack.vo = root / "vo-00.fbrb";
+  pack.voice_streams = voices_in(root, "streaming_vo_");
+  pack.common_voices = voices_in(root / "levels" / "mp2_common" / "vo", "");
+  const fs::path weapon_dir = root / "async" / "weapon";
+  {
     std::error_code none;
-    for (fs::directory_iterator it(at, none), end; !none && it != end; it.increment(none)) {
+    for (fs::directory_iterator it(weapon_dir, none), end; !none && it != end; it.increment(none)) {
       std::error_code one;
       if (PackWeapon(Lower(Utf8(it->path().filename()))) && it->is_regular_file(one)) pack.weapons.push_back(it->path());
     }
@@ -749,10 +799,10 @@ Pack Look(const fs::path& folder) {
   for (const fs::path& weapon : pack.weapons) {
     if (Lower(Utf8(weapon.filename())) == kPictures) pack.pictures = weapon;
   }
-  for (const fs::path& at : {folder / "armory", folder / "dist" / "xenon" / "armory"}) {
-    if (!pack.armory.empty()) break;
+  const fs::path armory_dir = root / "armory";
+  {
     std::error_code none;
-    for (fs::directory_iterator it(at, none), end; !none && it != end; it.increment(none)) {
+    for (fs::directory_iterator it(armory_dir, none), end; !none && it != end; it.increment(none)) {
       std::error_code one;
       if (PackArmory(Lower(Utf8(it->path().filename()))) && it->is_regular_file(one)) pack.armory.push_back(it->path());
     }
@@ -806,6 +856,10 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
     g_files = &files;
     g_base_shown = false;
   }
+  {
+    std::lock_guard lock(g_pack_targets_mutex);
+    g_pack_targets.clear();
+  }
   g_maps.clear();
   g_list.clear();
   const std::vector<Pack> packs = Installed(store);
@@ -828,6 +882,15 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
     if (!result) REXLOG_ERROR("[Maps] cannot link '{}' to '{}': {}", from, to, result.error().GetDescription());
     return result.has_value();
   };
+  const auto link_asset = [&](const std::string& logical, const fs::path& host, std::string& target) {
+    std::string inside = Utf8(host.lexically_relative(store));
+    std::ranges::replace(inside, '/', '\\');
+    std::string guest = "game:\\dist\\xenon\\" + logical;
+    std::ranges::replace(guest, '/', '\\');
+    if (!link(guest, std::string(kMapsDevice) + "\\" + inside)) return false;
+    target += "BundleTarget game:" + logical + "\r\n";
+    return true;
+  };
   // The bundles that a package's list has for the game's own maps of that update: Oasis', without its own files.
   const auto has = [&](std::string_view path) { return packages.Find(path) != nullptr; };
   if (!has("levels/bc1_oasis_cq/level-00.fbrb")) REXLOG_WARN("[Maps] this Update 3 has no Oasis: its common bundles may be missing too");
@@ -837,6 +900,9 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   std::vector<Map> maps;
   // The game's own streamed sounds and those of the packs make one archive, the game's first.
   std::string sounds;
+  std::map<std::string, std::string> voice_streams;
+  std::string vo_tree;
+  std::map<std::string, std::string> inject;
   std::vector<std::string> weapons;
   for (const Pack& pack : packs) {
     for (const fs::path& weapon : pack.weapons) {
@@ -849,12 +915,20 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
       weapons.push_back(file);
     }
     if (!pack.sounds.empty()) {
-      std::string inside = Utf8(pack.sounds.lexically_relative(store));
-      std::ranges::replace(inside, '/', '\\');
-      const std::string name = "map_packs/" + pack.id + "/" + std::string(kSounds);
-      if (link("game:\\dist\\xenon\\map_packs\\" + pack.id + "\\" + std::string(kSounds), std::string(kMapsDevice) + "\\" + inside)) {
-        sounds += "BundleTarget game:" + name + "\r\n";
-      }
+      link_asset("map_packs/" + pack.id + "/" + std::string(kSounds), pack.sounds, sounds);
+    }
+    if (!pack.vo.empty()) {
+      const std::string logical = "map_packs/" + pack.id + "/vo-00.fbrb";
+      link_asset(logical, pack.vo, vo_tree);
+    }
+    for (const VoiceFile& voice : pack.voice_streams) {
+      const std::string logical = "map_packs/" + pack.id + "/streaming_vo_" + voice.language + "-00.fbrb";
+      link_asset(logical, voice.file, voice_streams[voice.language]);
+    }
+    std::map<std::string, std::string> common_voices;
+    for (const VoiceFile& voice : pack.common_voices) {
+      const std::string logical = "map_packs/" + pack.id + "/levels/mp2_common/vo/" + Lower(Utf8(voice.file.filename()));
+      link_asset(logical, voice.file, common_voices[voice.language]);
     }
     for (const Map& map : pack.maps) {
       if (std::ranges::find(maps, map.id, &Map::id) != maps.end()) continue;
@@ -880,17 +954,72 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
         if (bundle != "terrain-00.fbrb") lines += "BundleTarget game:levels/mp_common/" + std::string(bundle) + "\r\n";
       }
       if (!ok) continue;
-      for (const std::string_view language : kVoices) {
-        const std::string voice = "/vo/" + std::string(language) + "-00.fbrb\r\n";
-        lines += "BundleSource game:levels/" + level + voice + "BundleTarget package:levels/mp2_common" + voice +
-                 "BundleTarget game:levels/mp_common" + voice;
+      std::map<std::string, std::string> map_voices;
+      for (const VoiceFile& voice : map.voices) {
+        const std::string logical = "map_packs/" + pack.id + "/levels/" + level + "/vo/" + Lower(Utf8(voice.file.filename()));
+        link_asset(logical, voice.file, map_voices[voice.language]);
+      }
+      std::vector<std::string> languages;
+      for (const std::string_view language : kVoices) languages.emplace_back(language);
+      const auto add_language = [&](const std::string& language) {
+        if (std::ranges::find(languages, language) == languages.end()) languages.push_back(language);
+      };
+      for (const VoiceFile& voice : map.voices) add_language(voice.language);
+      for (const VoiceFile& voice : pack.common_voices) add_language(voice.language);
+      for (const VoiceFile& voice : pack.voice_streams) add_language(voice.language);
+      for (const std::string& language : languages) {
+        const std::string voice_source = "levels/" + level + "/vo/" + language + "-00.fbrb";
+        std::string voice_targets;
+        if (const auto found = map_voices.find(language); found != map_voices.end()) voice_targets += found->second;
+        if (const auto found = common_voices.find(language); found != common_voices.end()) voice_targets += found->second;
+        std::string fallbacks;
+        for (const std::string& target : {"package:levels/mp2_common/vo/" + language + "-00.fbrb",
+                                          "game:levels/mp_common/vo/" + language + "-00.fbrb"}) {
+          if (TargetExists(packages, game_root, target)) fallbacks += "BundleTarget " + target + "\r\n";
+        }
+        if (voice_targets.empty() && fallbacks.empty()) continue;
+        if (has(voice_source)) {
+          if (!voice_targets.empty()) inject[SourceKey(voice_source)] += voice_targets;
+        } else {
+          std::string block = "BundleSource game:" + voice_source + "\r\n" + voice_targets + fallbacks;
+          if (!voice_targets.empty() || !fallbacks.empty()) lines += block;
+        }
       }
       list += lines;
       maps.push_back(map);
     }
   }
   if (maps.empty()) return;
-  if (!sounds.empty()) list += "BundleSource game:" + std::string(kSounds) + "\r\n" + sounds;
+  const auto add_audio_group = [&](const std::string& source, const std::string& targets,
+                                   const std::vector<std::string>& fallback_paths) {
+    if (targets.empty()) return;
+    if (has(source)) {
+      inject[SourceKey(source)] += targets;
+      return;
+    }
+    std::string block = "BundleSource game:" + source + "\r\n" + targets;
+    bool any = !targets.empty();
+    for (const std::string& target : fallback_paths) {
+      if (TargetExists(packages, game_root, target)) {
+        block += "BundleTarget " + target + "\r\n";
+        any = true;
+      }
+    }
+    if (any) list += block;
+  };
+  if (!sounds.empty()) {
+    add_audio_group(std::string(kSounds), sounds,
+                    {"package:" + std::string(kSounds), "game:" + std::string(kSounds)});
+  }
+  for (const auto& [language, targets] : voice_streams) {
+    if (!targets.empty()) {
+      const std::string source = "streaming_vo_" + language + "-00.fbrb";
+      add_audio_group(source, targets, {"package:" + source, "game:" + source});
+    }
+  }
+  if (!vo_tree.empty()) {
+    add_audio_group("vo-00.fbrb", vo_tree, {"package:vo-00.fbrb", "game:vo-00.fbrb"});
+  }
   std::error_code ec;
   const fs::path folder = cache / "bfbc2_map_packs";
   fs::create_directories(folder, ec);
@@ -908,6 +1037,10 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
     }
   }
   if (!mount(kListDevice, folder) || !link(std::string(kListName), std::string(kListDevice) + "\\map_packs.mft")) return;
+  {
+    std::lock_guard lock(g_pack_targets_mutex);
+    g_pack_targets = std::move(inject);
+  }
   g_maps = std::move(maps);
   g_list = kListName;
   for (const Pack& pack : packs) REXLOG_INFO("[Maps] pack '{}' ({} maps, {} weapons) from '{}'", pack.name, pack.maps.size(), pack.weapons.size(), Utf8(pack.folder));
@@ -916,6 +1049,44 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
 void ShowBaseContent(bool on) {
   // The maps' own bundles now stay in place; the armory overlay handles what another kit set needs.
   (void)on;
+}
+
+std::string WithPackTargets(const std::string& manifest) {
+  std::map<std::string, std::string> inject;
+  {
+    std::lock_guard lock(g_pack_targets_mutex);
+    inject = g_pack_targets;
+  }
+  if (inject.empty()) return manifest;
+  std::vector<std::string> lines;
+  size_t at = 0;
+  while (at <= manifest.size()) {
+    const size_t end = manifest.find('\n', at);
+    std::string line = manifest.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines.push_back(std::move(line));
+    if (end == std::string::npos) break;
+    at = end + 1;
+  }
+  std::map<std::string, bool> used;
+  std::string out;
+  for (const std::string& line : lines) {
+    out += line;
+    out += "\r\n";
+    const std::string_view trimmed = TrimView(line);
+    constexpr std::string_view kPrefix = "bundlesource ";
+    if (trimmed.size() >= kPrefix.size() && LowerText(trimmed.substr(0, kPrefix.size())) == kPrefix) {
+      const std::string key = SourceKey(trimmed.substr(kPrefix.size()));
+      if (const auto found = inject.find(key); found != inject.end()) {
+        out += found->second;
+        used[key] = true;
+      }
+    }
+  }
+  for (const auto& [key, targets] : inject) {
+    if (!used.contains(key)) out += "BundleSource game:" + key + "\r\n" + targets;
+  }
+  return out;
 }
 
 }  // namespace bfbc2::map_packs

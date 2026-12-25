@@ -7,11 +7,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <imgui.h>
 
+#include "bfbc2_armory.h"
 #include "bfbc2_form.h"
 #include "bfbc2_host.h"
 #include "bfbc2_install.h"
@@ -145,6 +148,8 @@ class PcPages {
 
   // Host
   host::Plan plan_;
+  std::optional<host::Plan> pending_match_;
+  std::future<std::optional<armory::Selection>> preparing_match_;
   bool plan_read_ = false;
   std::string port_text_;
   int map_row_ = 0, map_kind_ = 0;

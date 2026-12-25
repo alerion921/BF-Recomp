@@ -15,12 +15,16 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <unordered_set>
 
 #include "bfbc2_settings_access.h"
 #include "bfbc2_tick_frame.h"
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
+#include <rex/ppc/recompiled_code.h>
 
 namespace {
 // The match loop and the particle dispatch (sub_82CE92D8) run on the same
@@ -109,4 +113,83 @@ bool Bfbc2EffectsTick(PPCContext& ctx) {
                 clock.held, ctx.f1.f64 * 1000.0);
   }
   return false;
+}
+
+namespace {
+
+uint32_t AudioWord(uint32_t address) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || address < 0x10000) return 0;
+  const auto value = memory->Load<rex::be_u32>(address);
+  return value ? static_cast<uint32_t>(*value) : 0;
+}
+
+bool AudioStore(uint32_t address, uint32_t value) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || address < 0x10000) return false;
+  auto span = memory->GetWritableSpan(address, 4);
+  if (!span || !span->data()) return false;
+  const uint8_t bytes[4] = {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)};
+  std::memcpy(span->data(), bytes, 4);
+  return true;
+}
+
+// Some converted map packs reference sound templates whose wave resources are missing. The game's lookup then
+// returns no template and leaves descriptor+52 null; playback reads through that pointer. Keep a readable placeholder
+// there and skip the playback path instead of dereferencing null.
+uint32_t DummyAudioTemplate() {
+  static uint32_t address = [] {
+    auto* memory = REX_GUEST_MEMORY();
+    if (!memory) return 0u;
+    auto made = memory->Allocate(128, 16, rex::kernel::GuestProtect::kReadWrite, rex::kernel::GuestHeap::kSystem);
+    return made ? static_cast<uint32_t>(*made) : 0u;
+  }();
+  return address;
+}
+
+void ReportMissingAudio(const char* what, uint32_t value) {
+  static std::mutex mutex;
+  static std::unordered_set<uint64_t> seen;
+  const uint64_t key = (uint64_t(uint32_t(what[0])) << 32) | value;
+  std::lock_guard lock(mutex);
+  if (seen.size() >= 32 || !seen.insert(key).second) return;
+  REXLOG_WARN("[Audio] {} {:#x}: skipping playback", what, value);
+}
+
+}  // namespace
+
+// SoundTemplate lookup by id: log only misses so the missing pack audio can be identified.
+REX_EXTERN(__imp__sub_833900A8);
+REX_HOOK_RAW(sub_833900A8) {
+  const uint32_t id = ctx.r4.u32;
+  __imp__sub_833900A8(ctx, base);
+  if (!ctx.r3.u32) ReportMissingAudio("missing sound template", id);
+}
+
+// The descriptor's template is null when the lookup missed: leave the playback wrapper empty and give desc+52 a safe
+// object for the caller's post-call float read. Returning early avoids calling into the null template.
+REX_EXTERN(__imp__sub_833959D0);
+REX_HOOK_RAW(sub_833959D0) {
+  const uint32_t desc = ctx.r5.u32, wrapper = ctx.r7.u32;
+  if (!desc || !AudioWord(desc + 52)) {
+    if (desc) {
+      const uint32_t dummy = DummyAudioTemplate();
+      if (dummy) AudioStore(desc + 52, dummy);
+    }
+    if (wrapper) AudioStore(wrapper + 20, 0);
+    ReportMissingAudio("missing sound template on descriptor", desc);
+    return;
+  }
+  __imp__sub_833959D0(ctx, base);
+}
+
+// Playback of a wrapper with no sound handle: there is nothing to start, and calling through handle 0 crashes.
+REX_EXTERN(__imp__sub_83387130);
+REX_HOOK_RAW(sub_83387130) {
+  const uint32_t wrapper = ctx.r3.u32;
+  if (!wrapper || !AudioWord(wrapper + 20)) {
+    ReportMissingAudio("empty sound playback handle", wrapper);
+    return;
+  }
+  __imp__sub_83387130(ctx, base);
 }

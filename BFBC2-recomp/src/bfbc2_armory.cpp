@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -30,7 +31,9 @@
 #include "bfbc2_kits.h"
 #include "bfbc2_map_packs.h"
 #include "bfbc2_package_manifest.h"
+#include "bfbc2_shader_database.h"
 #include "bfbc2_ui_bridge.h"
+#include "bfbc2_xenon_texture.h"
 
 namespace bfbc2::armory {
 namespace {
@@ -48,7 +51,7 @@ constexpr std::array<uint8_t, 56> kEmptyFbrb = {
     0x60, 0x60, 0x60, 0x62, 0x80, 0x02, 0x46, 0x10, 0x01, 0x00, 0xa0, 0x1c, 0xe1, 0x15, 0x11, 0x00, 0x00, 0x00, 0x1f,
     0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
-std::mutex g_mutex;
+std::mutex g_mutex, g_build_mutex;
 fs::path g_cache, g_store, g_game_root;
 EffectivePackageView g_packages;
 std::string g_current = "maps";
@@ -95,6 +98,15 @@ bool WriteAll(const fs::path& path, const void* data, size_t size) {
   return bool(out);
 }
 
+fs::path SyntheticVietnamFile() { return g_cache / "vietnam-00.fbrb"; }
+
+// An empty armory bundle for the maps-own repair overlay, kept apart from level-00.fbrb which the overlay replaces.
+fs::path EmptyArmoryFile() {
+  const fs::path file = g_cache / "empty-00.fbrb";
+  if (!RegularFile(file)) WriteAll(file, kEmptyFbrb.data(), kEmptyFbrb.size());
+  return file;
+}
+
 fs::path FindArmoryFile(std::string_view id) {
   if (id == "maps") return {};
   const std::string name = std::string(id) + "-00.fbrb";
@@ -113,23 +125,6 @@ bool WriteEmpty() {
     return false;
   }
   return true;
-}
-
-bool WriteSelectedRaw(const std::string& id) {
-  fs::path file = FindArmoryFile(id);
-  std::string bytes;
-  if (!file.empty() && ReadAll(file, bytes)) {
-    if (!WriteAll(g_cache / kArmoryFile, bytes.data(), bytes.size())) {
-      REXLOG_ERROR("[Armory] cannot write '{}'", Utf8(g_cache / kArmoryFile));
-      return false;
-    }
-    REXLOG_INFO("[Armory] '{}' from '{}'", id, Utf8(file));
-    return true;
-  }
-  if (id != "maps" && id != "bc2") {
-    REXLOG_WARN("[Armory] '{}' has no armory file in the installed map packs; the map's own kits are kept", id);
-  }
-  return WriteEmpty();
 }
 
 bool WriteOverlayCopy(const fs::path& overlay) {
@@ -276,29 +271,28 @@ fs::path PackageFile(const EffectivePackageView& packages, std::string_view logi
   return RegularFile(fallback) ? fallback : fs::path{};
 }
 
-std::vector<fs::path> TargetBundles(const std::string& level, const EffectivePackageView& packages, const fs::path& game_root) {
+std::vector<fs::path> TargetBundles(const std::string& low_level, const fs::path& dlc, const fs::path& disc) {
   std::vector<fs::path> out;
-  const std::string low_level = LowerText(level);
   for (const map_packs::Pack& pack : map_packs::Installed(g_store)) {
     for (const map_packs::Map& map : pack.maps) {
-      if (LowerText(map.id) == low_level) {
-        AddUniquePath(out, map.folder / "level-00.fbrb");
-        return out;
+      if (LowerText(map.id) != low_level) continue;
+      AddUniquePath(out, map.folder / "level-00.fbrb");
+      if (map.common) {
+        AddUniquePath(out, dlc);
+        AddUniquePath(out, disc);
       }
+      return out;
     }
   }
   const std::string logical = "levels/" + low_level + "/level-00.fbrb";
-  const EffectivePackageSource* source = packages.Find(logical);
-  if (source && source->materialized_overlay) {
+  if (const auto* source = g_packages.Find(logical)) {
+    if (source->materialized_overlay) return {source->host_path};
+    if (!source->level_targets.empty()) return source->level_targets;
     AddUniquePath(out, source->host_path);
-    if (!out.empty()) return out;
   }
-  if (!packages.manifest_path.empty()) {
-    AddUniquePath(out, packages.manifest_path.parent_path() / "levels" / low_level / "level-00.fbrb");
-  }
-  if (source) AddUniquePath(out, source->host_path);
-  AddUniquePath(out, game_root / "dist" / "xenon" / "levels" / low_level / "level-00.fbrb");
-  AddUniquePath(out, game_root / "levels" / low_level / "level-00.fbrb");
+  AddUniquePath(out, g_game_root / "dist" / "xenon" / logical);
+  AddUniquePath(out, g_game_root / logical);
+  AddUniquePath(out, disc);
   return out;
 }
 
@@ -335,6 +329,13 @@ std::vector<NamedBundle> DonorBundles(const std::string& id, const std::string& 
 std::vector<NamedBundle> BaseDonorBundles(const fs::path& game_root, const EffectivePackageView& packages) {
   std::vector<NamedBundle> out;
   const fs::path usual = game_root / "dist" / "xenon" / "levels" / "mp_006sdm" / "level-00.fbrb";
+  if (const auto* level = packages.Find("levels/mp_006sdm/level-00.fbrb")) {
+    if (level->materialized_overlay) return {{"mp_006sdm", level->host_path}};
+    for (const auto& path : level->level_targets) {
+      if (LowerText(Utf8(path.parent_path().filename())) == "mp_006sdm") out.push_back({"mp_006sdm", path});
+    }
+    if (!out.empty()) return out;
+  }
   if (RegularFile(usual)) return {{"mp_006sdm", usual}};
   for (const EffectivePackageSource& source : packages.sources) {
     const std::string low = LowerText(source.logical_path);
@@ -353,7 +354,7 @@ std::vector<NamedBundle> BaseDonorBundles(const fs::path& game_root, const Effec
   return out;
 }
 
-enum class Role : uint8_t { kTarget, kArmory, kDonor, kBaseDonor, kDlc, kDisc };
+enum class Role : uint8_t { kTarget, kArmory, kDonor, kBaseDonor, kDlc, kDisc, kNam, kShaderDonor };
 
 struct ArchiveSlot {
   fs::path path;
@@ -469,6 +470,647 @@ bool WriteOverlayArchive(const fs::path& file, const std::vector<uint8_t>& strin
   return true;
 }
 
+uint32_t InternDbxString(DbxDocument& document, std::string_view value) {
+  const std::string text(value);
+  for (size_t i = 0; i < document.strings.size(); ++i) {
+    if (document.strings[i] == text) return static_cast<uint32_t>(i);
+  }
+  document.strings.push_back(text);
+  return static_cast<uint32_t>(document.strings.size() - 1);
+}
+
+std::string DbxAttrText(const DbxDocument& document, const DbxNode& node, std::string_view name) {
+  for (const DbxAttribute& attribute : node.attributes) {
+    if (document.String(attribute.name_index) == name) return std::string(document.String(attribute.value_index));
+  }
+  return {};
+}
+
+std::string DbxNodeText(const DbxDocument& document, const DbxNode& node) {
+  if (const auto* text = std::get_if<DbxTextValue>(&node.value)) {
+    return std::string(document.String(text->string_index));
+  }
+  return {};
+}
+
+std::vector<uint8_t> DbxNodeBytes(const DbxDocument& document, const DbxNode& node) {
+  (void)document;
+  if (const auto* numeric = std::get_if<DbxNumericArrayValue>(&node.value)) return numeric->bytes;
+  return {};
+}
+
+uint32_t DbxFieldIndex(const DbxDocument& document, const DbxNode& owner, std::string_view field_name) {
+  const auto* container = std::get_if<DbxContainerValue>(&owner.value);
+  if (!container) return std::numeric_limits<uint32_t>::max();
+  for (const uint32_t child : container->children) {
+    if (child >= document.nodes.size()) continue;
+    const DbxNode& node = document.nodes[child];
+    for (const DbxAttribute& attribute : node.attributes) {
+      if (document.String(attribute.name_index) == "name" && document.String(attribute.value_index) == field_name) {
+        return child;
+      }
+    }
+  }
+  return std::numeric_limits<uint32_t>::max();
+}
+
+uint32_t DbxInstanceOfType(const DbxDocument& document, std::string_view type) {
+  for (uint32_t index = 0; index < document.nodes.size(); ++index) {
+    if (DbxAttrText(document, document.nodes[index], "type") == type) return index;
+  }
+  return std::numeric_limits<uint32_t>::max();
+}
+
+uint32_t DbxTeamInstance(const DbxDocument& document) {
+  return DbxInstanceOfType(document, "GameSharedResources.TeamData");
+}
+
+uint32_t DbxTeamRoot(const DbxDocument& document) {
+  for (const uint32_t root_index : document.roots) {
+    if (root_index >= document.nodes.size()) continue;
+    const DbxNode& node = document.nodes[root_index];
+    const bool primary = std::any_of(node.attributes.begin(), node.attributes.end(), [&](const DbxAttribute& a) {
+      return document.String(a.name_index) == "primaryInstance";
+    });
+    if (primary) return root_index;
+  }
+  return document.roots.empty() ? std::numeric_limits<uint32_t>::max() : document.roots.front();
+}
+
+void DbxSetAttr(DbxDocument& document, DbxNode& node, std::string_view name, std::string_view value) {
+  for (DbxAttribute& attribute : node.attributes) {
+    if (document.String(attribute.name_index) == name) {
+      attribute.value_index = InternDbxString(document, value);
+      return;
+    }
+  }
+}
+
+bool DbxSetFieldText(DbxDocument& document, uint32_t owner_index, std::string_view field_name, std::string_view value) {
+  if (owner_index >= document.nodes.size()) return false;
+  const uint32_t field = DbxFieldIndex(document, document.nodes[owner_index], field_name);
+  if (field == std::numeric_limits<uint32_t>::max()) return false;
+  auto* text = std::get_if<DbxTextValue>(&document.nodes[field].value);
+  if (!text) return false;
+  text->string_index = InternDbxString(document, value);
+  return true;
+}
+
+bool DbxSetFieldBytes(DbxDocument& document, uint32_t owner_index, std::string_view field_name,
+                      const std::vector<uint8_t>& bytes) {
+  if (owner_index >= document.nodes.size()) return false;
+  const uint32_t field = DbxFieldIndex(document, document.nodes[owner_index], field_name);
+  if (field == std::numeric_limits<uint32_t>::max()) return false;
+  auto* numeric = std::get_if<DbxNumericArrayValue>(&document.nodes[field].value);
+  if (!numeric || bytes.empty() || bytes.size() % 4 != 0) return false;
+  numeric->element_width = 4;
+  numeric->count = bytes.size() / 4;
+  numeric->bytes = bytes;
+  return true;
+}
+
+struct TeamIdentity {
+  std::string part_guid, primary_guid, instance_guid, id, name, faction;
+  std::vector<uint8_t> max_players, max_squad;
+};
+
+bool ReadTeamIdentity(const DbxDocument& document, TeamIdentity& out, std::string& error) {
+  const uint32_t root_index = DbxTeamRoot(document);
+  const uint32_t instance = DbxTeamInstance(document);
+  if (root_index >= document.nodes.size() || instance == std::numeric_limits<uint32_t>::max()) {
+    error = "team document has no TeamData instance";
+    return false;
+  }
+  const DbxNode& root = document.nodes[root_index];
+  const DbxNode& data = document.nodes[instance];
+  out.part_guid = DbxAttrText(document, root, "guid");
+  out.primary_guid = DbxAttrText(document, root, "primaryInstance");
+  out.instance_guid = DbxAttrText(document, data, "guid");
+  out.id = DbxAttrText(document, data, "id");
+  const uint32_t name_index = DbxFieldIndex(document, data, "Name");
+  const uint32_t faction_index = DbxFieldIndex(document, data, "Faction");
+  const uint32_t max_index = DbxFieldIndex(document, data, "MaxPlayerCount");
+  const uint32_t squad_index = DbxFieldIndex(document, data, "MaxPlayersPerSquad");
+  if (name_index == std::numeric_limits<uint32_t>::max() || faction_index == std::numeric_limits<uint32_t>::max() ||
+      max_index == std::numeric_limits<uint32_t>::max() || squad_index == std::numeric_limits<uint32_t>::max()) {
+    error = "team document is missing a required field";
+    return false;
+  }
+  out.name = DbxNodeText(document, document.nodes[name_index]);
+  out.faction = DbxNodeText(document, document.nodes[faction_index]);
+  out.max_players = DbxNodeBytes(document, document.nodes[max_index]);
+  out.max_squad = DbxNodeBytes(document, document.nodes[squad_index]);
+  return !out.id.empty() && !out.part_guid.empty() && !out.instance_guid.empty();
+}
+
+bool ApplyTeamIdentity(DbxDocument& document, const TeamIdentity& identity, std::string& error) {
+  const uint32_t root_index = DbxTeamRoot(document);
+  const uint32_t instance = DbxTeamInstance(document);
+  if (root_index >= document.nodes.size() || instance == std::numeric_limits<uint32_t>::max()) {
+    error = "template team document has no TeamData instance";
+    return false;
+  }
+  DbxSetAttr(document, document.nodes[root_index], "guid", identity.part_guid);
+  DbxSetAttr(document, document.nodes[root_index], "primaryInstance", identity.primary_guid);
+  DbxSetAttr(document, document.nodes[instance], "guid", identity.instance_guid);
+  DbxSetAttr(document, document.nodes[instance], "id", identity.id);
+  if (!DbxSetFieldText(document, instance, "Name", identity.name) ||
+      !DbxSetFieldText(document, instance, "Faction", identity.faction) ||
+      !DbxSetFieldBytes(document, instance, "MaxPlayerCount", identity.max_players) ||
+      !DbxSetFieldBytes(document, instance, "MaxPlayersPerSquad", identity.max_squad)) {
+    error = "template team document is missing a field";
+    return false;
+  }
+  return true;
+}
+
+uint32_t AddDbxNode(DbxDocument& document, std::string_view tag, uint8_t kind, std::vector<DbxAttribute> attributes,
+                    DbxValue value) {
+  DbxNode node;
+  node.tag_index = InternDbxString(document, tag);
+  node.descriptor = static_cast<uint8_t>((kind << 4) | (attributes.size() & 0xF));
+  node.attributes = std::move(attributes);
+  node.value = std::move(value);
+  document.nodes.push_back(std::move(node));
+  return static_cast<uint32_t>(document.nodes.size() - 1);
+}
+
+DbxAttribute MakeDbxAttr(DbxDocument& document, std::string_view name, std::string_view value) {
+  const uint32_t name_index = InternDbxString(document, name);
+  const uint32_t value_index = InternDbxString(document, value);
+  return DbxAttribute{name_index, value_index};
+}
+
+bool DbxSetOrAddAttr(DbxDocument& document, DbxNode& node, std::string_view name, std::string_view value) {
+  for (DbxAttribute& attribute : node.attributes) {
+    if (document.String(attribute.name_index) == name) {
+      attribute.value_index = InternDbxString(document, value);
+      return true;
+    }
+  }
+  if (node.attributes.size() >= 15) return false;
+  node.attributes.push_back(MakeDbxAttr(document, name, value));
+  node.descriptor = static_cast<uint8_t>((node.descriptor & 0xF0) | (node.attributes.size() & 0x0F));
+  return true;
+}
+
+// The converter's BF1943 weapon definitions keep the original Frostbite 1.0 id (for example "Knife" for several
+// blades) while the name is the pack weapon key. The loadout and the weapon pictures look the weapon up by id.
+bool Repair1943WeaponIds(DbxDocument& document) {
+  bool changed = false;
+  for (size_t index = 0; index < document.nodes.size(); ++index) {
+    DbxNode& node = document.nodes[index];
+    if (DbxAttrText(document, node, "type") != "GameSharedResources.SoldierWeaponData") continue;
+    const uint32_t name_index = DbxFieldIndex(document, node, "Name");
+    if (name_index == std::numeric_limits<uint32_t>::max()) continue;
+    const std::string name = DbxNodeText(document, document.nodes[name_index]);
+    if (name.empty() || DbxAttrText(document, node, "id") == name) continue;
+    changed |= DbxSetOrAddAttr(document, node, "id", name);
+  }
+  return changed;
+}
+
+// The converter's BF1943 soldiers leave WeaponUnlocks as an empty text field; give it the kit's carried gear rows so
+// the loadout page lists the class's weapons and gadgets. Like the game's own kits, the primary and sidearm are
+// selectable, the slot 2 rifle grenade comes with its rifle, other gadgets are fixed, and the knife and hand grenade
+// (slots 7 and 8) stay out of the unlock list.
+bool Repair1943SoldierUnlocks(DbxDocument& document) {
+  const uint32_t instance = DbxInstanceOfType(document, "GameSharedResources.SoldierEntityData");
+  if (instance == std::numeric_limits<uint32_t>::max()) return false;
+  const uint32_t unlocks_index = DbxFieldIndex(document, document.nodes[instance], "WeaponUnlocks");
+  const uint32_t weapons_index = DbxFieldIndex(document, document.nodes[instance], "Weapons");
+  if (unlocks_index == std::numeric_limits<uint32_t>::max() || weapons_index == std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  const DbxNode& unlocks = document.nodes[unlocks_index];
+  const uint8_t kind = unlocks.descriptor >> 4;
+  if (kind == 0xA) {
+    const auto* container = std::get_if<DbxContainerValue>(&unlocks.value);
+    if (!container || !container->children.empty()) return false;
+  } else if (kind != 0x2) {
+    return false;
+  }
+  const auto* weapons = std::get_if<DbxContainerValue>(&document.nodes[weapons_index].value);
+  if (!weapons) return false;
+  std::array<std::string, 9> carried;
+  for (size_t i = 0; i < weapons->children.size() && i < carried.size(); ++i) {
+    const uint32_t child = weapons->children[i];
+    if (child >= document.nodes.size()) continue;
+    std::string ref = DbxAttrText(document, document.nodes[child], "ref");
+    if (!ref.empty() && LowerText(ref) != "null") carried[i] = std::move(ref);
+  }
+  const uint32_t empty_string = InternDbxString(document, "");
+  std::vector<uint32_t> rows;
+  for (size_t slot = 0; slot < carried.size(); ++slot) {
+    const std::string& ref = carried[slot];
+    if (ref.empty() || slot == 7 || slot == 8) continue;
+    const uint8_t selectable = slot <= 1 ? 1 : 0;
+    const uint8_t bundled = slot == 2 && LowerText(ref).find("grenade") != std::string::npos ? 1 : 0;
+    std::vector<uint32_t> fields;
+    {
+      std::vector<DbxAttribute> attrs;
+      attrs.push_back(MakeDbxAttr(document, "ref", ref));
+      attrs.push_back(MakeDbxAttr(document, "name", "Weapon"));
+      fields.push_back(AddDbxNode(document, "field", 0x2, std::move(attrs), DbxTextValue{empty_string}));
+    }
+    {
+      std::vector<DbxAttribute> attrs;
+      attrs.push_back(MakeDbxAttr(document, "name", "WeaponSlot"));
+      fields.push_back(AddDbxNode(document, "field", 0x7, std::move(attrs),
+                                 DbxNumericArrayValue{1, 4, {0, 0, 0, static_cast<uint8_t>(slot)}}));
+    }
+    {
+      std::vector<DbxAttribute> attrs;
+      attrs.push_back(MakeDbxAttr(document, "name", "IsSelectable"));
+      fields.push_back(AddDbxNode(document, "field", 0x6, std::move(attrs), DbxByteValue{1, selectable}));
+    }
+    {
+      std::vector<DbxAttribute> attrs;
+      attrs.push_back(MakeDbxAttr(document, "name", "IsBundledWithSelectable"));
+      fields.push_back(AddDbxNode(document, "field", 0x6, std::move(attrs), DbxByteValue{1, bundled}));
+    }
+    rows.push_back(AddDbxNode(document, "complex", 0xA, {}, DbxContainerValue{0, std::move(fields)}));
+  }
+  DbxNode& unlock = document.nodes[unlocks_index];
+  unlock.descriptor = static_cast<uint8_t>((unlock.descriptor & 0x0F) | 0xA0);
+  unlock.value = DbxContainerValue{0, std::move(rows)};
+  return true;
+}
+
+// BF1943's own map bundles hold active soldier and weapon documents; when the host selects BF1943's gear they must be
+// copied through the overlay too so the id and unlock repairs reach the game.
+bool Repair1943Path(std::string_view id, const std::string& path_low) {
+  return (id == "bf1943" || id == "all" || id == "maps") && path_low.find("/bf1943/") != std::string::npos &&
+         path_low.ends_with(".dbx");
+}
+
+constexpr std::array<std::string_view, 8> kBC2UsKits = {
+    "objects/soldiers/us/assault/e10ee50d-47fa-441b-8dfe-249ac41768d8",
+    "objects/soldiers/us/upg_assault/1b04a992-5a76-4c11-8d04-a406c26616dc",
+    "objects/soldiers/us/demolition/c280535d-66a9-4c46-b3b4-7c5b354b01b2",
+    "objects/soldiers/us/upg_demolition/6d9be32c-8f37-4ef8-8e33-4e59b1b70335",
+    "objects/soldiers/us/support/629a3ea2-2cb7-471a-a0a7-276a4d63d297",
+    "objects/soldiers/us/upg_support/43edde1b-b58c-4cd0-8d05-88109dd80194",
+    "objects/soldiers/us/recon/9ef49951-7beb-4ff0-bd63-6fa4ea00667d",
+    "objects/soldiers/us/upg_recon/1e814d7d-d99e-4bc2-8eb0-8bf62e09bd9f",
+};
+constexpr std::array<std::string_view, 8> kBC2RuKits = {
+    "objects/soldiers/ru/assault/247fc97a-7f38-41fa-abd0-42a256ac4f74",
+    "objects/soldiers/ru/upg_assault/f772b175-5a5e-416e-9a0e-18b662b243e9",
+    "objects/soldiers/ru/demolition/ab1318c6-dab7-4462-aace-3b7b78acb356",
+    "objects/soldiers/ru/upg_demolition/d81c9244-0828-47d4-9b91-c9bba3bf361c",
+    "objects/soldiers/ru/support/0012957e-4616-4129-acb5-ca5616297d9f",
+    "objects/soldiers/ru/upg_support/af3200f1-7a2f-40dd-b067-2550d99d5f2b",
+    "objects/soldiers/ru/recon/74379b6b-5f55-4892-a319-2cd0a91faf6c",
+    "objects/soldiers/ru/upg_recon/a02647be-b44d-45ca-b4cd-a699749e1735",
+};
+constexpr std::array<std::string_view, 5> kBC1UsKits = {
+    "objects/soldiers/bc1_us/assault/ccd5edb6-860e-53af-a324-c6f84b40db26",
+    "objects/soldiers/bc1_us/demolition/892806c6-ac5f-5941-932f-a5de338274a0",
+    "objects/soldiers/bc1_us/recon/bd9a863f-b916-522e-925f-8b18d44f68a0",
+    "objects/soldiers/bc1_us/specialist/df31870d-a97a-51ee-8618-8d9272adbc82",
+    "objects/soldiers/bc1_us/support/ff027418-8a69-557e-b943-32c63eb08ecd",
+};
+constexpr std::array<std::string_view, 5> kBC1RuKits = {
+    "objects/soldiers/bc1_ru/assault/10d30d4a-9098-5f33-b6b6-2eb4f9bd15d3",
+    "objects/soldiers/bc1_ru/demolition/4f82f93d-9ce6-5eb9-bca9-5af90a1a4196",
+    "objects/soldiers/bc1_ru/recon/2bc65c9a-0069-5aa9-96a2-4c856c791741",
+    "objects/soldiers/bc1_ru/specialist/2257e8ea-ca32-50a2-b456-5137e9eb9977",
+    "objects/soldiers/bc1_ru/support/c5898d3e-0e1b-5e2b-8ce2-fc0f45e24311",
+};
+constexpr std::array<std::string_view, 3> k1943UsKits = {
+    "objects/soldiers/bf1943/us/support/2d565034-8790-5bd3-a5bf-ebc4703e8c5f",
+    "objects/soldiers/bf1943/us/assault/f3861fc6-74d4-5d29-9f0a-d7943b314209",
+    "objects/soldiers/bf1943/us/specialist/10293107-420f-5fb2-b200-8baa661aaec4",
+};
+constexpr std::array<std::string_view, 3> k1943JpKits = {
+    "objects/soldiers/bf1943/jp/support/fddf8a62-0b52-5e97-b5c0-ff6334373600",
+    "objects/soldiers/bf1943/jp/assault/a6b01f82-eed4-5844-8cbf-180a135ddd71",
+    "objects/soldiers/bf1943/jp/specialist/03ee4d13-b5ca-5e94-8dec-9fd9a392c1e9",
+};
+constexpr std::array<std::string_view, 4> kNamUsKits = {
+    "objects/soldiers/nam_us/assault/d94bcc9a-0a63-47cc-8cf0-d859334f87ab",
+    "objects/soldiers/nam_us/demolition/da4bed27-7e88-4a1e-a438-a4efda51958b",
+    "objects/soldiers/nam_us/support/103b0c81-2ebb-4606-b2b1-9c8cb5e6ae87",
+    "objects/soldiers/nam_us/recon/0d9cc7fd-6da1-44c2-84a7-2528bcd3a125",
+};
+constexpr std::array<std::string_view, 4> kNamNvaKits = {
+    "objects/soldiers/nam_nva/assault/bf0eda0b-022a-4a21-a34d-8c2e29889826",
+    "objects/soldiers/nam_nva/demolition/08876972-e45f-408b-ba4c-ab1a767cab84",
+    "objects/soldiers/nam_nva/support/313256bc-4eb2-4b9a-a9dc-68e5a1eed98d",
+    "objects/soldiers/nam_nva/recon/efb1d197-7ea1-4799-ade5-5e1c4acfc47e",
+};
+
+template <size_t N>
+std::vector<std::string> MergeKits(const std::vector<std::string>& have,
+                                   const std::array<std::string_view, N>& canonical) {
+  if (have.size() == N) return have;
+  std::vector<std::string> out;
+  out.reserve(N);
+  for (const std::string_view ref : canonical) out.emplace_back(ref);
+  return out;
+}
+
+// The combined set's team documents must hold every game's kits in the menu's order: BC2 (8), BC1 (5), BF1943 (3),
+// Vietnam (4). Names without a BC2 or Vietnam block are filled by the team's side, while an existing block (such as
+// the onslaught soldiers) is kept as it is.
+bool ExpandAllTeamKits(DbxDocument& document) {
+  const uint32_t instance = DbxTeamInstance(document);
+  if (instance == std::numeric_limits<uint32_t>::max()) return false;
+  const uint32_t kits_index = DbxFieldIndex(document, document.nodes[instance], "Kits");
+  if (kits_index == std::numeric_limits<uint32_t>::max()) return false;
+  auto* kits = std::get_if<DbxContainerValue>(&document.nodes[kits_index].value);
+  if (!kits) return false;
+  std::vector<std::string> bc2, bc1, bf1943, nam;
+  bool us = false, ru = false;
+  for (const uint32_t child : kits->children) {
+    if (child >= document.nodes.size()) continue;
+    const std::string ref = DbxAttrText(document, document.nodes[child], "ref");
+    const std::string low = LowerText(ref);
+    if (low.empty() || low == "null") continue;
+    if (low.find("/nam_us/") != std::string::npos) us = true;
+    else if (low.find("/nam_nva/") != std::string::npos) ru = true;
+    else if (low.find("/bc1_us/") != std::string::npos) us = true;
+    else if (low.find("/bc1_ru/") != std::string::npos || low.find("/bc1_mec/") != std::string::npos) ru = true;
+    else if (low.find("/bf1943/us/") != std::string::npos) us = true;
+    else if (low.find("/bf1943/jp/") != std::string::npos) ru = true;
+    else if (low.find("/soldiers/us/") != std::string::npos || low.find("/ons_us/") != std::string::npos) us = true;
+    else if (low.find("/soldiers/ru/") != std::string::npos) ru = true;
+    if (low.find("/soldiers/nam_") != std::string::npos) nam.push_back(ref);
+    else if (low.find("/soldiers/bc1_") != std::string::npos) bc1.push_back(ref);
+    else if (low.find("/soldiers/bf1943/") != std::string::npos) bf1943.push_back(ref);
+    else bc2.push_back(ref);
+  }
+  if (!us && !ru) {
+    const uint32_t faction_index = DbxFieldIndex(document, document.nodes[instance], "Faction");
+    const std::string faction =
+        faction_index == std::numeric_limits<uint32_t>::max() ? std::string() : LowerText(DbxNodeText(document, document.nodes[faction_index]));
+    us = faction.starts_with("factionus");
+  }
+  const std::vector<std::string> final_bc2 = MergeKits(bc2, us ? kBC2UsKits : kBC2RuKits);
+  const std::vector<std::string> final_bc1 = MergeKits(bc1, us ? kBC1UsKits : kBC1RuKits);
+  const std::vector<std::string> final_1943 = MergeKits(bf1943, us ? k1943UsKits : k1943JpKits);
+  const std::vector<std::string> final_nam = MergeKits(nam, us ? kNamUsKits : kNamNvaKits);
+  std::vector<std::string> wanted;
+  wanted.reserve(20);
+  for (const auto* list : {&final_bc2, &final_bc1, &final_1943, &final_nam}) {
+    for (const std::string& ref : *list) wanted.push_back(ref);
+  }
+  std::vector<std::string> current;
+  current.reserve(kits->children.size());
+  for (const uint32_t child : kits->children) {
+    if (child >= document.nodes.size()) continue;
+    current.push_back(LowerText(DbxAttrText(document, document.nodes[child], "ref")));
+  }
+  bool same = current.size() == wanted.size();
+  for (size_t i = 0; same && i < wanted.size(); ++i) same = current[i] == LowerText(wanted[i]);
+  if (same) return false;
+  const uint32_t empty_string = InternDbxString(document, "");
+  std::vector<uint32_t> rows;
+  rows.reserve(wanted.size());
+  for (const std::string& ref : wanted) {
+    std::vector<DbxAttribute> attrs;
+    attrs.push_back(MakeDbxAttr(document, "ref", ref));
+    rows.push_back(AddDbxNode(document, "item", 0x2, std::move(attrs), DbxTextValue{empty_string}));
+  }
+  std::get<DbxContainerValue>(document.nodes[kits_index].value).children = std::move(rows);
+  return true;
+}
+
+void AppendDlcLevelCandidates(std::vector<fs::path>& candidates, const std::string& level_low) {
+  std::error_code ec;
+  const fs::path dlc = g_game_root / "dlc";
+  if (!fs::is_directory(dlc, ec)) return;
+  for (fs::directory_iterator it(dlc, ec), end; !ec && it != end; it.increment(ec)) {
+    candidates.push_back(it->path() / "levels" / level_low / "level-00.fbrb");
+  }
+}
+
+fs::path FindDlcLevelBundle(const std::string& level_low) {
+  const std::string logical = "levels/" + level_low + "/level-00.fbrb";
+  if (const EffectivePackageSource* source = g_packages.Find(logical)) {
+    if (RegularFile(source->host_path)) return source->host_path;
+  }
+  std::vector<fs::path> candidates;
+  if (!g_packages.manifest_path.empty()) {
+    candidates.push_back(g_packages.manifest_path.parent_path() / "levels" / level_low / "level-00.fbrb");
+  }
+  AppendDlcLevelCandidates(candidates, level_low);
+  for (const fs::path& candidate : candidates) {
+    if (RegularFile(candidate)) return candidate;
+  }
+  return {};
+}
+
+fs::path NamCommonFile() {
+  if (const EffectivePackageSource* source = g_packages.Find("levels/nam_common/level-00.fbrb")) {
+    if (RegularFile(source->host_path)) return source->host_path;
+  }
+  std::vector<fs::path> candidates;
+  if (!g_packages.manifest_path.empty()) {
+    candidates.push_back(g_packages.manifest_path.parent_path() / "levels" / "nam_common" / "level-00.fbrb");
+  }
+  AppendDlcLevelCandidates(candidates, "nam_common");
+  candidates.push_back(g_game_root / "dist" / "xenon" / "levels" / "nam_common" / "level-00.fbrb");
+  candidates.push_back(g_game_root / "levels" / "nam_common" / "level-00.fbrb");
+  for (const fs::path& candidate : candidates) {
+    if (RegularFile(candidate)) return candidate;
+  }
+  return {};
+}
+
+std::vector<NamedBundle> NamShaderDonorBundles(const std::string& id, const std::string& level) {
+  std::vector<NamedBundle> out;
+  if (id != "vietnam" && id != "all") return out;
+  const std::string target_key = LowerText(level);
+  const auto add = [&](const std::string& name) {
+    if (name.empty() || name == target_key) return;
+    for (const NamedBundle& existing : out) {
+      if (existing.id == name) return;
+    }
+    const fs::path path = FindDlcLevelBundle(name);
+    if (RegularFile(path)) out.push_back({name, path});
+  };
+  add("nam_mp_007cq");
+  add("nam_mp_002sr");
+  if (!out.empty()) return out;
+  std::vector<std::string> names;
+  const auto offer = [&](const std::string& name, const fs::path& path) {
+    if (name == target_key || !RegularFile(path)) return;
+    if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+  };
+  const std::string_view prefix = "levels/nam_mp_";
+  const std::string_view suffix = "/level-00.fbrb";
+  for (const EffectivePackageSource& source : g_packages.sources) {
+    const std::string low = LowerText(source.logical_path);
+    if (!low.starts_with(prefix) || !low.ends_with(suffix) || low.size() <= prefix.size() + suffix.size()) continue;
+    offer(low.substr(prefix.size(), low.size() - prefix.size() - suffix.size()), source.host_path);
+  }
+  std::error_code ec;
+  const fs::path dlc = g_game_root / "dlc";
+  if (fs::is_directory(dlc, ec)) {
+    for (fs::directory_iterator it(dlc, ec), end; !ec && it != end; it.increment(ec)) {
+      std::error_code child_ec;
+      const fs::path levels = it->path() / "levels";
+      for (fs::directory_iterator level_it(levels, child_ec), level_end; !child_ec && level_it != level_end;
+           level_it.increment(child_ec)) {
+        const std::string name = LowerText(Utf8(level_it->path().filename()));
+        if (!name.starts_with("nam_mp_")) continue;
+        offer(name, level_it->path() / "level-00.fbrb");
+      }
+    }
+  }
+  std::sort(names.begin(), names.end());
+  for (size_t i = 0; i < names.size() && i < 2; ++i) {
+    const fs::path path = FindDlcLevelBundle(names[i]);
+    if (RegularFile(path)) out.push_back({names[i], path});
+  }
+  return out;
+}
+
+std::string FileStamp(const fs::path& path) {
+  std::error_code ec;
+  const uintmax_t size = fs::file_size(path, ec);
+  if (ec) return {};
+  const auto time = fs::last_write_time(path, ec);
+  if (ec) return {};
+  return Utf8(path.lexically_normal()) + "|" + std::to_string(size) + "|" +
+         std::to_string(time.time_since_epoch().count());
+}
+
+const FbrbEntry* FindActiveEntry(const FbrbArchive& archive, std::string_view path_low) {
+  for (const FbrbEntry& entry : archive.entries) {
+    if (entry.active && LowerText(entry.path) == path_low) return &entry;
+  }
+  return nullptr;
+}
+
+bool EnsureVietnamArmory(std::string& error) {
+  error.clear();
+  const fs::path out = SyntheticVietnamFile();
+  fs::path skeleton_path = FindArmoryFile("bc2");
+  if (skeleton_path.empty()) skeleton_path = FindArmoryFile("all");
+  const fs::path nam_path = NamCommonFile();
+  if (skeleton_path.empty() || nam_path.empty()) {
+    error = skeleton_path.empty() ? "the BC2 armory team definitions are missing"
+                                  : "the Vietnam common level bundle is missing";
+    return false;
+  }
+  const fs::path stamp_file = g_cache / "vietnam-00.source";
+  const std::string stamp = "vietnam-armory-2|" + FileStamp(skeleton_path) + "|" + FileStamp(nam_path);
+  std::string old_stamp;
+  std::error_code ec;
+  if (ReadAll(stamp_file, old_stamp) && old_stamp == stamp && RegularFile(out) && fs::file_size(out, ec) > 12) {
+    return true;
+  }
+
+  FbrbArchive skeleton_index, nam_index;
+  if (!ReadFbrbArchiveIndex(skeleton_path, skeleton_index, error)) return false;
+  std::vector<uint8_t> skeleton_payload;
+  if (!ReadFbrbPayload(skeleton_index, skeleton_index.uncompressed_payload_size, skeleton_payload, error)) return false;
+
+  const auto template_doc = [&](const FbrbArchive& archive, const std::vector<uint8_t>& payload,
+                                std::initializer_list<std::string_view> paths, DbxDocument& document) -> bool {
+    for (const std::string_view path_low : paths) {
+      const FbrbEntry* entry = FindActiveEntry(archive, path_low);
+      if (!entry) continue;
+      if (uint64_t(entry->payload_offset) + entry->payload_size > payload.size()) continue;
+      return ParseDbx(std::span<const uint8_t>(payload.data() + entry->payload_offset, entry->payload_size),
+                      document, error);
+    }
+    error = "the Vietnam team templates are missing";
+    return false;
+  };
+
+  DbxDocument us_template, nva_template;
+  if (!ReadFbrbArchiveIndex(nam_path, nam_index, error)) return false;
+  std::vector<uint8_t> nam_payload;
+  if (!ReadFbrbPayload(nam_index, nam_index.uncompressed_payload_size, nam_payload, error)) return false;
+  if (!template_doc(nam_index, nam_payload, {"objects/teams/us4pl_nam.dbx", "objects/teams/us_nam.dbx"}, us_template) ||
+      !template_doc(nam_index, nam_payload, {"objects/teams/nva4pl_nam.dbx", "objects/teams/nva_nam.dbx"}, nva_template)) {
+    return false;
+  }
+
+  struct MadeEntry {
+    std::string path;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<MadeEntry> made;
+  for (const FbrbEntry& entry : skeleton_index.entries) {
+    if (!entry.active) continue;
+    const std::string low = LowerText(entry.path);
+    if (!low.starts_with("objects/teams/") || !low.ends_with(".dbx")) continue;
+    if (uint64_t(entry.payload_offset) + entry.payload_size > skeleton_payload.size()) continue;
+    DbxDocument skeleton_doc;
+    if (!ParseDbx(std::span<const uint8_t>(skeleton_payload.data() + entry.payload_offset, entry.payload_size),
+                  skeleton_doc, error)) {
+      error = "cannot read team '" + entry.path + "': " + error;
+      return false;
+    }
+    TeamIdentity identity;
+    if (!ReadTeamIdentity(skeleton_doc, identity, error)) {
+      error = "cannot read team '" + entry.path + "': " + error;
+      return false;
+    }
+    const std::string faction = LowerText(identity.faction);
+    DbxDocument document = faction.starts_with("factionus") ? us_template : nva_template;
+    if (!ApplyTeamIdentity(document, identity, error)) {
+      error = "cannot prepare team '" + entry.path + "': " + error;
+      return false;
+    }
+    std::vector<uint8_t> bytes;
+    if (!WriteDbx(document, bytes, error)) {
+      error = "cannot write team '" + entry.path + "': " + error;
+      return false;
+    }
+    made.push_back({entry.path, std::move(bytes)});
+  }
+  nam_payload.clear();
+  nam_payload.shrink_to_fit();
+  skeleton_payload.clear();
+  skeleton_payload.shrink_to_fit();
+  if (made.empty()) {
+    error = "the BC2 armory has no team definitions";
+    return false;
+  }
+  std::sort(made.begin(), made.end(), [](const MadeEntry& a, const MadeEntry& b) {
+    return LowerText(a.path) < LowerText(b.path);
+  });
+
+  std::vector<uint8_t> strings, payload;
+  std::unordered_map<std::string, uint32_t> offsets;
+  uint64_t payload_size = 0;
+  for (const MadeEntry& entry : made) payload_size += entry.bytes.size();
+  if (payload_size > std::numeric_limits<uint32_t>::max()) {
+    error = "the Vietnam armory is too large";
+    return false;
+  }
+  payload.reserve(static_cast<size_t>(payload_size));
+  const auto intern = [&](const std::string& value) -> uint32_t {
+    const auto found = offsets.find(value);
+    if (found != offsets.end()) return found->second;
+    const uint32_t at = static_cast<uint32_t>(strings.size());
+    strings.insert(strings.end(), value.begin(), value.end());
+    strings.push_back(0);
+    offsets.emplace(value, at);
+    return at;
+  };
+  const uint32_t type_index = intern("<non-resource>");
+  std::vector<std::array<uint32_t, 6>> rows;
+  rows.reserve(made.size());
+  for (const MadeEntry& entry : made) {
+    const uint32_t path_index = intern(entry.path);
+    const uint32_t at = static_cast<uint32_t>(payload.size());
+    payload.insert(payload.end(), entry.bytes.begin(), entry.bytes.end());
+    rows.push_back({path_index, kFbrbActiveEntry, at, static_cast<uint32_t>(entry.bytes.size()), 0, type_index});
+  }
+  if (!WriteOverlayArchive(out, strings, payload, rows, error)) return false;
+  WriteAll(stamp_file, stamp.data(), stamp.size());
+  REXLOG_INFO("[Armory] Vietnam armory: {} team definitions from '{}' and '{}'", made.size(), Utf8(skeleton_path),
+              Utf8(nam_path));
+  return true;
+}
+
 bool BuildOverlay(const std::string& id, const std::string& level, const fs::path& armory_file, fs::path& result,
                   std::string& error) {
   result.clear();
@@ -486,9 +1128,15 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
   };
 
   std::vector<size_t> target_slots, donor_slots, base_donor_slots;
-  size_t armory_slot = kNoSlot, dlc_slot = kNoSlot, disc_slot = kNoSlot;
+  size_t armory_slot = kNoSlot, dlc_slot = kNoSlot, disc_slot = kNoSlot, nam_slot = kNoSlot;
   const std::string target_prefix = "levels/" + level_lower + "/";
-  for (const fs::path& path : TargetBundles(level, g_packages, g_game_root)) {
+  const fs::path disc = PackageFile(g_packages, "levels/mp_common/level-00.fbrb",
+                                    g_game_root / "dist" / "xenon" / "levels" / "mp_common" / "level-00.fbrb");
+  const fs::path dlc = PackageFile(g_packages, "levels/mp2_common/level-00.fbrb",
+                                   g_packages.manifest_dlc && !g_packages.manifest_path.empty()
+                                       ? g_packages.manifest_path.parent_path() / "levels" / "mp2_common" / "level-00.fbrb"
+                                       : fs::path{});
+  for (const fs::path& path : TargetBundles(level_lower, dlc, disc)) {
     target_slots.push_back(add_slot(path, Role::kTarget, target_prefix));
   }
   armory_slot = add_slot(armory_file, Role::kArmory, {});
@@ -498,14 +1146,20 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
   for (const NamedBundle& bundle : BaseDonorBundles(g_game_root, g_packages)) {
     base_donor_slots.push_back(add_slot(bundle.path, Role::kBaseDonor, "levels/" + bundle.id + "/"));
   }
-  const fs::path disc = PackageFile(g_packages, "levels/mp_common/level-00.fbrb",
-                                    g_game_root / "dist" / "xenon" / "levels" / "mp_common" / "level-00.fbrb");
-  const fs::path dlc = PackageFile(g_packages, "levels/mp2_common/level-00.fbrb",
-                                   g_packages.manifest_dlc && !g_packages.manifest_path.empty()
-                                       ? g_packages.manifest_path.parent_path() / "levels" / "mp2_common" / "level-00.fbrb"
-                                       : fs::path{});
-  if (!disc.empty()) disc_slot = add_slot(disc, Role::kDisc, {});
-  if (!dlc.empty()) dlc_slot = add_slot(dlc, Role::kDlc, {});
+  const auto common_slot = [&](const fs::path& path, Role role) {
+    if (path.empty()) return kNoSlot;
+    for (size_t index : target_slots) {
+      if (slots[index].path == path) return index;
+    }
+    return add_slot(path, role, {});
+  };
+  disc_slot = common_slot(disc, Role::kDisc);
+  dlc_slot = common_slot(dlc, Role::kDlc);
+  if (id == "vietnam" || id == "all") nam_slot = common_slot(NamCommonFile(), Role::kNam);
+  std::vector<size_t> nam_shader_slots;
+  for (const NamedBundle& bundle : NamShaderDonorBundles(id, level)) {
+    nam_shader_slots.push_back(add_slot(bundle.path, Role::kShaderDonor, "levels/" + bundle.id + "/"));
+  }
 
   uint64_t fingerprint = 14695981039346656037ULL;
   const auto mix = [&fingerprint](uint64_t value) {
@@ -517,7 +1171,8 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     for (const unsigned char c : text) mix(c);
   };
   // Change when the overlay logic changes so old overlays are not reused.
-  mix(9);
+  mix(18);
+  mix(target_slots.size());
   mix_text(id);
   mix_text(level_lower);
   for (const ArchiveSlot& slot : slots) {
@@ -561,6 +1216,11 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     disc_slot = kNoSlot;
     error.clear();
   }
+  if (nam_slot != kNoSlot && !slots[nam_slot].LoadIndex(error)) {
+    REXLOG_WARN("[Armory] cannot read the Vietnam common bundle '{}': {}", Utf8(slots[nam_slot].path), error);
+    nam_slot = kNoSlot;
+    error.clear();
+  }
   for (auto it = donor_slots.begin(); it != donor_slots.end();) {
     if (!slots[*it].LoadIndex(error)) {
       REXLOG_WARN("[Armory] cannot read donor map '{}': {}", Utf8(slots[*it].path), error);
@@ -578,46 +1238,47 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
       ++it;
     }
   }
+  std::vector<size_t> loaded_nam_shader_slots;
+  for (size_t index : nam_shader_slots) {
+    if (!slots[index].LoadIndex(error)) {
+      REXLOG_WARN("[Armory] cannot read Vietnam donor map '{}': {}", Utf8(slots[index].path), error);
+      error.clear();
+    } else {
+      loaded_nam_shader_slots.push_back(index);
+    }
+  }
 
-  std::unordered_map<std::string, Tracked> target_rows, armory_rows, donor_rows, dlc_rows, disc_rows;
+  std::unordered_map<std::string, Tracked> target_rows, armory_rows, donor_rows, dlc_rows, disc_rows, nam_rows;
   std::unordered_map<std::string, std::vector<std::string>> stems;
   std::unordered_map<std::string, std::unordered_set<std::string>> alias_rel_sets;
   std::unordered_map<std::string, AliasRef> donor_alias_by_rel, base_alias_by_rel;
 
-  const auto add_active_paths = [&](size_t index, bool with_stems) {
-    ArchiveSlot& slot = slots[index];
-    for (size_t i = 0; i < slot.index.entries.size(); ++i) {
-      const FbrbEntry& entry = slot.index.entries[i];
-      if (!entry.active) continue;
-      const std::string low = LowerText(entry.path);
-      if (with_stems) stems[EntryStem(low)].push_back(low);
-    }
-  };
   const auto add_normal_rows = [&](size_t index, std::unordered_map<std::string, Tracked>& rows, bool all_rows) {
     const ArchiveSlot& slot = slots[index];
     for (size_t i = 0; i < slot.index.entries.size(); ++i) {
       const FbrbEntry& entry = slot.index.entries[i];
       if (!all_rows && !entry.active) continue;
-      rows.emplace(LowerText(entry.path), Tracked{index, i, entry.active != 0});
+      const std::string low = LowerText(entry.path);
+      rows.emplace(low, Tracked{index, i, entry.active != 0});
+      if (entry.active) stems[EntryStem(low)].push_back(low);
     }
   };
+  // First row wins, including a deletion that hides a later common bundle's active row.
   for (size_t index : target_slots) {
     add_normal_rows(index, target_rows, true);
-    add_active_paths(index, true);
   }
   add_normal_rows(armory_slot, armory_rows, false);
-  add_active_paths(armory_slot, true);
   for (size_t index : donor_slots) {
     add_normal_rows(index, donor_rows, false);
-    add_active_paths(index, true);
   }
   if (dlc_slot != kNoSlot) {
-    add_normal_rows(dlc_slot, dlc_rows, true);
-    add_active_paths(dlc_slot, true);
+    add_normal_rows(dlc_slot, dlc_rows, false);
   }
   if (disc_slot != kNoSlot) {
     add_normal_rows(disc_slot, disc_rows, false);
-    add_active_paths(disc_slot, true);
+  }
+  if (nam_slot != kNoSlot) {
+    add_normal_rows(nam_slot, nam_rows, false);
   }
   const auto add_aliases = [&](size_t index, std::unordered_map<std::string, AliasRef>* lookup) {
     const ArchiveSlot& slot = slots[index];
@@ -661,13 +1322,28 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     std::string stem_context;
     std::string out_key;
     std::string out_path;
+    bool record = true;
   };
   std::unordered_map<std::string, AliasRef> overlay;
   std::unordered_map<std::string, std::vector<uint8_t>> overlay_data;
   std::vector<std::vector<PendingEntry>> pending(slots.size());
   std::deque<std::string> todo;
-  for (const FbrbEntry& entry : slots[armory_slot].index.entries) {
-    if (entry.active) todo.push_back(EntryStem(LowerText(entry.path)));
+  if (id == "maps") {
+    for (size_t index : target_slots) {
+      for (const FbrbEntry& entry : slots[index].index.entries) {
+        if (!entry.active) continue;
+        const std::string low = LowerText(entry.path);
+        if (Repair1943Path(id, low)) todo.push_back(EntryStem(low));
+      }
+    }
+  } else {
+    for (const FbrbEntry& entry : slots[armory_slot].index.entries) {
+      if (entry.active) todo.push_back(EntryStem(LowerText(entry.path)));
+    }
+    // The armory bundles hold no persistence tables, so the game would fall back to the older
+    // common bundle that lacks the Vietnam weapon and specialization entries.
+    todo.push_back("persistence/weapons");
+    todo.push_back("persistence/specializations");
   }
   std::unordered_set<std::string> seen_stems, seen_alias, processed;
 
@@ -675,27 +1351,21 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     return Picked{t.slot, t.entry, t.active, needs_overlay};
   };
   const auto choose_path = [&](const std::string& name_low) -> Picked {
-    const bool team = name_low.starts_with("objects/teams/");
-    if (team) {
-      if (const auto a = armory_rows.find(name_low); a != armory_rows.end()) return pick_tracked(a->second, true);
-    }
-    const auto target = target_rows.find(name_low);
-    if (target != target_rows.end()) {
-      if (target->second.active) return pick_tracked(target->second, false);
-      if (const auto a = armory_rows.find(name_low); a != armory_rows.end()) return pick_tracked(a->second, true);
-      if (const auto donor = donor_rows.find(name_low); donor != donor_rows.end()) return pick_tracked(donor->second, true);
+    if (name_low == "persistence/weapons.dbx" || name_low == "persistence/specializations.dbx") {
+      if (const auto n = nam_rows.find(name_low); n != nam_rows.end() && n->second.active) return pick_tracked(n->second, true);
       if (const auto d = dlc_rows.find(name_low); d != dlc_rows.end() && d->second.active) return pick_tracked(d->second, true);
-      if (const auto d = disc_rows.find(name_low); d != disc_rows.end()) return pick_tracked(d->second, true);
+      if (const auto d = disc_rows.find(name_low); d != disc_rows.end() && d->second.active) return pick_tracked(d->second, true);
       return {};
     }
-    if (const auto a = armory_rows.find(name_low); a != armory_rows.end()) return pick_tracked(a->second, true);
-    if (const auto donor = donor_rows.find(name_low); donor != donor_rows.end()) return pick_tracked(donor->second, true);
-    if (const auto d = dlc_rows.find(name_low); d != dlc_rows.end()) {
-      if (d->second.active) return pick_tracked(d->second, false);
-      if (const auto base = disc_rows.find(name_low); base != disc_rows.end()) return pick_tracked(base->second, true);
-      return {};
+    if (name_low.starts_with("objects/teams/")) {
+      if (const auto a = armory_rows.find(name_low); a != armory_rows.end()) return pick_tracked(a->second, true);
     }
-    if (const auto d = disc_rows.find(name_low); d != disc_rows.end()) return pick_tracked(d->second, false);
+    if (const auto t = target_rows.find(name_low); t != target_rows.end() && t->second.active) {
+      return pick_tracked(t->second, Repair1943Path(id, name_low));
+    }
+    for (const auto* rows : {&armory_rows, &nam_rows, &donor_rows, &dlc_rows, &disc_rows}) {
+      if (const auto it = rows->find(name_low); it != rows->end()) return pick_tracked(it->second, true);
+    }
     return {};
   };
 
@@ -742,12 +1412,27 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
                 double(slot.payload.size()) / (1024.0 * 1024.0));
     return true;
   };
+  std::unordered_set<std::string> meshes;
   const auto enqueue_entry = [&](const Picked& chosen, const std::string& stem_context, const std::string& out_key,
                                  const std::string& out_path, bool record) {
     if (!chosen.active || chosen.slot == kNoSlot) return;
     if (!processed.insert(out_key).second) return;
-    if (!record) return;
-    pending[chosen.slot].push_back(PendingEntry{chosen.entry, stem_context, out_key, out_path});
+    const FbrbEntry& entry = slots[chosen.slot].index.entries[chosen.entry];
+    const auto& type = entry.resource_type;
+    if (type == "MeshData" || type == "SkinnedMeshSet" || type == "RigidMeshSet") {
+      std::string owner;
+      meshes.insert(MeshOwner(stem_context, owner) ? owner : stem_context);
+    }
+    if (!record) {
+      const std::string path_low = LowerText(entry.path);
+      if (IsPlainResource(entry.resource_type)) return;
+      if (!path_low.ends_with(".dbx") && !path_low.ends_with(".res")) return;
+      if (!path_low.starts_with("objects/weapons/") && !path_low.starts_with("objects/soldiers/") &&
+          !path_low.starts_with("characters/")) {
+        return;
+      }
+    }
+    pending[chosen.slot].push_back(PendingEntry{chosen.entry, stem_context, out_key, out_path, record});
   };
   const auto process_slot = [&](size_t index) -> bool {
     std::vector<PendingEntry> queue = std::move(pending[index]);
@@ -766,8 +1451,10 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
       static constexpr uint8_t kEmptyByte = 0;
       const uint8_t* data = slot.payload.empty() ? &kEmptyByte : slot.payload.data() + entry.payload_offset;
       const size_t size = entry.payload_size;
-      overlay.emplace(item.out_key, AliasRef{index, item.entry, item.out_path});
-      overlay_data.emplace(item.out_key, std::vector<uint8_t>(data, data + size));
+      if (item.record) {
+        overlay.emplace(item.out_key, AliasRef{index, item.entry, item.out_path});
+        overlay_data.emplace(item.out_key, std::vector<uint8_t>(data, data + size));
+      }
       if (!parse) continue;
       const auto add_target = [&](std::string target) {
         if (!target.empty()) todo.push_back(std::move(target));
@@ -779,7 +1466,25 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
           build_error = "cannot read '" + entry.path + "' from '" + Utf8(slot.path) + "': " + parse_error;
           return false;
         }
-        for (const DbxNode& node : document.nodes) {
+        bool fixed_any = false;
+        if (path_low.find("/bf1943/") != std::string::npos) {
+          fixed_any |= Repair1943WeaponIds(document);
+          fixed_any |= Repair1943SoldierUnlocks(document);
+        }
+        if (id == "all" && path_low.starts_with("objects/teams/")) {
+          fixed_any |= ExpandAllTeamKits(document);
+        }
+        if (fixed_any) {
+          std::vector<uint8_t> fixed;
+          std::string write_error;
+          if (!WriteDbx(document, fixed, write_error)) {
+            build_error = "cannot rewrite '" + entry.path + "' from '" + Utf8(slot.path) + "': " + write_error;
+            return false;
+          }
+          if (item.record) overlay_data[item.out_key] = std::move(fixed);
+        }
+        for (size_t node_index = 0; node_index < document.nodes.size(); ++node_index) {
+          const DbxNode& node = document.nodes[node_index];
           for (const DbxAttribute& attribute : node.attributes) {
             if (document.String(attribute.name_index) != "ref") continue;
             const std::string_view raw = document.String(attribute.value_index);
@@ -865,6 +1570,141 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     return true;
   };
 
+  std::unordered_set<std::string> texture_stems;
+  const auto add_shaders = [&] {
+    // First-person meshes stream from async/weapon, but their shaders live in the family's level database.
+    meshes.insert("objects/weapons/handheld");
+    const std::string db_key = "levels/" + level_lower + "/shaders/single.res";
+    size_t target_db_slot = kNoSlot, target_db_entry = kNoSlot;
+    if (const auto found = target_rows.find(db_key); found != target_rows.end() && found->second.active) {
+      target_db_slot = found->second.slot;
+      target_db_entry = found->second.entry;
+    }
+    if (target_db_slot == kNoSlot) {
+      for (size_t index : target_slots) {
+        const ArchiveSlot& slot = slots[index];
+        for (size_t entry = 0; entry < slot.index.entries.size(); ++entry) {
+          const FbrbEntry& candidate = slot.index.entries[entry];
+          if (candidate.active && LowerText(candidate.path) == db_key) {
+            target_db_slot = index;
+            target_db_entry = entry;
+            break;
+          }
+        }
+        if (target_db_slot != kNoSlot) break;
+      }
+    }
+    std::vector<size_t> db_slots, db_entries;
+    if (target_db_slot != kNoSlot) {
+      db_slots.push_back(target_db_slot);
+      db_entries.push_back(target_db_entry);
+    }
+    const auto slot_id = [&](size_t index) -> std::string {
+      const std::string& prefix = slots[index].alias_prefix;
+      if (prefix.size() > 8 && prefix.starts_with("levels/") && prefix.ends_with("/")) {
+        return prefix.substr(7, prefix.size() - 8);
+      }
+      return {};
+    };
+    const auto find_donor = [&](std::string_view wanted, std::string_view family, bool any) -> size_t {
+      for (size_t index : donor_slots) {
+        const std::string name = slot_id(index);
+        if (name == std::string(wanted)) return index;
+      }
+      if (!any) return kNoSlot;
+      for (size_t index : donor_slots) {
+        if (slot_id(index).starts_with(family)) return index;
+      }
+      return kNoSlot;
+    };
+    const auto add_db_slot = [&](size_t index) {
+      if (index == kNoSlot || !slots[index].have_index) return;
+      if (std::find(db_slots.begin(), db_slots.end(), index) != db_slots.end()) return;
+      if (target_db_slot != kNoSlot &&
+          LowerText(Utf8(slots[index].path.lexically_normal())) ==
+              LowerText(Utf8(slots[target_db_slot].path.lexically_normal()))) {
+        return;
+      }
+      const std::string path_low = slots[index].alias_prefix + "shaders/single.res";
+      const ArchiveSlot& slot = slots[index];
+      for (size_t entry = 0; entry < slot.index.entries.size(); ++entry) {
+        const FbrbEntry& candidate = slot.index.entries[entry];
+        if (candidate.active && LowerText(candidate.path) == path_low) {
+          db_slots.push_back(index);
+          db_entries.push_back(entry);
+          return;
+        }
+      }
+    };
+    if (id == "bc1" || id == "all") {
+      if (level_lower != "bfbc1_final_ignition") {
+        add_db_slot(find_donor("bfbc1_final_ignition", "bfbc1_", false));
+      }
+      if (level_lower != "bfbc1_ascension") {
+        add_db_slot(find_donor("bfbc1_ascension", "bfbc1_", false));
+      }
+      bool any = false;
+      for (size_t index : donor_slots) {
+        if (!slot_id(index).starts_with("bfbc1_")) continue;
+        if (std::find(db_slots.begin(), db_slots.end(), index) != db_slots.end()) any = true;
+      }
+      if (!any) add_db_slot(find_donor("", "bfbc1_", true));
+    }
+    if (id == "bf1943" || id == "all") {
+      if (level_lower != "bf1943_coral_sea") {
+        size_t coral = find_donor("bf1943_coral_sea", "bf1943_", false);
+        if (coral == kNoSlot) coral = find_donor("", "bf1943_", true);
+        add_db_slot(coral);
+      }
+    }
+    if (id == "bc2" || id == "bc1" || id == "all") {
+      for (size_t index : base_donor_slots) {
+        const size_t before = db_slots.size();
+        add_db_slot(index);
+        if (db_slots.size() != before || (target_db_slot != kNoSlot && slots[index].path == slots[target_db_slot].path)) break;
+      }
+    }
+    for (size_t index : loaded_nam_shader_slots) add_db_slot(index);
+    if (db_slots.empty()) {
+      error = "no shader database found for the selected meshes";
+      return false;
+    }
+    std::vector<std::vector<uint8_t>> db_bytes;
+    db_bytes.reserve(db_slots.size());
+    for (size_t i = 0; i < db_slots.size(); ++i) {
+      const size_t index = db_slots[i];
+      if (!ensure_payload(index, error)) return false;
+      const ArchiveSlot& slot = slots[index];
+      const FbrbEntry& entry = slot.index.entries[db_entries[i]];
+      if (!entry.payload_size || uint64_t(entry.payload_offset) + entry.payload_size > slot.payload.size()) {
+        error = "invalid shader database payload in '" + Utf8(slot.path) + "'";
+        return false;
+      }
+      const auto begin = slot.payload.begin() + entry.payload_offset;
+      db_bytes.emplace_back(begin, begin + entry.payload_size);
+      release_slot_payload(index);
+    }
+    std::span<const uint8_t> base;
+    if (target_db_slot != kNoSlot) base = db_bytes.front();
+    std::vector<std::span<const uint8_t>> donors;
+    for (size_t i = base.empty() ? 0 : 1; i < db_bytes.size(); ++i) donors.emplace_back(db_bytes[i]);
+    std::vector<uint8_t> merged_db;
+    std::unordered_set<std::string> paths;
+    if (!MergeXenonShaderDatabases(base, donors, meshes, merged_db, paths, error)) return false;
+    for (const std::string& path : paths) texture_stems.insert(EntryStem(path));
+    if (merged_db.empty()) return true;
+    const std::string out_path = target_db_slot != kNoSlot
+        ? slots[target_db_slot].index.entries[target_db_entry].path
+        : ("Levels/" + level + "/Shaders/Single.res");
+    overlay[db_key] = AliasRef{db_slots.front(), db_entries.front(), out_path};
+    overlay_data[db_key] = std::move(merged_db);
+    REXLOG_INFO("[Armory] '{}' for '{}': merged {} shader databases ({:.1f} MB) for {} meshes, {} shader textures to check",
+                id, level, db_slots.size(), double(overlay_data[db_key].size()) / (1024.0 * 1024.0),
+                meshes.size(), texture_stems.size());
+    return true;
+  };
+
+  bool need_shaders = id != "maps";
   while (true) {
     while (!todo.empty()) {
       std::string stem = std::move(todo.back());
@@ -898,9 +1738,10 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
           const std::string out_low = target_prefix + rel_low;
           if (processed.contains(out_low)) continue;
           if (const auto target = target_rows.find(out_low); target != target_rows.end() && target->second.active) {
-            const Picked chosen = pick_tracked(target->second, false);
+            const bool repair = Repair1943Path(id, out_low);
+            const Picked chosen = pick_tracked(target->second, repair);
             const std::string out_path = slots[chosen.slot].index.entries[chosen.entry].path;
-            enqueue_entry(chosen, stem, out_low, out_path, false);
+            enqueue_entry(chosen, stem, out_low, out_path, repair);
             continue;
           }
           const AliasRef* pick = nullptr;
@@ -929,7 +1770,20 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
         most_pending = pending[i].size();
       }
     }
-    if (next_slot == kNoSlot) break;
+    if (next_slot == kNoSlot) {
+      if (!need_shaders) break;
+      need_shaders = false;
+      if (!add_shaders()) return false;
+      for (const std::string& stem : texture_stems) {
+        const std::string key = stem + ".res";
+        if (processed.contains(key)) continue;
+        const Picked chosen = choose_path(key);
+        if (chosen.slot == kNoSlot || !chosen.overlay) continue;
+        const FbrbEntry& entry = slots[chosen.slot].index.entries[chosen.entry];
+        if (entry.resource_type == "XenonTexture") enqueue_entry(chosen, stem, key, entry.path, true);
+      }
+      continue;
+    }
     if (!process_slot(next_slot)) {
       error = build_error;
       return false;
@@ -944,6 +1798,30 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
   }
 
   for (size_t i = 0; i < slots.size(); ++i) release_slot_payload(i);
+
+  std::vector<std::vector<uint8_t>*> imported_textures;
+  size_t texture_bytes = 0;
+  for (const auto& [key, ref] : overlay) {
+    const auto& entry = slots[ref.slot].index.entries[ref.entry];
+    if (entry.resource_type != "XenonTexture" || !texture_stems.contains(EntryStem(key))) continue;
+    auto& bytes = overlay_data.at(key);
+    texture_bytes += bytes.size();
+    if (entry.alternate_size == entry.payload_size) imported_textures.push_back(&bytes);
+  }
+  const size_t initial_bytes = texture_bytes;
+  // The guest's physical heap also has to hold the native level and the weapon streamed at spawn.
+  constexpr size_t kImportedTextureBudget = 24 * 1024 * 1024;
+  for (uint32_t dimension : {512u, 256u}) {
+    if (texture_bytes <= kImportedTextureBudget) break;
+    for (auto* bytes : imported_textures) {
+      const size_t before = bytes->size();
+      if (TrimXenonTextureMips(*bytes, dimension)) texture_bytes -= before - bytes->size();
+    }
+  }
+  if (initial_bytes) {
+    REXLOG_INFO("[Armory] '{}' for '{}': imported shader textures {:.1f} MB, retained {:.1f} MB", id, level,
+                double(initial_bytes) / (1024.0 * 1024.0), double(texture_bytes) / (1024.0 * 1024.0));
+  }
 
   std::vector<std::pair<std::string, OverlayChoice>> chosen_rows;
   chosen_rows.reserve(overlay.size());
@@ -992,7 +1870,9 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     intern(choice.path, path_index);
     const FbrbEntry& entry = slots[choice.slot].index.entries[choice.entry];
     intern(entry.resource_type, type_index);
-    rows.push_back({path_index, kFbrbActiveEntry, path_offset, static_cast<uint32_t>(bytes.size()), entry.alternate_size, type_index});
+    const uint32_t size = static_cast<uint32_t>(bytes.size());
+    const uint32_t alternate = entry.alternate_size == entry.payload_size ? size : entry.alternate_size;
+    rows.push_back({path_index, kFbrbActiveEntry, path_offset, size, alternate, type_index});
   }
   overlay_data.clear();
   overlay_data.rehash(0);
@@ -1007,7 +1887,7 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
 
 void Install(rex::filesystem::IFileSystem& files, const fs::path& cache, const fs::path& maps_store,
              const EffectivePackageView& packages, const fs::path& game_root) {
-  std::lock_guard lock(g_mutex);
+  std::scoped_lock lock(g_mutex, g_build_mutex);
   g_cache = cache / "bfbc2_armory";
   g_store = maps_store;
   g_game_root = game_root;
@@ -1037,7 +1917,7 @@ void Install(rex::filesystem::IFileSystem& files, const fs::path& cache, const f
                 Utf8(packages.manifest_path));
     return;
   }
-  const std::string made = WithArmory(manifest);
+  const std::string made = map_packs::WithPackTargets(WithArmory(manifest));
   if (!WriteAll(g_cache / kManifestFile, made.data(), made.size())) {
     REXLOG_ERROR("[Armory] cannot write '{}'", Utf8(g_cache / kManifestFile));
     return;
@@ -1048,45 +1928,60 @@ void Install(rex::filesystem::IFileSystem& files, const fs::path& cache, const f
   REXLOG_INFO("[Armory] the game reads '{}' with the armory bundle first in every level", Utf8(g_cache / kManifestFile));
 }
 
-void Select(std::string_view id, std::string_view level) {
-  std::lock_guard lock(g_mutex);
-  std::string next(id.empty() ? "maps" : std::string(id));
-  if (next != "maps" && next != "bc2" && next != "bc1" && next != "bf1943" && next != "all") next = "maps";
-  const std::string next_level(level);
-  const bool unchanged = next == g_current && next_level == g_level && !g_cache.empty() && next != "maps";
-  g_current = next;
-  g_level = next_level;
-  GetUiBridge().kit_set.store(kits::SetNumber(g_current), std::memory_order_relaxed);
-  if (unchanged || g_cache.empty()) return;
+std::optional<Selection> Prepare(std::string_view id, std::string_view level) {
+  if (id != "bc2" && id != "bc1" && id != "bf1943" && id != "all" && id != "vietnam") id = "maps";
+  Selection next{std::string(id), std::string(level), {}};
+  if (id == "maps" && kits::SetForLevel("maps", level) != "bf1943") return next;
 
-  if (g_current == "maps") {
-    WriteEmpty();
-    return;
-  }
-  const fs::path armory_file = FindArmoryFile(g_current);
-  if (armory_file.empty()) {
-    if (g_current != "bc2") {
-      REXLOG_WARN("[Armory] '{}' has no armory file in the installed map packs; the map's own kits are kept", g_current);
-    }
-    WriteEmpty();
-    return;
-  }
-  if (g_level.empty()) {
-    WriteSelectedRaw(g_current);
-    return;
-  }
-  fs::path overlay;
+  std::lock_guard lock(g_build_mutex);
+  if (g_cache.empty()) return std::nullopt;
+  fs::path armory_file;
   std::string error;
-  if (!BuildOverlay(g_current, g_level, armory_file, overlay, error)) {
-    REXLOG_WARN("[Armory] cannot prepare '{}' for '{}' ({}); using its own bundle", g_current, g_level, error);
-    WriteSelectedRaw(g_current);
-    return;
+  if (id == "vietnam") {
+    if (!EnsureVietnamArmory(error)) {
+      REXLOG_WARN("[Armory] cannot prepare the Vietnam kits ({})", error);
+      return std::nullopt;
+    }
+    armory_file = SyntheticVietnamFile();
+  } else if (id == "maps") {
+    armory_file = EmptyArmoryFile();
+  } else {
+    armory_file = FindArmoryFile(id);
   }
-  if (!WriteOverlayCopy(overlay)) {
-    WriteSelectedRaw(g_current);
-    return;
+  if (armory_file.empty()) {
+    if (id == "bc2") return next;
+    REXLOG_WARN("[Armory] '{}' has no armory file in the installed map packs", id);
+    return std::nullopt;
   }
-  REXLOG_INFO("[Armory] '{}' for '{}' from '{}'", g_current, g_level, Utf8(overlay));
+  if (level.empty()) {
+    next.overlay = armory_file;
+  } else if (!BuildOverlay(next.id, next.level, armory_file, next.overlay, error)) {
+    REXLOG_WARN("[Armory] cannot prepare '{}' for '{}' ({})", id, level, error);
+    return std::nullopt;
+  }
+  return next;
+}
+
+bool Select(const Selection& next) {
+  std::lock_guard lock(g_mutex);
+  if (g_cache.empty()) return false;
+  const bool ok = next.overlay.empty() ? WriteEmpty() : WriteOverlayCopy(next.overlay);
+  if (!ok && !next.overlay.empty()) WriteEmpty();
+  g_current = ok ? next.id : "maps";
+  g_level = ok ? LowerText(next.level) : std::string();
+  GetUiBridge().kit_set.store(kits::SetNumber(g_current), std::memory_order_relaxed);
+  if (ok && !next.overlay.empty()) REXLOG_INFO("[Armory] '{}' for '{}' from '{}'", next.id, next.level, Utf8(next.overlay));
+  return ok;
+}
+
+void Select(std::string_view id, std::string_view level) {
+  {
+    std::lock_guard lock(g_mutex);
+    if (!level.empty() && id == g_current && LowerText(level) == g_level) return;
+  }
+  const auto next = Prepare(id, level);
+  if (next) Select(*next);
+  else Select(Selection{"maps", {}, {}});
 }
 
 std::string Current() {
@@ -1100,8 +1995,10 @@ std::string Current() {
 // The game module rebuilds the overlay on its thread when a level starts; the armory state lives here.
 extern "C" __declspec(dllexport) void Bfbc2ArmoryLoadLevel(const char* level) {
   const std::string current = bfbc2::armory::Current();
-  if (!current.empty() && current != "maps") {
-    bfbc2::armory::Select(current, level ? std::string_view(level) : std::string_view{});
+  const std::string level_name = level ? std::string(level) : std::string();
+  if (!current.empty() &&
+      (current != "maps" || bfbc2::kits::SetForLevel("maps", level_name) == "bf1943")) {
+    bfbc2::armory::Select(current, level_name);
   }
 }
 #endif

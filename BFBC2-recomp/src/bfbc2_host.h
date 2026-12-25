@@ -24,6 +24,7 @@ struct Plan {
   int players = 24, start = 1;     // at most; and how many a round waits for
   int tickets = 100;               // of the map's own, in percent
   int rate = 0;                    // updates a second to each player, 0: the game's; 60: the match itself runs at 60 then
+  int xp = 100;                    // earned points for rank and unlocks, in percent of the game's
   std::string sky = "map";         // kSkies
   std::string weapons = "maps";    // WeaponSets: who the kits and their weapons come from
   std::string master;              // the master server that lists it, as it was typed; empty: the usual one

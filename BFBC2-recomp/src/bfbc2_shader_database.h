@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace bfbc2 {
@@ -128,6 +129,14 @@ bool ParseXenonShaderDatabase(
     std::span<const uint8_t> input, XenonShaderDatabase &database,
     std::string &error,
     const ShaderDatabaseLimits &limits = ShaderDatabaseLimits{});
+
+// Mesh selectors match whole path components; texture paths also cover reused base programs.
+bool MergeXenonShaderDatabases(
+    std::span<const uint8_t> base,
+    const std::vector<std::span<const uint8_t>> &donors,
+    const std::unordered_set<std::string> &meshes,
+    std::vector<uint8_t> &output, std::unordered_set<std::string> &texture_paths,
+    std::string &error);
 
 ShaderDatabaseEntryStatus FindShaderDatabaseEntryTexturePaths(
     const XenonShaderDatabase &database, std::string_view entry_name,

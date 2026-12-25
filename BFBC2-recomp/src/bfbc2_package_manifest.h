@@ -22,6 +22,7 @@ struct EffectivePackageSource {
   int64_t last_write_time = 0;
   uint64_t revision = 0;
   bool materialized_overlay = false;
+  std::vector<std::filesystem::path> level_targets;
 };
 
 struct EffectivePackageView {

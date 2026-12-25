@@ -1,0 +1,21 @@
+#pragma once
+
+// Hosted matches earn ranks and unlocks from the points of the round. Only compiled into Title Update 6's multiplayer
+// module and only active while UiBridge::hosting.on: PS Restored, the campaign and the map tool know nothing of it.
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+struct PPCContext;
+
+namespace bfbc2::progression {
+
+// Once a simulation step of the match (sub_82C33A18).
+void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t stack);
+// A round is over (sub_82C4C3D8): keep what was earned.
+void RoundEnd();
+// A player's rank by its name, -1 when not known or when no hosted match is running.
+int RankOfName(std::string_view name);
+
+}  // namespace bfbc2::progression

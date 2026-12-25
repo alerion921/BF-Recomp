@@ -55,7 +55,7 @@ inline constexpr ClassInfo kScoutInfo = {
     "Sniper rifle and explosives for long-range marksmanship and sabotage.", kSpecialist};
 inline constexpr ClassInfo kInfantryInfo = {
     "KIT_INFANTRY", "Infantry", "KIT_INFANTRY_DESC",
-    "Submachine gun and explosives for close-range attacks.", kSupport};
+    "Thompson or Nambu 100 submachine gun, M18 recoilless rifle, wrench and hand grenades.", kSupport};
 
 inline std::string Lower(std::string_view text) {
   std::string out;
@@ -67,24 +67,25 @@ inline std::string Lower(std::string_view text) {
 // The armory set as a number, for the shared bridge (UiBridge::kit_set) and back.
 inline int SetNumber(std::string_view id) {
   const std::string key = Lower(id);
-  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all"};
-  for (int i = 0; i < 5; ++i) {
+  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all", "vietnam"};
+  for (int i = 0; i < 6; ++i) {
     if (key == kSets[i]) return i;
   }
   return 0;
 }
 
 inline std::string_view SetName(int set) {
-  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all"};
-  return set >= 0 && set < 5 ? kSets[set] : kSets[0];
+  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all", "vietnam"};
+  return set >= 0 && set < 6 ? kSets[set] : kSets[0];
 }
 
-// For "maps", the converted map's own kits: BF1943 and Bad Company levels keep their game's class names.
+// For "maps", the converted map's own kits: BF1943, Bad Company and Vietnam levels keep their game's class names.
 inline std::string_view SetForLevel(std::string_view set, std::string_view level) {
   if (Lower(set) != "maps") return set;
   const std::string name = Lower(level);
   if (name.starts_with("bf1943_")) return "bf1943";
   if (name.starts_with("bfbc1_")) return "bc1";
+  if (name.starts_with("nam_")) return "vietnam";
   return set;
 }
 
@@ -115,13 +116,20 @@ inline const ClassInfo* Find(std::string_view text) {
   return nullptr;
 }
 
-// Which game a row of the combined set comes from. The team documents hold the set's own kits
-// first, then Bad Company's five, then Battlefield 1943's three.
+// Which game a row of the combined set comes from: BC2's eight, Bad Company's five, Battlefield 1943's three, then
+// Vietnam's four.
 inline std::string_view SourceGame(int raw, int count, std::string_view set) {
   if (Lower(set) != "all" || raw < 0) return {};
+  if (count == 20) {
+    if (raw >= 16) return "Vietnam";
+    if (raw >= 13) return "1943";
+    if (raw >= 8) return "BC1";
+    return "BC2";
+  }
   if (count >= 8) {
     if (raw >= count - 3) return "1943";
     if (raw >= count - 8) return "BC1";
+    if (count - 8 == 4) return "Vietnam";
   }
   return "BC2";
 }
@@ -139,18 +147,31 @@ inline int SignFor(std::string_view name, int raw, std::string_view set, bool vi
   if (which == "all") {
     const int total = count > 0 ? count : 16;
     if (raw < 0 || raw >= total) return -1;
+    if (total == 20) {
+      constexpr int kBC2[] = {kAssault, kDemolition, kSupport, kRecon};
+      if (raw < 8) return kBC2[raw / 2];
+      if (raw < 13) return raw - 8;
+      if (raw < 16) {
+        constexpr int k1943[] = {kSupport, kAssault, kSpecialist};
+        return k1943[raw - 13];
+      }
+      constexpr int kNam[] = {kAssault, kDemolition, kSupport, kRecon};
+      return kNam[raw - 16];
+    }
     if (total >= 8 && raw >= total - 3) {
       constexpr int kOrder[] = {kSupport, kAssault, kSpecialist};
       return kOrder[raw - (total - 3)];
     }
-    if (total >= 8 && raw >= total - 8) return raw - (total - 8);
+    const int base = total >= 8 ? total - 8 : 0;
+    if (total >= 8 && raw >= base) return raw - base;
     constexpr int kOrder[] = {kAssault, kDemolition, kSupport, kRecon};
-    const int at = vietnam ? raw : raw / 2;
+    const int at = base == 4 ? raw : raw / 2;
     return at >= 0 && at < 4 ? kOrder[at] : -1;
   }
-  // Bad Company 2's own: two kits per class, in assault, engineer, medic, recon; Vietnam has one per class.
+  // Bad Company 2's own and Vietnam's: two kits per class in BC2, one per class in Vietnam.
   constexpr int kOrder[] = {kAssault, kDemolition, kSupport, kRecon};
-  const int at = vietnam ? raw : raw / 2;
+  const bool direct = which == "vietnam" || (which == "maps" && vietnam);
+  const int at = direct ? raw : raw / 2;
   return at >= 0 && at < 4 ? kOrder[at] : -1;
 }
 
@@ -176,12 +197,30 @@ inline std::string_view LabelKey(int sign, std::string_view set) {
     static constexpr std::string_view kNames[] = {"KIT_RIFLEMAN", "KIT_DEMOLITION", "KIT_RECON", "KIT_SCOUT", "KIT_INFANTRY"};
     return kNames[sign];
   }
-  if (which == "bc1" || which == "all") {
+  if (which == "bc1") {
     static constexpr std::string_view kNames[] = {"KIT_ASSAULT", "KIT_DEMOLITION", "KIT_RECON", "KIT_SPECIALIST", "KIT_SUPPORT"};
+    return kNames[sign];
+  }
+  if (which == "vietnam") {
+    static constexpr std::string_view kNames[] = {"KIT_ASSAULT_NAM", "KIT_ENGINEER_NAM", "KIT_RECON_NAM", "KIT_RECON_NAM", "KIT_MEDIC_NAM"};
     return kNames[sign];
   }
   static constexpr std::string_view kNames[] = {"KIT_ASSAULT", "KIT_ENGINEER", "KIT_RECON", "KIT_SPECIALIST", "KIT_MEDIC"};
   return kNames[sign];
+}
+
+// A row's class key, naming the game it comes from when the combined set is selected.
+inline std::string_view LabelKey(int sign, std::string_view set, int raw, int count) {
+  if (sign < 0 || sign > 4) return "MP_KIT_UNKNOWN";
+  const std::string which = Lower(set);
+  if (which == "all") {
+    const std::string_view source = SourceGame(raw, count, set);
+    if (source == "1943") return LabelKey(sign, "bf1943");
+    if (source == "BC1") return LabelKey(sign, "bc1");
+    if (source == "Vietnam") return LabelKey(sign, "vietnam");
+    return LabelKey(sign, "bc2");
+  }
+  return LabelKey(sign, set);
 }
 
 inline bool Is1943Kit(int raw, int count, std::string_view set, bool vietnam) {
@@ -190,23 +229,89 @@ inline bool Is1943Kit(int raw, int count, std::string_view set, bool vietnam) {
   return SourceGame(raw, count, set) == "1943";
 }
 
+inline bool IsBC1Kit(int raw, int count, std::string_view set) {
+  if (Lower(set) == "bc1") return true;
+  return SourceGame(raw, count, set) == "BC1";
+}
+
+inline bool IsVietnamKit(int raw, int count, std::string_view set, bool vietnam) {
+  const std::string which = Lower(set);
+  if (which == "vietnam") return true;
+  if (which == "all") return SourceGame(raw, count, set) == "Vietnam";
+  return which == "maps" && vietnam && raw >= 0 && raw < 4;
+}
+
 inline std::string KitContents(std::string_view name, int raw, int count, std::string_view set, bool vietnam) {
-  if (!Is1943Kit(raw, count, set, vietnam)) return {};
-  switch (SignFor(name, raw, set, vietnam, count)) {
+  const int sign = SignFor(name, raw, set, vietnam, count);
+  if (sign < 0 || sign > 4) return {};
+  if (Is1943Kit(raw, count, set, vietnam)) {
+    switch (sign) {
+      case kAssault:
+        return "M1 Garand / Type 5 rifle, rifle grenades, bayonet and hand grenades.";
+      case kSupport:
+        return "Thompson / Nambu 100 submachine gun, M18 recoilless rifle, wrench and hand grenades.";
+      case kSpecialist:
+        return "Springfield / Karabiner 98k sniper rifle, pistol, expack and combat knife.";
+      default:
+        return {};
+    }
+  }
+  if (IsBC1Kit(raw, count, set)) {
+    switch (sign) {
+      case kAssault:
+        return "Assault rifle with rifle grenades or grenade launcher, handgun, combat knife and hand grenades.";
+      case kDemolition:
+        return "Shotgun, recoilless rifle or rocket launcher, anti-tank mines, handgun, combat knife and hand grenades.";
+      case kRecon:
+        return "Sniper rifle, handgun, motion sensor and combat knife.";
+      case kSpecialist:
+        return "Submachine gun or carbine, tracer dart gun, C4 explosives, handgun and combat knife.";
+      case kSupport:
+        return "Light machine gun, medkit, repair tool, handgun and combat knife.";
+      default:
+        return {};
+    }
+  }
+  if (IsVietnamKit(raw, count, set, vietnam)) {
+    switch (sign) {
+      case kAssault:
+        return "M16A1 or AK-47 assault rifle, M79 grenade launcher, pistol, ammunition box, combat knife and hand grenades.";
+      case kDemolition:
+        return "MAC-10 or PPSH submachine gun, RPG-7 launcher, repair tool, pistol, combat knife and hand grenades.";
+      case kSupport:
+        return "M60 or RPK light machine gun, medkit, defibrillator, pistol, combat knife and hand grenades.";
+      case kRecon:
+        return "M21 or SVD sniper rifle, pistol, TNT charges, mortar strike, combat knife and hand grenades.";
+      default:
+        return {};
+    }
+  }
+  if (Lower(set) == "maps") return {};
+  switch (sign) {
     case kAssault:
-      return "M1 Garand / Type 5 rifle, rifle grenades, bayonet and hand grenades.";
+      return "Assault rifle with rifle grenades or grenade launcher, handgun, ammunition box, combat knife and hand grenades.";
+    case kDemolition:
+      return "Submachine gun or carbine, rocket launcher or anti-tank mines, repair tool, handgun, combat knife and hand grenades.";
     case kSupport:
-      return "Thompson / Nambu 100 submachine gun, M18 recoilless rifle, wrench and hand grenades.";
-    case kSpecialist:
-      return "Springfield / Karabiner 98k sniper rifle, pistol, expack and combat knife.";
+      return "Light machine gun, medkit, defibrillator, handgun, combat knife and hand grenades.";
+    case kRecon:
+      return "Sniper rifle, handgun, motion sensor or mortar strike, C4 explosives and combat knife.";
     default:
       return {};
   }
 }
 
 inline std::string DescriptionKey(std::string_view name, int raw, std::string_view set, bool vietnam, int count = -1) {
-  if (const ClassInfo* info = Find(name)) return std::string("@") + info->desc_key;
+  const std::string which = Lower(set);
   const int sign = SignFor(name, raw, set, vietnam, count);
+  if (which == "all") {
+    if (sign < 0 || sign > 4) return "@MP_KIT_UNKNOWN";
+    return "@" + std::string(LabelKey(sign, set, raw, count)) + "_DESC";
+  }
+  if (which == "vietnam") {
+    if (sign >= 0 && sign <= 4) return "@" + std::string(LabelKey(sign, set)) + "_DESC";
+  }
+  if (const ClassInfo* info = Find(name)) return std::string("@") + info->desc_key;
   if (sign < 0 || sign > 4) return "@MP_KIT_UNKNOWN";
   return "@" + std::string(LabelKey(sign, set)) + "_DESC";
 }
@@ -226,6 +331,8 @@ inline std::string DescribeKey(std::string_view key) {
     text += " (BC1)";
   } else if (normalized.find("bc2") != std::string::npos) {
     text += " (BC2)";
+  } else if (normalized.ends_with("nam")) {
+    text += " (Vietnam)";
   }
   return text;
 }

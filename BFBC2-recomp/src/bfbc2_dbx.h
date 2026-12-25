@@ -75,5 +75,7 @@ struct DbxDocument {
 bool ParseDbx(std::span<const uint8_t> input, DbxDocument &document,
               std::string &error,
               const DbxParseLimits &limits = DbxParseLimits{});
+bool WriteDbx(const DbxDocument &document, std::vector<uint8_t> &output,
+              std::string &error);
 
 } // namespace bfbc2

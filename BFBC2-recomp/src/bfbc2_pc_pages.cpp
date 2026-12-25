@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iterator>
 #include <fstream>
 #include <utility>
@@ -152,6 +154,7 @@ void PcPages::ReadPlan() {
 
 void PcPages::Open(Page page) {
   if (page == page_) return;
+  pending_match_.reset();
   page_ = page;
   leaving_ = 0;
   fade_ = 0;
@@ -249,6 +252,7 @@ void PcPages::HostFailed() {
 }
 
 void PcPages::Close() {
+  pending_match_.reset();
   page_ = Page::kNone;
   ask_ = {};
   leaving_ = 0;
@@ -436,6 +440,32 @@ void PcPages::Update(bool in_menu, bool dialog) {
     }
   }
   bridge.joining = !entering_.empty() && now - entering_at_ < 60;
+
+  if (preparing_match_.valid() && preparing_match_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    std::optional<armory::Selection> weapons;
+    try {
+      weapons = preparing_match_.get();
+    } catch (const std::exception& e) {
+      REXLOG_ERROR("[Armory] match preparation failed: {}", e.what());
+    }
+    if (pending_match_) {
+      const host::Plan plan = std::move(*pending_match_);
+      pending_match_.reset();
+      if (!in_menu || phase == 2 || !online_.PrivateReady()) {
+        Note("The game's main menu is not ready yet.", true);
+      } else if (!weapons || !armory::Select(*weapons)) {
+        Note("Could not prepare the weapons for this map. Check the [Armory] log.", true);
+      } else if (online_.HostMatch(plan)) {
+        host::WantSky(plan.sky);
+        host::WantRate(plan.rate);
+        Close();
+      } else {
+        host::WantWeapons("maps");
+        Note("The game's main menu is not ready yet.", true);
+      }
+      return;
+    }
+  }
 
   if (join_address_.empty() && join_server_.empty()) return;
   if (phase == 2 && !browser) {
@@ -1063,6 +1093,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
 // ---- Hosting
 
 void PcPages::StartHosting(bool listed) {
+  if (preparing_match_.valid() || plan_.maps.empty()) return;
   host::Plan& p = plan_;
   if (p.where != host::Where::kThisPc) p.where = listed ? host::Where::kInternet : host::Where::kLan;
   host::Save(host::PlanFile(), p);
@@ -1074,13 +1105,13 @@ void PcPages::StartHosting(bool listed) {
     if (host::StartServer(now, error)) Note("Your server starts. It is ready in a moment.");
     else Note(error, true);
   } else {
-    host::WantWeapons(p.weapons, p.maps.empty() ? std::string_view{} : std::string_view(p.maps.front()));
-    if (online_.HostMatch(now)) {
-      host::WantSky(p.sky);
-      host::WantRate(p.rate);
-      Close();
-    } else {
-      Note("The game's main menu is not ready yet.", true);
+    try {
+      preparing_match_ = std::async(std::launch::async, armory::Prepare, now.weapons, now.maps.front());
+      pending_match_ = std::move(now);
+      note_.clear();
+    } catch (const std::exception& e) {
+      REXLOG_ERROR("[Armory] cannot start match preparation: {}", e.what());
+      Note("Could not start preparing the match.", true);
     }
   }
 }
@@ -1088,7 +1119,15 @@ void PcPages::StartHosting(bool listed) {
 void PcPages::DrawHost(const Shown& c) {
   host::Plan& p = plan_;
   look::Title(c.s, MenuText(host::Onslaught(p) ? "MAINMENU_COOP" : "MAINMENU_MP"), "HOST GAME", 520);
-  constexpr float x = kLeft, w = 520, kRow = 32, kPlate = 30, kText = 16;
+  if (preparing_match_.valid()) {
+    c.s.Box(kLeft, 124, 520, 116, c.s.Color(0, 0, 0, 130));
+    c.Fit(kLeft + 18, 140, 484, pending_match_ ? "PREPARING WEAPONS" : "FINISHING WEAPON CACHE", 20, c.orange);
+    if (pending_match_) c.Fit(kLeft + 18, 172, 484, MapName(pending_match_->maps.front()), 17, c.white);
+    look::Progress(c.s, kLeft + 18, 214, 484, -1);
+    if (form_.Keys({{ImGuiKey_Escape, "ESC", pending_match_ ? "CANCEL MATCH" : "BACK"}}) == 0) Back();
+    return;
+  }
+  constexpr float x = kLeft, w = 520, kRow = 29, kPlate = 27, kText = 15;
   const host::ServerState& server = host::Server();
   float y = 124;
   const auto value = [&](const char* id, const char* name, const std::string& text) {
@@ -1131,6 +1170,7 @@ void PcPages::DrawHost(const Shown& c) {
     p.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, p.tickets, by);
   }
   if (const int by = value("rate", "Updates a second", p.rate > 30 ? "60 (experimental)" : p.rate ? std::to_string(p.rate) : "Game's own")) p.rate = StepOf({0, 10, 15, 20, 30, 60}, p.rate, by);
+  if (const int by = value("xp", "XP rate", std::to_string(p.xp) + "%")) p.xp = StepOf({10, 25, 50, 75, 100, 125, 150, 200, 300, 500, 1000}, p.xp, by);
   if (const int by = value("sky", "Time of day", [&] {
         for (const host::Sky& sky : host::Skies()) {
           if (p.sky == sky.id) return sky.name;

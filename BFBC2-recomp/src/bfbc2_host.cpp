@@ -65,6 +65,7 @@ void Limit(Plan& p) {
   p.start = std::clamp(p.start, 1, p.players);
   p.tickets = std::clamp(p.tickets, 10, 1000);
   p.rate = p.rate > 30 ? 60 : std::max(p.rate, 0);
+  p.xp = std::clamp(p.xp, 10, 1000);
   p.kicks = std::clamp(p.kicks, 0, 50);
   p.difficulty = std::clamp(p.difficulty, 0, 3);
   p.enemy_health = std::clamp(p.enemy_health, 25, 500);
@@ -96,6 +97,7 @@ const std::vector<WeaponSet>& WeaponSets() {
       {"bc1", "Bad Company"},
       {"bf1943", "Battlefield 1943"},
       {"all", "All of them"},
+      {"vietnam", "Battlefield: Bad Company 2 Vietnam"},
   };
   return sets;
 }
@@ -204,6 +206,7 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "start") p.start = number;
     else if (key == "tickets") p.tickets = number;
     else if (key == "rate") p.rate = number;
+    else if (key == "xp") p.xp = number;
     else if (key == "sky") p.sky = value;
     else if (key == "weapons") p.weapons = value;
     else if (key == "master") p.master = value.substr(0, 120);
@@ -236,6 +239,7 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
   for (const std::string& map : p.maps) out << "map=" << map << '\n';
   out << "dedicated=" << int(p.dedicated) << "\nwhere=" << int(p.where) << "\nport=" << p.port << "\nbeacon=" << p.beacon
       << "\nplayers=" << p.players << "\nstart=" << p.start << "\ntickets=" << p.tickets << "\nrate=" << p.rate
+      << "\nxp=" << p.xp
       << "\nsky=" << p.sky << "\nweapons=" << p.weapons << "\ndestruction=" << RuleText(p.destruction) << "\nspotting=" << RuleText(p.spotting)
       << "\nunlocks=" << RuleText(p.unlocks) << "\nkicks=" << p.kicks
       << "\ndifficulty=" << p.difficulty << "\nenemy_health=" << p.enemy_health
@@ -298,9 +302,14 @@ void Publish(const Plan& p) {
   hosting.bots = Onslaught(p) ? 0 : p.bots;
   hosting.bot_skill = p.bot_skill;
   std::snprintf(hosting.folder, sizeof(hosting.folder), "%s", Utf8(install::GetLayout().root).c_str());
+  const auto progress = ServerMode() ? ServerFolder() / "progression.txt" : install::GetLayout().root / "progression.txt";
+  std::snprintf(hosting.progression, sizeof(hosting.progression), "%s", Utf8(progress).c_str());
   std::snprintf(hosting.weapons, sizeof(hosting.weapons), "%s", p.weapons.c_str());
+  hosting.xp_percent = p.xp;
+  hosting.unlock_rule = int(p.unlocks);
   hosting.only_here = p.where == Where::kThisPc;
   if (ServerMode()) GetUiBridge().tick_rate = p.rate > 30 ? p.rate : 0;
+  hosting.session.fetch_add(1);
   hosting.on = true;
 }
 

@@ -54,7 +54,9 @@ struct DatabaseFixture {
   size_t program_vertex_shader_offset = 0;
 };
 
-DatabaseFixture MakeDatabase() {
+DatabaseFixture MakeDatabase(
+    std::string_view entry = "Objects/Test/Test_Mesh/Objects/Test/Shaders/Opaque",
+    uint8_t group = 0x40, std::span<const uint8_t> block = {}) {
   constexpr std::string_view texture =
       "Objects/Test/Textures/Test_Diffuse_C";
   DatabaseFixture fixture;
@@ -63,9 +65,13 @@ DatabaseFixture MakeDatabase() {
   bytes.push_back(0);
 
   AppendU32(bytes, 1);
-  AppendU32(bytes, static_cast<uint32_t>(4 + texture.size() + 1 + 8));
-  AppendString(bytes, texture);
-  bytes.insert(bytes.end(), 8, 0);
+  if (block.empty()) {
+    AppendU32(bytes, static_cast<uint32_t>(4 + texture.size() + 1 + 8));
+    AppendString(bytes, texture);
+    bytes.insert(bytes.end(), 8, 0);
+  } else {
+    bytes.insert(bytes.end(), block.begin(), block.end());
+  }
 
   AppendU32(bytes, 1);
   AppendU16(bytes, 0);
@@ -109,8 +115,8 @@ DatabaseFixture MakeDatabase() {
   bytes.insert(bytes.end(), 0x59, 0);
 
   AppendU32(bytes, 1);
-  AppendString(bytes, "Objects/Test/Test_Mesh/Objects/Test/Shaders/Opaque");
-  AppendGuid(bytes, 0x40);
+  AppendString(bytes, entry);
+  AppendGuid(bytes, group);
 
   AppendU32(bytes, 1);
   AppendString(bytes, "fragment");
@@ -121,7 +127,7 @@ DatabaseFixture MakeDatabase() {
   AppendGuid(bytes, 0x60);
 
   AppendU32(bytes, 1);
-  AppendGuid(bytes, 0x40);
+  AppendGuid(bytes, group);
   AppendU32(bytes, 1);
   AppendU16(bytes, 0);
   return fixture;
@@ -199,6 +205,39 @@ std::vector<uint8_t> MakeParameterBlock() {
   bytes.insert(bytes.end(), 8, 0);
   bytes.insert(bytes.end(), 8, 0);
   return bytes;
+}
+
+bool RunMeshMerge() {
+  const auto base = MakeDatabase();
+  const auto weapon = MakeDatabase("Objects/Rifle/Mesh/Shaders/Steel", 0x41, MakeParameterBlock());
+  const auto scenery = MakeDatabase("Objects/Rifle/MeshStand/Shaders/Wood", 0x42);
+  const std::vector<std::span<const uint8_t>> donors{scenery.bytes, weapon.bytes, weapon.bytes};
+  std::vector<uint8_t> output;
+  std::unordered_set<std::string> textures;
+  std::string error;
+  CHECK(bfbc2::MergeXenonShaderDatabases(base.bytes, donors, {"objects/rifle/mesh"}, output, textures, error));
+  CHECK(textures.size() == 1 && textures.contains("objects/test/textures/test_ocrgb"));
+  bfbc2::XenonShaderDatabase merged;
+  CHECK(bfbc2::ParseXenonShaderDatabase(output, merged, error));
+  CHECK(merged.entries.size() == 2 && merged.groups.size() == 2);
+  CHECK(merged.entries[0].name == "Objects/Test/Test_Mesh/Objects/Test/Shaders/Opaque");
+  CHECK(merged.entries[1].name == "Objects/Rifle/Mesh/Shaders/Steel");
+  CHECK(merged.groups[1].programs == std::vector<uint16_t>{1});
+  CHECK(merged.programs.size() == 2 && merged.programs[1].pixel_shader == 1);
+  CHECK(merged.programs[1].pixel_parameter_block == 1);
+  CHECK(bfbc2::MergeXenonShaderDatabases(base.bytes, donors, {"objects/unrelated"}, output, textures, error));
+  CHECK(output.empty() && textures.empty());
+
+  const auto shared = MakeDatabase("Characters/US/Body/Shaders/Cloth", 0x41, MakeParameterBlock());
+  const auto streamed = MakeDatabase("Objects/Weapons/Handheld/Scope/Mesh/Shaders/Steel", 0x41);
+  CHECK(bfbc2::MergeXenonShaderDatabases(shared.bytes, {streamed.bytes, scenery.bytes},
+            {"objects/weapons/handheld"}, output, textures, error));
+  CHECK(bfbc2::ParseXenonShaderDatabase(output, merged, error));
+  CHECK(merged.entries.size() == 2 && merged.groups.size() == 1 && merged.programs.size() == 1);
+  CHECK(textures.size() == 1 && textures.contains("objects/test/textures/test_ocrgb"));
+  CHECK(bfbc2::MergeXenonShaderDatabases(shared.bytes, {}, {"characters/us/body"}, output, textures, error));
+  CHECK(output.empty() && textures.size() == 1 && textures.contains("objects/test/textures/test_ocrgb"));
+  return true;
 }
 
 bool RunShaderCode() {
@@ -461,5 +500,5 @@ int main(int argc, char **argv) {
                  "usage: bfbc2_shader_database_test [Single.res]\n");
     return 2;
   }
-  return Run() && RunShaderCode() && (argc == 1 || RunCorpus(argv[1])) ? 0 : 1;
+  return Run() && RunMeshMerge() && RunShaderCode() && (argc == 1 || RunCorpus(argv[1])) ? 0 : 1;
 }

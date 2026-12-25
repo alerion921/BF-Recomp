@@ -5,6 +5,10 @@
 //   Games\bfbc2\maps\<pack>\pack.json
 //   Games\bfbc2\maps\<pack>\levels\<MAP>\level-00.fbrb, loader-00.fbrb, terrain-00.fbrb, ingame-00.fbrb
 //   Games\bfbc2\maps\<pack>\streaming_sounds-00.fbrb   the maps' ambience and music, read while they play (or none)
+//   Games\bfbc2\maps\<pack>\streaming_vo_<lang>-00.fbrb   the games' streamed voice over (or none)
+//   Games\bfbc2\maps\<pack>\vo-00.fbrb   the voice over tree that picks those streams (or none)
+//   Games\bfbc2\maps\<pack>\levels\<MAP>\vo\<lang>-00.fbrb   the map's own voice over stubs (or none)
+//   Games\bfbc2\maps\<pack>\levels\mp2_common\vo\<lang>-00.fbrb   the pack's shared voice over stubs (or none)
 //   Games\bfbc2\maps\<pack>\async\weapon\bf1943_<weapon>-00.fbrb   what the game loads with one of the pack's own weapons
 //                                                                    when somebody carries it (or none)
 // A file named "off" in the folder switches the pack off. Nothing of the game's own files is changed, and none of this is
@@ -30,11 +34,16 @@ struct EffectivePackageView;
 
 namespace bfbc2::map_packs {
 
+struct VoiceFile {
+  std::string language;     // en, de, es, fr, it, pl, ru, jp
+  std::filesystem::path file;
+};
 struct Map {
   std::string id;                 // the level's folder, BF1943_WAKE_ISLAND_S
   std::string name;               // Wake Island
   std::string mode;               // Conquest, Rush, Squad Rush or Squad Deathmatch, as the host page has them
   std::filesystem::path folder;   // its bundles
+  std::vector<VoiceFile> voices;  // levels/<map>/vo/<lang>-00.fbrb
   // The game's common multiplayer bundles lie under the map's own, as for its own levels: what the map does not have
   // itself (soldiers, weapons, vehicles, effects) comes from there. "base": "none" in pack.json: only its own.
   bool common = true;
@@ -43,6 +52,9 @@ struct Pack {
   std::string id, name;
   std::filesystem::path folder;
   std::filesystem::path sounds;   // streaming_sounds-00.fbrb, or empty
+  std::filesystem::path vo;       // vo-00.fbrb, or empty
+  std::vector<VoiceFile> voice_streams;   // streaming_vo_<lang>-00.fbrb
+  std::vector<VoiceFile> common_voices;   // levels/mp2_common/vo/<lang>-00.fbrb
   std::vector<std::filesystem::path> weapons;   // async/weapon/bf1943_..-00.fbrb
   std::filesystem::path pictures;   // async/weapon/bf1943_pictures-00.fbrb: those weapons for the PC menus, or empty
   std::vector<std::filesystem::path> armory;   // armory/{bc2,bc1,bf1943,all}-00.fbrb
@@ -68,5 +80,7 @@ const std::vector<Map>& Maps();
 const Map* Find(const std::string& id);
 // The list's name for the game, empty without any maps.
 const std::string& List();
+// Inserts the pack's sound and voice targets ahead of the stock ones, since the first target wins.
+std::string WithPackTargets(const std::string& manifest);
 
 }  // namespace bfbc2::map_packs

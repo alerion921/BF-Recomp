@@ -161,12 +161,17 @@ struct UiBridge {
     std::atomic<int> bots{0};               // computer players fill each side up to so many (bfbc2_bots.cpp)
     std::atomic<int> bot_skill{1};          // 0 to 3
     char folder[1024]{};                    // Games\bfbc2, UTF-8: their walking maps are kept there
+    char progression[1024]{};               // where hosted rank and XP are kept, UTF-8
     char weapons[16]{"maps"};               // whose kits the match uses (host::WeaponSets)
+    std::atomic<int> xp_percent{100};       // earned points for rank and unlocks, in percent
+    std::atomic<int> unlock_rule{0};        // host::Rule: 0 the game's own, 1 all unlocked, 2 normal unlocks
+    std::atomic<uint32_t> session{0};       // counted each time a hosted match is published
     std::atomic<int> round{0};              // counted at each change of the map
     std::atomic<bool> only_here{false};     // nobody but this PC gets in
   };
   Hosting hosting;
-  // The kits that armory::Select put in for the next level load: 0 the map's own, 1 BC2, 2 BC1, 3 BF1943, 4 all.
+  // The kits that armory::Select put in for the next level load: 0 the map's own, 1 BC2, 2 BC1, 3 BF1943, 4 all,
+  // 5 Vietnam.
   std::atomic<int> kit_set{0};
   // Steps a second of the match's simulation when a player's own server runs at another rate than the game's 30 (60);
   // 0: the game's. On PS Restored and everywhere else it stays 0 (bfbc2_tick_rate.cpp).

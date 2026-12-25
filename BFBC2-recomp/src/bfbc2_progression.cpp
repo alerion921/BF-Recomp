@@ -1,0 +1,444 @@
+#include "bfbc2_progression.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "bfbc2_recomp_init.h"
+
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/recompiled_code.h>
+#include <rex/types.h>
+
+#include "bfbc2_ui_bridge.h"
+
+namespace bfbc2 {
+UiBridge* GameUiBridge();  // bfbc2_server.cpp
+bool IsBotPlayer(uint32_t player);  // bfbc2_bots.cpp
+}  // namespace bfbc2
+
+REX_EXTERN(sub_82C11398);  // the server's context
+REX_EXTERN(sub_82C0C030);  // a rank: (points, rank)
+REX_EXTERN(sub_82C0B8E0);  // OR a bitset into a player's unlocks, signal and refresh
+REX_EXTERN(sub_82C7E808);  // the unlock catalog's context
+REX_EXTERN(__imp__sub_82CC8B00);
+
+namespace bfbc2::progression {
+namespace {
+
+constexpr long long kRankXp[51] = {
+    0,       6500,    11000,   18500,   28000,   40000,   53000,   68000,   84000,   100000,  120000,
+    138000,  158000,  179000,  200000,  224000,  247000,  272000,  297000,  323000,  350000,  377000,
+    405000,  437000,  472000,  537000,  620000,  720000,  832000,  956000,  1090000, 1240000, 1400000,
+    1550000, 1730000, 1900000, 2100000, 2300000, 2500000, 2700000, 2900000, 3140000, 3370000, 3600000,
+    3800000, 4010000, 4300000, 4600000, 4900000, 5100000, 5400000};
+
+int RankFor(long long xp_centi) {
+  int rank = 0;
+  for (int i = 1; i < 51; ++i) {
+    if (xp_centi >= kRankXp[i] * 100) rank = i;
+  }
+  return rank;
+}
+
+std::string KeyOf(std::string_view name) {
+  std::string out;
+  out.reserve(name.size());
+  for (unsigned char c : name) {
+    if (c <= 32) {
+      if (!out.empty() && out.back() != ' ') out.push_back(' ');
+    } else {
+      out.push_back(char(std::tolower(c)));
+    }
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+// Rank 0 has no title or icon of its own in this game. Hosted matches show the first real rank instead, so every
+// player on the scoreboard and in the kill camera has a rank.
+int DisplayRank(int rank) { return rank <= 0 ? 1 : rank; }
+
+struct Record {
+  long long xp = 0;  // hundredths of a point: delta * xp_percent
+  uint32_t points = 0;
+  long long last_score = 0;
+  bool baseline = false;
+  int rank_applied = -2;
+};
+
+struct CatalogItem {
+  int bit = 0;
+  int need = 0;
+};
+
+std::mutex g_mutex;
+std::unordered_map<std::string, Record> g_records;
+std::unordered_map<std::string, Record> g_bot_records;
+std::unordered_map<std::string, int> g_shown;  // rank for the scoreboard, computer players too
+std::vector<CatalogItem> g_catalog;
+double g_catalog_at = -1;
+bool g_active = false;
+bool g_dirty = false;
+uint32_t g_session = 0;
+std::string g_path;
+double g_clock = 0;
+double g_saved = 0;
+uint32_t g_scratch = 0;
+
+uint8_t* g_base = nullptr;
+PPCContext* g_ctx = nullptr;
+uint32_t g_stack = 0;
+
+uint32_t Word(uint32_t address) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || address < 0x10000) return 0;
+  const auto value = memory->Load<rex::be_u32>(address);
+  return value ? static_cast<uint32_t>(*value) : 0;
+}
+
+uint32_t Byte(uint32_t address) { return Word(address & ~3u) >> (24 - 8 * (address & 3)) & 0xFF; }
+
+bool Store(uint32_t address, uint32_t value) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || address < 0x10000) return false;
+  auto span = memory->GetWritableSpan(address, 4);
+  if (!span || !span->data()) return false;
+  const uint8_t bytes[4] = {uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)};
+  std::memcpy(span->data(), bytes, 4);
+  return true;
+}
+
+std::string Text(uint32_t string) {
+  const uint32_t begin = Word(string), end = Word(string + 4);
+  std::string out;
+  if (!begin || end <= begin || end - begin > 200) return out;
+  for (uint32_t at = begin; at < end; ++at) out += char(Byte(at));
+  return out;
+}
+
+template <class Function>
+uint32_t Call(Function* function, std::initializer_list<uint32_t> arguments) {
+  PPCContext& c = *g_ctx;
+  c.r1.u64 = g_stack;
+  PPCRegister* const to[] = {&c.r3, &c.r4, &c.r5, &c.r6, &c.r7, &c.r8};
+  size_t i = 0;
+  for (const uint32_t argument : arguments) {
+    if (i < std::size(to)) to[i]->u64 = argument;
+    ++i;
+  }
+  c.f1.f64 = 0;
+  function(c, g_base);
+  return c.r3.u32;
+}
+
+uint32_t Scratch() {
+  if (g_scratch) return g_scratch;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory) return 0;
+  auto made = memory->Allocate(0x8000, 4096, rex::kernel::GuestProtect::kReadWrite, rex::kernel::GuestHeap::kSystem);
+  if (made) g_scratch = *made;
+  return g_scratch;
+}
+
+std::string PathOf(const char* text) {
+  size_t length = 0;
+  while (length < 1024 && text[length]) ++length;
+  return std::string(text, length);
+}
+
+void SaveLocked() {
+  if (g_path.empty()) return;
+  std::error_code error;
+  const std::filesystem::path path(std::u8string(g_path.begin(), g_path.end()));
+  std::filesystem::create_directories(path.parent_path(), error);
+  std::ofstream out(path, std::ios::trunc);
+  if (!out) return;
+  for (const auto& [key, record] : g_records) {
+    if (record.xp <= 0) continue;
+    out << key << '\t' << record.xp << '\n';
+  }
+  out.flush();
+  g_dirty = false;
+  g_saved = g_clock;
+}
+
+void Save() {
+  std::lock_guard lock(g_mutex);
+  SaveLocked();
+}
+
+void LoadFile() {
+  if (g_path.empty()) return;
+  const std::filesystem::path path(std::u8string(g_path.begin(), g_path.end()));
+  std::ifstream in(path);
+  if (!in) return;
+  std::lock_guard lock(g_mutex);
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const size_t tab = line.find('\t');
+    if (tab == std::string::npos || tab == 0) continue;
+    const std::string key = KeyOf(std::string_view(line).substr(0, tab));
+    if (key.empty()) continue;
+    try {
+      const long long xp = std::stoll(line.substr(tab + 1));
+      if (xp > 0) g_records[key].xp = std::max(g_records[key].xp, xp);
+    } catch (...) {
+    }
+  }
+}
+
+void RefreshCatalog() {
+  if (g_catalog_at >= 0 && g_clock < g_catalog_at) return;
+  g_catalog_at = g_clock + 1.0;
+  g_catalog.clear();
+  const uint32_t context = Call(&sub_82C7E808, {});
+  const uint32_t catalog = context ? Word(context + 28) : 0;
+  const uint32_t array = catalog ? Word(catalog + 8) : 0;
+  const uint32_t end = catalog ? Word(catalog + 12) : 0;
+  if (!array || end <= array || end - array > 4 * 4096) return;
+  for (uint32_t at = array; at < end; at += 4) {
+    const uint32_t item = Word(at);
+    if (!item) continue;
+    const int bit = int(Word(item + 76));
+    if (bit < 0) continue;
+    g_catalog.push_back({bit, int(Word(item + 60))});
+  }
+}
+
+void ApplyUnlocks(uint32_t player, int rule, int rank, uint32_t scratch) {
+  const uint32_t bits = Word(player + 0x74), count = Word(player + 0x7C), words = Word(player + 0x80);
+  if (!bits || !count || !words || words > 1024 || count > words * 32 || !scratch) return;
+  std::vector<uint32_t> want(words, 0);
+  if (rule == 1) {
+    for (uint32_t w = 0; w < words; ++w) {
+      want[w] = w == words - 1 && count % 32 ? (1u << (count % 32)) - 1 : 0xFFFFFFFFu;
+    }
+  } else {
+    for (const CatalogItem& item : g_catalog) {
+      if (item.need > rank || uint32_t(item.bit) >= count) continue;
+      want[uint32_t(item.bit) >> 5] |= 1u << (uint32_t(item.bit) & 31);
+    }
+  }
+  bool missing = false;
+  for (uint32_t w = 0; w < words; ++w) {
+    if ((want[w] & ~Word(bits + 4 * w)) != 0) {
+      missing = true;
+      break;
+    }
+  }
+  if (!missing) return;
+  const uint32_t source = scratch, at = scratch + 0x40;
+  for (uint32_t w = 0; w < words; ++w) Store(at + 4 * w, want[w]);
+  Store(source, 0);
+  Store(source + 4, at);
+  Store(source + 8, 0);
+  Store(source + 12, count);
+  Store(source + 16, words);
+  Call(&sub_82C0B8E0, {player, source});
+}
+
+}  // namespace
+
+int RankOfPlayer(uint32_t player) {
+  if (!player) return -1;
+  const std::string key = KeyOf(Text(player + 0xB2C));
+  if (key.empty()) return -1;
+  std::lock_guard lock(g_mutex);
+  const auto it = g_records.find(key);
+  return it == g_records.end() ? -1 : RankFor(it->second.xp);
+}
+
+int RequiredRankOf(uint32_t item) { return int(Word(item + 60)); }
+
+void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t stack) {
+  auto* bridge = GameUiBridge();
+  if (!bridge) return;
+  auto& hosting = bridge->hosting;
+  const bool on = hosting.on.load(std::memory_order_relaxed);
+  const uint32_t session = hosting.session.load(std::memory_order_relaxed);
+  if (session != g_session) {
+    if (g_active) Save();
+    {
+      std::lock_guard lock(g_mutex);
+      g_records.clear();
+      g_bot_records.clear();
+      g_shown.clear();
+    }
+    g_session = session;
+    g_active = false;
+    g_dirty = false;
+    g_catalog.clear();
+    g_catalog_at = -1;
+    g_path = on ? PathOf(hosting.progression) : std::string();
+    if (on) {
+      LoadFile();
+      g_active = true;
+    }
+  }
+  if (!on) {
+    if (g_active) {
+      Save();
+      g_active = false;
+    }
+    return;
+  }
+  if (!ctx || !base || !players) return;
+  g_ctx = ctx;
+  g_base = base;
+  g_stack = stack;
+  g_active = true;
+  if (dt > 0 && dt < 0.5f) g_clock += dt;
+
+  const uint32_t context = Call(&sub_82C11398, {});
+  if (!context || Word(context + 0x2C) != players) return;
+  const uint32_t statistics = Word(context + 0x48);
+  const uint32_t points_list = statistics ? Word(statistics + 0x24) : 0;
+  const uint32_t begin = points_list ? Word(points_list + 8) : 0;
+  const uint32_t end = points_list ? Word(points_list + 12) : 0;
+  if (!begin || end <= begin || end - begin > 4 * 64) return;
+  const uint32_t pb = Word(players + 0x58), pe = Word(players + 0x5C);
+  if (!pb || pe <= pb || pe - pb > 4 * 64) return;
+
+  RefreshCatalog();
+  const int xp_percent = std::max(0, hosting.xp_percent.load(std::memory_order_relaxed));
+  const int rule = hosting.unlock_rule.load(std::memory_order_relaxed);
+  const uint32_t scratch = Scratch();
+
+  std::unordered_map<std::string, int> prior;
+  {
+    std::lock_guard lock(g_mutex);
+    prior = g_shown;
+  }
+  std::unordered_map<std::string, int> shown;
+  const uint32_t slots = (end - begin) / 4;
+  for (uint32_t at = pb; at < pe; at += 4) {
+    const uint32_t player = Word(at);
+    if (!player) continue;
+    const bool bot = IsBotPlayer(player) || Byte(player + 0xC5D);
+    const std::string name = Text(player + 0xB2C);
+    if (name.empty()) continue;
+    const std::string key = KeyOf(name);
+    if (key.empty()) continue;
+    const uint32_t number = Word(player + 0x64);
+    const uint32_t record = number < slots ? Word(begin + 4 * number) : 0;
+    const uint32_t points = record ? Word(record + 0x48) : 0;
+    if (!points) {
+      int display = -1;
+      {
+        std::lock_guard lock(g_mutex);
+        const auto& table = bot ? g_bot_records : g_records;
+        const auto found = table.find(key);
+        if (found != table.end()) display = DisplayRank(RankFor(found->second.xp));
+        else if (const auto was = prior.find(key); was != prior.end()) display = was->second;
+      }
+      if (display > 0) shown[key] = display;
+      continue;
+    }
+    const int32_t score = int32_t(Word(points + 0x54));
+
+    long long xp = 0;
+    bool rank_changed = false;
+    int rank = 0, real_rank = 0;
+    {
+      std::lock_guard lock(g_mutex);
+      auto& table = bot ? g_bot_records : g_records;
+      Record& rec = table[key];
+      if (!rec.baseline || rec.points != points) {
+        rec.points = points;
+        rec.last_score = score;
+        rec.baseline = true;
+        rec.rank_applied = -2;
+      } else if (score < rec.last_score) {
+        rec.last_score = score;
+      } else if (score > rec.last_score) {
+        const int32_t delta = score - rec.last_score;
+        rec.last_score = score;
+        rec.xp += static_cast<long long>(delta) * xp_percent;
+        if (!bot) g_dirty = true;
+      }
+      xp = rec.xp;
+      real_rank = RankFor(rec.xp);
+      rank = DisplayRank(real_rank);
+      rank_changed = rec.rank_applied != rank;
+    }
+    if (int(Word(points + 0x48)) != rank || rank_changed) {
+      Call(&sub_82C0C030, {points, uint32_t(rank)});
+      {
+        std::lock_guard lock(g_mutex);
+        auto& table = bot ? g_bot_records : g_records;
+        const auto it = table.find(key);
+        if (it != table.end()) it->second.rank_applied = rank;
+      }
+      if (rank_changed) {
+        REXLOG_INFO("[Progression] {}{}: {} XP, rank {} ({}%)", name, bot ? " (bot)" : "", xp / 100, rank, xp_percent);
+      }
+    }
+    ApplyUnlocks(player, rule, real_rank, scratch);
+    shown[key] = DisplayRank(rank);
+  }
+  {
+    std::lock_guard lock(g_mutex);
+    g_shown.swap(shown);
+  }
+  if (g_dirty && g_clock - g_saved > 1.0) Save();
+}
+void RoundEnd() {
+  if (!g_active) return;
+  std::lock_guard lock(g_mutex);
+  for (auto& [key, record] : g_records) {
+    record.baseline = false;
+    record.points = 0;
+    record.rank_applied = -2;
+  }
+  for (auto& [key, record] : g_bot_records) {
+    record.baseline = false;
+    record.points = 0;
+    record.rank_applied = -2;
+  }
+  SaveLocked();
+}
+
+int RankOfName(std::string_view name) {
+  auto* bridge = GameUiBridge();
+  if (!bridge || !bridge->hosting.on.load(std::memory_order_relaxed)) return -1;
+  const std::string key = KeyOf(name);
+  if (key.empty()) return -1;
+  std::lock_guard lock(g_mutex);
+  if (const auto it = g_records.find(key); it != g_records.end()) return DisplayRank(RankFor(it->second.xp));
+  if (const auto bot = g_bot_records.find(key); bot != g_bot_records.end()) return DisplayRank(RankFor(bot->second.xp));
+  const auto shown = g_shown.find(key);
+  return shown == g_shown.end() ? -1 : shown->second;
+}
+
+}  // namespace bfbc2::progression
+
+REX_HOOK_RAW(sub_82CC8B00) {
+  const uint32_t player = ctx.r3.u32, item = ctx.r4.u32;
+  __imp__sub_82CC8B00(ctx, base);
+  auto* bridge = bfbc2::GameUiBridge();
+  if (!bridge || !bridge->hosting.on.load(std::memory_order_relaxed) || !player || !item || ctx.r3.u32) return;
+  if (bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  const uint32_t need = uint32_t(bfbc2::progression::RequiredRankOf(item));
+  if (!need) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  const int rank = bfbc2::progression::RankOfPlayer(player);
+  if (rank >= 0 && need <= uint32_t(rank)) ctx.r3.u64 = 1;
+}

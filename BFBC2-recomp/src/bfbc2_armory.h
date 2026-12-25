@@ -4,6 +4,7 @@
 // weapons of Bad Company 2, Bad Company, Battlefield 1943, or all of them together (bfbc2_armory.cpp).
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -22,8 +23,17 @@ void Install(rex::filesystem::IFileSystem& files, const std::filesystem::path& c
              const std::filesystem::path& maps_store, const EffectivePackageView& packages,
              const std::filesystem::path& game_root);
 
-// Whose kits the next level load gets: "maps", "bc2", "bc1", "bf1943" or "all". The level is the map folder that
-// will be loaded, so the overlay can follow what that map hides and what its converted assets already contain.
+struct Selection {
+  std::string id, level;
+  std::filesystem::path overlay;
+};
+
+// Preparation can run in the background; only Select changes what the game reads.
+std::optional<Selection> Prepare(std::string_view id, std::string_view level);
+bool Select(const Selection& selection);
+
+// Whose kits the next level load gets: "maps", "bc2", "bc1", "bf1943", "all" or "vietnam". The level is the map
+// folder that will be loaded, so the overlay can follow what that map hides and what its converted assets already contain.
 void Select(std::string_view id, std::string_view level = {});
 // The one that is selected now.
 std::string Current();

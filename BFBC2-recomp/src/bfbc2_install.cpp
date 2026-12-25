@@ -925,6 +925,25 @@ void InstallMaps(const map_packs::Pack& from, Found& found) {
         fs::copy_file(pack.sounds, incoming / "streaming_sounds-00.fbrb", fs::copy_options::overwrite_existing, ec);
         if (ec) Fail("Cannot copy " + Utf8(pack.sounds) + " (" + ec.message() + ").");
       }
+      if (!pack.vo.empty() || !pack.voice_streams.empty() || !pack.common_voices.empty()) {
+        Say("Installing the maps' voices");
+        if (!pack.vo.empty()) {
+          fs::copy_file(pack.vo, incoming / "vo-00.fbrb", fs::copy_options::overwrite_existing, ec);
+          if (ec) Fail("Cannot copy " + Utf8(pack.vo) + " (" + ec.message() + ").");
+        }
+        for (const map_packs::VoiceFile& voice : pack.voice_streams) {
+          fs::copy_file(voice.file, incoming / voice.file.filename(), fs::copy_options::overwrite_existing, ec);
+          if (ec) Fail("Cannot copy " + Utf8(voice.file) + " (" + ec.message() + ").");
+        }
+        if (!pack.common_voices.empty()) {
+          const fs::path voices = incoming / "levels" / "mp2_common" / "vo";
+          fs::create_directories(voices, ec);
+          for (const map_packs::VoiceFile& voice : pack.common_voices) {
+            fs::copy_file(voice.file, voices / voice.file.filename(), fs::copy_options::overwrite_existing, ec);
+            if (ec) Fail("Cannot copy " + Utf8(voice.file) + " (" + ec.message() + ").");
+          }
+        }
+      }
       if (!pack.weapons.empty()) {
         Say("Installing the maps' weapons");
         const fs::path weapons = incoming / "async" / "weapon";

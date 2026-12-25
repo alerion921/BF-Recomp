@@ -83,6 +83,8 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_link_libraries(bfbc2_recomp_GameDlc PRIVATE bfbc2_walking)
     # A player's own server at 60 steps a second.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_tick_rate.cpp)
+    # Ranks and unlocks from the points of hosted matches (host only).
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_progression.cpp)
 endif()
 
 # Only the gameplay modules contain the frame timing and soldier aim hooks.

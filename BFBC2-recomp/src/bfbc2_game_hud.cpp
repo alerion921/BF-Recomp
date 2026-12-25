@@ -20,6 +20,7 @@
 #include "bfbc2_game_pages.h"
 #include "bfbc2_game_ui.h"
 #include "bfbc2_pack_weapons.h"
+#include "bfbc2_progression.h"
 
 // What the match shows on the screen, read from the game's own values for the PC look of it (bfbc2_hud_view.cpp), and
 // the game's own parts taken out of sight where ours are. The movies: hudlayer_shared (mcS), hudlayer_mp_* (mcG).
@@ -61,13 +62,19 @@ std::string WeaponName(Apt& apt, uint32_t game) {
   last = id;
   name.clear();
   if (id.empty() || id == "undefined") return name;
-  if (const auto* pack = pack_weapons::Find(id)) return name = pack->name;
-  const uint32_t data = apt.Member(game, "weaponData$" + id);
-  for (const int field : {10, 0}) {
-    name = apt.String(apt.At(data, field));
-    if (name == "undefined") name.clear();
-    if (!name.empty()) break;
+  if (const auto* pack = pack_weapons::Find(id)) return name = std::string(pack->name);
+  if (pack_weapons::FindAlias(id)) return name = pack_weapons::Name(id);
+  const std::string listed = pack_weapons::Listed(id);
+  for (const std::string& key : {listed, id, pack_weapons::Name(id)}) {
+    if (key.empty()) continue;
+    const uint32_t data = apt.Member(game, "weaponData$" + key);
+    for (const int field : {10, 0}) {
+      name = apt.String(apt.At(data, field));
+      if (name == "undefined") name.clear();
+      if (!name.empty()) return name;
+    }
   }
+  name = pack_weapons::Name(id);
   return name;
 }
 
@@ -96,10 +103,22 @@ int Kills(Apt& apt, uint32_t game, uint32_t clip, const char* alone, Hud::Kill* 
     Copy(kill.whom, sizeof(kill.whom), whom);
     const bool hit = !head.empty() && head != "false" && head != "0";
     static std::map<std::string, std::string> known;
-    std::string& key = known[weapon];
-    if (const auto* pack = key.empty() ? pack_weapons::Find(weapon) : nullptr) key = "{0:s}<" + std::string(pack->name) + ">";
-    if (key.empty()) key = apt.String(apt.Member(game, "weaponKillMsgSID$" + weapon));
-    Copy(kill.by, sizeof(kill.by), key + '\x1f' + (hit ? "|" : ""));
+    auto cached = known.find(weapon);
+    if (cached == known.end()) {
+      std::string key;
+      if (const auto* pack = pack_weapons::Find(weapon)) key = "{0:s}<" + std::string(pack->name) + ">";
+      else if (pack_weapons::FindAlias(weapon)) key = "{0:s}<" + pack_weapons::Name(weapon) + ">";
+      if (key.empty()) {
+        for (const std::string& id : {weapon, pack_weapons::Listed(weapon)}) {
+          key = apt.String(apt.Member(game, "weaponKillMsgSID$" + id));
+          if (!key.empty() && key != "undefined") break;
+          key.clear();
+        }
+      }
+      if (key.empty()) key = "{0:s}<" + pack_weapons::Name(weapon) + ">";
+      cached = known.emplace(weapon, std::move(key)).first;
+    }
+    Copy(kill.by, sizeof(kill.by), cached->second + '\x1f' + (hit ? "|" : ""));
   }
   return count;
 }
@@ -114,15 +133,25 @@ const Look& LookOf(Apt& apt, uint32_t game, const std::string& id) {
   static std::map<std::string, Look> known;
   if (id.empty()) return kNone;
   if (const auto it = known.find(id); it != known.end()) return it->second;
+  if (const auto* pack = pack_weapons::Find(id)) {
+    return known.emplace(id, Look{std::string(pack->name), pack_weapons::Picture(*pack)}).first->second;
+  }
+  if (pack_weapons::FindAlias(id)) {
+    return known.emplace(id, Look{pack_weapons::Name(id), pack_weapons::PictureFor(id)}).first->second;
+  }
   Look look;
   const size_t mark = apt.Mark();
-  for (const char* list : {"weaponData$", "unlockWeaponData$"}) {
-    const uint32_t data = apt.Member(game, list + pack_weapons::Listed(id));
-    if (look.name.empty()) look.name = Text(apt, data, 10);
-    if (look.picture.empty()) look.picture = Text(apt, data, 3);
+  const std::string listed = pack_weapons::Listed(id);
+  for (const std::string& key : {listed, id}) {
+    if (key.empty()) continue;
+    for (const char* list : {"weaponData$", "unlockWeaponData$"}) {
+      const uint32_t data = apt.Member(game, list + key);
+      if (look.name.empty()) look.name = Text(apt, data, 10);
+      if (look.name.empty()) look.name = Text(apt, data, 0);
+      if (look.picture.empty()) look.picture = Text(apt, data, 3);
+    }
   }
   apt.Release(mark);
-  if (const auto* pack = pack_weapons::Find(id)) look = {std::string(pack->name), pack_weapons::Picture(*pack)};
   return known.emplace(id, std::move(look)).first->second;
 }
 
@@ -194,10 +223,26 @@ void Killer(Apt& apt, uint32_t game, Hud::Killer& to) {
   to.shown = !name.empty() && !to.suicide;
   if (!to.shown) return;
   Copy(to.name, sizeof(to.name), name);
-  if (apt.Number(apt.At(info, 1), 0) > 0) {
-    Copy(to.rank, sizeof(to.rank), Text(apt, info, 2));
-    Copy(to.rank_picture, sizeof(to.rank_picture), Text(apt, info, 3));
+  int rank = apt.Number(apt.At(info, 1), 0) > 0 ? int(apt.Number(apt.At(info, 1), 0)) : -1;
+  std::string rank_name = Text(apt, info, 2), rank_picture = Text(apt, info, 3);
+  if (rank <= 0) {
+    const int hosted = progression::RankOfName(name);
+    if (hosted >= 0) {
+      rank = hosted;
+    } else if (auto* bridge = GameUiBridge(); bridge && bridge->hosting.on.load(std::memory_order_relaxed)) {
+      rank = 1;
+    }
   }
+  if (rank >= 0) {
+    if (rank_name.empty()) rank_name = Text(apt, apt.At(apt.Member(game, "rankData"), rank), 1);
+    if (rank_picture.empty() && rank > 0) {
+      char path[64];
+      std::snprintf(path, sizeof(path), "awards/images/ranks/r%03d", std::min(rank, 50));
+      rank_picture = path;
+    }
+  }
+  Copy(to.rank, sizeof(to.rank), rank_name);
+  Copy(to.rank_picture, sizeof(to.rank_picture), rank_picture);
   to.health = float(std::clamp(apt.Number(apt.At(info, 8), 0), 0.0, 1.0));
   to.kit = Text(apt, info, 9).empty() ? int8_t(-1) : int8_t(apt.Number(apt.At(info, 9), -1));
   to.nemesis = apt.Number(apt.At(info, 10), 0) != 0;

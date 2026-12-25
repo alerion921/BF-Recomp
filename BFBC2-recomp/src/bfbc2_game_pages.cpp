@@ -1,5 +1,6 @@
 #include "bfbc2_game_pages.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -9,6 +10,8 @@
 #include "bfbc2_game_ui.h"
 #include "bfbc2_kits.h"
 #include "bfbc2_pack_weapons.h"
+#include "bfbc2_progression.h"
+#include "bfbc2_settings_access.h"
 #include "bfbc2_ui_bridge.h"
 
 namespace bfbc2::pages {
@@ -31,6 +34,11 @@ std::string_view ActiveSet() {
 }
 
 std::string Key(std::string_view key) { return key.empty() ? std::string() : "@" + std::string(key); }
+
+bool Hosted() {
+  UiBridge* bridge = GameUiBridge();
+  return bridge && bridge->hosting.on.load(std::memory_order_relaxed);
+}
 
 class Sheet {
  public:
@@ -82,6 +90,15 @@ bool Shown(Apt& apt, uint32_t clip) {
   return apt.Defined(clip) && apt.Number(clip, "_visible", 1) != 0 && apt.Number(clip, "_alpha", 100) > 1;
 }
 std::string Text(Apt& apt, uint32_t array, int index) { return apt.String(apt.At(array, index)); }
+
+std::string ScoreName(Apt& apt, uint32_t row, bool local_host) {
+  if (local_host) {
+    const auto profile = ReadSetting<std::string>("bfbc2.user_profile_name", "");
+    if (!profile.empty()) return profile;
+  }
+  return Text(apt, row, 0);
+}
+
 double Value(Apt& apt, uint32_t array, int index, double fallback = 0) { return apt.Number(apt.At(array, index), fallback); }
 std::string Whole(double value) { return std::to_string(static_cast<long long>(value)); }
 std::string Of(double part, double all) { return Whole(part) + " / " + Whole(all); }
@@ -205,48 +222,80 @@ struct Builder {
   // Texts, bars and counts.
   uint32_t WeaponData(const std::string& weapon) {
     if (weapon.empty()) return 0;
-    const std::string id = pack_weapons::Listed(weapon);
-    const uint32_t data = Game("unlockWeaponData$" + id);
-    if (apt.Length(data) > 0) return data;
-    return Game("weaponData$" + id);
+    const std::string listed = pack_weapons::Listed(weapon);
+    const std::string names[] = {listed, weapon, pack_weapons::Name(weapon)};
+    for (const std::string& id : names) {
+      if (id.empty()) continue;
+      uint32_t data = Game("unlockWeaponData$" + id);
+      if (apt.Length(data) > 0) return data;
+      data = Game("weaponData$" + id);
+      if (apt.Length(data) > 0) return data;
+    }
+    return 0;
   }
   // A weapon's name and picture. Asking the game for one makes a whole list of values each time, so they are kept, and
   // a page with many of them gets a few at each look (all the collectables at every look ran the engine out of values:
-  // the game stopped).
+  // the game stopped). Misses are kept too, so a failed id cannot spend the budget on every page.
   const std::pair<std::string, std::string>& WeaponLook(const std::string& id) {
     static const std::pair<std::string, std::string> kNone;
     static std::map<std::string, std::pair<std::string, std::string>> known;
     if (id.empty()) return kNone;
     if (const auto it = known.find(id); it != known.end()) return it->second;
-    if (looked_up_ >= 3) return kNone;
+    // The pack's own weapons, the converted BF1943 teams' stock weapons and Vietnam's weapons and items know their
+    // names and icon files; the game's list does not reliably have either.
+    if (const auto* pack = pack_weapons::Find(id)) {
+      return known.emplace(id, std::pair(std::string(pack->name), pack_weapons::Picture(*pack))).first->second;
+    }
+    if (pack_weapons::FindAlias(id)) {
+      return known.emplace(id, std::pair(pack_weapons::Name(id), pack_weapons::PictureFor(id))).first->second;
+    }
+    if (looked_up_ >= 16) return kNone;
     ++looked_up_;
     const size_t mark = apt.Mark();
     const uint32_t data = WeaponData(id);
     std::string name = Text(apt, data, 10), picture = Text(apt, data, 3);
     if (name.empty()) name = Text(apt, data, 0);
-    if (const auto* pack = pack_weapons::Find(id)) name = pack->name, picture = pack_weapons::Picture(*pack);
     apt.Release(mark);
-    if (name.empty() && picture.empty()) return kNone;
     return known.emplace(id, std::pair(std::move(name), std::move(picture))).first->second;
   }
   int looked_up_ = 0;
   std::string WeaponName(const std::string& id) { return WeaponLook(id).first; }
   std::string WeaponPicture(const std::string& id) { return WeaponLook(id).second; }
   void Weapon(const std::string& id, bool text = true, float weight = 1, int words = 12) {
-    const uint32_t data = WeaponData(id);
-    if (apt.Length(data) < 8) return;
     const auto* pack = pack_weapons::Find(id);
-    const std::string own = pack ? std::string(pack->name) : Text(apt, data, 10);
-    out.Panel(own.empty() ? Text(apt, data, 0) : own, weight);
-    out.Image(pack ? pack_weapons::Picture(*pack) : Text(apt, data, 3), 96);
-    const double damage = Value(apt, data, 7), accuracy = Value(apt, data, 4), rate = Value(apt, data, 5);
-    if (damage > 0 || accuracy > 0 || rate > 0) {
-      out.Bar("@STAT_DAMAGE", damage);
-      out.Bar("@STAT_ACCURACY", accuracy);
-      out.Bar("@STAT_RATE_OF_FIRE", rate);
+    const bool alias = !pack && pack_weapons::FindAlias(id) != nullptr;
+    const uint32_t data = WeaponData(id);
+    const bool has_data = apt.Length(data) >= 8;
+    std::string name, picture;
+    if (pack) {
+      name = pack->name;
+      picture = pack_weapons::Picture(*pack);
+    } else if (alias) {
+      name = pack_weapons::Name(id);
+      picture = pack_weapons::PictureFor(id);
+    } else if (has_data) {
+      name = Text(apt, data, 10);
+      picture = Text(apt, data, 3);
+      if (name.empty()) name = Text(apt, data, 0);
     }
-    // The words are about the weapon that lends its numbers.
-    if (const std::string about = text && !pack ? Text(apt, data, words) : std::string(); !about.empty()) out.Line({"text", about});
+    if (name.empty() && picture.empty()) {
+      const auto& look = WeaponLook(id);
+      name = look.first;
+      picture = look.second;
+    }
+    if (name.empty() && picture.empty() && !has_data) return;
+    out.Panel(name, weight);
+    out.Image(picture, 96);
+    if (has_data) {
+      const double damage = Value(apt, data, 7), accuracy = Value(apt, data, 4), rate = Value(apt, data, 5);
+      if (damage > 0 || accuracy > 0 || rate > 0) {
+        out.Bar("@STAT_DAMAGE", damage);
+        out.Bar("@STAT_ACCURACY", accuracy);
+        out.Bar("@STAT_RATE_OF_FIRE", rate);
+      }
+      // The words are about the weapon that lends its numbers.
+      if (const std::string about = text && !pack ? Text(apt, data, words) : std::string(); !about.empty()) out.Line({"text", about});
+    }
   }
   void Stats(uint32_t stats, int most) {
     for (int i = 0; i < std::min(apt.Length(stats), most); ++i) {
@@ -255,9 +304,28 @@ struct Builder {
                Text(apt, stat, 1) + '\x1f' + Text(apt, stat, 2) + '\x1f' + Text(apt, stat, 3) + '\x1f' + Text(apt, stat, 4));
     }
   }
-  std::string RankName(int rank) { return rank < 0 ? std::string() : Text(apt, apt.At(Game("rankData"), rank), 1); }
+  std::string RankName(int rank) {
+    if (rank < 0) return {};
+    const std::string name = Text(apt, apt.At(Game("rankData"), rank), 1);
+    return name;
+  }
 
-  std::string RankPicture(int rank) { return rank < 0 ? std::string() : Text(apt, apt.At(Game("rankData"), rank), 2); }
+  std::string RankPicture(int rank) {
+    if (rank <= 0) return {};
+    const std::string picture = Text(apt, apt.At(Game("rankData"), rank), 2);
+    if (!picture.empty()) return picture;
+    char path[64];
+    std::snprintf(path, sizeof(path), "awards/images/ranks/r%03d", std::min(rank, 50));
+    return path;
+  }
+
+  // A rank's icon and name in one cell: the icon leads, the name follows.
+  std::string RankCell(int rank) {
+    if (rank < 0) return {};
+    const std::string picture = RankPicture(rank), name = RankName(rank);
+    if (picture.empty() && name.empty()) return {};
+    return std::string(1, '\x1d') + picture + '\x1d' + name;
+  }
 
   // ---- Campaign
 
@@ -834,8 +902,15 @@ struct Builder {
   }
 
   void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus, bool deaths) {
-    if (deaths) out.List(id, title, focus, 1, {"#:0.18:r", "@PC_NAME::", "@MP_KILLS:0.35:r", "@PC_DEATHS:0.35:r", "@PC_SCORE:0.4:r"});
-    else out.List(id, title, focus, 1, {"#:0.18:r", "@PC_NAME::", "@PC_SCORE:0.4:r"});
+    const bool hosted = Hosted();
+    if (hosted) {
+      if (deaths) out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.7:", "@MP_KILLS:0.28:r", "@PC_DEATHS:0.32:r", "@PC_SCORE:0.35:r"});
+      else out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
+    } else if (deaths) {
+      out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@MP_KILLS:0.28:r", "@PC_DEATHS:0.32:r", "@PC_SCORE:0.35:r"});
+    } else {
+      out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_SCORE:0.35:r"});
+    }
     NavList& rows = Nav_(size_t(id));
     rows.selected = int(apt.Number(list, "_cur_sel", 0));
     rows.off.assign(size_t(apt.Length(scores)), false);
@@ -843,24 +918,46 @@ struct Builder {
     for (int i = 0; i < apt.Length(scores); ++i) {
       const uint32_t row = apt.At(scores, i);
       std::string flags = focus && i == rows.selected ? "s" : "";
-      if (Value(apt, row, 7) == 1) flags += 'm';
+      const bool local = Value(apt, row, 7) == 1;
+      if (local) flags += 'm';
       else if (Value(apt, row, 6) == 1) flags += 'q';
       const std::string at = std::to_string(i + 1);
-      if (Value(apt, row, 7) != 1) nav.players += Text(apt, row, 0) + '\n';
-      if (deaths) out.Row(i, flags, {at, Text(apt, row, 0), Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
-      else out.Row(i, flags, {at, Text(apt, row, 0), Text(apt, row, 2)});
+      const std::string name = ScoreName(apt, row, hosted && local);
+      std::string rank_cell;
+      if (hosted) {
+        const int rank = std::max(1, progression::RankOfName(name));
+        rank_cell = RankCell(rank);
+      }
+      if (!local) nav.players += name + '\n';
+      if (hosted) {
+        if (deaths) out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
+        else out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 2)});
+      } else if (deaths) {
+        out.Row(i, flags, {at, name, Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
+      } else {
+        out.Row(i, flags, {at, name, Text(apt, row, 2)});
+      }
     }
   }
 
   // round: the results between two rounds, which have fewer numbers and other places for them.
   void RoundTeam(int id, uint32_t scores, std::string_view title) {
-    out.List(id, title, false, 1, {"#:0.18:r", "@PC_NAME::", "@PC_SCORE:0.4:r"});
+    const bool hosted = Hosted();
+    if (hosted) out.List(id, title, false, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
+    else out.List(id, title, false, 1, {"#:0.16:r", "@PC_NAME::", "@PC_SCORE:0.35:r"});
     Nav_(size_t(id)).enters = false;
     for (int i = 0; i < apt.Length(scores); ++i) {
       const uint32_t row = apt.At(scores, i);
-      const bool me = Value(apt, row, 6) == 1 || Value(apt, row, 7) == 1;
-      if (Value(apt, row, 6) != 1) nav.players += Text(apt, row, 0) + '\n';
-      out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x", {std::to_string(i + 1), Text(apt, row, 0), Text(apt, row, 1)});
+      const bool local = Value(apt, row, 6) == 1;
+      const bool me = local || Value(apt, row, 7) == 1;
+      const std::string name = ScoreName(apt, row, hosted && local);
+      if (!local) nav.players += name + '\n';
+      if (hosted) {
+        const int rank = std::max(1, progression::RankOfName(name));
+        out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x", {std::to_string(i + 1), name, RankCell(rank), Text(apt, row, 1)});
+      } else {
+        out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x", {std::to_string(i + 1), name, Text(apt, row, 1)});
+      }
     }
   }
 
@@ -869,16 +966,26 @@ struct Builder {
     if (round) Title("@PC_ROUND_OVER", "@MENU_EOR_SCOREBOARD");
     else Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
     if (mode == "tdm") {
+      const bool hosted = Hosted();
       const uint32_t squads = Game("eorSquads"), players = Game("eorSquadPlayers");
       for (int i = apt.Length(squads) - 1, id = 0; i >= 0 && id < 4; --i, ++id) {
         const uint32_t squad = apt.At(squads, i);
         const int number = int(Value(apt, squad, 2));
-        out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_SCORE:0.5:r"});
+        if (hosted) out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_RANK:0.8:", "@PC_SCORE:0.4:r"});
+        else out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_SCORE:0.4:r"});
         Nav_(size_t(id));
         out.Row(0, "h", {"@EOR_SQUAD_KILLS", Text(apt, squad, 3)});
         for (int p = 0; p < apt.Length(players); ++p) {
           const uint32_t player = apt.At(players, p);
-          if (int(Value(apt, player, 3)) == number) out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {Text(apt, player, 0), Text(apt, player, 1)});
+          if (int(Value(apt, player, 3)) == number) {
+            const std::string name = Text(apt, player, 0);
+            if (hosted) {
+              const int rank = std::max(1, progression::RankOfName(name));
+              out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {name, RankCell(rank), Text(apt, player, 1)});
+            } else {
+              out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {name, Text(apt, player, 1)});
+            }
+          }
         }
       }
       return;
@@ -902,6 +1009,56 @@ struct Builder {
 
   uint32_t Chosen(uint32_t list) { return apt.At(apt.Member(list, "_data"), int(apt.Number(list, "_cur_sel", 0))); }
 
+  std::string KitImage(std::string_view key) {
+    if (key.empty()) return {};
+    return apt.String(Game("kitImage$" + std::string(key)));
+  }
+
+  int TeamSide() {
+    for (const char* name : {"loadingFaction", "hudFaction"}) {
+      const uint32_t faction = apt.Member(game, name);
+      if (!apt.Defined(faction)) continue;
+      const double side = apt.Number(apt.At(faction, 0), 0);
+      if (side >= 1 && side <= 3) return int(side);
+    }
+    const uint32_t team = apt.Member(game, "myTeam");
+    if (apt.Defined(team)) {
+      const double side = apt.Number(apt.At(team, 0), 0);
+      if (side >= 1 && side <= 3) return int(side);
+    }
+    return 1;
+  }
+
+  std::string KitFigure(std::string_view name, int raw, int count, std::string_view set, bool vietnam, int side) {
+    const int sign = std::max(kits::SignFor(name, raw, set, vietnam, count), 0);
+    const auto class_for = [](int value) -> const char* {
+      switch (value) {
+        case kits::kAssault: return "assault";
+        case kits::kDemolition: return "engineer";
+        case kits::kRecon: return "recon";
+        case kits::kSpecialist: return "recon";
+        case kits::kSupport: return "medic";
+        default: return "assault";
+      }
+    };
+    const bool nam = kits::IsVietnamKit(raw, count, set, vietnam);
+    if (nam) {
+      return std::string("awards/images/kitselection/vietnam/") + (side == 2 ? "vc" : "us") + "_" + class_for(sign);
+    }
+    if (kits::Is1943Kit(raw, count, set, vietnam)) {
+      // There is no Battlefield 1943 kitselection art in the installed bundles; the loadout draws its own 1943 card
+      // instead of showing a Bad Company soldier.
+      return std::string("bf1943:") + (side == 2 ? "2" : "1") + ":" + std::to_string(sign);
+    }
+    if (kits::IsBC1Kit(raw, count, set)) {
+      return std::string("awards/images/kitselection/") + (side == 2 ? "rus" : "us") + "_" + class_for(sign) + "_desert";
+    }
+    if (const std::string native = KitImage(name); !native.empty()) return native;
+    const bool upgrade = (raw & 1) != 0;
+    return std::string("awards/images/kitselection/") + (side == 2 ? "rus" : "us") + "_" + class_for(sign) +
+           (upgrade ? "_upgrade" : "_desert");
+  }
+
   // The kit page and the campaign's weapon crate: a column for each slot.
   bool Slots() {
     const uint32_t slots = apt.Member(owner, "slots");
@@ -910,13 +1067,28 @@ struct Builder {
     const bool crate = columns == 2;
     Title(crate ? "@VERTICAL_SINGLEPLAYER" : Mode(), crate ? "@PC_WEAPON_CRATE" : "@MP_KIT_SELECTION");
     const uint32_t heads = apt.Member(owner, "slotsHeaders");
-    if (!crate) out.Line({"loadout"});
-    if (!crate) nav.slots = owner;
-    if (!crate) out.Line({"figure", apt.String(Game("kitImage$" + Text(apt, Chosen(apt.At(slots, 0)), 0)))});
-    nav.focus = int(apt.Number(owner, "curSlot", 0));
     std::string chosen;
     const bool vietnam = apt.String(Game("mod")) == "VIETNAM";
     const std::string_view set = ActiveSet();
+    int team_total = 0;
+    {
+      const uint32_t data = apt.Member(apt.At(slots, 0), "_data");
+      for (int i = 0; i < apt.Length(data); ++i) {
+        const int raw = int(Value(apt, apt.At(data, i), 1));
+        if (raw >= team_total) team_total = raw + 1;
+      }
+    }
+    if (!crate) {
+      out.Line({"loadout"});
+      nav.slots = owner;
+      const int count = int(apt.Length(apt.Member(apt.At(slots, 0), "_data")));
+      const int total = team_total > 0 ? team_total : count;
+      if (const uint32_t row = Chosen(apt.At(slots, 0))) {
+        const std::string figure = KitFigure(Text(apt, row, 0), int(Value(apt, row, 1)), total, set, vietnam, TeamSide());
+        if (!figure.empty()) out.Line({"figure", figure});
+      }
+    }
+    nav.focus = int(apt.Number(owner, "curSlot", 0));
     for (int c = 0; c < columns; ++c) {
       const uint32_t slot = apt.At(slots, c), data = apt.Member(slot, "_data");
       const int kit_count = int(apt.Length(data));
@@ -931,7 +1103,7 @@ struct Builder {
       if (const uint32_t row = apt.At(data, selected)) {
         const std::string id = crate ? Text(apt, row, 0) : c ? Text(apt, row, 4) : std::string();
         if (crate || c) out.Line({"top", WeaponPicture(id), WeaponName(id)});
-        else out.Line({"top", "", kits::WithGame(Text(apt, row, 0), int(Value(apt, row, 1)), kit_count, set, vietnam)});
+        else out.Line({"top", "", kits::WithGame(Text(apt, row, 0), int(Value(apt, row, 1)), team_total > 0 ? team_total : kit_count, set, vietnam)});
       }
       for (int i = 0; i < apt.Length(data); ++i) {
         const uint32_t row = apt.At(data, i);
@@ -939,7 +1111,7 @@ struct Builder {
         const bool off = !crate && c && Value(apt, row, 2, 1) == 0;
         rows.off[size_t(i)] = off;
         const std::string original = crate ? Text(apt, row, 2) : c ? WeaponName(id) : Text(apt, row, 0);
-        std::string name = !crate && !c ? kits::WithGame(original, int(Value(apt, row, 1)), kit_count, set, vietnam) : original;
+        std::string name = !crate && !c ? kits::WithGame(original, int(Value(apt, row, 1)), team_total > 0 ? team_total : kit_count, set, vietnam) : original;
         if (name.empty()) name = id;
         if (c == nav.focus && i == selected) chosen = id;
         const std::string flags = std::string(i == selected ? "s" : "") + (off ? "d" : "");
@@ -947,7 +1119,7 @@ struct Builder {
           out.Row(i, flags, {name, WeaponPicture(id)});
         } else {
           const int kit = int(Value(apt, row, 1));
-          const int sign = std::max(kits::SignFor(original, kit, set, vietnam, kit_count), 0);
+          const int sign = std::max(kits::SignFor(original, kit, set, vietnam, team_total > 0 ? team_total : kit_count), 0);
           out.Row(i, flags, {name, "", std::to_string(sign)});
         }
       }
@@ -955,13 +1127,14 @@ struct Builder {
     if (!crate && nav.focus == 0) {
       // The kit itself, with the words for the class its row names.
       const int kit_count = int(apt.Length(apt.Member(apt.At(slots, 0), "_data")));
+      const int total = team_total > 0 ? team_total : kit_count;
       if (const uint32_t row = Chosen(apt.At(slots, 0))) {
         const int kit = int(Value(apt, row, 1));
         const std::string name = Text(apt, row, 0);
         out.Line({"below"});
-        out.Panel(kits::WithGame(name, kit, kit_count, set, vietnam));
-        out.Line({"text", kits::DescriptionKey(name, kit, set, vietnam, kit_count)});
-        if (const std::string contents = kits::KitContents(name, kit, kit_count, set, vietnam); !contents.empty()) {
+        out.Panel(kits::WithGame(name, kit, total, set, vietnam));
+        out.Line({"text", kits::DescriptionKey(name, kit, set, vietnam, total)});
+        if (const std::string contents = kits::KitContents(name, kit, total, set, vietnam); !contents.empty()) {
           out.Line({"text", contents});
         }
       }

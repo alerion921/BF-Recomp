@@ -42,6 +42,7 @@
 #include <rex/types.h>
 
 #include "bfbc2_settings_access.h"
+#include "bfbc2_progression.h"
 #include "bfbc2_ui_bridge.h"
 
 #ifdef _WIN32
@@ -106,6 +107,68 @@ bool StoreByte(uint32_t address, uint8_t value) {
   if (!span) return false;
   std::memcpy(span->data(), &value, 1);
   return true;
+}
+
+std::string EngineName(uint32_t string, uint32_t limit = 64) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !string) return {};
+  const uint32_t begin = Word(string), end = Word(string + 4);
+  if (!begin || end <= begin || end - begin > limit) return {};
+  const auto span = memory->GetReadOnlySpan(begin, end - begin);
+  if (!span) return {};
+  return std::string(reinterpret_cast<const char*>(span->data()), span->size());
+}
+
+std::string InlineName(uint32_t address) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !address) return {};
+  const auto span = memory->GetReadOnlySpan(address, 16);
+  if (!span) return {};
+  const char* data = reinterpret_cast<const char*>(span->data());
+  size_t size = 0;
+  while (size < 16 && data[size]) ++size;
+  return std::string(data, size);
+}
+
+bool PutInlineName(uint32_t address, const std::string& name) {
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !address) return false;
+  auto span = memory->GetWritableSpan(address, 16);
+  if (!span) return false;
+  std::memset(span->data(), 0, 16);
+  std::memcpy(span->data(), name.data(), std::min<size_t>(name.size(), 15));
+  return true;
+}
+
+uint32_t MakeNameString(const std::string& name) {
+  static uint32_t place = 0;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || name.empty() || name.size() > 64) return 0;
+  if (!place) {
+    auto made = memory->Allocate(256, 16, rex::kernel::GuestProtect::kReadWrite, rex::kernel::GuestHeap::kSystem);
+    if (!made) return 0;
+    place = *made;
+  }
+  auto span = memory->GetWritableSpan(place, 128);
+  if (!span) return 0;
+  std::memset(span->data(), 0, 128);
+  std::memcpy(span->data() + 16, name.data(), name.size());
+  const uint32_t begin = place + 16, end = begin + uint32_t(name.size());
+  return Store(place, begin) && Store(place + 4, end) && Store(place + 8, end + 1) ? place : 0;
+}
+
+thread_local uint32_t g_joining_conn = 0;
+thread_local std::string g_joining_name;
+
+void PutPlayerName(PPCContext& from, uint8_t* base, uint32_t player, const std::string& name) {
+  const uint32_t string = MakeNameString(name);
+  if (!string || !player) return;
+  PPCContext call = from;
+  call.r1.u64 = (from.r1.u32 - 256) & ~15u;
+  call.r3.u64 = player + 0xB2C;
+  call.r4.u64 = Word(string);
+  call.r5.u64 = Word(string + 4);
+  sub_82B70C98(call, base);
 }
 
 // The next map as the engine's own string {begin, end, end of its room} with the text behind it; its request copies it.
@@ -297,9 +360,12 @@ REX_HOOK_RAW(sub_82D79C40) {
 // name that comes with it is his name in the match, and it is empty when his game is not signed in with one. On a player's
 // own server he has the name of his profile, which came before with his wish to join (connection +0x8C0).
 REX_EXTERN(__imp__sub_82BF7690);
+REX_EXTERN(__imp__sub_82C2FA88);
 REX_HOOK_RAW(sub_82BF7690) {
-  const auto* bridge = bfbc2::GameUiBridge();
+  auto* bridge = bfbc2::GameUiBridge();
   auto* memory = REX_GUEST_MEMORY();
+  g_joining_conn = 0;
+  g_joining_name.clear();
   if (bridge && memory && bridge->hosting.on.load() && ctx.r3.u32 && ctx.r4.u32) {
     const uint32_t begin = Word(ctx.r3.u32 + 0x8C0), end = Word(ctx.r3.u32 + 0x8C4);
     const uint32_t size = begin && end > begin ? std::min(end - begin, 15u) : 0;
@@ -311,12 +377,44 @@ REX_HOOK_RAW(sub_82BF7690) {
         std::memset(to->data(), 0, 16);
         std::memcpy(to->data(), name->data(), size);
       }
+      g_joining_conn = ctx.r3.u32;
+      g_joining_name.assign(reinterpret_cast<const char*>(name->data()), size);
       REXLOG_INFO("[Server] a player comes in with the name of his profile ({} letters; his answer had {})", size, same ? "the same" : empty ? "none" : "another");
     } else {
       REXLOG_INFO("[Server] a player comes in without the name of a profile");
     }
   }
   __imp__sub_82BF7690(ctx, base);
+  if (g_joining_conn) {
+    const uint32_t conn = g_joining_conn, player = Word(conn + 1712);
+    if (player && !g_joining_name.empty() && EngineName(player + 0xB2C, 200).empty()) {
+      PutPlayerName(ctx, base, player, g_joining_name);
+      REXLOG_INFO("[Server] the player's name is set to '{}' after joining", g_joining_name);
+    }
+    if (player) {
+      REXLOG_INFO("[Server] the player in the match is '{}' (answer name '{}')", EngineName(player + 0xB2C, 200), InlineName(conn + 2224));
+    }
+    g_joining_conn = 0;
+    g_joining_name.clear();
+  }
+}
+
+// The player is made for the joining connection: (players, number, name). The local-match backend's own identity can
+// leave the connection's name empty, so the name that came with the wish to join is given to the player here.
+REX_HOOK_RAW(sub_82C2FA88) {
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (bridge && bridge->hosting.on.load() && g_joining_conn && !g_joining_name.empty() && ctx.r5.u32) {
+    if (EngineName(ctx.r5.u32).empty()) {
+      if (const uint32_t string = MakeNameString(g_joining_name)) {
+        ctx.r5.u64 = string;
+        PutInlineName(g_joining_conn + 2224, g_joining_name);
+        REXLOG_INFO("[Server] the joining player's name '{}' is used in place of an empty answer", g_joining_name);
+      }
+    } else if (InlineName(g_joining_conn + 2224).empty()) {
+      PutInlineName(g_joining_conn + 2224, g_joining_name);
+    }
+  }
+  __imp__sub_82C2FA88(ctx, base);
 }
 
 // f1: how much health a soldier starts with.
@@ -393,6 +491,7 @@ REX_HOOK_RAW(sub_82C4C3D8) {
     // The end of a round; anything else that asks names its level.
     constexpr uint32_t kRoundEnd = 0x82E1A370;
     if (begin == end || uint32_t(ctx.lr) == kRoundEnd) {
+      bfbc2::progression::RoundEnd();
       auto& hosting = bridge->hosting;
       hosting.map = (hosting.map + 1) % hosting.map_count;
       const std::string level = std::string("Levels/") + hosting.maps[hosting.map];

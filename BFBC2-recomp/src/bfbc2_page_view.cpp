@@ -261,7 +261,21 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
       continue;
     }
     for (size_t k = 0; k < columns.size() && k < row.cells.size(); ++k) {
-      const std::string text = FieldText(row.cells[k]);
+      const std::string& cell = row.cells[k];
+      if (!cell.empty() && cell[0] == '\x1d') {
+        // \x1d picture \x1d name: an icon leading its words (a rank on the scoreboard).
+        const size_t second = cell.find('\x1d', 1);
+        const std::string picture = cell.substr(1, second == std::string::npos ? std::string::npos : second - 1);
+        const std::string label = second == std::string::npos ? std::string() : FieldText(cell.substr(second + 1));
+        const float cw = columns[k].w - 8;
+        const float icon = std::min(22.0f, height - 8);
+        const float ix = columns[k].x, iy = y + (height - 2 - icon) * 0.5f;
+        const bool drew = !picture.empty() && c.Picture(picture, ix, iy, icon, icon);
+        const float skip = drew ? icon + 5 : 0;
+        if (!label.empty() && cw > skip) c.Fit(ix + skip, ty, cw - skip, label, 18, color, columns[k].align);
+        continue;
+      }
+      const std::string text = FieldText(cell);
       const bool alone = columns.size() == 1;
       c.Fit(columns[k].x, ty, columns[k].w - (alone ? 0 : 8), alone ? Upper(text) : text, 18, color, columns[k].align);
     }
@@ -271,6 +285,44 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
     s.Box(x + w + 4, start, 3, track, s.Color(255, 255, 255, 30));
     s.Box(x + w + 4, start + (track - bar) * float(scroll.first) / float(count - room), 3, bar, c.orange);
   }
+}
+
+void PageView::Draw1943Figure(const Canvas& c, int side, int sign, float x, float y, float w, float h) {
+  const Stage& s = c.s;
+  const bool jp = side == 2;
+  const ImU32 back = jp ? s.Color(52, 38, 26, 225) : s.Color(34, 44, 30, 225);
+  const ImU32 field = jp ? s.Color(142, 50, 38, 70) : s.Color(150, 158, 92, 62);
+  const ImU32 body = jp ? s.Color(30, 22, 15, 255) : s.Color(19, 25, 16, 255);
+  const ImU32 gear = jp ? s.Color(104, 78, 52, 255) : s.Color(70, 84, 54, 255);
+  const ImU32 ink = jp ? s.Color(240, 222, 188, 255) : s.Color(216, 224, 186, 255);
+  const ImU32 accent = jp ? s.Color(198, 58, 40, 255) : s.Color(200, 142, 46, 255);
+  s.Box(x, y, w, h, back);
+  s.list->AddRect(s.At(x, y), s.At(x + w, y + h), s.Color(255, 255, 255, 54), 3 * s.scale, 0, 1.5f * s.scale);
+  s.Box(x + 1, y + 1, w - 2, 4, accent);
+  const float cx = x + w * 0.5f;
+  s.list->AddCircleFilled(s.At(cx, y + h * 0.34f), w * 0.36f * s.scale, field);
+  s.Box(x + 1, y + h * 0.70f, w - 2, h * 0.30f - 1, s.Color(0, 0, 0, 70));
+  const float shoulder = y + h * 0.34f, hip = shoulder + h * 0.22f;
+  s.list->AddLine(s.At(cx - w * 0.07f, hip), s.At(cx - w * 0.13f, y + h * 0.91f), body, 21 * s.scale);
+  s.list->AddLine(s.At(cx + w * 0.07f, hip), s.At(cx + w * 0.13f, y + h * 0.91f), body, 21 * s.scale);
+  s.list->AddTriangleFilled(s.At(cx - w * 0.24f, shoulder + h * 0.09f), s.At(cx, shoulder - h * 0.035f),
+                            s.At(cx + w * 0.24f, shoulder + h * 0.09f), gear);
+  s.Box(cx - w * 0.17f, shoulder + h * 0.04f, w * 0.34f, h * 0.25f, gear);
+  s.Box(cx - w * 0.17f, shoulder + h * 0.17f, w * 0.34f, 6, body);
+  s.list->AddLine(s.At(cx - w * 0.19f, shoulder + h * 0.07f), s.At(cx - w * 0.28f, shoulder + h * 0.25f), body, 15 * s.scale);
+  s.list->AddLine(s.At(cx + w * 0.19f, shoulder + h * 0.07f), s.At(cx + w * 0.28f, shoulder + h * 0.25f), body, 15 * s.scale);
+  const float head_y = shoulder - h * 0.055f, head_r = w * 0.115f;
+  s.list->AddCircleFilled(s.At(cx, head_y), head_r * s.scale, body);
+  s.list->AddCircleFilled(s.At(cx, head_y - head_r * 0.28f), head_r * 1.22f * s.scale, gear);
+  s.Box(cx - head_r * 1.5f, head_y - head_r * 0.34f, head_r * 3.0f, head_r * 0.30f, gear);
+  s.list->AddLine(s.At(cx - w * 0.26f, shoulder + h * 0.10f), s.At(cx + w * 0.31f, shoulder - h * 0.04f), accent, 5 * s.scale);
+  s.list->AddLine(s.At(cx - w * 0.26f, shoulder + h * 0.10f), s.At(cx - w * 0.34f, shoulder + h * 0.14f), gear, 11 * s.scale);
+  look::KitSign(s, x + 18, y + 18, std::clamp(sign, 0, 4), accent, 1.15f);
+  c.Fit(x + 14, y + 14, w - 28, "BATTLEFIELD 1943", 15, ink, 'r');
+  static constexpr const char* kClass[] = {"RIFLEMAN", "ENGINEER", "RECON", "SCOUT", "INFANTRY"};
+  c.Fit(x + 14, y + h - 62, w - 28, jp ? "JAPAN" : "UNITED STATES", 15, ink, 'c');
+  c.Fit(x + 14, y + h - 40, w - 28, kClass[std::clamp(sign, 0, 4)], 21, accent, 'c');
+  s.Box(x + w * 0.5f - 30, y + h - 16, 60, 2, ink);
 }
 
 void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, const Panel* about, const Line* figure, float dt) {
@@ -345,7 +397,17 @@ void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, cons
     x += w + kGap;
   }
   if (about) DrawPanel(c, *about, look::kLeft - 8, kEnd - look::kLeft + 16, 456, 616, true);
-  if (figure) c.Picture(Field(*figure, 1), 1006, 108, 208, 456, 255, true);
+  if (figure) {
+    const std::string& shown = Field(*figure, 1);
+    if (shown.starts_with("bf1943:")) {
+      const size_t a = shown.find(':', 7), b = a == std::string::npos ? a : shown.find(':', a + 1);
+      const int side = a == std::string::npos ? 1 : Int(shown.substr(7, a - 7));
+      const int sign = b == std::string::npos ? 0 : Int(shown.substr(a + 1));
+      Draw1943Figure(c, side, sign, 1006, 108, 208, 456);
+    } else {
+      c.Picture(shown, 1006, 108, 208, 456, 255, true);
+    }
+  }
   constexpr float bx = 1010, by = 576, bw = look::kRight - bx, bh = 40;
   look::Plate(s, bx, by, bw, bh, true, !c.Over(bx, by, bw, bh), true);
   look::Words(s, bx + 8, by, bw - 16, bh, Upper(MenuText("PC_LOADOUT_USE")), c.Over(bx, by, bw, bh) ? c.white : c.dark, 'c');
@@ -730,7 +792,17 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   }
   const float bottom = 612;
   DrawCredits(c, credits, io.DeltaTime);
-  if (figure && !loadout) c.Picture(Field(*figure, 1), 1006, 112, 208, 512, 255, true);
+  if (figure && !loadout) {
+    const std::string& shown = Field(*figure, 1);
+    if (shown.starts_with("bf1943:")) {
+      const size_t a = shown.find(':', 7), b = a == std::string::npos ? a : shown.find(':', a + 1);
+      const int side = a == std::string::npos ? 1 : Int(shown.substr(7, a - 7));
+      const int sign = b == std::string::npos ? 0 : Int(shown.substr(a + 1));
+      Draw1943Figure(c, side, sign, 1006, 112, 208, 512);
+    } else {
+      c.Picture(shown, 1006, 112, 208, 512, 255, true);
+    }
+  }
 
   constexpr float kGap = 22, kButton = 40;
   const float buttons_from = bottom - kButton;

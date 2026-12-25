@@ -1150,6 +1150,12 @@ bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
     HashU64(effective_revision, source.revision);
   }
   if (effective_view) {
+    for (size_t i = 0; i < groups.size(); ++i) {
+      if (!FoldAsciiCase(groups[i].source.relative_path).ends_with("/level-00.fbrb")) continue;
+      for (const PackagePath& target : groups[i].targets) {
+        effective_sources[i].level_targets.push_back(HostPackagePath(roots, target));
+      }
+    }
     effective_view->revision = effective_revision;
     effective_view->sources = std::move(effective_sources);
     effective_view->dlc_version = dlc_version;

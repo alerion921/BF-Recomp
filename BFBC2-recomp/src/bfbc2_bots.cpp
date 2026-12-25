@@ -48,6 +48,7 @@
 #include <rex/types.h>
 
 #include "bfbc2_settings_access.h"
+#include "bfbc2_progression.h"
 #include "bfbc2_ui_bridge.h"
 
 extern "C" {
@@ -602,7 +603,7 @@ void MakeWho(Who& who, int team) {
   }
   // Friends are mostly on the same side.
   if (Chance(0.45f)) who.tag = g_clans[size_t(team + 2 * int(Random(0, 2.999f))) % g_clans.size()];
-  who.rank = 1 + int(49.f * std::pow(Random(0, 1), 1.8f));
+  who.rank = 1;
   who.id = 0xE000BFBC20000000ull | (uint64_t(g_random()) & 0x0FFFFFFFu);  // an account that is nowhere but here
 }
 
@@ -717,6 +718,8 @@ bool Create(Bot& bot, int team) {
 
 // The match forgets a rank at the start of a round (sub_82C56FB8).
 void KeepRank(Bot& bot) {
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (bridge && bridge->hosting.on.load(std::memory_order_relaxed)) return;
   if (g_now < bot.rank_look) return;
   bot.rank_look = g_now + 1;
   const uint32_t record = PointsOf(bot.player), points = record ? Word(record + 0x48) : 0;
@@ -773,9 +776,12 @@ bool ChooseKit(Bot& bot) {
     std::string name;     // Objects/Weapons/Handheld/BU_rif_F2000/BU_rif_F2000: the last part
     float weight;
   };
+  // Converted BC1/BF1943 kits carry broken WeaponUnlocks rows; run their carried loadout untouched.
+  const std::string asset_name = Small(Text(asset + 0xC));
+  const bool converted = asset_name.find("/bc1_") != std::string::npos || asset_name.find("/bf1943/") != std::string::npos;
   std::vector<Choice> choices;
   const uint32_t begin = Word(kit + 0x19C + 8), end = Word(kit + 0x19C + 12);
-  if (begin && end > begin && (end - begin) % 12 == 0 && end - begin <= 200 * 12) {
+  if (!converted && begin && end > begin && (end - begin) % 12 == 0 && end - begin <= 200 * 12) {
     for (uint32_t at = begin; at < end; at += 12) {
       const uint32_t weapon = Word(at + 4), thing = weapon ? Word(weapon + 0x50) : 0, n = thing ? Call(&sub_82C454B0, {files, thing}) : 0;
       if (!n || Word(at) > 8) continue;
@@ -2794,6 +2800,10 @@ void Step(uint32_t players) {
 
 }  // namespace
 
+namespace bfbc2 {
+bool IsBotPlayer(uint32_t player) { return Ours(player); }
+}  // namespace bfbc2
+
 // The server's players, once a step: (players), f1 its time.
 REX_HOOK_RAW(sub_82C33A18) {
   const uint32_t players = ctx.r3.u32;
@@ -2808,6 +2818,8 @@ REX_HOOK_RAW(sub_82C33A18) {
   g_ctx = &own;
   g_base = base;
   g_stack = (ctx.r1.u32 - 512) & ~15u;
+  PPCContext prog = own;
+  bfbc2::progression::Frame(players, g_dt, &prog, base, g_stack);
   Step(players);
   g_ctx = nullptr;
   _mm_setcsr(rounding);
