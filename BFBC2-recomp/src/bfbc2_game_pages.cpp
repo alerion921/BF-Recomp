@@ -919,6 +919,7 @@ struct Builder {
     const std::string_view set = ActiveSet();
     for (int c = 0; c < columns; ++c) {
       const uint32_t slot = apt.At(slots, c), data = apt.Member(slot, "_data");
+      const int kit_count = int(apt.Length(data));
       const int selected = int(apt.Number(slot, "_cur_sel", 0));
       NavList& rows = Nav_(size_t(c));
       rows.selected = selected;
@@ -930,14 +931,15 @@ struct Builder {
       if (const uint32_t row = apt.At(data, selected)) {
         const std::string id = crate ? Text(apt, row, 0) : c ? Text(apt, row, 4) : std::string();
         if (crate || c) out.Line({"top", WeaponPicture(id), WeaponName(id)});
-        else out.Line({"top", "", Text(apt, row, 0)});
+        else out.Line({"top", "", kits::WithGame(Text(apt, row, 0), int(Value(apt, row, 1)), kit_count, set, vietnam)});
       }
       for (int i = 0; i < apt.Length(data); ++i) {
         const uint32_t row = apt.At(data, i);
         const std::string id = crate ? Text(apt, row, 0) : c ? Text(apt, row, 4) : std::string();
         const bool off = !crate && c && Value(apt, row, 2, 1) == 0;
         rows.off[size_t(i)] = off;
-        std::string name = crate ? Text(apt, row, 2) : c ? WeaponName(id) : Text(apt, row, 0);
+        const std::string original = crate ? Text(apt, row, 2) : c ? WeaponName(id) : Text(apt, row, 0);
+        std::string name = !crate && !c ? kits::WithGame(original, int(Value(apt, row, 1)), kit_count, set, vietnam) : original;
         if (name.empty()) name = id;
         if (c == nav.focus && i == selected) chosen = id;
         const std::string flags = std::string(i == selected ? "s" : "") + (off ? "d" : "");
@@ -945,19 +947,23 @@ struct Builder {
           out.Row(i, flags, {name, WeaponPicture(id)});
         } else {
           const int kit = int(Value(apt, row, 1));
-          const int sign = std::max(kits::SignFor(name, kit, set, vietnam), 0);
+          const int sign = std::max(kits::SignFor(original, kit, set, vietnam, kit_count), 0);
           out.Row(i, flags, {name, "", std::to_string(sign)});
         }
       }
     }
     if (!crate && nav.focus == 0) {
       // The kit itself, with the words for the class its row names.
+      const int kit_count = int(apt.Length(apt.Member(apt.At(slots, 0), "_data")));
       if (const uint32_t row = Chosen(apt.At(slots, 0))) {
         const int kit = int(Value(apt, row, 1));
         const std::string name = Text(apt, row, 0);
         out.Line({"below"});
-        out.Panel(name);
-        out.Line({"text", kits::DescriptionKey(name, kit, set, vietnam)});
+        out.Panel(kits::WithGame(name, kit, kit_count, set, vietnam));
+        out.Line({"text", kits::DescriptionKey(name, kit, set, vietnam, kit_count)});
+        if (const std::string contents = kits::KitContents(name, kit, kit_count, set, vietnam); !contents.empty()) {
+          out.Line({"text", contents});
+        }
       }
     } else if (!chosen.empty()) {
       out.Line({"below"});

@@ -832,20 +832,6 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   const auto has = [&](std::string_view path) { return packages.Find(path) != nullptr; };
   if (!has("levels/bc1_oasis_cq/level-00.fbrb")) REXLOG_WARN("[Maps] this Update 3 has no Oasis: its common bundles may be missing too");
   if (!mount(kMapsDevice, store)) return;
-  const fs::path clean_folder = cache / "bfbc2_map_packs" / "clean";
-  bool clean_ready = false;
-  BaseClosure base;
-  if (std::ranges::any_of(packs, [](const Pack& pack) { return !pack.armory.empty(); })) {
-    std::error_code ec;
-    fs::create_directories(clean_folder, ec);
-    clean_ready = !ec && mount(kCleanDevice, clean_folder);
-    if (clean_ready) {
-      base = BuildClosure(packs, packages, game_root);
-      if (base.armory.empty()) REXLOG_WARN("[Maps] none of the installed armory bundles can be read");
-      if (base.disc == kNoSlot) REXLOG_WARN("[Maps] cannot find the disc common level bundle for the kit sets under '{}'", Utf8(game_root));
-      if (base.dlc == kNoSlot) REXLOG_WARN("[Maps] cannot find the Update 3 common level bundle for the kit sets");
-    }
-  }
 
   std::string list = "Signature " + std::string(40, '0') + "\r\n";
   std::vector<Map> maps;
@@ -875,14 +861,6 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
       std::string inside = Utf8(map.folder.lexically_relative(store)), lines;
       std::ranges::replace(inside, '/', '\\');
       const std::string level = Lower(map.id);
-      fs::path clean;
-      if (!pack.armory.empty() && clean_ready) {
-        std::string clean_error;
-        if (!CleanLevel(map.folder / kBundles[0], clean_folder, level, base, clean, clean_error) && !clean_error.empty()) {
-          REXLOG_WARN("[Maps] cannot show the base game's content under '{}': {}", map.id, clean_error);
-        }
-      }
-      MapLink level_link;
       bool ok = true;
       for (const std::string_view bundle : kBundles) {
         std::error_code ec;
@@ -894,11 +872,6 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
         lines += "BundleSource game:" + name + "\r\n";
         if (bundle == "level-00.fbrb") {
           lines += "BundleTarget game:armory/level-00.fbrb\r\n";
-          if (!clean.empty()) {
-            level_link.path = guest;
-            level_link.original = original;
-            level_link.cleaned = std::string(kCleanDevice) + "\\" + Utf8(clean.filename());
-          }
         }
         lines += "BundleTarget game:" + name + "\r\n";
         if (!map.common) continue;
@@ -907,10 +880,6 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
         if (bundle != "terrain-00.fbrb") lines += "BundleTarget game:levels/mp_common/" + std::string(bundle) + "\r\n";
       }
       if (!ok) continue;
-      if (!level_link.cleaned.empty()) {
-        std::lock_guard lock(g_links_mutex);
-        g_links.push_back(std::move(level_link));
-      }
       for (const std::string_view language : kVoices) {
         const std::string voice = "/vo/" + std::string(language) + "-00.fbrb\r\n";
         lines += "BundleSource game:levels/" + level + voice + "BundleTarget package:levels/mp2_common" + voice +
@@ -942,30 +911,11 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   g_maps = std::move(maps);
   g_list = kListName;
   for (const Pack& pack : packs) REXLOG_INFO("[Maps] pack '{}' ({} maps, {} weapons) from '{}'", pack.name, pack.maps.size(), pack.weapons.size(), Utf8(pack.folder));
-  size_t cleaned = 0;
-  {
-    std::lock_guard lock(g_links_mutex);
-    cleaned = g_links.size();
-  }
-  if (cleaned) REXLOG_INFO("[Maps] {} custom maps can show the common levels under their own when another kit set is chosen", cleaned);
 }
 
 void ShowBaseContent(bool on) {
-  std::lock_guard lock(g_links_mutex);
-  if (!g_files || g_links.empty() || g_base_shown == on) {
-    g_base_shown = on;
-    return;
-  }
-  for (const MapLink& level : g_links) {
-    auto unlinked = g_files->Unlink(level.path);
-    (void)unlinked;
-    auto result = g_files->Link(level.path, on ? level.cleaned : level.original);
-    if (!result) {
-      REXLOG_WARN("[Maps] cannot point '{}' to '{}': {}", level.path, on ? level.cleaned : level.original, result.error().GetDescription());
-    }
-  }
-  g_base_shown = on;
-  REXLOG_INFO("[Maps] {} base game content under the custom maps", on ? "showing" : "hiding");
+  // The maps' own bundles now stay in place; the armory overlay handles what another kit set needs.
+  (void)on;
 }
 
 }  // namespace bfbc2::map_packs

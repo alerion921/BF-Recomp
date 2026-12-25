@@ -115,8 +115,19 @@ inline const ClassInfo* Find(std::string_view text) {
   return nullptr;
 }
 
-// The sign of a row: by its name, or by the set's kit order when the name is not one of these.
-inline int SignFor(std::string_view name, int raw, std::string_view set, bool vietnam) {
+// Which game a row of the combined set comes from. The team documents hold the set's own kits
+// first, then Bad Company's five, then Battlefield 1943's three.
+inline std::string_view SourceGame(int raw, int count, std::string_view set) {
+  if (Lower(set) != "all" || raw < 0) return {};
+  if (count >= 8) {
+    if (raw >= count - 3) return "1943";
+    if (raw >= count - 8) return "BC1";
+  }
+  return "BC2";
+}
+
+// The class's sign, with the combined set's game order applied.
+inline int SignFor(std::string_view name, int raw, std::string_view set, bool vietnam, int count = -1) {
   if (const ClassInfo* info = Find(name)) return info->sign;
   const std::string which = Lower(set);
   if (which == "bc1") return raw >= 0 && raw <= 4 ? raw : -1;
@@ -125,11 +136,37 @@ inline int SignFor(std::string_view name, int raw, std::string_view set, bool vi
     constexpr int kOrder[] = {kSupport, kAssault, kSpecialist};
     return raw >= 0 && raw < 3 ? kOrder[raw] : -1;
   }
-  if (which == "all") return raw >= 0 ? raw % 5 : -1;
+  if (which == "all") {
+    const int total = count > 0 ? count : 16;
+    if (raw < 0 || raw >= total) return -1;
+    if (total >= 8 && raw >= total - 3) {
+      constexpr int kOrder[] = {kSupport, kAssault, kSpecialist};
+      return kOrder[raw - (total - 3)];
+    }
+    if (total >= 8 && raw >= total - 8) return raw - (total - 8);
+    constexpr int kOrder[] = {kAssault, kDemolition, kSupport, kRecon};
+    const int at = vietnam ? raw : raw / 2;
+    return at >= 0 && at < 4 ? kOrder[at] : -1;
+  }
   // Bad Company 2's own: two kits per class, in assault, engineer, medic, recon; Vietnam has one per class.
   constexpr int kOrder[] = {kAssault, kDemolition, kSupport, kRecon};
   const int at = vietnam ? raw : raw / 2;
   return at >= 0 && at < 4 ? kOrder[at] : -1;
+}
+
+// A kit row's title, with the source game added when the combined set is selected.
+inline std::string WithGame(std::string_view name, int raw, int count, std::string_view set, bool vietnam) {
+  const std::string_view source = SourceGame(raw, count, set);
+  if (source.empty()) return std::string(name);
+  if (name.empty()) return "Kit (" + std::string(source) + ")";
+  if (name.front() != '@' && !Lower(name).starts_with("kit_")) {
+    return std::string(name) + " (" + std::string(source) + ")";
+  }
+  if (const ClassInfo* info = Find(name)) return std::string(info->name) + " (" + std::string(source) + ")";
+  const int sign = SignFor(name, raw, set, vietnam, count);
+  if (sign < 0 || sign > 4) return "Kit (" + std::string(source) + ")";
+  static constexpr const char* kNames[] = {"Assault", "Demolition", "Recon", "Specialist", "Support"};
+  return std::string(kNames[sign]) + " (" + std::string(source) + ")";
 }
 
 inline std::string_view LabelKey(int sign, std::string_view set) {
@@ -147,9 +184,29 @@ inline std::string_view LabelKey(int sign, std::string_view set) {
   return kNames[sign];
 }
 
-inline std::string DescriptionKey(std::string_view name, int raw, std::string_view set, bool vietnam) {
+inline bool Is1943Kit(int raw, int count, std::string_view set, bool vietnam) {
+  (void)vietnam;
+  if (Lower(set) == "bf1943") return raw >= 0 && raw < 3;
+  return SourceGame(raw, count, set) == "1943";
+}
+
+inline std::string KitContents(std::string_view name, int raw, int count, std::string_view set, bool vietnam) {
+  if (!Is1943Kit(raw, count, set, vietnam)) return {};
+  switch (SignFor(name, raw, set, vietnam, count)) {
+    case kAssault:
+      return "M1 Garand / Type 5 rifle, rifle grenades, bayonet and hand grenades.";
+    case kSupport:
+      return "Thompson / Nambu 100 submachine gun, M18 recoilless rifle, wrench and hand grenades.";
+    case kSpecialist:
+      return "Springfield / Karabiner 98k sniper rifle, pistol, expack and combat knife.";
+    default:
+      return {};
+  }
+}
+
+inline std::string DescriptionKey(std::string_view name, int raw, std::string_view set, bool vietnam, int count = -1) {
   if (const ClassInfo* info = Find(name)) return std::string("@") + info->desc_key;
-  const int sign = SignFor(name, raw, set, vietnam);
+  const int sign = SignFor(name, raw, set, vietnam, count);
   if (sign < 0 || sign > 4) return "@MP_KIT_UNKNOWN";
   return "@" + std::string(LabelKey(sign, set)) + "_DESC";
 }

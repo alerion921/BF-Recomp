@@ -19,10 +19,12 @@ namespace armory {
 
 // Before the game reads its package manifest: mounts the armory and points it at the levels.
 void Install(rex::filesystem::IFileSystem& files, const std::filesystem::path& cache,
-             const std::filesystem::path& maps_store, const EffectivePackageView& packages);
+             const std::filesystem::path& maps_store, const EffectivePackageView& packages,
+             const std::filesystem::path& game_root);
 
-// Whose kits the next level load gets: "maps", "bc2", "bc1", "bf1943" or "all".
-void Select(std::string_view id);
+// Whose kits the next level load gets: "maps", "bc2", "bc1", "bf1943" or "all". The level is the map folder that
+// will be loaded, so the overlay can follow what that map hides and what its converted assets already contain.
+void Select(std::string_view id, std::string_view level = {});
 // The one that is selected now.
 std::string Current();
 

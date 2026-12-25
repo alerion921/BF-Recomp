@@ -454,7 +454,7 @@ void PcPages::Update(bool in_menu, bool dialog) {
     if (browser) {
       if (now - browser_at_ > 1.5) bridge.browse_back = true, browser_at_ = now;
     } else if (in_menu) {
-      host::WantWeapons(join_weapons_);
+      host::WantWeapons(join_weapons_, join_map_);
       if (!online_.JoinServer(join_address_, join_map_)) return;
       host::WantSky(join_sky_);
       host::WantRate(join_rate_);
@@ -1074,7 +1074,7 @@ void PcPages::StartHosting(bool listed) {
     if (host::StartServer(now, error)) Note("Your server starts. It is ready in a moment.");
     else Note(error, true);
   } else {
-    host::WantWeapons(p.weapons);
+    host::WantWeapons(p.weapons, p.maps.empty() ? std::string_view{} : std::string_view(p.maps.front()));
     if (online_.HostMatch(now)) {
       host::WantSky(p.sky);
       host::WantRate(p.rate);

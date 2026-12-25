@@ -101,7 +101,7 @@ void UpdateSky(bool in_level, bool in_menu);
 void WantRate(int rate);
 void UpdateRate(bool in_level, bool in_menu);
 // Whose kits and weapons the next level load gets (armory::Select).
-void WantWeapons(std::string_view id);
+void WantWeapons(std::string_view id, std::string_view map = {});
 void UpdateWeapons(bool in_level, bool in_menu);
 
 }  // namespace bfbc2::host

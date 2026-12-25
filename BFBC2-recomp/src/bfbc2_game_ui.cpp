@@ -81,6 +81,19 @@ bfbc2::UiBridge* Bridge() {
 #endif
 }
 
+void LoadArmoryLevel(const std::string& level) {
+#ifdef _WIN32
+  if (level.empty()) return;
+  using Fn = void (*)(const char*);
+  static Fn const load = [] {
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(nullptr), "Bfbc2ArmoryLoadLevel")));
+  }();
+  if (load) load(level.c_str());
+#else
+  (void)level;
+#endif
+}
+
 struct Rect {
   float x = 0, y = 0, w = 0, h = 0;
   bool Has(float px, float py) const { return px >= x && px < x + w && py >= y && py < y + h; }
@@ -1722,6 +1735,7 @@ REX_HOOK_RAW(sub_82D85470) {
       bfbc2::pages::SetLoadingLevel({reinterpret_cast<const char*>(base + from), size_t(to - from)});
       if (bfbc2::UiBridge* bridge = Bridge()) {
         const std::string level = bfbc2::pages::LoadingLevel();
+        LoadArmoryLevel(level);
         while (bridge->loading_lock.test_and_set(std::memory_order_acquire)) {}
         CopyText(bridge->loading_level, sizeof(bridge->loading_level), level);
         bridge->loading_lock.clear(std::memory_order_release);

@@ -734,8 +734,9 @@ Tool ToolOf(std::string_view name) {
       {"at_mine", Tool::kMine},    {"defib", Tool::kDefibrillator}, {"ammobox", Tool::kAmmo},  {"medkit", Tool::kMedkit},
       {"powertool", Tool::kRepair}, {"motionsensor", Tool::kSensor}, {"c4_explosives", Tool::kC4}, {"mortarstrike", Tool::kMortar},
       // The converted maps' own (Battlefield 1943)
-      {"bf1943_m18", Tool::kRocket}, {"bf1943_type5grenade", Tool::kLauncher}, {"bf1943_m1garandgrenade", Tool::kLauncher},
-      {"bf1943_wrench", Tool::kRepair}, {"bf1943_expack", Tool::kC4},
+      {"bf1943_m18", Tool::kRocket}, {"m18jap", Tool::kRocket}, {"type5grenade", Tool::kLauncher},
+      {"m1garandgrenade", Tool::kLauncher}, {"bf1943_wrench", Tool::kRepair}, {"wrench", Tool::kRepair},
+      {"bf1943_expack", Tool::kC4}, {"expack", Tool::kC4},
   };
   for (const auto& [part, tool] : kTools) {
     if (name.find(part) != std::string_view::npos) return tool;
@@ -751,10 +752,20 @@ bool ChooseKit(Bot& bot) {
     if (data && Word(data + 0x2C)) break;
   }
   const uint32_t count = data ? Word(data + 0x2C) : 0, kits = data ? Word(data + 0x30) : 0;
-  if (!files || !count || count > 32 || !kits) return false;
+  static int missed = 0;
+  const auto miss = [&](const char* why, uint32_t asset = 0, uint32_t kit = 0, uint32_t number = 0) {
+    if (missed++ < 8) {
+      REXLOG_INFO("[Bots] no kit for team {}: {} ({} kits, asset {}, kit {}, number {})", bot.team, why, count, asset, kit, number);
+    }
+    return false;
+  };
+  if (!files) return miss("no files");
+  if (!count || count > 32 || !kits) return miss("no team kit list");
   const uint32_t asset = Word(kits + 4 * (g_random() % count)), kit = asset ? Word(asset + 0x50) : 0;
-  const uint32_t number = kit ? Call(&sub_82C454B0, {files, kit}) : 0;
-  if (!number) return false;
+  if (!asset) return miss("no soldier asset");
+  if (!kit) return miss("no kit data", asset);
+  const uint32_t number = Call(&sub_82C454B0, {files, kit});
+  if (!number) return miss("no kit number", asset, kit);
 
   struct Choice {
     uint32_t place, number;
@@ -787,7 +798,7 @@ bool ChooseKit(Bot& bot) {
   };
   bot.slow = bot.close = false;
   bot.second = bot.fifth = Tool::kNone;
-  std::string first, second;
+  std::string first, second, fifth;
   for (uint32_t place = 0; place < 8; ++place) {
     float all = 0;
     for (const Choice& c : choices) all += c.place == place && c.free ? c.weight : 0;
@@ -805,6 +816,7 @@ bool ChooseKit(Bot& bot) {
     take(*one);
     if (place == 0) first = one->name;
     if (place == 2) second = one->name;
+    if (place == 5) fifth = one->name;
   }
   // The kits of the converted maps have little to choose: what the kit itself carries (its nine places, the weapon's file
   // at each) is what the soldier gets.
@@ -816,7 +828,6 @@ bool ChooseKit(Bot& bot) {
     return name;
   };
   if (first.empty()) first = carried(0);
-  if (second.empty() && std::ranges::none_of(choices, [](const Choice& c) { return c.place == 2; })) second = carried(2);
   bot.slow = first.find("_sni_") != std::string::npos || first == "bf1943_springfield" || first == "bf1943_k98";
   bot.close = first.find("_shg_") != std::string::npos;
   // Under an assault rifle its own launcher: people get it with the rifle, and here every upgrade is there.
@@ -836,11 +847,10 @@ bool ChooseKit(Bot& bot) {
       break;
     }
   }
+  if (second.empty()) second = carried(2);
   bot.second = ToolOf(second);
-  for (const Choice& c : choices) {
-    if (c.place == 5 && ToolOf(c.name) != Tool::kNone) bot.fifth = ToolOf(c.name);
-  }
-  if (bot.fifth == Tool::kNone) bot.fifth = ToolOf(carried(5));
+  if (fifth.empty()) fifth = carried(5);
+  bot.fifth = ToolOf(fifth);
   Store(vector, pairs);
   Store(vector + 4, pairs + 8 * chosen);
   Store(vector + 8, pairs + 8 * chosen);

@@ -531,9 +531,9 @@ void UpdateRate(bool in_level, bool in_menu) {
   else if (in_menu && (g_rate_on || Clock::now() - g_rate_at > std::chrono::seconds(60))) WantRate(0);
 }
 
-void WantWeapons(std::string_view id) {
+void WantWeapons(std::string_view id, std::string_view map) {
   g_weapons_on = false;
-  armory::Select(id);
+  armory::Select(id, map);
 }
 
 void UpdateWeapons(bool in_level, bool in_menu) {
