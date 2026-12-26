@@ -172,7 +172,19 @@ bool Bfbc2SkipMissingHostSound(PPCContext& ctx) {
   if (!HostedMatch()) return false;
   const uint32_t sp = ctx.r1.u32 + rex::ppc::kRedZone;
   const uint32_t desc = AudioWord(sp + 80);
-  if (desc && AudioWord(desc + 52) && AudioWord(sp + 84) && AudioWord(sp + 88)) return false;
+  if (desc && AudioWord(sp + 84) && AudioWord(sp + 88)) return false;
+  ReportMissingAudio("incomplete hosted sound lookup", desc);
+  return true;
+}
+
+// A resolved descriptor can still lack its wave. Keep the native per-channel
+// range updates at 83397428 (including the clears at 8339749C). They use
+// r30 and the graph, not the playback wrapper or the missing template.
+bool Bfbc2HostSoundWithoutWave(PPCContext& ctx) {
+  if (!HostedMatch()) return false;
+  const uint32_t desc = AudioWord(ctx.r1.u32 + rex::ppc::kRedZone + 80);
+  if (!desc || AudioWord(desc + 52)) return false;
+  ctx.r30.u64 = desc;
   ReportMissingAudio("unresolved hosted sound descriptor", desc);
   return true;
 }
@@ -188,6 +200,20 @@ bool Bfbc2MissingHostSoundEvent(PPCRegister& wrapper) {
 
 bool Bfbc2EmptyHostVoice(PPCRegister& handle) {
   return !handle.u32 && HostedMatch();
+}
+
+// TU6 82EDE2DC loads the section's draw data from r30+76. The submit
+// helper assumes it is present and reads r4+20 after advancing its arena.
+// Skip the call before allocation, but still pop the state pushed at 82EDE2D4.
+bool Bfbc2MissingArmoryDraw(PPCRegister& data, PPCRegister& section) {
+  if (data.u32) return false;
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (!bridge || bridge->kit_set.load(std::memory_order_relaxed) != 4) return false;
+  static std::once_flag report;
+  std::call_once(report, [&] {
+    REXLOG_WARN("[Armory] Skipped empty draw data for mixed kit section {} at 82EDE2E0", section.u32);
+  });
+  return true;
 }
 
 // TU6 sub_82E4E4D0 already returns 1 for a missing hit object. Its

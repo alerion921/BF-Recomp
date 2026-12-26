@@ -361,7 +361,7 @@ std::string ThreadCpuUsageText(double wall_seconds) {
   return out;
 }
 
-static std::atomic<uint32_t> g_report_key{uint32_t(VK_F12) | 0x100};  // 0x100 Ctrl, 0x200 Shift, 0x400 Alt
+static std::atomic<uint32_t> g_report_key{0};  // 0x100 Ctrl, 0x200 Shift, 0x400 Alt
 
 void SetHangReportKey(int key, bool ctrl, bool shift, bool alt) {
   g_report_key = uint32_t(key & 0xFF) | (ctrl ? 0x100u : 0) | (shift ? 0x200u : 0) | (alt ? 0x400u : 0);

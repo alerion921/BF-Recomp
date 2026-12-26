@@ -10,12 +10,23 @@
 #include <rex/logging.h>
 
 REXCVAR_DEFINE_STRING(bfbc2_key_options, "F1", "BFBC2", "Key: the options");
-REXCVAR_DEFINE_STRING(bfbc2_key_all_settings, "Shift+F1", "BFBC2", "Key: the window with every setting");
+REXCVAR_DEFINE_STRING(bfbc2_key_all_settings, "", "BFBC2", "Key: the window with every setting");
 REXCVAR_DEFINE_STRING(bfbc2_key_fps, "F2", "BFBC2", "Key: the frame rate on the screen on or off");
 REXCVAR_DEFINE_STRING(bfbc2_key_fps_detail, "", "BFBC2", "Key: the frame rate with less or more beside it");
-REXCVAR_DEFINE_STRING(bfbc2_key_matches, "F9", "BFBC2", "Key: host or join a match");
-REXCVAR_DEFINE_STRING(bfbc2_key_profile, "F8", "BFBC2", "Key: measure for 20 seconds where the time of a frame goes, into the log");
-REXCVAR_DEFINE_STRING(bfbc2_key_report, "Ctrl+F12", "BFBC2", "Key: write what every thread does into the log, after a freeze");
+REXCVAR_DEFINE_STRING(bfbc2_key_matches, "", "BFBC2", "Key: host or join a match");
+REXCVAR_DEFINE_STRING(bfbc2_key_profile, "", "BFBC2", "Key: measure for 20 seconds where the time of a frame goes, into the log");
+REXCVAR_DEFINE_STRING(bfbc2_key_debug, "", "BFBC2", "Key: Debug overlay");
+REXCVAR_DEFINE_STRING(bfbc2_key_console, "", "BFBC2", "Key: Command console");
+REXCVAR_DEFINE_STRING(bfbc2_key_runtime, "", "BFBC2", "Key: Runtime settings");
+REXCVAR_DEFINE_STRING(bfbc2_key_achievements, "", "BFBC2", "Key: Achievements");
+REXCVAR_DEFINE_STRING(bfbc2_key_host, "", "BFBC2", "Key: Host game");
+REXCVAR_DEFINE_STRING(bfbc2_key_browser, "", "BFBC2", "Key: Server browser");
+REXCVAR_DEFINE_STRING(bfbc2_key_friends, "", "BFBC2", "Key: Friends");
+REXCVAR_DEFINE_STRING(bfbc2_key_my_profile, "", "BFBC2", "Key: My profile");
+REXCVAR_DEFINE_STRING(bfbc2_key_files, "", "BFBC2", "Key: Game files");
+REXCVAR_DEFINE_STRING(bfbc2_key_players, "", "BFBC2", "Key: Players and friends");
+REXCVAR_DEFINE_STRING(bfbc2_key_mute, "", "BFBC2", "Key: Mute game audio");
+REXCVAR_DEFINE_STRING(bfbc2_key_report, "", "BFBC2", "Key: write what every thread does into the log, after a freeze");
 REXCVAR_DEFINE_BOOL(bfbc2_pc_layout_v2, false, "BFBC2", "PC binding migration completed");
 
 REXCVAR_DEFINE_BOOL(bfbc2_pc_layout_v3, false, "BFBC2", "The PC version's own keys given to actions that the player left alone");

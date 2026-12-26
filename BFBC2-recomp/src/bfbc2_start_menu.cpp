@@ -266,6 +266,11 @@ void StartMenu::Build(bool from_game, bool hosting) {
     extras = headings_.end() - 1;
   }
   extras->entries.insert(extras->entries.begin(), {"PC_CREDITS", "pc-credits", {}, 0, 0, Choice::kCredits});
+  if (hosting) {
+    own("MENU_HOST_GAME", "mp", Choice::kHost);
+    const auto mp = std::ranges::find(headings_, "MAINMENU_MP", &Heading::key);
+    if (mp != headings_.end()) std::rotate(mp + 1, headings_.end() - 1, headings_.end());
+  }
   own("MENU_PROFILE", "op", Choice::kProfile);
   own("MENU_GAME_FILES", "op", Choice::kFiles);  // the ISO, DLC and updates are chosen on that page
   own("MAINMENU_SETTINGS", "op", Choice::kOptions);

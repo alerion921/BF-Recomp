@@ -2,6 +2,7 @@
   "repo": "https://github.com/rexglue/rexglue-sdk.git",
   "commit": "0a5135fadf3befbf7782a7417cef68c730c5b443",
   "patches": [
+    "rexglue-v015-bc2-notifications.patch",
     "rexglue-v015-bc2-dlc-variant.patch",
     "rexglue-v015-bc2-local-profile.patch",
     "rexglue-v015-bc2-menu-timing.patch",

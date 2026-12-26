@@ -556,6 +556,74 @@ bool DbxSetFieldText(DbxDocument& document, uint32_t owner_index, std::string_vi
   return true;
 }
 
+// The converted Sherman and Chi-Ha omit FireInputAction. BC2 defaults that to
+// EiaFire, linking the coax to the cannon. Match BC2's tank_coax_firing.
+bool RepairTankCoax(DbxDocument& doc) {
+  const auto fn = DbxInstanceOfType(doc, "GameSharedResources.FiringFunctionData");
+  if (fn >= doc.nodes.size()) return false;
+  const auto logic = DbxFieldIndex(doc, doc.nodes[fn], "FireLogic");
+  if (logic >= doc.nodes.size()) return false;
+  const auto field = DbxFieldIndex(doc, doc.nodes[logic], "FireInputAction");
+  if (field < doc.nodes.size()) {
+    return DbxNodeText(doc, doc.nodes[field]) == "EiaFire" &&
+           DbxSetFieldText(doc, logic, "FireInputAction", "EiaAltFire");
+  }
+  if (!std::holds_alternative<DbxContainerValue>(doc.nodes[logic].value)) return false;
+  DbxNode action;
+  action.tag_index = InternDbxString(doc, "field");
+  action.descriptor = 0x21;
+  action.attributes.push_back({InternDbxString(doc, "name"), InternDbxString(doc, "FireInputAction")});
+  action.value = DbxTextValue{InternDbxString(doc, "EiaAltFire")};
+  const auto index = static_cast<uint32_t>(doc.nodes.size());
+  doc.nodes.push_back(std::move(action));
+  std::get<DbxContainerValue>(doc.nodes[logic].value).children.push_back(index);
+  return true;
+}
+
+// Carrier boats rest on an invisible support. Bypass only the BF1943
+// occupant-input relay, preserving the map's drop, sound and respawn logic.
+int RepairBoatLaunch(DbxDocument& doc) {
+  const auto field = [&](uint32_t parent, const char* name) {
+    return parent < doc.nodes.size() ? DbxFieldIndex(doc, doc.nodes[parent], name) : UINT32_MAX;
+  };
+  const auto ref = [&](uint32_t parent, const char* name) {
+    const auto i = field(parent, name);
+    return i < doc.nodes.size() ? LowerText(DbxAttrText(doc, doc.nodes[i], "ref")) : std::string{};
+  };
+  const auto event = [&](uint32_t link, const char* side) {
+    const auto i = field(field(link, side), "Name");
+    return i < doc.nodes.size() ? DbxNodeText(doc, doc.nodes[i]) : std::string{};
+  };
+  const auto list = field(DbxInstanceOfType(doc, "GameSharedResources.LevelData"), "EventConnections");
+  if (list >= doc.nodes.size()) return 0;
+  auto* links = std::get_if<DbxContainerValue>(&doc.nodes[list].value);
+  if (!links) return 0;
+  std::unordered_set<std::string> boats;
+  for (uint32_t i = 0; i < doc.nodes.size(); ++i) {
+    if (DbxAttrText(doc, doc.nodes[i], "type") == "GameSharedResources.VehicleSpawnEntityData" &&
+        ref(i, "Vehicle").find("/lcvp-landingcraft/") != std::string::npos)
+      boats.insert(LowerText(DbxAttrText(doc, doc.nodes[i], "guid")));
+  }
+  std::unordered_map<std::string, uint32_t> launches;
+  for (auto link : links->children) {
+    if (event(link, "SourceEvent") == "OnOccupantInputTriggered" && event(link, "TargetEvent") == "Trigger")
+      launches.emplace(ref(link, "Source"), link);
+  }
+  std::unordered_set<uint32_t> replaced;
+  for (auto link : links->children) {
+    if (event(link, "SourceEvent") != "OnPlayerEnter" || event(link, "TargetEvent") != "StartOccupantInputCheck" ||
+        !boats.contains(ref(link, "Source"))) continue;
+    const auto it = launches.find(ref(link, "Target"));
+    if (it == launches.end()) continue;
+    const auto target = ref(it->second, "Target");
+    if (target.empty() || !DbxSetFieldText(doc, field(link, "TargetEvent"), "Name", "Trigger")) continue;
+    DbxSetAttr(doc, doc.nodes[field(link, "Target")], "ref", target);
+    replaced.insert(it->second);
+  }
+  std::erase_if(links->children, [&](uint32_t link) { return replaced.contains(link); });
+  return int(replaced.size());
+}
+
 bool DbxSetFieldBytes(DbxDocument& document, uint32_t owner_index, std::string_view field_name,
                       const std::vector<uint8_t>& bytes) {
   if (owner_index >= document.nodes.size()) return false;
@@ -1171,7 +1239,8 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     for (const unsigned char c : text) mix(c);
   };
   // Change when the overlay logic changes so old overlays are not reused.
-  mix(18);
+  mix(id == "all" || id == "bf1943" || id == "vietnam" ? 20 : 18);
+  if (level_lower.starts_with("bf1943_")) mix_text("carrier-coax-2");
   mix(target_slots.size());
   mix_text(id);
   mix_text(level_lower);
@@ -1345,12 +1414,40 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     todo.push_back("persistence/weapons");
     todo.push_back("persistence/specializations");
   }
+  // The combined soldier trees use the common locomotion clips even
+  // when a weapon bundle only refers to them through a runtime transition.
+  // Keep complete clip pairs in the first-mounted archive. Avoid pulling
+  // in stand-alone weapon delta definitions from another game.
+  std::unordered_map<std::string, Tracked> movement;
+  if (id == "all") {
+    const auto common = [&](const std::string& key) -> const Tracked* {
+      for (const auto* rows : {&target_rows, &dlc_rows, &disc_rows}) {
+        const auto it = rows->find(key);
+        if (it != rows->end() && it->second.active) return &it->second;
+      }
+      return nullptr;
+    };
+    for (const auto& entry : stems) {
+      const auto& stem = entry.first;
+      if (!stem.starts_with("characters/animations/")) continue;
+      const auto clip = std::string_view(stem).substr(stem.rfind('/') + 1);
+      if (clip.find("sprint") == clip.npos && clip.find("swim") == clip.npos && !clip.starts_with("run")) continue;
+      const auto* definition = common(stem + ".dbx");
+      const auto* resource = common(stem + ".res");
+      if (!definition || !resource) continue;
+      movement.emplace(stem + ".dbx", *definition);
+      movement.emplace(stem + ".res", *resource);
+      todo.push_back(stem);
+    }
+    REXLOG_INFO("[Armory] {} common movement clips for '{}'", movement.size() / 2, level);
+  }
   std::unordered_set<std::string> seen_stems, seen_alias, processed;
 
   const auto pick_tracked = [](const Tracked& t, bool needs_overlay) {
     return Picked{t.slot, t.entry, t.active, needs_overlay};
   };
   const auto choose_path = [&](const std::string& name_low) -> Picked {
+    if (const auto clip = movement.find(name_low); clip != movement.end()) return pick_tracked(clip->second, true);
     if (name_low == "persistence/weapons.dbx" || name_low == "persistence/specializations.dbx") {
       if (const auto n = nam_rows.find(name_low); n != nam_rows.end() && n->second.active) return pick_tracked(n->second, true);
       if (const auto d = dlc_rows.find(name_low); d != dlc_rows.end() && d->second.active) return pick_tracked(d->second, true);
@@ -1790,6 +1887,103 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     }
   }
 
+  // Converted wave definitions can still ask for loose files that were never
+  // shipped. Preserve their GUID, classification and name. Pair the replacement
+  // samples with their own duration and resident loading flags.
+  const auto fallback_wave = [&](const std::string& stem, const std::string& donor) {
+    const auto db = stem + ".dbx", res = stem + ".res";
+    if (choose_path(res).active || overlay.contains(res)) return;
+    const auto original = choose_path(db);
+    if (!original.active || (!overlay.contains(db) && !target_rows.contains(db))) return;
+    Picked source, sample;
+    for (const auto* rows : {&disc_rows, &nam_rows, &dlc_rows}) {
+      const auto def = rows->find(donor + ".dbx"), wave = rows->find(donor + ".res");
+      if (def == rows->end() || wave == rows->end() || def->second.slot != wave->second.slot) continue;
+      source = pick_tracked(def->second, true);
+      sample = pick_tracked(wave->second, true);
+      break;
+    }
+    if (!source.active || !sample.active) return;
+    std::string why;
+    const auto read = [&](Picked row, DbxDocument& doc) {
+      if (!ensure_payload(row.slot, why)) return false;
+      const auto& slot = slots[row.slot];
+      const auto& e = slot.index.entries[row.entry];
+      if (uint64_t(e.payload_offset) + e.payload_size > slot.payload.size()) return false;
+      return ParseDbx(std::span<const uint8_t>(slot.payload.data() + e.payload_offset, e.payload_size), doc, why);
+    };
+    DbxDocument dest, src;
+    if (!read(original, dest) || !read(source, src)) return;
+    const auto to = DbxInstanceOfType(dest, "Audio.WaveAsset"), from = DbxInstanceOfType(src, "Audio.WaveAsset");
+    if (to >= dest.nodes.size() || from >= src.nodes.size()) return;
+    for (const char* field : {"IsOnDemand", "IsStreaming", "LengthInSeconds"}) {
+      const auto a = DbxFieldIndex(dest, dest.nodes[to], field), b = DbxFieldIndex(src, src.nodes[from], field);
+      if (a >= dest.nodes.size() || b >= src.nodes.size()) return;
+      const auto& value = src.nodes[b].value;
+      if (value.index() != dest.nodes[a].value.index()) return;
+      if (const auto* flag = std::get_if<DbxByteValue>(&value)) {
+        if (flag->value) return;
+      } else if (!std::holds_alternative<DbxNumericArrayValue>(value)) return;
+      dest.nodes[a].value = value;
+    }
+    const auto& slot = slots[sample.slot];
+    const auto& wave = slot.index.entries[sample.entry];
+    if (LowerText(wave.resource_type) != "wave" || !wave.payload_size ||
+        uint64_t(wave.payload_offset) + wave.payload_size > slot.payload.size()) return;
+    std::vector<uint8_t> bytes;
+    if (!WriteDbx(dest, bytes, why)) return;
+    const auto& path = slots[original.slot].index.entries[original.entry].path;
+    overlay[db] = AliasRef{original.slot, original.entry, path};
+    overlay[res] = AliasRef{sample.slot, sample.entry, path.substr(0, path.size() - 4) + ".res"};
+    overlay_data[db] = std::move(bytes);
+    const auto* start = slot.payload.data() + wave.payload_offset;
+    overlay_data[res].assign(start, start + wave.payload_size);
+    REXLOG_INFO("[Armory] Missing wave '{}' replaced with '{}'", stem, donor);
+  };
+  if (id == "all" || id == "bf1943" || id == "vietnam") {
+    for (int i = 1; i <= 10; ++i) {
+      const std::string suffix = (i < 10 ? "0" : "") + std::to_string(i) + "_wave";
+      fallback_wave("sound/beach_sfx/bulletcraft/shells/bsfx_bc_30shelldrop_dirt_" + suffix,
+                    "sound/maoism/shell_casings/50cal/dirt/shell_casing_50cal_dirt_" + suffix);
+    }
+    fallback_wave("sound/explosions/particle_tails_2/ceramic/ceramic_particle_tail_l_04_wave",
+                  "sound/explosions/particle_tails_2/ceramic/ceramic_particle_tail_s_04_wave");
+  }
+
+  // These belong to the destination level, regardless of the selected kits.
+  // Copy just the repaired DBX, without importing the level's dependency tree.
+  if (level_lower.starts_with("bf1943_")) {
+    const auto repair = [&](const std::string& key, bool boats) {
+      const auto found = target_rows.find(key);
+      if (found == target_rows.end() || !found->second.active) return;
+      const auto& row = found->second;
+      const auto& slot = slots[row.slot];
+      const auto& entry = slot.index.entries[row.entry];
+      DbxDocument doc;
+      std::string why;
+      if (!ensure_payload(row.slot, why) ||
+          uint64_t(entry.payload_offset) + entry.payload_size > slot.payload.size() ||
+          !ParseDbx(std::span<const uint8_t>(slot.payload.data() + entry.payload_offset, entry.payload_size), doc, why)) {
+        REXLOG_WARN("[Armory] Cannot read vehicle data '{}': {}", key, why);
+        return;
+      }
+      const int changes = boats ? RepairBoatLaunch(doc) : int(RepairTankCoax(doc));
+      if (!changes) return;
+      std::vector<uint8_t> bytes;
+      if (!WriteDbx(doc, bytes, why)) {
+        REXLOG_WARN("[Armory] Cannot write vehicle data '{}': {}", key, why);
+        return;
+      }
+      overlay[key] = AliasRef{row.slot, row.entry, entry.path};
+      overlay_data[key] = std::move(bytes);
+      REXLOG_INFO("[Armory] {}: repaired {} {} in {}", level, changes, boats ? "carrier launches" : "coax binding", key);
+    };
+    repair("objects/vehicles/beach/m4-sherman/m4-sherman_coax-mg_firing.dbx", false);
+    repair("objects/vehicles/beach/type97-chiha/type97-chiha_coax-mg_firing.dbx", false);
+    if (level_lower == "bf1943_wake_island_s" || level_lower == "bf1943_iwo_jima_s")
+      repair("levels/" + level_lower + ".dbx", true);
+  }
+
   if (overlay.empty()) {
     const fs::path empty_file = folder / name;
     if (!WriteOverlayArchive(empty_file, {}, {}, {}, error)) return false;
@@ -1949,7 +2143,12 @@ std::optional<Selection> Prepare(std::string_view id, std::string_view level) {
     armory_file = FindArmoryFile(id);
   }
   if (armory_file.empty()) {
-    if (id == "bc2") return next;
+    if (id == "bc2") {
+      if (kits::SetForLevel("maps", level) != "bf1943") return next;
+      if (!BuildOverlay("maps", next.level, EmptyArmoryFile(), next.overlay, error))
+        REXLOG_WARN("[Armory] Cannot prepare BF1943 vehicle fixes for '{}': {}", level, error);
+      return next;
+    }
     REXLOG_WARN("[Armory] '{}' has no armory file in the installed map packs", id);
     return std::nullopt;
   }

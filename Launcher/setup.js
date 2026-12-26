@@ -1,6 +1,6 @@
 // Builds Bad Company 2 from the player's own disc image and packages with the launcher's recipe, without the launcher.
 // BFBC2Remastered.exe as it is given to others (BFBC2-recomp\src\bfbc2_starter.cpp) runs it behind its Game files page.
-//   node setup.js <folder> [--pipe] [--iso <file>] [--dlc <file>...]
+//   node setup.js <folder> [--pipe] [--iso <file>] [--dlc <file>...] [--maps <folder>...]
 // With --pipe it reports in lines for that page (listed there), otherwise in words.
 'use strict';
 const fs = require('fs');
@@ -13,15 +13,16 @@ const { checkSource } = require('./lib/identify');
 
 const id = 'bfbc2';
 const [folder, ...rest] = process.argv.slice(2);
-if (!folder) { console.error('usage: node setup.js <folder> [--pipe] [--iso <file>] [--dlc <file>...]'); process.exit(2); }
+if (!folder) { console.error('usage: node setup.js <folder> [--pipe] [--iso <file>] [--dlc <file>...] [--maps <folder>...]'); process.exit(2); }
 const root = path.resolve(folder);
 let source = null, into = null, pipe = false;
-const packages = [];
+const packages = [], maps = [];
 for (const a of rest) {
   if (a === '--pipe') pipe = true;
-  else if (a === '--iso' || a === '--dlc') into = a;
+  else if (a === '--iso' || a === '--dlc' || a === '--maps') into = a;
   else if (into === '--iso') source = a;
   else if (into === '--dlc') packages.push(a);
+  else if (into === '--maps') maps.push(a);
 }
 
 const game = games.byId[id];
@@ -126,12 +127,18 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
 
 (async () => {
   const began = Date.now();
-  dropLocks();
-  takeSource();
+  const mapsOnly = maps.length && !source && !packages.length && fs.existsSync(path.join(L.app, 'bfbc2_recomp.exe')) &&
+    fs.existsSync(version) && fs.existsSync(made) && fs.readFileSync(version, 'utf8').trim() &&
+    fs.readFileSync(version, 'utf8').trim() === fs.readFileSync(made, 'utf8').trim();
+  for (const dir of maps) dlc.mapFolder(dir);
+  if (!mapsOnly) {
+    dropLocks();
+    takeSource();
+  }
   // Before anything is downloaded.
   const wrong = source && checkSource(id, source).error;
   if (wrong) throw new Error(wrong);
-  fs.rmSync(made, { force: true });
+  if (!mapsOnly) fs.rmSync(made, { force: true });
   if (packages.length) {
     if (pipe) tell('S', 0, 0, 'Updates and DLC'); else console.log('\nUpdates and DLC');
     // The packages are unpacked with one of the tools.
@@ -146,9 +153,16 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
       writeJson(unpacked, done);
     }
   }
-  await game.install(root, job, step, { source, jobs: 'auto' });
-  fs.rmSync(unpacked, { force: true });
-  if (fs.existsSync(version)) fs.copyFileSync(version, made);
+  if (maps.length) {
+    if (!dlc.list(root, id).some(p => p.update === 3)) throw new Error('Map packs need Multiplayer Update 3. Add it under Updates & DLC and retry.');
+    if (pipe) tell('S', 0, 0, 'Installing map packs');
+    await dlc.install(job, root, id, maps, { mapsOnly: true });
+  }
+  if (!mapsOnly) {
+    await game.install(root, job, step, { source, jobs: 'auto' });
+    fs.rmSync(unpacked, { force: true });
+    if (fs.existsSync(version)) fs.copyFileSync(version, made);
+  }
   job.log(`Ready after ${Math.round((Date.now() - began) / 60000)} minutes.`);
   job.close();
   if (pipe) tell('D');

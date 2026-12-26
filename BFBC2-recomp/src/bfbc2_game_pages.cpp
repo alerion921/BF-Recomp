@@ -1,11 +1,14 @@
 #include "bfbc2_game_pages.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
+
+#include <rex/logging/log_category.h>
 
 #include "bfbc2_game_ui.h"
 #include "bfbc2_host_kits.h"
@@ -129,6 +132,8 @@ struct Builder {
   uint32_t game = 0, owner = 0, page = 0;  // extern; what has the d-pad; the page's object (what goes back)
   std::string back;                        // the name of the function that goes back
 
+  bool deploying = false;
+
   uint32_t Game(const std::string& name) { return apt.Member(game, name); }
 
   NavList& Nav_(size_t list) {
@@ -187,9 +192,17 @@ struct Builder {
                                      0, 0, apt::kLB, apt::kRB};
     for (int i = 1; i < 13; ++i) {
       const uint32_t action = apt.At(actions, i);
+      if (i == 1 && deploying) {
+        out.Line({"prompt", std::to_string(apt::kCancelDeploy), "Cancel deployment"});
+        continue;
+      }
       if (!kCodes[i] || !action || apt.Number(action, "isShown", 0) == 0 || apt.Number(action, "isEnabled", 0) == 0) continue;
       std::string text = apt.Caption(apt.Member(action, "textClip"));
-      // The console's own pages (gamer cards, parties, achievements) are not on a PC.
+      if (place.in_level && (text.find("GAMERCARD") != std::string::npos || text.find("GAMER_CARD") != std::string::npos)) {
+        out.Line({"prompt", std::to_string(kCodes[i]), "Players & friends"});
+        continue;
+      }
+      // Omit console services without a PC equivalent.
       // The server browser is a page and a row of ours.
       for (const char* gone : {"SERVER BROWSER", "BACK TO PAUSE", "GAMERCARD", "GAMER_CARD", "PARTY", "ACHIEVEMENT", "DUMMY", "MESSAGES", "MUTE"}) {
         if (text.find(gone) != std::string::npos) text.clear();
@@ -211,7 +224,7 @@ struct Builder {
         nav.tabs = count;
         nav.tab_owner = tabs;
         nav.tab_name = "currentTab";
-        const int shown = place.tab_goal >= 0 ? place.tab_goal : nav.tab;
+        const int shown = place.level_page != "loading" && place.tab_goal >= 0 ? place.tab_goal : nav.tab;
         for (int i = 0; i < count; ++i) {
           out.Line({"tab", apt.String(apt.Member(apt.At(names, i), "txt")), i == shown ? "1" : "0"});
         }
@@ -324,14 +337,6 @@ struct Builder {
     char path[64];
     std::snprintf(path, sizeof(path), "awards/images/ranks/r%03d", std::min(rank, 50));
     return path;
-  }
-
-  // A rank's icon and name in one cell: the icon leads, the name follows.
-  std::string RankCell(int rank) {
-    if (rank < 0) return {};
-    const std::string picture = RankPicture(rank), name = RankName(rank);
-    if (picture.empty() && name.empty()) return {};
-    return std::string(1, '\x1d') + picture + '\x1d' + name;
   }
 
   // ---- Campaign
@@ -871,6 +876,7 @@ struct Builder {
     const uint32_t menu = apt.Member(owner, "squadMenu");
     if (!apt.Defined(menu)) return false;
     Title(Mode(), "@MENU_TITLE_SQUAD");
+    out.Line({"social"});
     out.Line({"half"});
     const uint32_t popup = apt.Member(owner, "friendsList");
     if (Shown(apt, popup)) {
@@ -888,6 +894,7 @@ struct Builder {
     for (int i = 0; i < apt.Length(entries); ++i) {
       const uint32_t entry = apt.At(entries, i);
       const std::string id = apt.String(apt.Member(entry, "id"));
+      if (id == "invite") nav.players_row = i;
       const bool off = apt.Number(entry, "disabled", 0) != 0;
       list.off[size_t(i)] = off;
       std::string flags = !members && i == list.selected ? "s" : "";
@@ -897,7 +904,7 @@ struct Builder {
         const int at = int(apt.Number(clip, "contentNum", 0));
         out.Row(i, flags + "v", {"@MP_SQUAD_FILTER", at ? "@MP_SQUADFILTER_PRIVATE" : "@MP_SQUADFILTER_PUBLIC", at > 0 ? "1" : "0", at < 1 ? "1" : "0"});
       } else {
-        out.Row(i, flags, {id == "lfsquad" ? "@MP_LOOK_FOR_SQUAD" : id == "invite" ? "@MP_INVITE_TO_SQUAD"
+        out.Row(i, flags, {id == "lfsquad" ? "@MP_LOOK_FOR_SQUAD" : id == "invite" ? "Players & friends"
                            : id == "leavesquad" ? "@MP_LEAVE_SQUAD" : id == "stoplooking" ? "@MP_STOP_LOOKING_FOR_SQUAD" : Key(id)});
       }
     }
@@ -910,18 +917,19 @@ struct Builder {
 
   // TU6 writes the replicated rank into live column 3 (82D80930).
   // The results tables put that field at 2 (82D82C80) and 4 (82DA0430).
-  std::string ScoreRank(std::string_view name, uint32_t row, int column) {
+  std::string RankedName(std::string_view name, uint32_t row, int column) {
     int rank = progression::RankOfName(name);
     if (rank < 0) rank = int(Value(apt, row, column, -1));
     // Onslaught can use 100 as a state marker. It isn't rank 50.
-    if (rank < 0 || rank > 50) return {};
-    return RankCell(std::max(1, rank));
+    if (rank < 0 || rank > 50) return std::string(name);
+    return std::string(1, '\x1d') + RankPicture(std::max(1, rank)) + '\x1d' + std::string(name);
   }
 
-  void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus, bool deaths) {
+  static std::string Count(int value) { return value < 0 ? "-" : std::to_string(value); }
+
+  void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus) {
     const bool hosted = Hosted();
-    if (deaths) out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.7:", "@MP_KILLS:0.28:r", "@PC_DEATHS:0.32:r", "@PC_SCORE:0.35:r"});
-    else out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
+    out.List(id, title, focus, 1, {"#:0.14:r", "@PC_NAME::", "K:0.17:r", "D:0.17:r", "A:0.17:r", "@PC_SCORE:0.36:r"});
     NavList& rows = Nav_(size_t(id));
     rows.selected = int(apt.Number(list, "_cur_sel", 0));
     rows.off.assign(size_t(apt.Length(scores)), false);
@@ -934,17 +942,17 @@ struct Builder {
       else if (Value(apt, row, 6) == 1) flags += 'q';
       const std::string at = std::to_string(i + 1);
       const std::string name = ScoreName(apt, row, hosted && local);
-      const std::string rank_cell = ScoreRank(name, row, 3);
+      const std::string rank_cell = RankedName(name, row, 3);
       if (!local) nav.players += name + '\n';
-      if (deaths) out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
-      else out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 2)});
+      const auto stats = progression::CombatOf(Text(apt, row, 0), false);
+      out.Row(i, flags, {at, rank_cell, Text(apt, row, 9), Text(apt, row, 10), Count(stats.assists), Text(apt, row, 2)});
     }
   }
 
   // round: the results between two rounds, which have fewer numbers and other places for them.
   void RoundTeam(int id, uint32_t scores, std::string_view title) {
     const bool hosted = Hosted();
-    out.List(id, title, false, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
+    out.List(id, title, false, 1, {"#:0.14:r", "@PC_NAME::", "K:0.17:r", "D:0.17:r", "A:0.17:r", "@PC_SCORE:0.36:r"});
     Nav_(size_t(id)).enters = false;
     for (int i = 0; i < apt.Length(scores); ++i) {
       const uint32_t row = apt.At(scores, i);
@@ -953,7 +961,8 @@ struct Builder {
       const std::string name = ScoreName(apt, row, hosted && local);
       if (!local) nav.players += name + '\n';
       out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x",
-              {std::to_string(i + 1), name, ScoreRank(name, row, 2), Text(apt, row, 1)});
+              {std::to_string(i + 1), RankedName(name, row, 2), Text(apt, row, 8), Text(apt, row, 9),
+               Count(progression::CombatOf(Text(apt, row, 0), true).assists), Text(apt, row, 1)});
     }
   }
 
@@ -961,19 +970,23 @@ struct Builder {
     const std::string mode = apt.String(Game("gameModeID"));
     if (round) Title("@PC_ROUND_OVER", "@MENU_EOR_SCOREBOARD");
     else Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
+    if (!round) MatchStatus();
+    if (!round && pointer) out.Line({"social"});
     if (mode == "tdm") {
       const uint32_t squads = Game("eorSquads"), players = Game("eorSquadPlayers");
       for (int i = apt.Length(squads) - 1, id = 0; i >= 0 && id < 4; --i, ++id) {
         const uint32_t squad = apt.At(squads, i);
         const int number = int(Value(apt, squad, 2));
-        out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_RANK:0.8:", "@PC_SCORE:0.4:r"});
+        out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "K:0.18:r", "D:0.18:r", "A:0.18:r", "@PC_SCORE:0.35:r"});
         Nav_(size_t(id));
-        out.Row(0, "h", {"@EOR_SQUAD_KILLS", "", Text(apt, squad, 3)});
+        out.Row(0, "h", {"@EOR_SQUAD_KILLS", Text(apt, squad, 3)});
         for (int p = 0; p < apt.Length(players); ++p) {
           const uint32_t player = apt.At(players, p);
           if (int(Value(apt, player, 3)) == number) {
             const std::string name = Text(apt, player, 0);
-            out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {name, ScoreRank(name, player, 4), Text(apt, player, 1)});
+            const auto stats = progression::CombatOf(name, round);
+            out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "",
+                    {RankedName(name, player, 4), Count(stats.kills), Count(stats.deaths), Count(stats.assists), Text(apt, player, 1)});
           }
         }
       }
@@ -989,10 +1002,10 @@ struct Builder {
     const bool rush = mode == "goldrush" || mode == "squadrush", attack = apt.Number(Game("isAttacker"), 0) == 1;
     nav.focus = right ? 1 : 0;
     Team(0, Game("friendlyTeamScores"), friends, rush ? attack ? "@MP_LOADING_TEAM_GR_1" : "@MP_LOADING_TEAM_GR_2" : "@PC_YOUR_TEAM",
-         pointer && !right, mode == "onslaught");
+         pointer && !right);
     if (mode != "onslaught") {
       Team(1, Game("enemyTeamScores"), enemies, rush ? attack ? "@MP_LOADING_TEAM_GR_2" : "@MP_LOADING_TEAM_GR_1" : "@PC_ENEMY_TEAM",
-           pointer && right, false);
+           pointer && right);
     }
   }
 
@@ -1055,6 +1068,34 @@ struct Builder {
            (upgrade ? "_upgrade" : "_desert");
   }
 
+  // TU6 dice.KitMenu.initialSetup creates just eight arrays of eight
+  // values. The movie indexes currentConfig by visible row (getSelection),
+  // not by the raw team index used by selectKit. A missing array prevents
+  // fetchSpecialization from recording even the default primary, so the
+  // game returns no choices for any of the six equipment columns.
+  void ExtendKitSelection(int count) {
+    constexpr int stock = 8;
+    if (count <= stock || count > 20) return;
+    const uint32_t config = apt.Member(owner, "currentConfig");
+    if (apt.Length(config) < stock || apt.TypeOf(apt.At(config, 0)) != apt::kTypeArray) return;
+    const int current = int(apt.Number(owner, "currentKit", -1));
+    bool refresh = false;
+    int added = 0;
+    for (int i = stock; i < count; ++i) {
+      if (apt.At(config, i)) continue;
+      const uint32_t row = apt.BlankArray(8);
+      if (!row) break;
+      apt.Set(config, std::to_string(i), row);
+      if (apt.At(config, i) != row) break;
+      ++added;
+      if (i == current) refresh = true;
+    }
+    // Opening straight into a previously selected extra kit can run
+    // onKitChange before our first visit. Repeat its normal data refresh.
+    if (refresh) apt.InvokeOn(owner, "bigUpdate", {});
+    if (added) REXLOG_INFO("[Armory] added {} loadout records for {} visible kits", added, count);
+  }
+
   // The kit page and the campaign's weapon crate: a column for each slot.
   bool Slots() {
     const uint32_t slots = apt.Member(owner, "slots");
@@ -1080,6 +1121,7 @@ struct Builder {
       out.Line({"loadout"});
       nav.slots = owner;
       const int count = int(apt.Length(apt.Member(apt.At(slots, 0), "_data")));
+      if (set == "all") ExtendKitSelection(count);
       const int total = team_total > 0 ? team_total : count;
       if (const uint32_t row = Chosen(apt.At(slots, 0))) {
         const int raw = int(Value(apt, row, 1));
@@ -1090,6 +1132,19 @@ struct Builder {
           const int side = team >= 1 && team <= 4 ? team : loading;
           const auto session = host.session.load();
           const int round = host.round.load();
+          if (kits::IsVietnamKit(raw, total, set, vietnam)) {
+            // Report native choices before the carried-gear fallback can mask an empty list.
+            const auto choices = [&](int column) { return apt.Length(apt.Member(apt.At(slots, column), "_data")); };
+            const int primary = choices(1), secondary = choices(2), gadget = choices(3);
+            const int records = apt.Length(apt.Member(owner, "currentConfig"));
+            static thread_local std::array<int, 8> last{};
+            const std::array<int, 8> state{int(session), round, side, raw, records, primary, secondary, gadget};
+            if (state != last) {
+              last = state;
+              REXLOG_INFO("[Armory] Vietnam team {} kit {}: {} loadout records, {} primary, {} secondary, {} gadget",
+                          side, raw, records, primary, secondary, gadget);
+            }
+          }
           carried = host_kits::Selected(session, round, side, raw);
           if (carried.soldier.empty() && (side < 1 || side > 4)) {
             // Before team assignment the loading movie may expose only
@@ -1174,9 +1229,15 @@ struct Builder {
         if (show_carried) {
           std::string gear;
           for (int slot : {0, 1, 2, 5, 7, 8}) {
-            if (carried.weapons[slot].empty()) continue;
+            std::string item;
+            if (slot < 3 && slot + 1 < columns) {
+              const auto selected = Chosen(apt.At(slots, slot + 1));
+              if (selected && Value(apt, selected, 1)) item = WeaponName(Text(apt, selected, 4));
+            }
+            if (item.empty() && !carried.weapons[slot].empty()) item = pack_weapons::Carried(carried.weapons[slot]).first;
+            if (item.empty()) continue;
             if (!gear.empty()) gear += ", ";
-            gear += pack_weapons::Carried(carried.weapons[slot]).first;
+            gear += item;
           }
           if (!gear.empty()) out.Line({"text", gear});
         } else if (const std::string contents = kits::KitContents(name, kit, total, set, vietnam); !contents.empty()) {
@@ -1235,18 +1296,31 @@ struct Builder {
       out.Line({"wait", "-1", "@PC_LOADING_MAP"});
       return true;
     }
-    const uint32_t tabs = apt.Member(place.root, "tabData");
-    const int count = apt.Length(tabs), current = int(apt.Number(place.root, "curNav", 0));
-    if (count > 1) {
-      nav.tabs = count;
-      nav.tab = current;
-      nav.tab_owner = place.root;
-      nav.tab_name = "curNav";
-      const int shown = place.tab_goal >= 0 ? place.tab_goal : current;
-      for (int i = 0; i < count; ++i) out.Line({"tab", apt.String(apt.Member(apt.At(tabs, i), "txt")), i == shown ? "1" : "0"});
-    }
     std::string name;
     if (apt.TypeOf(place.menu) == apt::kTypeArray) name = Text(apt, place.menu, 1);
+    auto tabs = apt.Member(place.root, "tabData");
+    if (apt.Length(tabs) < 2) tabs = apt.Path(place.root, {"tabs", "tArray"});
+    const int count = apt.Length(tabs);
+    if (count > 1) {
+      nav.tabs = count;
+      // curNav is a transition cursor. Highlight the page the movie actually entered.
+      const auto pages = apt.Member(place.root, "menuPages");
+      const auto active = name.starts_with("MENU_EOR_") ? kits::Lower(name.substr(9)) : "load1";
+      nav.tab = active == "stats" ? 0 : active == "unlocks" ? 1 :
+                active == "scoreboard" || active == "squad" ? count - 2 : count - 1;
+      for (int i = 0; i < count; ++i) {
+        const auto tab = apt.At(tabs, i);
+        const auto key = kits::Lower(Text(apt, pages, i) + " " + apt.String(apt.Member(tab, "page")) +
+                                     " " + apt.String(apt.Member(tab, "txt")));
+        if (key.find(active) != std::string::npos || (active == "stats" && key.find("onslaught") != std::string::npos)) {
+          nav.tab = i;
+          break;
+        }
+      }
+      nav.tab_owner = place.root;
+      nav.tab_name = "curNav";
+      for (int i = 0; i < count; ++i) out.Line({"tab", apt.String(apt.Member(apt.At(tabs, i), "txt")), i == nav.tab ? "1" : "0"});
+    }
     if (name.starts_with("MENU_EOR_")) {
       // The results of the round, and beside them what comes next.
       std::string team, objective;
@@ -1267,9 +1341,39 @@ struct Builder {
     else out.Line({"wait", ready ? "1" : "-1", ready ? "@PC_MAP_READY" : "@PC_LOADING_MAP"});
     return true;
   }
+  void ServerRules() {
+    const auto toggle = [&](uint32_t value) {
+      const double flag = apt.Number(value, -1);
+      return flag == 1 ? "ON" : flag == 0 ? "OFF" : "NOT REPORTED";
+    };
+    // Read the loading movie only. Pending local host options must never leak
+    // into another server's briefing, even while its rules are arriving.
+    const auto rules = apt.Member(place.root, "serverSettings");
+    const auto setting = [&](const char* key) {
+      const auto value = apt.Member(rules, key);
+      return toggle(apt.Defined(value) ? value : apt.Member(place.root, key));
+    };
+    const auto hardcore = toggle(Game("hardcore"));
+    const auto friendly = setting("friendlyFire");
+    const auto ranked = toggle(Game("isRanked"));
+    if (Hosted()) {
+      auto& bridge = *GameUiBridge();
+      const auto& h = bridge.hosting;
+      const auto rule = [](int v) { return v == 1 ? "ON" : v == 2 ? "OFF" : "DEFAULT"; };
+      out.Line({"rules", "HARDCORE", hardcore, "FRIENDLY FIRE", friendly,
+                "DESTRUCTION", rule(bridge.host_destruction.load()), "AIM SPOTTING", rule(bridge.host_spotting.load()),
+                "TICKETS", std::to_string(h.tickets.load()) + "%", "XP RATE", std::to_string(h.xp_percent.load()) + "%",
+                "MAX PLAYERS", std::to_string(h.players.load()), "UNLOCK ALL", rule(h.unlock_rule.load())});
+    } else {
+      out.Line({"rules", "HARDCORE", hardcore, "FRIENDLY FIRE", friendly, "RANKED", ranked,
+                "GAME MODE", Mode(), "KILL CAM", setting("killCam"), "DESTRUCTION", setting("isDestructionEnabled"),
+                "AIM SPOTTING", setting("isSpotWhenZoomedEnabled"), "UNLOCK ALL", setting("unrestrictedUnlocks")});
+    }
+  }
   void Briefing(const std::string& map) {
     Title(Mode(), map);
     out.Line({"half"});
+    ServerRules();
     std::string team, objective;
     TeamKeys(apt, true, team, objective);
     out.Panel(team);
@@ -1323,14 +1427,191 @@ struct Builder {
     }
     if (!apt.Length(awards)) out.Line({"note", "@EOR_NO_AWARDS"});
   }
+  std::string UnlockPicture(const std::string& id) {
+    const auto picture = WeaponPicture(id);
+    if (!picture.empty() || id.empty()) return picture;
+    // Persistent ids and the filenames in ondemand_awards do not always agree.
+    const auto key = kits::Lower(id);
+    static const std::map<std::string, std::string> icons = {
+        {"ammb", "items/size2/ammobox"},
+        {"rept", "items/size2/powertool"},
+        {"medk", "items/size2/medkit"},
+        {"mots", "items/size2/motionsensor"},
+        {"40mmsmk", "items/size2/gl_smoke"},
+        {"atm", "items/size2/atmine"},
+        {"defi", "items/size2/defib"},
+        {"mst", "items/size2/mortarstrike"},
+        {"40mmsg", "items/size2/gl_shotgun"},
+        {"m2cg", "items/size2/carlgustaf"},
+        {"m136", "items/size2/m136"},
+        {"sp_spscope", "items/size2/sniperspotter"},
+        {"sp_vehmosens", "specializations/spec_vehicle/size2/vehiclemotionsensor"},
+        {"sp_harveharm", "specializations/spec_vehicle/size2/hardenedarmor"},
+        {"sp_tnsmk", "specializations/spec_vehicle/size2/smokelaunchers"},
+        {"sp_vreload", "specializations/spec_vehicle/size2/reloadtimer"},
+        {"sp_tnzm", "specializations/spec_vehicle/size2/canonoptics"},
+        {"sp_coaxmg", "specializations/spec_vehicle/size2/coaxmg"},
+        {"sp_vdamage", "specializations/spec_vehicle/size2/extradamage"},
+        {"sp_medheal", "specializations/spec_item/size2/medkitspeed"},
+        {"sp_medradius", "specializations/spec_item/size2/medkitrange"},
+        {"sp_assault_r", "specializations/spec_weapon/size2/reddotscopear"},
+        {"sp_smg_r", "specializations/spec_weapon/size2/reddotscopesmg"},
+        {"sp_lmg_r", "specializations/spec_weapon/size2/reddotscopelmg"},
+        {"sp_sniper_r", "specializations/spec_weapon/size2/reddotscopesr"},
+        {"sp_assault_s", "specializations/spec_weapon/size2/scopear"},
+        {"sp_smg_s", "specializations/spec_weapon/size2/scopesmg"},
+        {"sp_lmg_s", "specializations/spec_weapon/size2/scopelmg"},
+        {"sp_sniper_s", "specializations/spec_weapon/size2/scopesr"},
+        {"sp_assault_a", "specializations/spec_weapon/size2/arplus"},
+        {"sp_smg_a", "specializations/spec_weapon/size2/smgplus"},
+        {"sp_lmg_aim", "specializations/spec_weapon/size2/lmgplus"},
+        {"sp_sczmplus", "specializations/spec_weapon/size2/srscopeplus"},
+        {"scar", "weapons/size2/fnscarl"},
+        {"m249", "weapons/size2/m249fnminimi"},
+        {"qby88", "weapons/size2/qbu88"},
+        {"qju88", "weapons/size2/qjy88"},
+        {"pp2", "weapons/size2/pp2000"},
+        {"m416", "weapons/size2/hk416"},
+        {"uzi", "weapons/size2/imiuzi"},
+    };
+    if (auto it = icons.find(key); it != icons.end()) return "/awards/images/" + it->second;
+    return "/awards/images/weapons/size2/" + key;
+  }
+
   void RoundUnlocks() {
     Title("@PC_ROUND_OVER", "@MENU_EOR_UNLOCKS");
     const uint32_t stats = apt.At(Game("myStats"), 0);
-    constexpr struct { int now, all, kit; } kMeters[] = {{9, 15, 0}, {10, 16, 1}, {12, 18, 2}, {11, 17, 3}, {13, 19, -1}};
-    for (const auto& meter : kMeters) {
-      out.Panel(meter.kit < 0 ? std::string("@TAB_MP_VEHICLES") : KitName(meter.kit));
-      out.Pair("@PC_ROUND", "+" + Whole(Value(apt, stats, meter.now)));
-      out.Pair("@PC_TOTAL", Whole(Value(apt, stats, meter.all)));
+    // The host tracks total career XP. Use the same thresholds as the
+    // server, even if unrestricted gear is temporarily available.
+    if (Hosted()) {
+      const auto profile = ReadSetting<std::string>("bfbc2.user_profile_name", "");
+      auto xp = progression::EarnedXp(profile);
+      if (xp < 0) {
+        const auto team = Game("statsFriendlyTeamScores");
+        for (int i = 0; i < apt.Length(team); ++i) {
+          const auto row = apt.At(team, i);
+          if (Value(apt, row, 6) == 1) xp = progression::EarnedXp(Text(apt, row, 0));
+        }
+      }
+      if (xp >= 0) {
+        constexpr struct { const char* id; const char* label; } tracks[][14] = {
+            {{"ammb", "Ammo box"}, {"xm8", "XM8"}, {"40mmsmk", "40mm smoke"},
+             {"f2000", "F2000"}, {"sp_assault_r", "Red dot sight"}, {"40mmsg", "40mm shotgun"},
+             {"aug", "AUG"}, {"sp_assault_s", "4x scope"}, {"an94", "AN-94"},
+             {"sp_assault_a", "Marksman training"}, {"m416", "M416"}, {"m16", "M16"},
+             {"m16k", "M16 variant"}},
+            {{"rept", "Repair tool"}, {"scar", "SCAR"}, {"atm", "Anti-tank mine"},
+             {"aks74u", "AKS-74U"}, {"sp_smg_r", "Red dot sight"}, {"m2cg", "M2 Carl Gustav"},
+             {"pp2", "PP-2000"}, {"sp_smg_s", "4x scope"}, {"xm8c", "XM8 Compact"},
+             {"sp_smg_a", "Marksman training"}, {"uzi", "Uzi"}, {"m136", "M136"},
+             {"ump", "UMP-45"}, {"umpk", "UMP variant"}},
+            {{"medk", "Medkit"}, {"m249", "M249"}, {"defi", "Defibrillator"},
+             {"qju88", "Type 88 LMG"}, {"sp_lmg_r", "Red dot sight"}, {"sp_medheal", "Medkit healing"},
+             {"m60", "M60"}, {"sp_lmg_s", "4x scope"}, {"xm8lmg", "XM8 LMG"},
+             {"sp_lmg_aim", "Marksman training"}, {"mg36", "MG36"}, {"sp_medradius", "Medkit range"},
+             {"mg3", "MG3"}, {"mg3k", "MG3 variant"}},
+            {{"mots", "Motion sensor"}, {"qby88", "Type 88 sniper"}, {"mst", "Mortar strike"},
+             {"sv98", "SV98"}, {"sp_sniper_r", "Red dot sight"}, {"svu", "SVU"},
+             {"sp_sczmplus", "Scope zoom"}, {"sp_sniper_s", "4x scope"}, {"gol", "GOL"},
+             {"sp_spscope", "Spotting scope"}, {"vss", "VSS"}, {"m95", "M95"},
+             {"m95k", "M95 variant"}},
+            {{"sp_vehmosens", "Motion sensor"}, {"sp_harveharm", "Vehicle armor"}, {"sp_tnsmk", "Smoke"},
+             {"sp_vreload", "Quick reload"}, {"sp_tnzm", "Optics"}, {"sp_coaxmg", "Coaxial gun"},
+             {"sp_vdamage", "Vehicle damage"}},
+        };
+        for (int kit = 0; kit < 5; ++kit) {
+          const auto track = kit == 4 ? std::string("@TAB_MP_VEHICLES") : KitName(kit);
+          double previous = 0, target = 0;
+          std::string name, picture, detail;
+          for (const auto& [id, fallback] : tracks[kit]) {
+            if (!id) break;
+            const double need = double(progression::RequiredXp(id));
+            if (need <= xp) {
+              previous = std::max(previous, need);
+            } else if (!target || need < target) {
+              target = need;
+              name = WeaponName(id);
+              if (name.empty() || kits::Lower(name) == id) name = fallback;
+              picture = UnlockPicture(id);
+              detail = "RANK " + std::to_string(progression::RequiredRank(id));
+            }
+          }
+          out.Line({"unlock", track, name, picture, Whole(xp), Whole(target), Whole(previous), detail, "CAREER XP"});
+        }
+        return;
+      }
+    }
+    // The loading movie supplies per-class thresholds, unlike the host's career XP.
+    // kitRankData uses score bucket minus seven, including -1 for vehicles.
+    const auto items = Game("kitRankData");
+    const auto grid = apt.Length(items) ? 0u : Game("unlockGrid");
+    const auto holder = apt.Defined(apt.Member(place.root, "assaultMeter")) ? place.root : apt.ChildWith(place.root, "assaultMeter");
+    constexpr struct { int now, all, kit; const char* clip; } meters[] = {
+        {9, 15, 0, "assaultMeter"}, {10, 16, 1, "engineerMeter"}, {12, 18, 2, "medicMeter"},
+        {11, 17, 3, "reconMeter"}, {13, 19, -1, "vehicleMeter"}};
+    for (const auto& meter : meters) {
+      const auto track = meter.kit < 0 ? std::string("@TAB_MP_VEHICLES") : KitName(meter.kit);
+      const auto clip = apt.Member(holder, meter.clip);
+      const double total = apt.Number(clip, "newScore", Value(apt, stats, meter.all));
+      double previous = 0, target = 0;
+      uint32_t next = 0;
+      for (int i = 0; i < apt.Length(items); ++i) {
+        const auto row = apt.At(items, i);
+        if (int(Value(apt, row, 2, -2)) != meter.kit) continue;
+        const double cost = Value(apt, row, 0);
+        if (cost <= total) previous = std::max(previous, cost);
+        else if (!next || cost < target) {
+          target = cost;
+          next = row;
+        }
+      }
+      // Some servers return only the inventory grid, which uses raw score buckets.
+      for (int i = 0; i < apt.Length(grid); ++i) {
+        const auto row = apt.At(grid, i);
+        if (int(Value(apt, row, 14, -1)) != meter.kit + 7) continue;
+        const double cost = Value(apt, row, 15);
+        if (cost <= total) previous = std::max(previous, cost);
+        else if (!Value(apt, row, 3) && (!next || cost < target)) {
+          target = cost;
+          next = row;
+        }
+      }
+      const auto id = next ? Text(apt, next, grid ? 0 : 4) : std::string();
+      auto name = WeaponName(id), picture = UnlockPicture(id);
+      const double native = apt.Number(clip, "nextRankScore", 0);
+      if (native > total) {
+        const auto caption = apt.Caption(apt.Member(clip, "nextWeaponName"));
+        const auto icon = apt.String(apt.Path(clip, {"nextWeaponImage", "_id"}));
+        if (!caption.empty()) name = caption;
+        if (!icon.empty()) picture = icon;
+        target = native;
+        previous = apt.Number(clip, "prevRankScore", previous);
+      }
+      if (name.empty() && next && !grid) name = Text(apt, next, 3);
+      if (name.empty()) name = id;
+      out.Line({"unlock", track, name, picture, Whole(total), Whole(target), Whole(previous),
+                "+" + Whole(Value(apt, stats, meter.now)) + " THIS ROUND", meter.kit < 0 ? "VEHICLE SCORE" : "CLASS SCORE"});
+    }
+  }
+
+  void MatchStatus(bool deploy = false) {
+    const auto mode = apt.String(Game("gameModeID"));
+    if (mode == "conquest") {
+      const auto ours = Game("ticketsClient"), theirs = Game("ticketsOther");
+      if (!apt.Length(ours) || !apt.Length(theirs)) return;
+      if (deploy)
+        out.Line({"tickets", "YOUR TEAM", Text(apt, ours, 0), "ENEMY", Text(apt, theirs, 0)});
+      else
+        out.Line({"note", "TICKETS    YOUR TEAM   " + Text(apt, ours, 0) + "     /     ENEMY   " + Text(apt, theirs, 0)});
+    } else if (mode == "goldrush" || mode == "squadrush") {
+      const bool attack = apt.Number(Game("isAttacker"), 0) == 1;
+      const auto side = apt.Path(place.root, {"mcG", "mapInfo1", "reinf", attack ? "home_attacker" : "away_attacker"});
+      auto left = apt.Caption(apt.Path(side, {"txt", "txt"}));
+      if (left.empty()) left = Text(apt, Game(attack ? "ticketsClient" : "ticketsOther"), 0);
+      if (left.empty()) return;
+      if (deploy)
+        out.Line({"tickets", attack ? "ATTACKING" : "DEFENDING", "", "ATTACKER TICKETS", left, attack ? "home" : "away"});
+      else out.Line({"note", std::string(attack ? "ATTACKING" : "DEFENDING") + "    /    ATTACKER TICKETS   " + left});
     }
   }
 
@@ -1339,6 +1620,8 @@ struct Builder {
     if (!apt.Defined(list)) return false;
     Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
     out.Line({"half"});
+    MatchStatus(true);
+    const uint32_t squad = Game("squad");
     const uint32_t points = Game("spawnPoints");
     const int selected = int(apt.Number(list, "_cur_sel", 0));
     NavList& rows = Nav_(0);
@@ -1348,23 +1631,44 @@ struct Builder {
     out.List(0, "@PC_SPAWN_AT", true, 1, {});
     for (int i = 0; i < apt.Length(points); ++i) {
       const uint32_t point = apt.At(points, i);
-      const bool heading = Value(apt, point, 1) < 0, off = Value(apt, point, 2, 1) == 0;
+      const bool heading = Value(apt, point, 1) < 0;
+      const bool mate = !heading && Value(apt, point, 3) != 0;
+      const std::string label = Text(apt, point, 0);
+      bool off = !heading && Value(apt, point, 2) == 0;
+      // The spawn list can still contain the previous live target after a squad death.
+      if (mate && !off) {
+        for (int j = 0; j < apt.Length(squad); ++j) {
+          const auto member = apt.At(squad, j);
+          if (Text(apt, member, 0) != label) continue;
+          off = Value(apt, member, 1) < 0;
+          break;
+        }
+      }
       rows.off[size_t(i)] = heading || off;
-      std::string flags = heading ? "h" : i == selected ? "s" : "";
-      if (off && !heading) flags += 'd';
-      if (Value(apt, point, 3) != 0) flags += 'q';
-      out.Row(i, flags, {Text(apt, point, 0)});
+      std::string flags = heading ? "h" : i == selected ? "ps" : "p";
+      if (off) flags += 'd';
+      if (mate) flags += 'q';
+      out.Row(i, flags, {label});
     }
     const double players = apt.Number(Game("playersRemaining"), 0), wait = apt.Number(Game("timeToRespawn"), 0);
-    const bool asked = Shown(apt, apt.Member(owner, "waitSpawn"));
+    const bool asked = apt.Number(owner, "tryingToSpawn", 0) != 0 || apt.Number(owner, "spawnOn100", 0) != 0 || Shown(apt, apt.Member(owner, "waitSpawn"));
+    deploying = asked;
+    if (!asked) out.Line({"social"});
     if (players > 0) out.Line({"note", "@PC_PLAYERS_NEEDED\x1f" + Whole(players)});
-    else if (wait <= 0) out.Line({"note", "@MP_READY"});
-    else if (wait < 3600) out.Line({"note", (asked ? "@MP_JOINING_IN\x1f" : "@MP_READY_TO_JOIN_IN\x1f") + Whole(std::ceil(wait))});
-    // What the page's two buttons do, as large as a menu's rows.
+    else if (wait > 0 && wait < 3600) out.Line({"note", (asked ? "@MP_JOINING_IN\x1f" : "@MP_READY_TO_JOIN_IN\x1f") + Whole(std::ceil(wait))});
     const uint32_t actions = apt.Member(place.common, "actions");
-    const auto shown = [&](int i) { return apt.Number(apt.At(actions, i), "isShown", 0) != 0; };
-    if (shown(1)) out.Line({"button", std::to_string(apt::kA), "@PC_DEPLOY", "1"});
-    if (shown(2)) out.Line({"button", std::to_string(apt::kB), "@PC_LOADOUT", "0"});
+    const auto enabled = [&](int i) {
+      const auto action = apt.At(actions, i);
+      return apt.Number(action, "isShown", 0) && apt.Number(action, "isEnabled", 1);
+    };
+    const bool valid = selected >= 0 && selected < int(rows.off.size()) && !rows.off[selected];
+    if (asked) out.Line({"button", std::to_string(apt::kCancelDeploy), "Cancel deployment", "cancel"});
+    else if (enabled(1) && valid) out.Line({"button", std::to_string(apt::kA), "@PC_DEPLOY", "1"});
+    if (enabled(2)) out.Line({"button", std::to_string(apt::kB), "@PC_LOADOUT", "0"});
+    const auto mode = apt.String(Game("gameModeID"));
+    const int team = int(Value(apt, Game("myTeam"), 0));
+    if (!asked && (team == 1 || team == 2) && (mode == "goldrush" || mode == "squadrush" || mode == "conquest"))
+      out.Line({"button", std::to_string(apt::kSwapTeam), "Switch team", "0"});
     return true;
   }
 

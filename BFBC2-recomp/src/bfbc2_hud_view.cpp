@@ -132,11 +132,13 @@ void Squad(const Pen& p, const Hud& hud) {
   for (int i = 0; i < hud.mate_count; ++i) {
     const Hud::Mate& mate = hud.mates[i];
     const float y = bottom - float(i) * row;
-    const bool dead = mate.kit < 0;
+    const bool dead = mate.kit < 0 && !mate.local;
     const ImU32 color = dead ? s.Color(200, 200, 196, 110) : p.mate;
     s.Box(x, y, w, row - 1, p.plate);
     s.Box(x, y, 3, row - 1, dead ? s.Color(120, 120, 118, 160) : p.mate);
-    look::KitSign(s, x + 15, y + 9.5f, dead ? -1 : mate.kit, color);
+    if (mate.local && mate.kit < 0)
+      s.list->AddTriangleFilled(s.At(x + 15, y + 4), s.At(x + 20, y + 14), s.At(x + 10, y + 14), p.white);
+    else look::KitSign(s, x + 15, y + 9.5f, dead ? -1 : mate.kit, color);
     s.Write(x + 27, y + 0.5f, mate.name, 15, dead ? color : p.white);
     if (mate.leader) {
       const float cx = x + w - 11, cy = y + 9.5f;
@@ -230,7 +232,11 @@ void KillRow(const Pen& p, Stage s, const Hud::Kill& kill, float x, float y, flo
     const icons::Rgb c = team == 1 ? p.colors.squad : team == 2 ? p.colors.friendly : p.colors.enemy;
     return team ? s.Color(c.r, c.g, c.b) : s.Color(240, 240, 236);
   };
-  const std::string who = SoldierName(kill.who), by = FieldText(kill.by), whom = SoldierName(kill.whom);
+  const std::string who = SoldierName(kill.who), whom = SoldierName(kill.whom);
+  std::string by = FieldText(kill.by);
+  for (const char* label : {"TANK CANNON SHERMAN", "TANK CANON SHERMAN"}) {
+    if (const auto pos = Upper(by).find(label); pos != std::string::npos) by.replace(pos, std::strlen(label), "M4 Sherman");
+  }
   constexpr float gap = 7, pad = 8;
   const float a = s.Width(who, size), b = s.Width(by, size), c = whom.empty() ? 0 : gap + s.Width(whom, size);
   const float w = a + gap + b + c + 2 * pad, h = size + 7;
@@ -840,11 +846,23 @@ void SmoothFades(Hud& hud, float dt) {
     if (!there && visible) keep();
     value = visible ? smooth.shown : 0;
   };
-  fade(award, hud.award[0] && hud.award_fade > 0.02f, !Same(hud.award, last.award), hud.award_fade, [&] {
+  static double hold_until = 0, last_draw = 0;
+  const double now = ImGui::GetTime();
+  if (now - last_draw > 0.5) {
+    hold_until = 0;
+    award.shown = 0;
+    last.award[0] = 0;
+  }
+  last_draw = now;
+  const bool fresh = hud.award[0] && hud.award_fade > 0;
+  if (fresh && !Same(hud.award, last.award)) hold_until = now + 2.0;
+  if (fresh || now < hold_until) hud.award_fade = 1;
+  if (!fresh && (now < hold_until || award.shown > 0.02f)) {
     std::memcpy(hud.award, last.award, sizeof(hud.award));
     std::memcpy(hud.award_picture, last.award_picture, sizeof(hud.award_picture));
     std::memcpy(hud.award_rank, last.award_rank, sizeof(hud.award_rank));
-  });
+  }
+  fade(award, fresh || now < hold_until, !Same(hud.award, last.award), hud.award_fade, [] {});
   fade(notice, hud.notice[0] && hud.notice_fade > 0.02f, !Same(hud.notice, last.notice), hud.notice_fade,
        [&] { std::memcpy(hud.notice, last.notice, sizeof(hud.notice)); });
   fade(revived, hud.revived[0] && hud.revived_fade > 0.02f, !Same(hud.revived, last.revived), hud.revived_fade,

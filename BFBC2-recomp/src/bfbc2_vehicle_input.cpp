@@ -15,10 +15,7 @@
 // soldier's aim, bfbc2_mouse_look.cpp):
 //   - by the concept and the pad input this seat reads it from: W and S throttle and brake/reverse a land
 //     vehicle and climb and descend a helicopter (its throttle is a stick), A and D steer and yaw;
-//   - the mouse drives whatever this seat reads from the right stick (a turret or gun's turn and elevation, a
-//     helicopter's pitch and roll) as a stick the mouse moves and that springs back to the centre (BF1943
-//     Reborn's plane and turret mouse): the mouse's speed is the turn's speed, a still mouse leaves it still.
-//     The turning parts are physics driven and the server steps them too, so a stick is what reaches them;
+//   - turrets and mounted guns read mouse velocity. Flight retains the spring stick response.
 //   - the buttons from the Vehicle keys (bfbc2_vkey_*, F1 > Controls), each written where the seat has it;
 //   - 1 to 5 are the seats, as the HUD lists them. The game has no "seat N" action: Change seat is pressed until
 //     the player sits there (ReadSeat), and which free seat comes next is its own.
@@ -127,6 +124,9 @@ struct State {
   std::array<std::vector<rex::InputSource>, aActionCount> sources{};
   std::array<bool, aActionCount> was_held{};
   double stick_x = 0, stick_y = 0;
+  uint32_t aim_vehicle = 0;
+  int aim_seat = -1;
+  double quiet_x = 0, quiet_y = 0;
   Clock::time_point last{};
   uint32_t aim_updates = 0;
   Clock::time_point aim_seen{};
@@ -810,9 +810,35 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   }
 
   if (!soldier_aims) {
-    // The mouse's stick for what the seat reads from the right stick.
-    mouse_stick(0.02 * bfbc2::ReadSetting<double>("bfbc2.bfbc2_vehicle_mouse_sensitivity", 1.0),
-                bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_invert_y", false));
+    const bool invert = bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_invert_y", false);
+    const bool turret = role == kGunner || (role == kDriver && !flies && !uav &&
+        g.node[kFire] != kUndefined && (Reads(kRoll, kRightX) || Reads(kYaw, kRightX)));
+    if (seat.vehicle != g.aim_vehicle || seat.index != g.aim_seat || dt >= 0.1) {
+      g.aim_vehicle = seat.vehicle;
+      g.aim_seat = seat.index;
+      g.stick_x = g.stick_y = g.quiet_x = g.quiet_y = 0;
+    }
+    if (turret) {
+      const auto motion = in->TakeMotion();
+      const double sensitivity = role == kGunner
+          ? bfbc2::ReadSetting<double>("bfbc2.bfbc2_gunner_sensitivity", 1.25)
+          : bfbc2::ReadSetting<double>("bfbc2.bfbc2_turret_sensitivity", 1.5);
+      // Average counts per second over a short window, independent of render FPS.
+      // Reverse immediately and discard excess travel at the vehicle's turn limit.
+      const double elapsed = std::max(0.001, dt);
+      const double weight = -std::expm1(-elapsed / 0.010);
+      const auto aim = [&](double counts, double previous, double& quiet) {
+        quiet = counts == 0 ? quiet + elapsed : 0;
+        if (quiet >= 0.022) return 0.0;
+        if (counts * previous < 0) previous = 0;
+        const double rate = counts * (0.002 * sensitivity) / elapsed;
+        return std::clamp(previous + weight * (rate - previous), -1.0, 1.0);
+      };
+      g.stick_x = aim(motion.dx, g.stick_x, g.quiet_x);
+      g.stick_y = aim(motion.dy * (invert ? 1.0 : -1.0), g.stick_y, g.quiet_y);
+    } else {
+      mouse_stick(0.02 * bfbc2::ReadSetting<double>("bfbc2.bfbc2_vehicle_mouse_sensitivity", 1.0), invert);
+    }
 
     const double forward = flies ? held[aClimb] : uav ? held[aUavUp] : held[aForward];
     const double back = flies ? held[aDescend] : uav ? held[aUavDown] : held[aBack];

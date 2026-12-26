@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include "bfbc2_game_ui.h"
 #include "bfbc2_pack_weapons.h"
 #include "bfbc2_progression.h"
+#include "bfbc2_settings_access.h"
 
 // What the match shows on the screen, read from the game's own values for the PC look of it (bfbc2_hud_view.cpp), and
 // the game's own parts taken out of sight where ours are. The movies: hudlayer_shared (mcS), hudlayer_mp_* (mcG).
@@ -106,7 +108,8 @@ int Kills(Apt& apt, uint32_t game, uint32_t clip, const char* alone, Hud::Kill* 
     auto cached = known.find(weapon);
     if (cached == known.end()) {
       std::string key;
-      if (const auto* pack = pack_weapons::Find(weapon)) key = "{0:s}<" + std::string(pack->name) + ">";
+      if (pack_weapons::Lower(weapon).find("sherman") != std::string::npos) key = "{0:s}<M4 Sherman>";
+      else if (const auto* pack = pack_weapons::Find(weapon)) key = "{0:s}<" + std::string(pack->name) + ">";
       else if (pack_weapons::FindAlias(weapon)) key = "{0:s}<" + pack_weapons::Name(weapon) + ">";
       if (key.empty()) {
         for (const std::string& id : {weapon, pack_weapons::Listed(weapon)}) {
@@ -578,10 +581,29 @@ void Unseen(Apt& apt, uint32_t clip, bool unseen) {
 
 std::string Plain(const std::string& text) { return text == "undefined" || text == "null" ? std::string() : text; }
 
+// Only announce a switch after the match reports the requested team.
+using TeamClock = std::chrono::steady_clock;
+int pending_team = 0;
+TeamClock::time_point team_deadline{}, notice_until{};
+std::string team_notice;
+
 // What stays on the screen whatever the match does.
 void PollExtra(Apt& apt, UiBridge& bridge, uint32_t root, uint32_t game, bool level, bool on) {
   using Extra = UiBridge::Extra;
   static bool unseen = false;
+  const auto time = TeamClock::now();
+  if (!level || !on) {
+    pending_team = 0;
+    notice_until = {};
+  }
+  if (pending_team && time >= team_deadline) pending_team = 0;
+  if (pending_team && apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 0) == pending_team) {
+    team_notice = "TEAM SWITCHED   /   TEAM " + std::to_string(pending_team);
+    if (apt.String(apt.Member(game, "gameModeID")) != "conquest")
+      team_notice = True(apt, game, "isAttacker") ? "TEAM SWITCHED   /   ATTACKING" : "TEAM SWITCHED   /   DEFENDING";
+    notice_until = time + std::chrono::seconds(3);
+    pending_team = 0;
+  }
   if (!on && !unseen) {
     bridge.extra_up = false;
     return;
@@ -601,6 +623,11 @@ void PollExtra(Apt& apt, UiBridge& bridge, uint32_t root, uint32_t game, bool le
     now.turning = std::string_view(text) == "SAVING_MSG";
     any = true;
   };
+  if (time < notice_until) {
+    Copy(now.note, sizeof(now.note), team_notice);
+    now.note_fade = std::min(1.f, std::chrono::duration<float>(notice_until - time).count() * 3);
+    any = true;
+  }
   note("saveMessage", "SAVING_MSG");
   if (level) {
     note("saveScreenShotMessage", "SAVING_SCREENSHOT_MSG");
@@ -733,6 +760,12 @@ void BrightVietnam(Apt& apt, uint32_t root, bool on) {
   for (const auto& color : kColors) apt.Set(colors, color.name, apt.Make(on ? color.bright : color.own));
 }
 
+void ExpectTeam(int team) {
+  pending_team = team;
+  team_deadline = TeamClock::now() + std::chrono::seconds(6);
+  notice_until = {};
+}
+
 void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   static bool hidden = false;  // the game's own parts are
   const bool on = bridge.hud_on.load();
@@ -863,12 +896,14 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
       if (int(apt.Number(clip, "_currentframe", 1)) == 4) continue;
       const uint32_t picture = clip == award ? apt.Member(clip, "preload")
                                              : apt.Path(clip, {"awardPos", "awardRot", "awardScale", "awardImage"});
-      Copy(now.award, sizeof(now.award), apt.Caption(apt.Member(clip, "awardName")));
+      // The PC HUD fades on render time. Don't wait for the movie's 60-tick intro.
+      const auto name = apt.Caption(apt.Member(clip, "awardName"));
+      if (name.empty() || apt.Number(clip, "animCount", 0) >= (clip == award ? 130 : 190)) continue;
+      Copy(now.award, sizeof(now.award), name);
       Copy(now.award_picture, sizeof(now.award_picture), apt.String(apt.Member(picture, "_id")));
       Copy(now.award_rank, sizeof(now.award_rank), apt.Caption(apt.Member(clip, "awardRank")));
-      // The container is hidden: how far it has faded is its count (the scripts' own numbers).
-      const double count = apt.Number(clip, "animCount", 0), end = clip == award ? 130 : 190;
-      now.award_fade = float(std::clamp((count - 60) / 15, 0.0, 1.0) * std::clamp(1 - (count - end) / 50, 0.0, 1.0));
+      now.award_fade = 1;
+      break;
     }
     if (const int frame = int(apt.Number(order, "_currentframe", 1)); frame > 1 && frame < 224) {
       now.order = True(apt, game, "isAttacker") ? 1 : 2;
@@ -902,9 +937,27 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   }
   if (killed) Killer(apt, game, now.killer);
   else g_tip_read = false;
+  // Match the hosted scoreboard. Only fill display fields in this HUD snapshot.
+  const auto profile = !alone && bridge.hosting.on.load(std::memory_order_relaxed)
+                           ? ReadSetting<std::string>("bfbc2.user_profile_name", "") : std::string{};
+  const auto blank = [](std::string_view name) { return name.find_first_not_of(" \t") == std::string_view::npos; };
   if (!alone) {
     now.feed_count = Kills(apt, game, feed, "HUD_SERVER_KILLMESSAGE_SUICIDE", now.feed, int(std::size(now.feed)));
     now.own_count = Kills(apt, game, own, "HUD_LOCAL_KILLMESSAGE_SUICIDE", now.own, int(std::size(now.own)));
+    if (!blank(profile)) {
+      for (int i = 0; i < now.own_count; ++i) {
+        auto& local = now.own[i];
+        if (!local.whom[0]) continue;
+        if (blank(local.who)) Copy(local.who, sizeof(local.who), profile);
+        else if (profile != local.who) continue;
+        // An absent attacker alone can also be an environmental death.
+        for (int j = 0; j < now.feed_count; ++j) {
+          auto& row = now.feed[j];
+          if (blank(row.who) && !std::strcmp(row.whom, local.whom) && !std::strcmp(row.by, local.by))
+            Copy(row.who, sizeof(row.who), profile);
+        }
+      }
+    }
     // The points: the first of those that wait is on the screen while its clip is there.
     if (const uint32_t words = apt.Member(score, "sc0"); apt.Defined(words)) {
       const uint32_t first = apt.At(apt.Member(score, "scoring"), 0);
@@ -927,15 +980,29 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   if (!alone && True(apt, squad, "isVis")) {
     now.looking = True(apt, game, "lookingForSquad");
     const uint32_t mates = apt.Member(game, "squad");
+    bool listed = false;
+    uint32_t unnamed = 0;
     for (int i = 0; !now.looking && i < std::min(apt.Length(mates), 4); ++i) {
       const uint32_t mate = apt.At(mates, i);
-      const std::string name = apt.String(apt.At(mate, 0));
-      if (name.empty()) continue;
+      const std::string name = Text(apt, mate, 0);
+      if (blank(name)) {
+        if (!unnamed) unnamed = mate;
+        continue;
+      }
+      listed = listed || name == profile;
       Hud::Mate& to = now.mates[now.mate_count++];
       Copy(to.name, sizeof(to.name), name);
       to.kit = int8_t(apt.Number(apt.At(mate, 1), -1));
       to.leader = apt.Number(apt.At(mate, 2), 0) != 0;
       to.vehicle = !apt.String(apt.At(mate, 6)).empty();
+    }
+    if (!now.looking && !now.killed && !victory && !listed && !blank(profile) &&
+        apt.Length(mates) > 0 && now.mate_count < int(std::size(now.mates))) {
+      auto& self = now.mates[now.mate_count++];
+      Copy(self.name, sizeof(self.name), profile);
+      self.local = true;
+      self.kit = unnamed ? int8_t(apt.Number(apt.At(unnamed, 1), -1)) : -1;
+      self.leader = unnamed && apt.Number(apt.At(unnamed, 2), 0) != 0;
     }
   }
   const bool uses = !now.killed && !victory && apt.Defined(types) && True(apt, use, "_visible", true) && True(apt, types, "_visible", true);

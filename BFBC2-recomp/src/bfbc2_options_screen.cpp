@@ -79,7 +79,9 @@ void Sound(UiSound sound) { GetUiBridge().sound = sound; }
 
 // The colours of the match's marks: a bar with white at its left end, then every hue. 0..1 along it, and back.
 constexpr const char* kMarkColors[] = {"bfbc2_color_friendly", "bfbc2_color_squad", "bfbc2_color_enemy", "bfbc2_color_flag_own",
-                                       "bfbc2_color_flag_enemy", "bfbc2_color_flag_free", "bfbc2_color_bomb_attack", "bfbc2_color_bomb_defend"};
+                                       "bfbc2_color_flag_enemy", "bfbc2_color_flag_free", "bfbc2_color_bomb_attack", "bfbc2_color_bomb_defend",
+                                       "bfbc2_plane_own_colors", "bfbc2_color_plane_friendly", "bfbc2_color_plane_squad",
+                                       "bfbc2_color_plane_enemy", "bfbc2_color_plane_free"};
 constexpr const char* kCrosshairSettings[] = {
     "bfbc2_crosshair", "bfbc2_crosshair_shotgun", "bfbc2_crosshair_color", "bfbc2_crosshair_opacity", "bfbc2_crosshair_size", "bfbc2_crosshair_width",
     "bfbc2_crosshair_outline", "bfbc2_crosshair_dot", "bfbc2_crosshair_moves", "bfbc2_crosshair_reddot_color", "bfbc2_hitmarker", "bfbc2_hitmarker_color",
@@ -264,7 +266,11 @@ void OptionsScreen::BuildControls() {
            "The same scale as the mouse sensitivity: with the same number it feels the same, also in a scope.", Save::kLive, 0.1, 5.0, 0.05, "%.2f");
   }
   Toggle("mnk_invert_y", "Invert mouse", "Moving the mouse forward looks down.");
-  Slider("bfbc2_vehicle_mouse_sensitivity", "Vehicle mouse sensitivity", "Turrets, cameras and helicopters.", Save::kLive,
+  Slider("bfbc2_turret_sensitivity", "Tank / turret sensitivity", "Aim from the driver seat. The turret's maximum turn speed still applies.", Save::kLive,
+         0.1, 5.0, 0.05, "%.2f");
+  Slider("bfbc2_gunner_sensitivity", "Gunner sensitivity", "Mouse speed for mounted weapons, including heavy machine guns.", Save::kLive,
+         0.1, 5.0, 0.05, "%.2f");
+  Slider("bfbc2_vehicle_mouse_sensitivity", "Aircraft / camera sensitivity", "Helicopters, planes, UAVs and vehicle cameras.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
   Toggle("bfbc2_vehicle_invert_y", "Invert mouse in vehicles", "Moving the mouse forward looks or flies down.");
   Toggle("mnk_capture_mouse", "Keep the mouse in the game", "The pointer stays in the window during play.");
@@ -322,7 +328,7 @@ void OptionsScreen::BuildControls() {
                    ? "Watches for 20 seconds where the time of each frame goes and writes it into the log."
                : std::string_view(action.cvar) == "bfbc2_key_report"
                    ? "Writes what every part of the program does into the log, for a game that hangs."
-                   : "Works everywhere, with Ctrl, Shift or Alt too. Enter or click to change it.";
+                   : "Enter or click to change. Ctrl, Shift and Alt combinations are supported.";
     row.action = int(i);
     row.program = true;
     rows_.push_back(std::move(row));
@@ -441,6 +447,13 @@ void OptionsScreen::BuildUi() {
     Colour("bfbc2_color_flag_free", "Free flags", "Flags that nobody has.");
     Colour("bfbc2_color_bomb_attack", "Bombs to attack", "Crates to destroy in rush, and the campaign's objectives.");
     Colour("bfbc2_color_bomb_defend", "Bombs to defend", "Crates to defend in rush.");
+    Toggle("bfbc2_plane_own_colors", "Airplane icon colours", "Choose separate colours for airplanes on the minimap and in the world. Off uses the team colours.");
+    if (rex::cvar::Query<bool>("bfbc2_plane_own_colors")) {
+      Colour("bfbc2_color_plane_friendly", "Friendly airplanes", "Airplanes flown by your team.");
+      Colour("bfbc2_color_plane_squad", "Squad airplanes", "Airplanes flown by squadmates.");
+      Colour("bfbc2_color_plane_enemy", "Enemy airplanes", "Spotted enemy airplanes.");
+      Colour("bfbc2_color_plane_free", "Empty airplanes", "Unoccupied airplanes.");
+    }
     Action("reset_colors", "Reset the colours", "Gives all of these their default colour again.");
   }
   Header("Frame rate display");
@@ -718,6 +731,7 @@ void OptionsScreen::Accept(const Row& row) {
       return;
     }
     if (row.key == "reset_colors") {
+      stale_ = true;
       for (const char* key : kMarkColors) {
         if (const auto* setting = rex::cvar::Find(key)) store_.Apply(key, setting->GetDefaultText());
       }

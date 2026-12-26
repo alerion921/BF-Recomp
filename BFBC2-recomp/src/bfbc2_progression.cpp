@@ -1,3 +1,4 @@
+#include "bfbc2_host_ranks.h"
 #include "bfbc2_progression.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "bfbc2_recomp_init.h"
@@ -39,34 +41,9 @@ REX_EXTERN(__imp__sub_82CC8B00);
 namespace bfbc2::progression {
 namespace {
 
-constexpr long long kRankXp[51] = {
-    0,       6500,    11000,   18500,   28000,   40000,   53000,   68000,   84000,   100000,  120000,
-    138000,  158000,  179000,  200000,  224000,  247000,  272000,  297000,  323000,  350000,  377000,
-    405000,  437000,  472000,  537000,  620000,  720000,  832000,  956000,  1090000, 1240000, 1400000,
-    1550000, 1730000, 1900000, 2100000, 2300000, 2500000, 2700000, 2900000, 3140000, 3370000, 3600000,
-    3800000, 4010000, 4300000, 4600000, 4900000, 5100000, 5400000};
-
-int RankFor(long long xp_centi) {
-  int rank = 0;
-  for (int i = 1; i < 51; ++i) {
-    if (xp_centi >= kRankXp[i] * 100) rank = i;
-  }
-  return rank;
-}
-
-std::string KeyOf(std::string_view name) {
-  std::string out;
-  out.reserve(name.size());
-  for (unsigned char c : name) {
-    if (c <= 32) {
-      if (!out.empty() && out.back() != ' ') out.push_back(' ');
-    } else {
-      out.push_back(char(std::tolower(c)));
-    }
-  }
-  while (!out.empty() && out.back() == ' ') out.pop_back();
-  return out;
-}
+using host_ranks::kRankXp;
+using host_ranks::RankFor;
+using host_ranks::KeyOf;
 
 // Rank 0 has no title or icon of its own in this game. Hosted matches show the first real rank instead, so every
 // player on the scoreboard and in the kill camera has a rank.
@@ -89,6 +66,7 @@ std::mutex g_mutex;
 std::unordered_map<std::string, Record> g_records;
 std::unordered_map<std::string, Record> g_bot_records;
 std::unordered_map<std::string, int> g_shown;  // rank for the scoreboard, computer players too
+std::unordered_map<std::string, CombatStats> g_combat, g_finished;
 std::vector<CatalogItem> g_catalog;
 double g_catalog_at = -1;
 bool g_active = false;
@@ -165,14 +143,15 @@ void SaveLocked() {
   // A stopped listen server can get its last flush when the next one starts.
   // Never recreate a progression file the host just archived.
   auto* bridge = GameUiBridge();
-  if (g_path.empty() || !bridge || bridge->progression_reset.load() != g_reset) return;
+  if (g_path.empty() || !bridge) return;
+  std::lock_guard file_guard(bridge->progression_file);
+  if (bridge->progression_reset.load() != g_reset) return;
   std::error_code error;
   const std::filesystem::path path(std::u8string(g_path.begin(), g_path.end()));
   std::filesystem::create_directories(path.parent_path(), error);
   std::ofstream out(path, std::ios::trunc);
   if (!out) return;
   for (const auto& [key, record] : g_records) {
-    if (record.xp <= 0) continue;
     out << key << '\t' << record.xp << '\n';
   }
   out.flush();
@@ -199,7 +178,7 @@ void LoadFile() {
     if (key.empty()) continue;
     try {
       const long long xp = std::stoll(line.substr(tab + 1));
-      if (xp > 0) g_records[key].xp = std::max(g_records[key].xp, xp);
+      if (xp >= 0) g_records[key].xp = std::max(g_records[key].xp, xp);
     } catch (...) {
     }
   }
@@ -243,6 +222,7 @@ int HostedRequirement(std::string_view id) {
 
 void RefreshCatalog() {
   if (g_catalog_at >= 0 && g_clock < g_catalog_at) return;
+  const bool first = g_catalog_at < 0;
   g_catalog_at = g_clock + 1.0;
   const size_t previous = g_catalog.size();
   g_catalog.clear();
@@ -261,7 +241,7 @@ void RefreshCatalog() {
     const int need = HostedRequirement(KeyOf(Text(item + 64)));
     if (need >= 0) g_catalog.push_back({bit, need});
   }
-  if (previous != g_catalog.size() || g_catalog.empty()) {
+  if (first || previous != g_catalog.size()) {
     REXLOG_INFO("[Progression] {} hosted unlocks mapped from {} catalog entries", g_catalog.size(), (end - array) / 4);
   }
 }
@@ -374,6 +354,8 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
       g_records.clear();
       g_bot_records.clear();
       g_shown.clear();
+      g_combat.clear();
+      g_finished.clear();
     }
     g_session = session;
     g_reset = bridge->progression_reset.load();
@@ -458,6 +440,10 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
     {
       std::lock_guard lock(g_mutex);
       auto& table = bot ? g_bot_records : g_records;
+      auto& combat = g_combat[key];
+      combat.kills = int(Word(points + 0x4C));
+      combat.deaths = int(Word(points + 0x50));
+      if (!bot && !table.contains(key)) g_dirty = true;
       Record& rec = table[key];
       if (!rec.baseline || rec.points != points) {
         rec.points = points;
@@ -501,6 +487,8 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
 void RoundEnd() {
   if (!g_active) return;
   std::lock_guard lock(g_mutex);
+  g_finished = std::move(g_combat);
+  g_combat.clear();
   for (auto& [key, record] : g_records) {
     record.baseline = false;
     record.points = 0;
@@ -512,6 +500,43 @@ void RoundEnd() {
     record.rank_applied = -2;
   }
   SaveLocked();
+}
+
+CombatStats CombatOf(std::string_view name, bool finished) {
+  auto* bridge = GameUiBridge();
+  if (bridge && bridge->hosting.on.load()) {
+    std::lock_guard lock(g_mutex);
+    const auto& table = finished && !g_finished.empty() ? g_finished : g_combat;
+    if (auto it = table.find(KeyOf(name)); it != table.end()) return it->second;
+  }
+  return {-1, -1, -1};
+}
+
+void ScoreAward(uint32_t player, uint32_t message) {
+  auto* bridge = GameUiBridge();
+  if (!bridge || !bridge->hosting.on.load() || !player || !message) return;
+  // awards/pointsystemparams.dbx. Exclude spotting, sensor and objective
+  // bonuses, which can be awarded alongside the actual kill assist.
+  const auto id = Text(message);
+  if (id != "P_POINT_KILL_ASS" && id != "P_POINT_CRITKILL_ASS" &&
+      id != "P_POINT_SQ_ASS" && id != "P_POINT_SQ_CRITASS" && id != "P_POINT_VEHKILL_ASS") return;
+  const auto key = KeyOf(Text(player + 0xB2C));
+  if (key.empty()) return;
+  std::lock_guard lock(g_mutex);
+  ++g_combat[key].assists;
+}
+
+long long EarnedXp(std::string_view name) {
+  std::lock_guard lock(g_mutex);
+  const auto found = g_records.find(KeyOf(name));
+  return found == g_records.end() ? -1 : found->second.xp / 100;
+}
+
+int RequiredRank(std::string_view id) { return HostedRequirement(KeyOf(id)); }
+
+long long RequiredXp(std::string_view id) {
+  const int rank = RequiredRank(id);
+  return rank < 0 ? -1 : kRankXp[rank];
 }
 
 int RankOfName(std::string_view name) {
@@ -536,4 +561,8 @@ REX_HOOK_RAW(sub_82CC8B00) {
   // server players. The unrestricted rule also covers pre-replication UI.
   if (player && item && bridge && bridge->hosting.on.load(std::memory_order_relaxed) &&
       bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) ctx.r3.u64 = 1;
+}
+
+void Bfbc2HostedScore(PPCRegister& player, PPCRegister& message) {
+  bfbc2::progression::ScoreAward(player.u32, message.u32);
 }

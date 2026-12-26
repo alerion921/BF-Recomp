@@ -82,7 +82,14 @@ void WatchForStop();   // a thread that ends the process when the game asks for 
 // ---- The server beside the game
 bool StartServer(const Plan& plan, std::string& error);
 void StopServer();
-// Archive the selected host's XP file. Only available between sessions.
+// Saved human players for one host. Edits require that host to be stopped.
+struct RankedPlayer {
+  std::string name;
+  long long xp = 0;  // hundredths
+};
+enum class RankEdit { kReset, kMax, kDelete };
+std::vector<RankedPlayer> PlayerHistory(bool dedicated, std::string& error);
+bool EditPlayer(bool dedicated, const RankedPlayer& player, RankEdit edit, std::string& message);
 bool ResetProgression(bool dedicated, std::string& message);
 struct ServerState {
   bool running = false;

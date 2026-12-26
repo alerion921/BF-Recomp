@@ -5,7 +5,7 @@
 namespace bfbc2::apt {
 
 // Not the pad's: buttons of ours on the game's pages.
-inline constexpr uint32_t kMatchMenu = 901, kOptionsPage = 902;
+inline constexpr uint32_t kMatchMenu = 901, kOptionsPage = 902, kSwapTeam = 903, kCancelDeploy = 904, kPlayers = 905;
 
 // The key codes that the game's menu scripts know (dice.Joystick): the pad's buttons.
 enum Code : uint32_t {

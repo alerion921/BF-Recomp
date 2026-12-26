@@ -43,7 +43,7 @@ std::string ThreadCpuUsageText(double wall_seconds);
 // Current cumulative kernel + user CPU time for every queryable host thread.
 std::vector<HostThreadCpuSample> QueryHostThreadCpuSamples();
 
-// The key of the hang report: a Windows key code and what is held with it. Ctrl+F12 until this is called.
+// The key of the hang report: a Windows key code and what is held with it. Unbound until configured.
 void SetHangReportKey(int key, bool ctrl, bool shift, bool alt);
 
 // Starts a thread that writes a hang report when that key is pressed: the CPU use of each thread

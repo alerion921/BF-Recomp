@@ -43,6 +43,7 @@
 #include "bfbc2_game_hud.h"
 #include "bfbc2_game_pages.h"
 #include "bfbc2_game_ui.h"
+#include "bfbc2_progression.h"
 #include "bfbc2_settings_access.h"
 #include "bfbc2_ui_bridge.h"
 
@@ -1097,6 +1098,80 @@ bool LoadingKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t root, u
   return true;
 }
 
+// The stock deployment script ignores another Select while queued. Its
+// own abort callback clears the timer, focus and pending spawn together.
+bool CancelDeployment(Apt& apt, uint32_t common) {
+  const auto owner = apt.Member(common, "dpadVObj");
+  if (!apt.Defined(apt.Member(owner, "splist"))) return false;
+  const auto wait = apt.Member(owner, "waitSpawn");
+  if (!apt.Number(owner, "tryingToSpawn", 0) && !apt.Number(owner, "spawnOn100", 0) &&
+      !(apt.Defined(wait) && Visible(apt, wait))) return false;
+  apt.InvokeOn(owner, "abortAttempt", {});
+  return true;
+}
+
+// Take a single snapshot for the PC player cards. Never retain Flash objects
+// across frames or send guest pointers to the menu thread.
+void ShowPlayers(Apt& apt, bfbc2::UiBridge& bridge, uint32_t common) {
+  if (bridge.players_asked.load()) return;
+  const auto mark = apt.Mark();
+  const auto game = Extern(apt), owner = apt.Member(common, "dpadVObj");
+  bridge.card_count = bridge.card_focus = 0;
+  const bool tdm = apt.String(apt.Member(game, "gameModeID")) == "tdm";
+  for (int side = 0; side < (tdm ? 1 : 2); ++side) {
+    const auto scores = apt.Member(game, tdm ? "eorSquadPlayers" : side ? "enemyTeamScores" : "friendlyTeamScores");
+    const auto list = apt.Member(owner, side ? "enemies_scoreBoardList" : "friends_scoreBoardList");
+    const int selected = apt.Number(list, "_has_focus", 0) ? int(apt.Number(list, "_cur_sel", -1)) : -1;
+    const int count = apt.Length(scores);
+    for (int i = 0; i < count && bridge.card_count < int(bridge.cards.size()); ++i) {
+      const auto row_mark = apt.Mark();
+      const auto row = apt.At(scores, i);
+      const auto name = apt.String(apt.At(row, 0));
+      if (name.empty()) {
+        apt.Release(row_mark);
+        continue;
+      }
+      if (i == selected) bridge.card_focus = bridge.card_count;
+      auto& card = bridge.cards[bridge.card_count++];
+      CopyText(card.name, sizeof(card.name), name);
+      const auto value = [&](int col) { return int(apt.Number(apt.At(row, col), -1)); };
+      card.local = !tdm && value(7) == 1;
+      card.squad = !tdm && value(6) == 1;
+      card.enemy = side != 0;
+      card.rank = bfbc2::progression::RankOfName(name);
+      if (card.rank < 0) card.rank = value(tdm ? 4 : 3);
+      card.score = value(tdm ? 1 : 2);
+      const auto stats = bfbc2::progression::CombatOf(name, false);
+      card.kills = tdm ? stats.kills : value(9);
+      card.deaths = tdm ? stats.deaths : value(10);
+      card.assists = stats.assists;
+      apt.Release(row_mark);
+    }
+  }
+  apt.Release(mark);
+  bridge.players_asked = true;
+}
+
+bool SocialKey(Apt& apt, uint32_t common, uint32_t code) {
+  if (code == kA) {
+    const auto owner = apt.Member(common, "dpadVObj");
+    const auto menu = apt.Member(owner, "squadMenu");
+    if (apt.Defined(menu) && !apt.Number(owner, "navSquad", 0)) {
+      const int at = int(apt.Number(menu, "_cur_sel", -1));
+      if (at >= 0 && apt.String(apt.Member(apt.At(apt.Member(menu, "_entries"), at), "id")) == "invite") return true;
+    }
+  }
+  constexpr uint32_t buttons[] = {0, kA, kB, kX, kY, kStart, kSelect, kRT, kLT, 0, 0, kLB, kRB};
+  for (int i = 1; i < 13; ++i) {
+    if (buttons[i] != code) continue;
+    const auto action = apt.At(apt.Member(common, "actions"), i);
+    if (!apt.Number(action, "isShown", 0) || !apt.Number(action, "isEnabled", 0)) return false;
+    const auto label = apt.Caption(apt.Member(action, "textClip"));
+    return label.find("GAMERCARD") != std::string::npos || label.find("GAMER_CARD") != std::string::npos;
+  }
+  return false;
+}
+
 // A click on a page or question of ours.
 void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::pages::Place& place, float x, float y,
                Clock::time_point now) {
@@ -1114,7 +1189,19 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
   switch (kind) {
     case UiAction::kPrompt:
       if (bridge.dialog_sheet.version.load()) Answer(apt, ui, uint32_t(b));
-      else if (b == int(bfbc2::apt::kMatchMenu)) apt.InvokeOn(apt.Member(place.root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      else if (place.in_level && (b == kPlayers || (b <= kRB && SocialKey(apt, place.common, b)))) ShowPlayers(apt, bridge, place.common);
+      else if (b == kCancelDeploy) CancelDeployment(apt, place.common);
+      else if (b == kSwapTeam) {
+        const auto owner = apt.Member(place.common, "dpadVObj");
+        if (!apt.Defined(apt.Member(owner, "splist"))) return;
+        const auto game = Extern(apt);
+        const int team = int(apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 0));
+        const auto mode = apt.String(apt.Member(game, "gameModeID"));
+        if ((team == 1 || team == 2) && (mode == "goldrush" || mode == "squadrush" || mode == "conquest")) {
+          bfbc2::hud::ExpectTeam(3 - team);
+          apt.Invoke(ui, "_root.fscommandProxy", {"selectTeam", team == 1 ? "2" : "1"});
+        }
+      } else if (b == int(bfbc2::apt::kMatchMenu)) apt.InvokeOn(apt.Member(place.root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
       else if (b == int(bfbc2::apt::kOptionsPage)) bridge.options_asked = true;
       else if (!LoadingKey(apt, ui, bridge, place.root, uint32_t(b))) {
         if (b == int(kB) && !place.in_level) bridge.back_sheet = bridge.page_sheet.version.load();
@@ -1131,8 +1218,16 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
       bfbc2::pages::Nav nav;
       if (bfbc2::pages::Build(apt, place, nav).empty() || a >= int(nav.lists.size())) return;
       const auto& list = nav.lists[size_t(a)];
+      if (place.in_level && a == 0 && b == nav.players_row) {
+        ShowPlayers(apt, bridge, place.common);
+        return;
+      }
       if (b < int(list.off.size()) && list.off[size_t(b)]) return;
       const bool chosen = nav.focus == a && list.selected == b;
+      if (place.in_level && chosen && kind == UiAction::kRow && SocialKey(apt, place.common, kA)) {
+        ShowPlayers(apt, bridge, place.common);
+        return;
+      }
       if (nav.slots && kind == UiAction::kRow) {
         // The kit page: what its own steps do (prevSlot, nextWpn), for any distance at once. The chosen one stays
         // chosen: the loadout is taken with its own button.
@@ -1273,7 +1368,8 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
 
   const uint32_t root = apt.Variable("_root");
   const uint32_t common = apt.Member(root, "menuCommon");
-  bfbc2::pages::Place place{root, common, 0, in_level, {}, g.tab, false};
+  bfbc2::pages::Place place{root, common, 0, in_level, {}};
+  place.tab_goal = g.tab;
   if (bridge->browse_back.exchange(false)) {
     // Also while it still opens: A is not pressed again then.
     if (g.going || !g.browser) bridge->choice_dropped = true;
@@ -1293,6 +1389,8 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
                          (apt.Defined(apt.Member(root, "jsquestion")) || apt.Defined(apt.Member(root, "levelInfo")));
     if (in_level && level_there && !bridge->level_there.load()) g.entered = now;
     bridge->level_there = in_level && level_there;
+    if (bridge->request_players.exchange(false) && in_level && level_there && !bridge->campaign.load())
+      ShowPlayers(apt, *bridge, common);
     // A server that does not let the player in often says nothing at all: the game then waits in front of its own menu,
     // which hears no key. After a while, or with Escape, it is left the way that the in-game menu's Quit does it.
     const bool waits = in_level && !level_there && !loading;
@@ -1644,7 +1742,12 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     }
     if (LoadingKey(apt, ui, *bridge, root, code)) continue;
     if (hidden && code != kB) continue;
+    if (ours && in_level && SocialKey(apt, common, code)) {
+      ShowPlayers(apt, *bridge, common);
+      continue;
+    }
     if (code == kA) {
+      if (ours && in_level && g.level_page == "newspawn" && CancelDeployment(apt, common)) continue;
       // A page that only shows Start takes it for Enter.
       Page prompts;
       if (!look || ours) ReadPage(apt, prompts, common);

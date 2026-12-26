@@ -174,15 +174,23 @@ void Vehicle(Canvas& c, std::string_view kind, Rgb color) {
     c.Solid([](V p) { return Any({Line(p, {-8, -9.5f}, {8, 5}, 0.9f), Line(p, {8, -9.5f}, {-8, 5}, 0.9f), Box(p, {0, -2.2f}, 2.6f, 5, 2.4f),
                                   Box(p, {0, 6}, 0.9f, 5.4f), Box(p, {0, 10.4f}, 3, 0.95f)}); }, color);
   } else if (kind == "Airplane") {
-    c.Solid([](V p) { return Polygon(p, {{0, -11}, {1.7f, -7}, {1.9f, -2.5f}, {10, 3.4f}, {10, 5.4f}, {1.9f, 3.4f}, {1.4f, 7}, {4.4f, 9.4f}, {4.4f, 11},
-                                         {0, 10}, {-4.4f, 11}, {-4.4f, 9.4f}, {-1.4f, 7}, {-1.9f, 3.4f}, {-10, 5.4f}, {-10, 3.4f}, {-1.9f, -2.5f}, {-1.7f, -7}}); }, color);
+    // A top-down prop fighter. Broad tapered wings, a short engine
+    // cowling and a distinct tail stay legible at minimap scale.
+    c.Solid([](V p) {
+      const V q{std::abs(p.x), p.y};
+      return Any({Box(p, {0, -5}, 2.25f, 5.75f, 1.65f),
+                  Box(p, {0, -10.5f}, 4.8f, 0.72f, 0.7f),
+                  Polygon(q, {{-1, -5}, {9, -4.4f}, {12.4f, -3.3f}, {12.4f, -0.4f}, {2, 1.8f},
+                              {1.15f, 7.2f}, {5.1f, 8.6f}, {5.1f, 10.6f}, {1, 10.1f}, {0.65f, 12}, {-1, 12}})});
+    }, color);
+    c.Fill([](V p) { return Box(p, {0, -2.6f}, 0.95f, 2.2f, 0.9f); }, kDark, 0.85f);
   } else {  // the UAV
     c.Solid([](V p) { return Polygon(p, {{0, -5}, {11.5f, 4}, {10.4f, 5.8f}, {2.6f, 2.2f}, {0, 4.6f}, {-2.6f, 2.2f}, {-10.4f, 5.8f}, {-11.5f, 4}}); }, color);
   }
 }
 
 // One icon by its name in the game's list. Returns the colour of the places without anything (what the filter mixes in).
-Rgb Icon(Canvas& c, const Cell& cell, const Palette& colors, bool conquest) {
+Rgb Icon(Canvas& c, const Cell& cell, const Palette& colors, bool conquest, bool fighter_map) {
   const std::string_view name = cell.name;
   const int frame = cell.frame;
   const float t = float(frame);
@@ -191,6 +199,13 @@ Rgb Icon(Canvas& c, const Cell& cell, const Palette& colors, bool conquest) {
     std::string_view who = name.substr(kind.size());
     // The game's own atlas has these three the other way round.
     if (kind == "Airplane") who = who == "Enemy" ? "Friendly" : who == "Friendly" ? "Squad" : who == "Squad" ? "Enemy" : who;
+    // Helicopter cells already have the correct team order. Keep the
+    // native airplane permutation above exclusive to the original cells.
+    if (kind == "Airplane" || (kind == "Heli" && fighter_map)) {
+      Vehicle(c, "Airplane", who == "Friendly" ? colors.plane_friendly : who == "Enemy" ? colors.plane_enemy
+                            : who == "Squad" ? colors.plane_squad : colors.plane_free);
+      return kDark;
+    }
     Vehicle(c, kind, who == "Friendly" ? colors.friendly : who == "Enemy" ? colors.enemy : who == "Squad" ? colors.squad : kWhite);
     return kDark;
   }
@@ -352,7 +367,7 @@ uint64_t Hash(Atlas atlas) {
   return atlas == Atlas::kUpdate3 ? 0xC9E04044605EACEDull : atlas == Atlas::kDisc ? 0xC752F57A3632F51Dull : 0x861F4633F32DFC81ull;
 }
 
-Picture Draw(Atlas atlas, int scale, const Palette& palette, bool conquest) {
+Picture Draw(Atlas atlas, int scale, const Palette& palette, bool conquest, bool fighter_map) {
   Picture picture;
   picture.width = (atlas == Atlas::kVietnam ? 256 : 1024) * scale;
   picture.height = (atlas == Atlas::kVietnam ? 1024 : atlas == Atlas::kDisc ? 512 : 256) * scale;
@@ -360,7 +375,7 @@ Picture Draw(Atlas atlas, int scale, const Palette& palette, bool conquest) {
   const auto draw = [&](const auto& cells) {
     for (const Cell& cell : cells) {
       Canvas canvas(cell, scale);
-      const Rgb empty = Icon(canvas, cell, palette, conquest);
+      const Rgb empty = Icon(canvas, cell, palette, conquest, fighter_map);
       canvas.Put(picture, cell.x * scale, cell.y * scale, empty);
     }
   };

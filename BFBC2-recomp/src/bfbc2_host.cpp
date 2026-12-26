@@ -1,4 +1,5 @@
 #include "bfbc2_host.h"
+#include "bfbc2_host_ranks.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -13,11 +14,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -65,7 +69,7 @@ void Limit(Plan& p) {
   p.start = std::clamp(p.start, 1, p.players);
   p.tickets = std::clamp(p.tickets, 10, 1000);
   p.rate = p.rate > 30 ? 60 : std::max(p.rate, 0);
-  p.xp = std::clamp(p.xp, 10, 1000);
+  if (p.xp != 0) p.xp = std::clamp(p.xp, 10, 1000);
   if (p.unlocks != Rule::kOn) p.unlocks = Rule::kOff;
   p.kicks = std::clamp(p.kicks, 0, 50);
   p.difficulty = std::clamp(p.difficulty, 0, 3);
@@ -311,6 +315,8 @@ void Publish(const Plan& p) {
   std::snprintf(hosting.weapons, sizeof(hosting.weapons), "%s", p.weapons.c_str());
   hosting.xp_percent = p.xp;
   hosting.unlock_rule = int(p.unlocks);
+  GetUiBridge().host_destruction = int(p.destruction);
+  GetUiBridge().host_spotting = int(p.spotting);
   hosting.only_here = p.where == Where::kThisPc;
   if (ServerMode()) GetUiBridge().tick_rate = p.rate > 30 ? p.rate : 0;
   hosting.session.fetch_add(1);
@@ -383,12 +389,100 @@ bool Alive() {
 }
 }  // namespace
 
+namespace {
+std::filesystem::path RankFile(bool dedicated) {
+  return (dedicated ? ServerFolder() : install::GetLayout().root) / "progression.txt";
+}
+
+bool ReadRanks(bool dedicated, std::map<std::string, long long>& players, std::string& message) {
+  const auto file = RankFile(dedicated);
+  std::error_code ec;
+  message.clear();
+  if (!std::filesystem::exists(file, ec) && !ec) return true;
+  std::ifstream input(file);
+  if (!input) {
+    message = "Cannot open progression.txt.";
+    return false;
+  }
+  for (std::string line; std::getline(input, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    const auto tab = line.find('\t');
+    const auto key = host_ranks::KeyOf(std::string_view(line).substr(0, tab));
+    long long xp = 0;
+    const auto end = line.data() + line.size();
+    const auto parsed = std::from_chars(tab == line.npos ? end : line.data() + tab + 1, end, xp);
+    if (key.empty() || parsed.ec != std::errc{} || parsed.ptr != end || xp < 0) {
+      message = "Invalid player record in progression.txt. No changes made.";
+      return false;
+    }
+    players[key] = std::max(players[key], xp);
+  }
+  if (input.bad()) message = "Could not read all player records.";
+  return message.empty();
+}
+}  // namespace
+
+std::vector<RankedPlayer> PlayerHistory(bool dedicated, std::string& error) {
+  std::map<std::string, long long> records;
+  {
+    std::lock_guard guard(GetUiBridge().progression_file);
+    if (!ReadRanks(dedicated, records, error)) return {};
+  }
+  std::vector<RankedPlayer> rows;
+  for (const auto& [name, xp] : records) rows.push_back({name, xp});
+  std::ranges::stable_sort(rows, std::greater<>{}, &RankedPlayer::xp);
+  return rows;
+}
+
+bool EditPlayer(bool dedicated, const RankedPlayer& player, RankEdit edit, std::string& message) {
+  auto& bridge = GetUiBridge();
+  std::lock_guard guard(bridge.progression_file);
+  if (dedicated ? Alive() : bridge.hosting.on.load()) {
+    message = "Stop this host before editing player records.";
+    return false;
+  }
+  std::map<std::string, long long> records;
+  if (!ReadRanks(dedicated, records, message)) return false;
+  const auto it = records.find(player.name);
+  if (it == records.end() || it->second != player.xp) {
+    message = "This record changed. Review the refreshed list.";
+    return false;
+  }
+  if (edit == RankEdit::kDelete) records.erase(it);
+  else if (edit == RankEdit::kReset) it->second = 0;
+  else it->second = std::max(player.xp, host_ranks::kRankXp[50] * 100);
+
+  const auto file = RankFile(dedicated);
+  const auto stem = "progression-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+  const auto backup = file.parent_path() / (stem + ".bak");
+  const auto temp = file.parent_path() / (stem + ".tmp");
+  std::error_code ec;
+  if (!std::filesystem::copy_file(file, backup, ec)) {
+    message = "Backup failed. No changes made.";
+    return false;
+  }
+  std::ofstream out(temp);
+  for (const auto& [name, xp] : records) out << name << '\t' << xp << '\n';
+  out.close();
+  if (out) std::filesystem::rename(temp, file, ec);
+  if (!out || ec) {
+    std::filesystem::remove(temp, ec);
+    message = "Could not save the change. Original records kept.";
+    return false;
+  }
+  if (!dedicated) bridge.progression_reset.fetch_add(1);
+  message = player.name + (edit == RankEdit::kDelete ? " removed." : edit == RankEdit::kReset ? " reset to 0 XP." : " promoted to rank 50.");
+  return true;
+}
+
 bool ResetProgression(bool dedicated, std::string& message) {
+  std::lock_guard guard(GetUiBridge().progression_file);
   if (dedicated ? Alive() : GetUiBridge().hosting.on.load()) {
     message = "Stop the hosted session before resetting ranks.";
     return false;
   }
-  const auto file = (dedicated ? ServerFolder() : install::GetLayout().root) / "progression.txt";
+  const auto file = RankFile(dedicated);
   std::error_code error;
   if (!std::filesystem::exists(file, error) && !error) {
     if (!dedicated) GetUiBridge().progression_reset.fetch_add(1);

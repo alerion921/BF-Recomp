@@ -28,7 +28,7 @@ class OnlineMode;
 
 class PcPages {
  public:
-  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits, kTogether, kCompare, kMasters };
+  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits, kTogether, kCompare, kMasters, kPlayers };
 
   explicit PcPages(OnlineMode& online) : online_(online) {}
   void Open(Page page);
@@ -67,8 +67,13 @@ class PcPages {
   void DrawServerPanel(const Shown& c, float top, const std::string& name, const std::string& map, const std::string& picture,
                        const std::string& mode, int players, int most, const std::vector<std::string>& lines);
   void DrawHost(const Shown& c);
+  void DrawHistory(const Shown& c);
+  void RefreshHistory();
   void DrawFriends(const Shown& c);
   // The friends to play with, where they play, and the servers to meet on.
+  void DrawPlayers(const Shown& c);
+  std::vector<UiBridge::PlayerCard> cards_;
+  int card_row_ = 0;
   void DrawTogether(const Shown& c);
   // The own record beside the friends'.
   void DrawCompare(const Shown& c);
@@ -153,6 +158,12 @@ class PcPages {
   bool plan_read_ = false;
   std::string port_text_;
   int map_row_ = 0, map_kind_ = 0;
+  enum class HostTab { kQuick, kRules, kProgress, kHistory };
+  HostTab host_tab_ = HostTab::kQuick;
+  bool history_dedicated_ = false;
+  std::vector<host::RankedPlayer> history_;
+  std::string history_search_, history_error_;
+  int history_row_ = 0;
   std::vector<std::string> match_maps_;  // of the plan, before Onslaught's took their place
   double onslaught_at_ = -1;             // when the game's Onslaught page was left for the host page
 

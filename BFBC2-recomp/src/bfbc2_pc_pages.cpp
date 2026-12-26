@@ -28,6 +28,8 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
+#include "bfbc2_live_settings.h"
+#include "bfbc2_host_ranks.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
 #include "bfbc2_menu_stage.h"
@@ -154,6 +156,7 @@ void PcPages::ReadPlan() {
 
 void PcPages::Open(Page page) {
   if (page == page_) return;
+  if (page == Page::kHost) host_tab_ = page_ == Page::kMasters ? HostTab::kRules : HostTab::kQuick;
   pending_match_.reset();
   page_ = page;
   leaving_ = 0;
@@ -182,7 +185,10 @@ void PcPages::Open(Page page) {
       asked_ = -100;
       ReadPlan();
       port_text_ = std::to_string(plan_.port);
-      form_.Reset("where_runs");
+      form_.Reset(host_tab_ == HostTab::kRules ? "master" : "where_runs");
+      break;
+    case Page::kPlayers:
+      form_.Reset("roster");
       break;
     case Page::kFriends:
       form_.Reset("friends");
@@ -366,6 +372,15 @@ void PcPages::Update(bool in_menu, bool dialog) {
     }
   }
   if (page_ == Page::kServers || page_ == Page::kFriends || page_ == Page::kTogether) feed_.Refresh(10);
+  if (bridge.players_asked.load()) {
+    if (phase == 2 && !up() && !dialog) {
+      cards_.assign(bridge.cards.begin(), bridge.cards.begin() + bridge.card_count);
+      card_row_ = bridge.card_focus;
+      Open(Page::kPlayers);
+    }
+    bridge.players_asked = false;
+  }
+  if (page_ == Page::kPlayers && (phase != 2 || !bridge.level_there.load())) Close();
   if (bridge.compare_asked.exchange(false) && page_ == Page::kNone) Open(Page::kCompare);
   // The game's page is on its way out; a question of its own may keep it there.
   if (bridge.onslaught_asked.exchange(false)) onslaught_at_ = now;
@@ -585,11 +600,12 @@ void PcPages::Draw(ImGuiIO& io, MenuBackdrop* backdrop, bool interactive) {
     case Page::kFiles: DrawFiles(c); break;
     case Page::kCredits: DrawCredits(c); break;
     case Page::kTogether: DrawTogether(c); break;
+    case Page::kPlayers: DrawPlayers(c); break;
     case Page::kCompare: DrawCompare(c); break;
     case Page::kMasters: DrawMasters(c); break;
     default: break;
   }
-  constexpr const char* kPlaces[] = {"", "servers", "host", "friends", "profile", "files", "", "credits", "together", "compare", "masters"};
+  constexpr const char* kPlaces[] = {"", "servers", "host", "friends", "profile", "files", "", "credits", "together", "compare", "masters", "players"};
   look::Hint(s, "", MenuHint(std::string(kPlaces[size_t(page_)]) + "/" + form_.pointed()));
   if (!note_.empty() && (ImGui::GetTime() - note_at_ < 9 || !join_address_.empty() || !join_server_.empty())) {
     c.Fit(kLeft + 420, 84, kFull - 420, note_, 18, note_bad_ ? c.red : c.note, 'r');
@@ -1130,93 +1146,152 @@ void PcPages::DrawHost(const Shown& c) {
     if (form_.Keys({{ImGuiKey_Escape, "ESC", pending_match_ ? "CANCEL MATCH" : "BACK"}}) == 0) Back();
     return;
   }
-  constexpr float x = kLeft, w = 520, kRow = 29, kPlate = 27, kText = 15;
+  constexpr float x = kLeft, w = 520, kRow = 38, kPlate = 35, kText = 16;
   const host::ServerState& server = host::Server();
-  float y = 124;
+  constexpr const char* tabs[] = {"Quick setup", "Rules & server", "Progression", "Player history"};
+  constexpr float tab_width = (kFull - 18) / 4;
+  for (int i = 0; i < 4; ++i) {
+    const float tx = x + i * (tab_width + 6);
+    if (form_.Button("hosttab" + std::to_string(i), tx, 122, tab_width, tabs[i], false, 'c', 36)) {
+      host_tab_ = HostTab(i);
+      if (host_tab_ == HostTab::kHistory) {
+        history_dedicated_ = p.dedicated;
+        history_search_.clear();
+        RefreshHistory();
+      }
+    }
+  }
+  c.s.Box(x + int(host_tab_) * (tab_width + 6), 159, tab_width, 3, c.orange);
+  if (host_tab_ == HostTab::kHistory) {
+    DrawHistory(c);
+    return;
+  }
+  float y = 180;
+  const auto heading = [&](const char* label) {
+    c.Fit(x, y + 4, w, label, 15, c.orange);
+    y += 28;
+  };
   const auto value = [&](const char* id, const char* name, const std::string& text) {
     const int by = form_.Value(id, x, y, w, name, text, true, true, kPlate, kText);
     y += kRow;
     return by;
   };
-  form_.Text("name", x, y, 336, "Name of the server", p.name, 40, "BC2 Server");
-  if (form_.Text("port", x + 346, y, w - 346, "Port (UDP)", port_text_, 5, "19567", Digit)) {
-    if (const int port = std::atoi(port_text_.c_str()); port >= 1024 && port < 65536) p.port = port;
+  if (host_tab_ == HostTab::kQuick) {
+    form_.Text("name", x, y, w, "Server name", p.name, 40, "BC2 Server");
+    y += 70;
+    if (value("where_runs", "Host type", p.dedicated ? "Dedicated" : "In game")) {
+      p.dedicated = !p.dedicated;
+    }
+    if (value("where", "Access", p.where == host::Where::kThisPc ? "Local only" : "Allow others")) {
+      p.where = p.where == host::Where::kThisPc ? host::Where::kLan : host::Where::kThisPc;
+    }
+    if (host::Onslaught(p)) {
+      if (const int by = value("players", "Player limit", std::to_string(host::PlayersOf(p)) + " (Onslaught)")) p.players = StepOf({1, 2, 3, 4}, host::PlayersOf(p), by);
+    } else if (const int by = value("players", p.bots ? "Slots incl. bots" : "Player limit", std::to_string(p.players))) {
+      p.players = StepOf({2, 4, 8, 12, 16, 20, 24}, p.players, by);
+    }
+    heading(host::Onslaught(p) ? "CO-OP" : "MATCH");
+    if (!host::Onslaught(p)) {
+      if (const int by = value("bots", "Bot fill per team", p.bots ? std::to_string(p.bots) : "No bots")) p.bots = StepOf({0, 2, 4, 6, 8, 10}, p.bots, by);
+      constexpr const char* kSkills[] = {"Easy", "Normal", "Hard", "Expert"};
+      if (const int by = value("bot_skill", "Bot skill", kSkills[std::clamp(p.bot_skill, 0, 3)])) p.bot_skill = (p.bot_skill + by + 4) % 4;
+    }
+    if (host::Onslaught(p)) {
+      constexpr const char* kDifficulties[] = {"Casual", "Normal", "Hard", "Hardcore"};
+      if (const int by = value("difficulty", "Difficulty", kDifficulties[std::clamp(p.difficulty, 0, 3)])) p.difficulty = (p.difficulty + by + 4) % 4;
+      if (const int by = value("enemy_health", "Enemies' health", std::to_string(p.enemy_health) + "%")) {
+        p.enemy_health = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 500}, p.enemy_health, by);
+      }
+    }
+    if (const int by = value("tickets", "Tickets", std::to_string(p.tickets) + "%")) {
+      p.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, p.tickets, by);
+    }
+    if (const int by = value("weapons", "Weapons", [&] {
+          for (const host::WeaponSet& ws : host::WeaponSets()) {
+            if (p.weapons == ws.id) return ws.name;
+          }
+          return "";
+        }())) {
+      const auto& sets = host::WeaponSets();
+      const int n = int(sets.size());
+      int at = 0;
+      for (int i = 0; i < n; ++i) {
+        if (p.weapons == sets[size_t(i)].id) at = i;
+      }
+      p.weapons = sets[size_t((at + by + n) % n)].id;
+    }
+    const std::string gear = p.unlocks == host::Rule::kOn ? "All gear this session" : "Earned gear";
+    if (form_.Button("gear_summary", x, y + 12, w, gear + "   /   " + (p.xp ? std::to_string(p.xp) + "% XP" : "XP paused") + "   /   Edit", false, 'c', 38)) {
+      host_tab_ = HostTab::kProgress;
+      form_.Choose("unlocks");
+    }
+  } else if (host_tab_ == HostTab::kRules) {
+    heading("GAMEPLAY");
+    if (const int by = value("first", "Round starts with", p.start == 1 ? "1 player" : std::to_string(p.start) + " players")) p.start = std::clamp(p.start + by, 1, host::PlayersOf(p));
+    if (const int by = value("sky", "Time of day", [&] {
+          for (const host::Sky& sky : host::Skies()) {
+            if (p.sky == sky.id) return sky.name;
+          }
+          return "";
+        }())) {
+      const auto& skies = host::Skies();
+      const int n = int(skies.size());
+      int at = 0;
+      for (int i = 0; i < n; ++i) {
+        if (p.sky == skies[size_t(i)].id) at = i;
+      }
+      p.sky = skies[size_t((at + by + n) % n)].id;
+    }
+    const auto rule = [&](const char* id, const char* name, host::Rule& r) {
+      constexpr const char* kRules[] = {"Game's own", "On", "Off"};
+      if (const int by = value(id, name, kRules[int(r)])) r = static_cast<host::Rule>((int(r) + by + 3) % 3);
+    };
+    rule("destruction", "Destruction", p.destruction);
+    rule("spotting", "Spotting while aiming", p.spotting);
+    if (const int by = value("kicks", "Kick after team kills", p.kicks ? std::to_string(p.kicks) : "Game's own")) p.kicks = StepOf({0, 2, 3, 5, 10, 20}, p.kicks, by);
+    y += 6;
+    heading("NETWORK");
+    if (const int by = value("rate", "Updates a second", p.rate > 30 ? "60 (experimental)" : p.rate ? std::to_string(p.rate) : "Game's own")) p.rate = StepOf({0, 10, 15, 20, 30, 60}, p.rate, by);
+    if (form_.Text("port", x, y + 6, w, "UDP port", port_text_, 5, "19567", Digit)) {
+      if (const int port = std::atoi(port_text_.c_str()); port >= 1024 && port < 65536) p.port = port;
+    }
+    MasterField(c, x, y + 88, w);
+    if (page_ != Page::kHost) return;
+  } else {
+    heading("NEXT HOSTED SESSION");
+    if (value("unlocks", "Gear access", p.unlocks == host::Rule::kOn ? "All this session" : "Earn by rank"))
+      p.unlocks = p.unlocks == host::Rule::kOn ? host::Rule::kOff : host::Rule::kOn;
+    if (const int by = value("xp", "XP rate", p.xp ? std::to_string(p.xp) + "%" : "Paused"))
+      p.xp = StepOf({0, 10, 25, 50, 75, 100, 125, 150, 200, 300, 500, 1000}, p.xp, by);
+    c.Panel(x, 302, w, 150, p.unlocks == host::Rule::kOn ? "Temporary access" : "Ranked unlocks");
+    c.s.WriteWrapped(x + 16, 346, w - 32, p.unlocks == host::Rule::kOn ?
+        "Everyone can use all gear in the selected weapon set until the host stops. Saved ranks stay intact." :
+        "Players unlock gear in the selected weapon set as they earn ranks on this host.", 16, c.white);
+    c.s.WriteWrapped(x + 16, 405, w - 32, p.xp ? "XP is saved at the selected rate, even with all gear enabled." :
+        "No XP is earned while paused. This setting carries over.", 15, c.note);
+    const bool dedicated = p.dedicated;
+    const std::string target = dedicated ? "dedicated server" : "in-game host";
+    c.Fit(x, 475, w, "SAVED RANKS   /   " + Upper(target), 15, c.orange);
+    c.s.WriteWrapped(x, 503, w, "Use Player history to manage one player at a time. Each host has its own records.", 16, c.grey);
+    const bool busy = dedicated ? server.running : GetUiBridge().hosting.on.load();
+    if (form_.Button("reset_all", x, 570, w, busy ? "Stop host to reset ranks" : "Reset all player ranks", busy, 'c', 38, true)) {
+      Question("Reset all player ranks?", "This clears every saved player record on the " + target +
+               ". A backup is saved first. To change one player, cancel and open Player history.",
+               {"Reset everyone", "Cancel"}, [this, dedicated](int answer) {
+        if (answer != 0) return;
+        std::string message;
+        const bool reset = host::ResetProgression(dedicated, message);
+        if (reset) plan_.unlocks = host::Rule::kOff;
+        Note(message, !reset);
+      });
+    }
   }
-  const bool port_good = std::atoi(port_text_.c_str()) == p.port;
-  y += 66;
-  if (value("where_runs", "Runs", p.dedicated ? "In the background" : "In this game")) {
-    p.dedicated = !p.dedicated;
-  }
-  if (value("where", "Who can join", p.where == host::Where::kThisPc ? "Only me" : "Others too")) {
-    p.where = p.where == host::Where::kThisPc ? host::Where::kLan : host::Where::kThisPc;
-  }
-  if (host::Onslaught(p)) {
-    if (const int by = value("players", "Players at most", std::to_string(host::PlayersOf(p)) + " (Onslaught)")) p.players = StepOf({1, 2, 3, 4}, host::PlayersOf(p), by);
-  } else if (const int by = value("players", p.bots ? "Players at most (bots too)" : "Players at most", std::to_string(p.players))) {
-    p.players = StepOf({2, 4, 8, 12, 16, 20, 24}, p.players, by);
-  }
-  if (const int by = value("first", "Round starts with", p.start == 1 ? "1 player" : std::to_string(p.start) + " players")) p.start = std::clamp(p.start + by, 1, host::PlayersOf(p));
   p.start = std::min(p.start, host::PlayersOf(p));
-  if (!host::Onslaught(p)) {
-    if (const int by = value("bots", "Bots fill each side up to", p.bots ? std::to_string(p.bots) : "No bots")) p.bots = StepOf({0, 2, 4, 6, 8, 10}, p.bots, by);
-    constexpr const char* kSkills[] = {"Easy", "Normal", "Hard", "Expert"};
-    if (const int by = value("bot_skill", "Bots' skill", kSkills[std::clamp(p.bot_skill, 0, 3)])) p.bot_skill = (p.bot_skill + by + 4) % 4;
-  }
-  if (host::Onslaught(p)) {
-    constexpr const char* kDifficulties[] = {"Casual", "Normal", "Hard", "Hardcore"};
-    if (const int by = value("difficulty", "Difficulty", kDifficulties[std::clamp(p.difficulty, 0, 3)])) p.difficulty = (p.difficulty + by + 4) % 4;
-    if (const int by = value("enemy_health", "Enemies' health", std::to_string(p.enemy_health) + "%")) {
-      p.enemy_health = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 500}, p.enemy_health, by);
-    }
-  }
-  if (const int by = value("tickets", "Round length (tickets)", std::to_string(p.tickets) + "%")) {
-    p.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, p.tickets, by);
-  }
-  if (const int by = value("rate", "Updates a second", p.rate > 30 ? "60 (experimental)" : p.rate ? std::to_string(p.rate) : "Game's own")) p.rate = StepOf({0, 10, 15, 20, 30, 60}, p.rate, by);
-  if (const int by = value("xp", "XP rate", std::to_string(p.xp) + "%")) p.xp = StepOf({10, 25, 50, 75, 100, 125, 150, 200, 300, 500, 1000}, p.xp, by);
-  if (const int by = value("sky", "Time of day", [&] {
-        for (const host::Sky& sky : host::Skies()) {
-          if (p.sky == sky.id) return sky.name;
-        }
-        return "";
-      }())) {
-    const auto& skies = host::Skies();
-    const int n = int(skies.size());
-    int at = 0;
-    for (int i = 0; i < n; ++i) {
-      if (p.sky == skies[size_t(i)].id) at = i;
-    }
-    p.sky = skies[size_t((at + by + n) % n)].id;
-  }
-  if (const int by = value("weapons", "Weapons", [&] {
-        for (const host::WeaponSet& ws : host::WeaponSets()) {
-          if (p.weapons == ws.id) return ws.name;
-        }
-        return "";
-      }())) {
-    const auto& sets = host::WeaponSets();
-    const int n = int(sets.size());
-    int at = 0;
-    for (int i = 0; i < n; ++i) {
-      if (p.weapons == sets[size_t(i)].id) at = i;
-    }
-    p.weapons = sets[size_t((at + by + n) % n)].id;
-  }
-  const auto rule = [&](const char* id, const char* name, host::Rule& r) {
-    constexpr const char* kRules[] = {"Game's own", "On", "Off"};
-    if (const int by = value(id, name, kRules[int(r)])) r = static_cast<host::Rule>((int(r) + by + 3) % 3);
-  };
-  rule("destruction", "Destruction", p.destruction);
-  if (value("unlocks", "Everything unlocked", p.unlocks == host::Rule::kOn ? "This session" : "Off")) {
-    p.unlocks = p.unlocks == host::Rule::kOn ? host::Rule::kOff : host::Rule::kOn;
-  }
-  rule("spotting", "Spotting while aiming", p.spotting);
-  if (const int by = value("kicks", "Kick after team kills", p.kicks ? std::to_string(p.kicks) : "Game's own")) p.kicks = StepOf({0, 2, 3, 5, 10, 20}, p.kicks, by);
 
   // The maps, played in turn.
   constexpr float mx = 616, mw = kRight - mx;
   const auto& levels = online_.private_levels();
-  if (const int by = form_.Value("kind", mx, 124, mw, "Maps", kKinds[map_kind_].name)) {
+  if (const int by = form_.Value("kind", mx, 180, mw, "Map rotation", kKinds[map_kind_].name)) {
     const int n = int(std::size(kKinds));
     // Not to one that has nothing: no map pack, no Update 3.
     for (int i = 0; i < n; ++i) {
@@ -1234,8 +1309,8 @@ void PcPages::DrawHost(const Shown& c) {
     if (Shows(kKinds[map_kind_], level.id, mode, map)) shown.push_back(&level);
   }
   const bool running = server.running;
-  const float maps_end = (running ? 384.f : 500.f) - 66;
-  const int chosen = form_.Table("maps", mx, 162, mw - 10, maps_end - 162, int(shown.size()), map_row_, [&](int i, float rx, float ry, float rw, bool here, ImU32 ink) {
+  const float maps_end = running ? 388.f : 524.f;
+  const int chosen = form_.Table("maps", mx, 218, mw - 10, maps_end - 218, int(shown.size()), map_row_, [&](int i, float rx, float ry, float rw, bool here, ImU32 ink) {
     const PrivateLevel& level = *shown[size_t(i)];
     const auto [mode, map] = Parts(level.label);
     const auto at = std::ranges::find(p.maps, level.id);
@@ -1255,15 +1330,13 @@ void PcPages::DrawHost(const Shown& c) {
       if (p.maps.size() < 32) p.maps.push_back(id);
     }
   }
-  MasterField(c, mx, maps_end + 6, mw);
-  if (page_ != Page::kHost) return;  // to their list
-  y = maps_end + 74;
+  y = maps_end + 8;
   if (levels.empty()) {
-    c.s.WriteWrapped(mx, 176, mw, "The maps are there when Multiplayer Update 3 is installed. The page \"Game files\" shows what is missing.", 18, c.white);
+    c.s.WriteWrapped(mx, 226, mw, "The maps are there when Multiplayer Update 3 is installed. The page \"Game files\" shows what is missing.", 18, c.white);
   }
   std::string turn;
   for (const std::string& id : p.maps) turn += (turn.empty() ? "" : ", ") + MapName(id);
-  c.Fit(mx, y, mw, p.maps.empty() ? "Choose at least one map." : p.maps.size() == 1 ? "Played again and again: " + turn : "In turn: " + turn, 16, p.maps.empty() ? c.note : c.grey);
+  c.Fit(mx, y, mw, p.maps.empty() ? "Choose at least one map." : p.maps.size() == 1 ? "Repeat   /   " + turn : std::to_string(p.maps.size()) + " maps   /   " + turn, 16, p.maps.empty() ? c.note : c.grey);
   y += 30;
   if (running) {
     c.s.Box(mx, y, mw, 102, c.s.Color(0, 0, 0, 130));
@@ -1279,6 +1352,7 @@ void PcPages::DrawHost(const Shown& c) {
     y += 110;
   }
   const bool ready = online_.PrivateReady();
+  const bool port_good = std::atoi(port_text_.c_str()) == p.port;
   const bool can = !p.maps.empty() && port_good && !levels.empty() && (p.dedicated ? !running : ready);
   constexpr float half = (mw - 8) * 0.5f;
   if (running) {
@@ -1298,13 +1372,14 @@ void PcPages::DrawHost(const Shown& c) {
     } else {
       const std::string master = host::MasterUrl();
       Question("Add it to the master server?",
-               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Yes needs a master server: choose one on this page.")
+               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Choose a master server in Rules & server before listing.")
                                                                              : "Yes: everybody who uses " + host::MasterName(master) + " sees yours.") +
                    " No: others add your address to their list.",
                {"Yes", "No", "Cancel"}, [this, master](int button) {
                  if (button == 2) return;
                  if (button == 0 && master.empty()) {
                    Note("Choose a master server first, or add one with Edit.", true);
+                   host_tab_ = HostTab::kRules;
                    form_.Choose(masters_.empty() ? "masters" : "master");
                    return;
                  }
@@ -1312,34 +1387,86 @@ void PcPages::DrawHost(const Shown& c) {
                });
     }
   }
-  if (!port_good) c.Fit(x + 346, 184, w - 346, "1024 to 65535", 13, c.red);
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_C, "C", "CLEAR THE MAPS", !p.maps.empty()},
-                              {ImGuiKey_Escape, "ESC", "BACK"}, {ImGuiKey_R, "R", "RESET UNLOCKS"}});
+  if (!port_good) c.Fit(mx, y + 41, mw, "Set a UDP port from 1024 to 65535 in Rules & server.", 14, c.red);
+  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_C, "C", "CLEAR MAPS", !p.maps.empty()},
+                              {ImGuiKey_Escape, "ESC", "BACK"}});
   if (key == 1) p.maps.clear();
   if (key == 2) Back();
-  if (key == 3) {
-    const bool dedicated = p.dedicated;
-    const std::string target = dedicated ? "your dedicated server" : "matches hosted in this game";
-    Question("Reset unlocks?", "Restore earned gear for " + target +
-             " next session and keep everyone's XP. Reset ranks also starts everyone over from zero XP.",
-             {"Keep XP", "Reset ranks", "Cancel"}, [this, dedicated, target](int button) {
-      if (button == 2) return;
-      if (button == 0) {
-        plan_.unlocks = host::Rule::kOff;
-        host::Save(host::PlanFile(), plan_);
-        Note("The next session will use earned unlocks. XP is unchanged.");
-        return;
-      }
-      Question("Reset everyone's ranks?", "This backs up progression.txt and clears all earned XP and gear for " + target + ".",
-               {"Reset everyone", "Cancel"}, [this, dedicated](int answer) {
+}
+
+void PcPages::RefreshHistory() {
+  history_ = host::PlayerHistory(history_dedicated_, history_error_);
+  history_row_ = 0;
+}
+
+void PcPages::DrawHistory(const Shown& c) {
+  constexpr float w = 578, x = kLeft + w + 32, detail = kRight - x;
+  if (form_.Value("history_host", kLeft, 180, w, "Saved ranks", history_dedicated_ ? "Dedicated" : "In game")) {
+    history_dedicated_ = !history_dedicated_;
+    history_search_.clear();
+    RefreshHistory();
+  }
+  if (form_.Text("history_find", kLeft, 228, w - 146, "Find a player", history_search_, 40, "All players")) history_row_ = 0;
+  if (form_.Button("history_refresh", kLeft + w - 134, 250, 134, "Refresh", false, 'c', 36)) RefreshHistory();
+  const std::string query = host_ranks::KeyOf(history_search_);
+  std::vector<const host::RankedPlayer*> shown;
+  for (const auto& row : history_) if (row.name.find(query) != std::string::npos) shown.push_back(&row);
+  c.Fit(kLeft + 12, 302, 300, "PLAYER  (" + std::to_string(shown.size()) + ")", 15, c.grey);
+  c.Fit(kLeft + 316, 302, 94, "RANK", 15, c.grey, 'r');
+  c.Fit(kLeft + 420, 302, w - 434, "XP", 15, c.grey, 'r');
+  form_.Table("history_list", kLeft, 326, w, 300, int(shown.size()), history_row_,
+              [&](int i, float rx, float ry, float rw, bool, ImU32 ink) {
+    const auto& row = *shown[i];
+    const int rank = host_ranks::RankFor(row.xp);
+    c.Fit(rx + 12, ry + 6, 302, row.name, 17, ink);
+    c.Picture(RankPicture(rank), rx + 345, ry + 3, 26, 26);
+    c.Fit(rx + 372, ry + 6, 38, std::to_string(rank), 17, ink, 'r');
+    c.Fit(rx + 420, ry + 6, rw - 434, std::to_string(row.xp / 100), 17, ink, 'r');
+  }, false, 36);
+  const bool dedicated = history_dedicated_;
+  const bool busy = dedicated ? host::Server().running : GetUiBridge().hosting.on.load();
+  const std::string target = dedicated ? "dedicated server" : "in-game host";
+  c.Panel(x, 180, detail, 182, target);
+  if (shown.empty()) {
+    c.s.WriteWrapped(kLeft + 10, 342, w - 20, !history_error_.empty() ? history_error_ :
+        history_.empty() ? "No saved players on this host yet." : "No players match your search.", 17, c.note);
+    c.s.WriteWrapped(x + 16, 230, detail - 32, "Select a saved player to view rank and XP. In-game and dedicated hosts keep separate records.", 17, c.white);
+  } else {
+    const auto& row = *shown[size_t(history_row_)];
+    const int rank = host_ranks::RankFor(row.xp);
+    c.Picture(RankPicture(rank), x + 18, 233, 66, 66);
+    c.Fit(x + 98, 225, detail - 116, row.name, 23, c.white);
+    c.Fit(x + 98, 258, detail - 116, "RANK " + std::to_string(rank) + "     /     " + std::to_string(row.xp / 100) + " XP", 17, c.note);
+    const auto& thresholds = host_ranks::kRankXp;
+    const auto next = rank < 50 ? thresholds[rank + 1] : thresholds[50];
+    c.Fit(x + 98, 285, detail - 116, rank == 50 ? "Maximum rank" :
+        std::to_string(next - row.xp / 100) + " XP to rank " + std::to_string(rank + 1), 15, c.grey);
+    look::Progress(c.s, x + 18, 326, detail - 36, rank == 50 ? 1.f :
+        float(row.xp - thresholds[rank] * 100) / float((next - thresholds[rank]) * 100));
+    const auto action = [&](float y, const char* id, const char* caption, host::RankEdit edit, bool off, const char* effect) {
+      if (!form_.Button(id, x, y, detail, caption, busy || off, 'c', 40, edit == host::RankEdit::kDelete)) return;
+      Question(std::string(caption) + "?", row.name + " on the " + target + " " + effect + " A backup will be saved first.",
+               {caption, "Cancel"}, [this, dedicated, player = row, edit](int answer) {
         if (answer != 0) return;
         std::string message;
-        const bool reset = host::ResetProgression(dedicated, message);
-        if (reset) plan_.unlocks = host::Rule::kOff;
-        Note(message, !reset);
+        const bool ok = host::EditPlayer(dedicated, player, edit, message);
+        RefreshHistory();
+        const auto filter = host_ranks::KeyOf(history_search_);
+        int index = 0;
+        for (const auto& item : history_) {
+          if (item.name == player.name) { history_row_ = index; break; }
+          if (item.name.find(filter) != std::string::npos) ++index;
+        }
+        Note(message, !ok);
       });
-    });
+    };
+    action(382, "rank_max", "Set rank to 50", host::RankEdit::kMax, rank == 50, "will receive 5,400,000 total XP and all rank unlocks.");
+    action(430, "rank_zero", "Reset to 0 XP", host::RankEdit::kReset, row.xp == 0, "will lose earned XP and unlocks but stay on this list.");
+    action(478, "rank_remove", "Delete record", host::RankEdit::kDelete, false, "will lose the saved rank and XP and leave this list.");
+    c.s.WriteWrapped(x, 540, detail, busy ? "Stop this host before editing ranks. Refresh to load its latest saved XP." :
+        "Changes apply to this host only. Players are identified by saved name. A deleted player starts fresh when they return.", 16, busy ? c.note : c.grey);
   }
+  if (form_.Keys({{ImGuiKey_Escape, "ESC", "BACK"}}) == 0) Back();
 }
 
 // ---- Friends
@@ -1386,6 +1513,66 @@ void PcPages::DrawFriendRow(const Shown& c, const net::Player& f, float x, float
   const std::string more = f.online ? f.map + (live_.ping < 0 ? "" : "     Ping " + std::to_string(live_.ping)) : f.server.empty() ? "" : "Last seen on " + f.server;
   look::Words(c.s, x + 262, more.empty() ? y : y - 9, 384, h, where, here ? ink : f.online ? c.white : c.grey, 'l', 17);
   look::Words(c.s, x + 262, y + 10, 384, h, more, here ? ink : c.faint, 'l', 14);
+}
+
+// A snapshot of the scoreboard taken when the player opened this page.
+void PcPages::DrawPlayers(const Shown& c) {
+  look::Title(c.s, "MULTIPLAYER", "PLAYERS & FRIENDS", 620);
+  constexpr float w = 554, sx = kLeft + w + 26, sw = kRight - sx;
+  c.Fit(kLeft, 126, w, "MATCH ROSTER", 14, c.grey);
+  const std::string me = rex::cvar::GetFlagByName("user_profile_name");
+  form_.Table("roster", kLeft, 150, w, kBottom - 150, int(cards_.size()), card_row_,
+              [&](int i, float x, float y, float rw, bool, ImU32 ink) {
+    const auto& p = cards_[size_t(i)];
+    if (p.rank > 0 && p.rank <= 50) c.Picture(RankPicture(p.rank), x + 10, y + 4, 24, 24);
+    c.Fit(x + 44, y + 6, rw - 172, p.name, 18, ink);
+    c.Fit(x + rw - 120, y + 8, 104, p.local || Same(me, p.name) ? "YOU" : p.enemy ? "ENEMY" :
+          p.squad ? "SQUAD" : friends_.Has(p.name) ? "FRIEND" : "", 14, ink, 'r');
+  });
+  c.Fit(sx, 126, sw, "PLAYER CARD", 14, c.grey);
+  if (cards_.empty()) {
+    c.Fit(kLeft + 12, 166, w - 24, "No players reported yet.", 18, c.white);
+  } else {
+    const auto& p = cards_[size_t(std::clamp(card_row_, 0, int(cards_.size()) - 1))];
+    if (p.rank > 0 && p.rank <= 50) c.Picture(RankPicture(p.rank), sx, 154, 54, 54);
+    c.Fit(sx + 66, 164, sw - 66, p.name, 26, c.orange);
+    const auto stat = [](int n) { return n < 0 ? std::string("-") : std::to_string(n); };
+    c.Fit(sx, 224, sw, "KILLS  " + stat(p.kills) + "     DEATHS  " + stat(p.deaths) +
+          "     ASSISTS  " + stat(p.assists) + "     SCORE  " + stat(p.score), 17, c.white);
+    const bool mine = p.local || Same(me, p.name), added = friends_.Has(p.name);
+    if (form_.Button("add", sx, 264, sw / 2 - 5, mine ? "You" : added ? "On friends list" : "Add local friend", mine || added)) {
+      if (friends_.Add(p.name)) {
+        friends_.Take(live_);
+        Note(std::string(p.name) + " added to friends.");
+      } else Note("Could not add this player. Check your friends list.", true);
+    }
+    if (form_.Button("copy", sx + sw / 2 + 5, 264, sw / 2 - 5, "Copy player name")) {
+      ImGui::SetClipboardText(p.name);
+      Note("Player name copied.");
+    }
+  }
+  const auto& hosting = GetUiBridge().hosting;
+  if (hosting.on.load() && !hosting.only_here.load() && !plan_.name.empty()) {
+    c.Fit(sx, 336, sw, "HOSTED MATCH", 14, c.grey);
+    c.Fit(sx, 364, sw, plan_.name, 20, c.white);
+    if (form_.Button("invite", sx, 402, sw, "Copy server invite")) {
+      const auto invite = "Join me in BFBC2 Remastered. Find " + plan_.name + " in the server browser." +
+                          (me.empty() ? "" : " Look for " + me + " in the squad menu.");
+      ImGui::SetClipboardText(invite.c_str());
+      Note("Invitation copied. Paste it into your chat.");
+    }
+  } else {
+    c.Fit(sx, 336, sw, "LOCAL FRIENDS", 14, c.grey);
+    c.s.WriteWrapped(sx, 364, sw, "Your friends list is saved on this PC. Adding a player does not send a friend request.", 17, c.white);
+  }
+  c.Fit(sx, 478, sw, "GAME AUDIO", 14, c.grey);
+  const auto mute = rex::cvar::GetFlagByName("apu.mute");
+  const bool muted = mute == "true" || mute == "1";
+  if (form_.Button("audio", sx, 506, sw, muted ? "Unmute game audio" : "Mute game audio", mute.empty() || !IsLiveSetting("apu.mute"))) {
+    if (!rex::cvar::SetFlagByName("apu.mute", muted ? "false" : "true")) Note("Audio setting unavailable.", true);
+  }
+  c.Fit(sx, 556, sw, "Affects all game sounds on this PC.", 16, c.grey);
+  if (form_.Keys({{ImGuiKey_Escape, "ESC", "BACK"}}) == 0) Back();
 }
 
 // ---- Playing together

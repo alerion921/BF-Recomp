@@ -271,10 +271,35 @@ function lookMaps(dir) {
   // The weapon and class sets that can be put over any hosted map.
   const armoryDir = [path.join(dir, 'armory'), path.join(dir, 'dist', 'xenon', 'armory')].find(isDir);
   const armory = armoryDir ? fs.readdirSync(armoryDir).filter((n) => /^[a-z0-9_]+-00\.fbrb$/i.test(n)).map((n) => path.join(armoryDir, n)) : [];
-  return { dir, maps, sounds, weapons, armory, name: plain(note.name, 48) || (maps.length === 1 ? maps[0].name : 'Map pack'),
+  // Match the in-game installer. Per-level voices travel with the level,
+  // but the language streams and common voice banks live outside it.
+  const base = path.dirname(levels);
+  const voices = [];
+  for (const sub of ['', 'levels/mp2_common/vo']) {
+    const folder = path.join(base, sub);
+    if (!isDir(folder)) continue;
+    const pattern = sub ? /^[a-z]{2,8}-00\.fbrb$/i : /^(vo|streaming_vo_[a-z]{2,8})-00\.fbrb$/i;
+    for (const file of fs.readdirSync(folder)) {
+      if (pattern.test(file) && isFile(path.join(folder, file))) voices.push(path.join(sub, file));
+    }
+  }
+  return { dir, maps, sounds, weapons, armory, base, voices, name: plain(note.name, 48) || (maps.length === 1 ? maps[0].name : 'Map pack'),
     id: String(note.id || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || maps.map((m) => m.id).sort()[0].toLowerCase() };
 }
 const mapsStore = (root, id) => path.join(root, 'Games', id, 'maps');
+// Resolve only known map layouts. Never treat an unrecognized folder
+// selected in the map picker as a recursive DLC or plugin import.
+function mapFolder(dir) {
+  if (path.basename(dir).toLowerCase() === 'levels') dir = path.dirname(dir);
+  if (path.basename(dir).toLowerCase() === 'xenon' && path.basename(path.dirname(dir)).toLowerCase() === 'dist') {
+    dir = path.dirname(path.dirname(dir));
+  }
+  for (const candidate of [dir, path.join(dir, 'pack_loose'), path.join(dir, 'pack_dlc')]) {
+    const pack = lookMaps(candidate);
+    if (pack) return pack;
+  }
+  throw new Error(`No map pack found in ${path.basename(dir)}. Choose pack_loose, pack_dlc or the folder containing levels.`);
+}
 function mapPacks(root, id) {
   const store = mapsStore(root, id);
   let names = [];
@@ -669,7 +694,7 @@ function register(root, id, pkg, info, on) {
 
 // Installs everything for the game found in sources: LIVE packages, folders of them (any
 // depth), already unpacked packs, and archives (.zip, .7z, .rar…) holding any of those.
-async function install(job, root, id, sources, { enable: on = false } = {}) {
+async function install(job, root, id, sources, { enable: on = false, mapsOnly = false } = {}) {
   if (!TITLES[id]) throw new Error('This game has no downloadable content.');
   sources = [].concat(sources).filter(Boolean);
   const D = dirs(root, id);
@@ -769,11 +794,17 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
   const got = new Set();
   const addMaps = async (pack) => {
     const store = mapsStore(root, id);
-    if (path.resolve(path.dirname(pack.dir)).toLowerCase() === path.resolve(store).toLowerCase()) return;
+    if (path.resolve(path.dirname(pack.dir)).toLowerCase() === path.resolve(store).toLowerCase()) {
+      if (mapsOnly) throw new Error('This pack is already in the installed maps folder. Choose the original pack to update it.');
+      return;
+    }
     // The tool writes the same maps in more than one form: once is enough.
     if (pack.maps.every((m) => got.has(m.id))) return;
     job.log(`Adding the map pack ${pack.name} (${pack.maps.map((m) => m.name).join(', ')})`);
-    const total = pack.maps.reduce((n, m) => n + dirSize(m.folder), 0), free = freeSpace(store);
+    const extras = [...pack.weapons, ...pack.armory, ...pack.voices.map(v => path.join(pack.base, v))];
+    if (pack.sounds) extras.push(pack.sounds);
+    const total = pack.maps.reduce((n, m) => n + dirSize(m.folder), 0) +
+      extras.reduce((n, file) => n + fs.statSync(file).size, 0), free = freeSpace(store);
     if (free != null && free < total + 256 * 1024 * 1024) throw new Error(`Not enough disk space for ${pack.name}: it needs about ${fmtBytes(total)} and the drive has ${fmtBytes(free)}.`);
     const incoming = path.join(store, '.incoming-pack');
     rmrf(incoming);
@@ -781,6 +812,11 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
     try {
       for (const m of pack.maps) await fs.promises.cp(m.folder, path.join(incoming, 'levels', m.id), { recursive: true });
       if (pack.sounds) await fs.promises.copyFile(pack.sounds, path.join(incoming, SOUNDS));
+      for (const voice of pack.voices) {
+        const dest = path.join(incoming, voice.toLowerCase());
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        await fs.promises.copyFile(path.join(pack.base, voice), dest);
+      }
       if (pack.weapons.length) fs.mkdirSync(path.join(incoming, 'async', 'weapon'), { recursive: true });
       for (const w of pack.weapons) await fs.promises.copyFile(w, path.join(incoming, 'async', 'weapon', path.basename(w).toLowerCase()));
       if (pack.armory && pack.armory.length) fs.mkdirSync(path.join(incoming, 'armory'), { recursive: true });
@@ -845,6 +881,11 @@ async function install(job, root, id, sources, { enable: on = false } = {}) {
 
   try {
     for (const s of sources) {
+      if (mapsOnly) {
+        job.check();
+        await addMaps(mapFolder(s));
+        continue;
+      }
       job.log(`Looking for downloadable content in ${s}`);
       await visit(s, 0, 0);
     }
@@ -882,4 +923,4 @@ function overview(root, id) {
   return { packs: [...s.packs, ...tus, ...plugin, ...maps], built: s.built, needsBuild: s.needsBuild, newest: s.newest, opener };
 }
 
-module.exports = { TITLES, list, overview, install, setEnabled, enableBuilt, checkPlayable, syncLicenses, remove, findPackages, readPackage, headerBytes, newestXex, xexSha, updates, pluginXex };
+module.exports = { TITLES, list, overview, install, mapFolder, setEnabled, enableBuilt, checkPlayable, syncLicenses, remove, findPackages, readPackage, headerBytes, newestXex, xexSha, updates, pluginXex };

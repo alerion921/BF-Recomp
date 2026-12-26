@@ -1,5 +1,6 @@
 // bfbc2_recomp - ReXGlue Recompiled Project
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -140,7 +141,11 @@ REXCVAR_DEFINE_BOOL(bfbc2_native_keys, true, "BFBC2",
 REXCVAR_DEFINE_BOOL(bfbc2_vehicle_mnk, true, "BFBC2",
                     "Keyboard and mouse drive vehicles natively (W/S throttle, the mouse turns turrets and flies)");
 REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_mouse_sensitivity, 1.0, "BFBC2",
-                      "Mouse speed for vehicle turrets and helicopters")
+                      "Mouse speed for aircraft, UAVs and free cameras")
+    .range(0.1, 5.0);
+REXCVAR_DEFINE_DOUBLE(bfbc2_turret_sensitivity, 1.5, "BFBC2", "Ground and boat driver turret mouse sensitivity")
+    .range(0.1, 5.0);
+REXCVAR_DEFINE_DOUBLE(bfbc2_gunner_sensitivity, 1.25, "BFBC2", "Mounted gunner mouse sensitivity")
     .range(0.1, 5.0);
 REXCVAR_DEFINE_BOOL(bfbc2_vehicle_invert_y, false, "BFBC2", "Invert the mouse's vertical axis in vehicles");
 // Register the same defaults that the DLLs and the in-game reset buttons use.
@@ -649,13 +654,18 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
         folders.push_back(archive.parent_path());
         pictures.push_back(archive.parent_path() / "async" / "ondemand_awards-00.fbrb");
       }
+      auto movie_folders = folders;
       // And the packs' maps those of their own weapons.
       for (const auto& pack : bfbc2::map_packs::Installed(bfbc2::install::GetLayout().maps)) {
         if (!pack.pictures.empty()) pictures.push_back(pack.pictures);
+        for (const auto& map : pack.maps) {
+          const auto root = map.folder.parent_path().parent_path();
+          if (std::find(movie_folders.begin(), movie_folders.end(), root) == movie_folders.end()) movie_folders.push_back(root);
+        }
       }
       bfbc2::game_images::Install(std::move(pictures));
       // What is installed over the disc comes first: its levels are the newer ones.
-      bfbc2::level_movie::Install({folders.rbegin(), folders.rend()});
+      bfbc2::level_movie::Install({movie_folders.rbegin(), movie_folders.rend()});
       bfbc2::compass::Install({folders.rbegin(), folders.rend()});
       bfbc2::SetShaderArchiveRoots(std::move(folders));
     }
@@ -682,7 +692,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
 
   std::function<void(bfbc2::PrivatePage)> show_private;
   if (auto* ui = FindUI()) {
-    dialog_ = std::make_shared<bfbc2::RuntimeSettingsDialog>(paths.config_file.Get(), online_);
+    dialog_ = std::make_shared<bfbc2::RuntimeSettingsDialog>(paths.config_file.Get(), online_, *ui);
     // With the intro skipped the menu is there from the first picture on, while the game loads behind it.
     dialog_->StartMenuAt(game_root, pending_intro_skip.load() != IntroSkip::kOff);
     dialog_guard_ = ui->AddDialog(*dialog_);

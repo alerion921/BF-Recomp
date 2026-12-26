@@ -60,7 +60,7 @@ class RuntimeSettingsView {
 
 class RuntimeSettingsDialog final : public rex::ui::DialogBase {
  public:
-  RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online);
+  RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online, rex::ui::IUISystem& ui);
   // The PC main menu; from_start: from the first picture on, while the game loads.
   void StartMenuAt(const std::filesystem::path& game_root, bool from_start) { start_.Start(game_root, from_start); }
   void Toggle();
@@ -85,6 +85,7 @@ class RuntimeSettingsDialog final : public rex::ui::DialogBase {
   FpsView::Facts FrameFacts(bool all);
   void DrawScreen(ImGuiIO& io);
   void CloseScreen();
+  rex::ui::IUISystem& ui_;
   OnlineMode& online_;
   RuntimeSettingsView view_;
   OptionsScreen screen_{view_};

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <rex/cvar.h>
@@ -31,6 +32,11 @@
 REXCVAR_DEFINE_STRING(bfbc2_color_friendly, "60BEFF", "BFBC2", "Colour of your team's players and vehicles (RRGGBB)");
 REXCVAR_DEFINE_STRING(bfbc2_color_squad, "96D678", "BFBC2", "Colour of your squad (RRGGBB)");
 REXCVAR_DEFINE_STRING(bfbc2_color_enemy, "EC543A", "BFBC2", "Colour of spotted enemies, their vehicles and grenades (RRGGBB)");
+REXCVAR_DEFINE_BOOL(bfbc2_plane_own_colors, false, "BFBC2", "Use separate airplane icon colours");
+REXCVAR_DEFINE_STRING(bfbc2_color_plane_friendly, "60BEFF", "BFBC2", "Friendly airplanes (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_plane_squad, "96D678", "BFBC2", "Squad airplanes (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_plane_enemy, "EC543A", "BFBC2", "Spotted enemy airplanes (RRGGBB)");
+REXCVAR_DEFINE_STRING(bfbc2_color_plane_free, "F2F2EE", "BFBC2", "Empty airplanes (RRGGBB)");
 REXCVAR_DEFINE_STRING(bfbc2_color_flag_own, "60BEFF", "BFBC2", "Colour of your team's flags (RRGGBB)");
 REXCVAR_DEFINE_STRING(bfbc2_color_flag_enemy, "EC543A", "BFBC2", "Colour of the enemy's flags (RRGGBB)");
 REXCVAR_DEFINE_STRING(bfbc2_color_flag_free, "E2E2DE", "BFBC2", "Colour of flags that nobody has (RRGGBB)");
@@ -62,6 +68,15 @@ Palette Colors() {
   p.friendly = ColorOf(REXCVAR_GET(bfbc2_color_friendly), p.friendly);
   p.squad = ColorOf(REXCVAR_GET(bfbc2_color_squad), p.squad);
   p.enemy = ColorOf(REXCVAR_GET(bfbc2_color_enemy), p.enemy);
+  p.plane_friendly = p.friendly;
+  p.plane_squad = p.squad;
+  p.plane_enemy = p.enemy;
+  if (REXCVAR_GET(bfbc2_plane_own_colors)) {
+    p.plane_friendly = ColorOf(REXCVAR_GET(bfbc2_color_plane_friendly), p.friendly);
+    p.plane_squad = ColorOf(REXCVAR_GET(bfbc2_color_plane_squad), p.squad);
+    p.plane_enemy = ColorOf(REXCVAR_GET(bfbc2_color_plane_enemy), p.enemy);
+    p.plane_free = ColorOf(REXCVAR_GET(bfbc2_color_plane_free), p.plane_free);
+  }
   p.flag_own = ColorOf(REXCVAR_GET(bfbc2_color_flag_own), p.flag_own);
   p.flag_enemy = ColorOf(REXCVAR_GET(bfbc2_color_flag_enemy), p.flag_enemy);
   p.flag_free = ColorOf(REXCVAR_GET(bfbc2_color_flag_free), p.flag_free);
@@ -78,6 +93,7 @@ struct Look {
   Palette palette;
   bool on = false, conquest = false;
   uint32_t sights = 0;
+  bool fighter_map = false;
   bool operator==(const Look&) const = default;
 };
 
@@ -109,7 +125,7 @@ struct Worker {
           native_x_renderer::ReplaceTexture(Hash(atlas), std::filesystem::path(), 1.0f);
           continue;
         }
-        Picture picture = Draw(atlas, scale, look.palette, look.conquest);
+        Picture picture = Draw(atlas, scale, look.palette, look.conquest, look.fighter_map);
         native_x_renderer::ReplaceTexture(Hash(atlas), std::string("the match's icons"), picture.width, picture.height,
                                           std::move(picture.pixels));
       }
@@ -142,7 +158,17 @@ void Update(bool on, bool conquest, uint32_t sights) {
   if (now - last < 100 && on == shown.on && (on && conquest) == shown.conquest && sights == shown.sights) return;
   last = now;
   native_x_renderer::HoldPipelineCache(rex::cvar::Query<int32_t>("client_phase") == 2);
-  const Look look{on ? Colors() : Palette{}, on, on && conquest, sights};
+  // Only these four converted levels put Corsairs and Zeros in the
+  // helicopter slots. Weapon selection is independent of the map.
+  bool fighter_map = false;
+  if (on) {
+    while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
+    const std::string_view level(bridge.loading_level);
+    fighter_map = level == "bf1943_coral_sea" || level == "bf1943_guadal_canal" ||
+                  level == "bf1943_iwo_jima_s" || level == "bf1943_wake_island_s";
+    bridge.loading_lock.clear(std::memory_order_release);
+  }
+  const Look look{on ? Colors() : Palette{}, on, on && conquest, sights, fighter_map};
   if (look == shown) return;
   shown = look;
   static Worker* const worker = [] {

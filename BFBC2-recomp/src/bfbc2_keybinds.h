@@ -71,7 +71,7 @@ inline constexpr std::array<Action, 30> kVehicleActions = {{
     {"bfbc2_vkey_uav_up", "UAV ascend", "R", kUav},
     {"bfbc2_vkey_uav_down", "UAV descend", "F", kUav},
     {"bfbc2_vkey_fire", "Fire / horn", "LMB"},
-    {"bfbc2_vkey_secondary", "Secondary fire / gunner's zoom", "RMB"},
+    {"bfbc2_vkey_secondary", "Secondary fire / coax / gunner zoom", "RMB"},
     {"bfbc2_vkey_zoom", "Zoom", "Z"},
     {"bfbc2_vkey_alt_fire", "Alternate fire", "F", kGround | kPilot},
     {"bfbc2_vkey_countermeasure", "Countermeasure / smoke", "X"},
@@ -91,15 +91,26 @@ inline constexpr std::array<Action, 30> kVehicleActions = {{
     {"bfbc2_vkey_menu", "Pause / menu", "Escape"},
 }};
 
-// The program's own keys, everywhere. Held keys can go with them ("Shift+F1").
-inline constexpr std::array<Action, 7> kProgramActions = {{
+// The program's own keys, everywhere. Held keys can go with them ("").
+inline constexpr std::array<Action, 18> kProgramActions = {{
     {"bfbc2_key_options", "Options", "F1"},
-    {"bfbc2_key_all_settings", "Window with every setting", "Shift+F1"},
+    {"bfbc2_key_all_settings", "Window with every setting", ""},
     {"bfbc2_key_fps", "Frame rate on or off", "F2"},
     {"bfbc2_key_fps_detail", "Frame rate: how much of it", ""},
-    {"bfbc2_key_matches", "Host or join a match", "F9"},
-    {"bfbc2_key_profile", "Measure the performance", "F8"},
-    {"bfbc2_key_report", "Report after a freeze", "Ctrl+F12"},
+    {"bfbc2_key_matches", "Host or join a match", ""},
+    {"bfbc2_key_profile", "Measure the performance", ""},
+    {"bfbc2_key_report", "Report after a freeze", ""},
+    {"bfbc2_key_debug", "Debug overlay", ""},
+    {"bfbc2_key_console", "Command console", ""},
+    {"bfbc2_key_runtime", "Runtime settings", ""},
+    {"bfbc2_key_achievements", "Achievements", ""},
+    {"bfbc2_key_host", "Host game", ""},
+    {"bfbc2_key_browser", "Server browser", ""},
+    {"bfbc2_key_friends", "Friends", ""},
+    {"bfbc2_key_my_profile", "My profile", ""},
+    {"bfbc2_key_files", "Game files", ""},
+    {"bfbc2_key_players", "Players and friends", ""},
+    {"bfbc2_key_mute", "Mute game audio", ""},
 }};
 // The one of them (its setting) that this key does with these held, or null. Without one for the held keys (Shift and
 // Ctrl are sprint and crouch) it is the one for the key alone.

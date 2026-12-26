@@ -239,6 +239,14 @@ name = "Bfbc2EffectsTick"
 registers = ["ctx"]
 jump_address_on_true = 0x82CE93DC
 
+# TU6 accepted a nonzero score for a server player. Observe its UIString
+# before the notification is filtered for local clients.
+[[midasm_hook]]
+address = 0x82C54828
+name = "Bfbc2HostedScore"
+registers = ["r27", "r25"]
+after_instruction = false
+
 # Hosted armories. Skip a missing sound before inserting its wrapper into the
 # mixer's list. The destination increments the index of this sound only.
 [[midasm_hook]]
@@ -246,6 +254,15 @@ address = 0x8339734C
 name = "Bfbc2SkipMissingHostSound"
 registers = ["ctx"]
 jump_address_on_true = 0x833974E8
+after_instruction = false
+
+# With a valid descriptor but missing template, bypass construction and
+# playback only. The range updates at +0x168 still apply to the mix.
+[[midasm_hook]]
+address = 0x83397350
+name = "Bfbc2HostSoundWithoutWave"
+registers = ["ctx"]
+jump_address_on_true = 0x83397428
 after_instruction = false
 
 # The second pass looks up the wrapper again by index, independently of
@@ -287,6 +304,15 @@ address = 0x833882C4
 name = "Bfbc2EmptyHostVoice"
 registers = ["r3"]
 jump_address_on_true = 0x833882F8
+after_instruction = false
+
+# Missing section data in the combined armory. Keep the matching state
+# pop and loop increment, skipping only the submit that reads through null.
+[[midasm_hook]]
+address = 0x82EDE2E0
+name = "Bfbc2MissingArmoryDraw"
+registers = ["r4", "r26"]
+jump_address_on_true = 0x82EDE2E4
 after_instruction = false
 
 # A hit with neither an entity nor material uses the no-target return.

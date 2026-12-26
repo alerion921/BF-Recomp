@@ -1,9 +1,8 @@
 // BFBC2Remastered.exe as it is given to others: a program without any of the game in it (CMake target bfbc2_starter).
 //
 // The real bfbc2_recomp.exe and its DLLs are translated from the game's own programs, so they cannot be passed on. This
-// one opens on the Game files page instead: the player chooses his disc image, updates and DLC, and the project's recipe
-// (Launcher/setup.js, run with the node.exe that comes along) makes the game from them on his PC, once. From then on
-// this program only starts the finished one. Beside it is the folder "data" with the recipe and the project's source
+// one queues the disc, updates, DLC and map folders for Launcher/setup.js. After installation the library can start
+// the game or apply changes. Adding map folders alone to a current build skips recompilation. Beside it is the folder "data" with the recipe and the project's source
 // (Make-Release.bat at the project's root puts it together).
 //
 // setup.js talks to it in lines on its output, the parts between tabs:
@@ -200,7 +199,7 @@ class Recipe {
   };
   ~Recipe() { Stop(); }
 
-  void Start(const Folders& folders, const std::string& iso, const std::vector<std::string>& packages) {
+  void Start(const Folders& folders, const std::string& iso, const std::vector<std::string>& packages, const std::vector<std::string>& maps) {
     Stop();
     {
       std::lock_guard lock(mutex_);
@@ -209,7 +208,7 @@ class Recipe {
       view_.doing = "Starting";
     }
     stop_ = false;
-    thread_ = std::thread([this, folders, iso, packages] { Run(folders, iso, packages); });
+    thread_ = std::thread([this, folders, iso, packages, maps] { Run(folders, iso, packages, maps); });
   }
   void Stop() {
     stop_ = true;
@@ -245,7 +244,7 @@ class Recipe {
     }
   }
 
-  void Run(const Folders& f, const std::string& iso, const std::vector<std::string>& packages) {
+  void Run(const Folders& f, const std::string& iso, const std::vector<std::string>& packages, const std::vector<std::string>& maps) {
     StopServer();
     if (std::string why; !BringSource(f, why)) return Fail(why);
     const fs::path node = f.data / "Setup" / "node.exe", script = f.data / "Setup" / "setup.js";
@@ -255,6 +254,10 @@ class Recipe {
     if (!iso.empty()) line += L" --iso \"" + Wide(iso) + L"\"";
     if (!packages.empty()) line += L" --dlc";
     for (const std::string& package : packages) line += L" \"" + Wide(package) + L"\"";
+
+    if (!maps.empty()) line += L" --maps";
+    for (const auto& folder : maps) line += L" \"" + Wide(folder) + L"\"";
+    if (line.size() >= 32767) return Fail("Too many paths selected. Install fewer packages at a time.");
 
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     HANDLE read = nullptr, write = nullptr;
@@ -357,7 +360,7 @@ std::vector<std::string> Choose(HWND window, const wchar_t* title, bool several,
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return out;
   FILEOPENDIALOGOPTIONS options = 0;
   dialog->GetOptions(&options);
-  dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | (several ? FOS_ALLOWMULTISELECT : 0) | (folder ? FOS_PICKFOLDERS : 0));
+  dialog->SetOptions(options | FOS_FORCEFILESYSTEM | (folder ? FOS_PATHMUSTEXIST : FOS_FILEMUSTEXIST) | (several ? FOS_ALLOWMULTISELECT : 0) | (folder ? FOS_PICKFOLDERS : 0));
   dialog->SetTitle(title);
   const COMDLG_FILTERSPEC images[] = {{L"Disc image or default.xex", L"*.iso;*.xex"}, {L"All files", L"*.*"}};
   if (disc) dialog->SetFileTypes(2, images);
@@ -434,7 +437,7 @@ std::string NameOf(const std::string& path) {
 
 struct Installed {
   bool disc = false, update3 = false, title_update = false, plugin = false;
-  std::string others;  // the names of further packs
+  int extras = 0, maps = 0;
   bool Online() const { return update3 && title_update && plugin; }
 };
 
@@ -465,16 +468,15 @@ Installed LookAt(const Folders& f) {
     const std::string note = ReadText(folder);
     if (!Exists(folder.replace_extension())) continue;
     if (JsonValue(note, "update") == "3") out.update3 = true;
-    else if (const std::string name = JsonValue(note, "name"); !name.empty()) out.others += (out.others.empty() ? "" : ", ") + name;
+    else ++out.extras;
   }
   // Map packs (bfbc2_map_packs.h)
-  int maps = 0;
   error.clear();
   for (fs::directory_iterator it(game / "maps", error), end; !error && it != end; it.increment(error)) {
+    if (it->path().filename().wstring().starts_with(L".") || Exists(it->path() / "off")) continue;
     std::error_code inside;
-    for (fs::directory_iterator level(it->path() / "levels", inside), last; !inside && level != last; level.increment(inside)) maps += Exists(level->path() / "level-00.fbrb");
+    for (fs::directory_iterator level(it->path() / "levels", inside), last; !inside && level != last; level.increment(inside)) out.maps += Exists(level->path() / "level-00.fbrb") && Exists(level->path() / "loader-00.fbrb");
   }
-  if (maps) out.others += (out.others.empty() ? "" : ", ") + std::to_string(maps) + " added maps";
   return out;
 }
 
@@ -491,13 +493,15 @@ class FilesPage {
       std::string file = line.substr(2);
       if (!Exists(fs::path(Wide(file)))) continue;
       if (line[0] == 'I') iso_ = std::move(file);
-      else if (line[0] == 'D') packages_.push_back(std::move(file));
+      else if (line[0] == 'M') maps_.push_back(std::move(file));
+      else if (line[0] == 'D') {
+        std::error_code ec;
+        auto& queue = fs::is_directory(Wide(file), ec) ? maps_ : packages_;
+        queue.push_back(std::move(file));
+      }
     }
     Look();
-    older_ = Exists(folders_.game());
-    ready_ = Ready(folders_);
-    runtime_there_ = HasRuntime();
-    form_.Reset(ready_ ? "play" : have_.disc || !iso_.empty() ? "go" : "iso");
+    form_.Reset(ready_ && !Pending() ? "play" : have_.disc || !iso_.empty() ? "go" : "iso");
   }
 
   bool busy() const { return recipe_.Get().running; }
@@ -512,145 +516,124 @@ class FilesPage {
     const Ink ink = InkOf(s);
     s.list->AddRectFilledMultiColor(ImVec2(0, 0), io.DisplaySize, IM_COL32(30, 32, 33, 255), IM_COL32(20, 21, 22, 255), IM_COL32(8, 8, 8, 255),
                                     IM_COL32(12, 12, 12, 255));
-    Title(s, "BFBC2 REMASTERED", "GAME FILES", 700);
-    form_.Begin(s, io, true);
-    constexpr float w = 640, px = kLeft + w + 24, pw = kRight - px;
-    const bool disc = have_.disc || !iso_.empty();
-
-    // How it stands.
-    const bool all = ready_ && runtime_there_ && have_.Online();
-    std::string missing;
-    for (const auto& [there, name] : {std::pair(have_.update3, "Update 3"), {have_.title_update, "Title Update 6"}, {have_.plugin, "the PS Restored plugin"}}) {
-      if (!there) missing += (missing.empty() ? "" : ", ") + std::string(name);
-    }
-    const std::string note = !note_.empty()     ? note_
-                             : run.running      ? "The game is being made from your files. You can use the PC meanwhile."
-                             : all              ? "All good, ready to play: the campaign, multiplayer and the online servers."
-                             : ready_ && !runtime_there_ ? "The game is ready. Install Microsoft's runtime at the right first."
-                             : ready_           ? "Ready to play. Missing for online: " + missing + "."
-                             : disc             ? older_ ? "Not ready yet: the game has to be brought up to date." : "Not ready yet: the game has to be made from your files."
-                                                : "Choose your disc image (ISO). It has to be the European Limited Edition.";
-    const ImU32 green = s.Color(130, 210, 100);
-    s.Box(kLeft, 126, w, 40, all && !run.running && note_.empty() ? s.Color(70, 130, 50, 150) : s.Color(0, 0, 0, 130));
-    s.Box(kLeft, 126, 4, 40, ready_ ? all ? green : ink.note : disc ? ink.orange : ink.red);
-    Words(s, kLeft + 18, 126, w - 30, 40, note, ink.white, 'l', 17);
-
-    // Every part of it.
-    enum class Is { kGood, kChosen, kMissing, kExtra };
-    float line = 174;
-    const auto row = [&](const char* name, const char* kind, Is is, const std::string& state) {
-      const ImU32 light = is == Is::kGood ? green : is == Is::kChosen ? ink.orange : is == Is::kMissing ? ink.red : s.Color(110, 110, 106);
-      s.Box(kLeft, line, w, 34, s.Color(255, 255, 255, 14));
-      s.Box(kLeft + 14, line + 12, 10, 10, light);
-      Words(s, kLeft + 38, line, 226, 34, name, ink.white);
-      Words(s, kLeft + 274, line, 100, 34, kind, ink.grey, 'l', 13);
-      Words(s, kLeft + 376, line, w - 390, 34, state, is == Is::kGood ? s.Color(150, 214, 120) : is == Is::kExtra ? ink.grey : light, 'r', 15);
-      line += 37;
-    };
-    const auto part_row = [&](const char* name, bool there, std::string_view named) {
-      const bool chosen = Chosen(named);
-      row(name, "FOR ONLINE", chosen ? Is::kChosen : there ? Is::kGood : Is::kMissing, chosen ? "CHOSEN" : there ? "INSTALLED" : "MISSING");
-    };
-    row("GAME DISC", "REQUIRED", !iso_.empty() ? Is::kChosen : have_.disc ? Is::kGood : Is::kMissing,
-        !iso_.empty() ? NameOf(iso_) : have_.disc ? "INSTALLED" : "MISSING");
-    part_row("MULTIPLAYER UPDATE 3", have_.update3, "454108A800000003");
-    part_row("TITLE UPDATE 6", have_.title_update, "tu0000000");
-    part_row("PS RESTORED PLUGIN", have_.plugin, "psrestored");
-    row("OTHER DLC", "NOT NEEDED", have_.others.empty() ? Is::kExtra : Is::kGood, have_.others.empty() ? "NONE" : Upper(have_.others));
-    row("THE GAME ITSELF", "", ready_ ? Is::kGood : run.running ? Is::kChosen : Is::kMissing,
-        ready_ ? "READY" : run.running ? "BEING MADE" : older_ ? "NOT UP TO DATE" : "NOT MADE YET");
-
-    float y = 406;
-    if (!run.running) {
-      constexpr float half = (w - 8) * 0.5f;
-      if (form_.Button("iso", kLeft, y, half, disc ? "Choose another ISO" : "Choose the game's ISO", false, 'c', 42)) {
-        if (const auto files = Choose(window, L"Bad Company 2, European Limited Edition disc", false, true); !files.empty()) {
-          iso_ = files[0];
-          note_.clear();
-          form_.Choose("go");
-        }
-      }
-      const std::string dlc = packages_.empty() ? "Choose updates and DLC" : "Updates and DLC: " + std::to_string(packages_.size()) + " chosen";
-      if (form_.Button("dlc", kLeft + half + 8, y, half, dlc.c_str(), false, 'c', 42)) {
-        if (auto files = Choose(window, L"Your updates, DLC packages and the PS Restored plugin (several with Ctrl)", true, false); !files.empty()) packages_ = std::move(files);
-      }
-      const char* make = ready_ ? "Add them to the game" : older_ ? "Bring the game up to date" : "Make the game ready";
-      if (form_.Button("go", kLeft, y + 50, ready_ ? half : w, make, !disc || (ready_ && packages_.empty()), 'c', 46)) Go();
-      if (ready_ && form_.Button("play", kLeft + half + 8, y + 50, half, "Start the game", !runtime_there_, 'c', 46)) start_ = true;
-      y += 108;
-      if (ready_) {
-        // A pack of maps is a folder, which the files' dialog does not take. It needs no part of the game built again.
-        if (form_.Button("maps", kLeft, y - 4, half, "Add a map pack (folder)", false, 'c', 36)) {
-          if (const auto folders = Choose(window, L"The map pack's folder (pack_loose or pack_dlc)", false, false, true); !folders.empty()) {
-            std::erase(packages_, folders[0]);
-            packages_.push_back(folders[0]);
-            note_ = "\"" + NameOf(folders[0]) + "\" is chosen. Press \"Add them to the game\".";
-            form_.Choose("go");
-          }
-        }
-        if (form_.Button("shortcut", kLeft + half + 8, y - 4, half, shortcut_ ? "The shortcut is on the desktop" : "Make a shortcut on the desktop", shortcut_, 'c', 36)) {
-          shortcut_ = MakeShortcut();
-          note_ = shortcut_ ? "" : "The shortcut could not be made.";
-        }
-        y += 42;
-      }
-      if (run.failed) {
-        y += s.WriteWrapped(kLeft, y, w, run.error, 17, ink.red) + 10;
-        s.WriteWrapped(kLeft, y, w, "Press the button again to go on from there. The whole log is in " + Narrow((folders_.data / "Games" / "bfbc2" / "logs").wstring()), 15, ink.grey);
-      } else {
-        const char* what = ready_ || older_ ? "Only what changed is built again. An update with a program of its own takes the longest, up to an hour. Your own files stay as they are."
-                                            : "This is done once. The tools for it are downloaded and the game is built on this PC, which takes an hour or two and about 30 GB. After that the game starts from here at once. Your own files stay as they are.";
-        s.WriteWrapped(kLeft, y, w, what, 16, ink.grey);
-      }
-    } else {
-      s.Box(kLeft, y, w, 148, s.Color(0, 0, 0, 130));
-      s.Box(kLeft, y, w, 2, ink.orange);
-      Fit(s, kLeft + 18, y + 16, w - 120, Upper(run.name.empty() ? "Getting ready" : run.name), 21, ink.white);
-      if (run.steps) Fit(s, kLeft + w - 118, y + 18, 100, std::to_string(run.step) + " OF " + std::to_string(run.steps), 16, ink.orange, 'r');
-      Progress(s, kLeft + 18, y + 52, w - 36, float(run.part));
-      const std::string much = run.part >= 0 ? std::to_string(int(run.part * 100)) + "%  " : std::string();
-      Fit(s, kLeft + 18, y + 68, w - 36, much + run.doing, 16, ink.white);
-      Fit(s, kLeft + 18, y + 92, w - 36, run.log, 14, ink.grey);
-      const int gone = int(std::chrono::duration<double>(Clock::now() - began_).count());
-      char clock[32];
-      std::snprintf(clock, sizeof(clock), "%d:%02d:%02d", gone / 3600, gone / 60 % 60, gone % 60);
-      Fit(s, kLeft + 18, y + 118, 200, clock, 16, ink.grey);
-      if (form_.Button("stop", kLeft + w - 138, y + 112, 120, "Stop", false, 'c', 26)) recipe_.Stop();
-    }
-
-    // What to look for.
-    s.Box(px, 126, pw, 486, s.Color(0, 0, 0, 90));
-    s.Box(px, 126, pw, 2, ink.orange);
-    float at = 142;
-    const auto part = [&](const char* name, const char* about, const char* look_for) {
-      s.Write(px + 16, at, name, 18, ink.orange);
-      at += 26;
-      at += s.WriteWrapped(px + 16, at, pw - 32, about, 16, ink.white) + 6;
-      at += s.WriteWrapped(px + 16, at, pw - 32, look_for, 15, ink.grey) + 18;
-    };
-    part("GAME DISC", "The campaign, and what everything else builds on.", "The European Limited Edition disc for Xbox 360, as an .iso file.");
-    at -= 14;
-    at += s.WriteWrapped(px + 16, at, pw - 32, "The USA and Korea discs do not work.", 15, ink.red) + 18;
-    part("MULTIPLAYER UPDATE 3", "All multiplayer maps and modes, Onslaught and Vietnam.", "The package 454108A800000003 (1.7 GB), often named VIP Map Pack 7.");
-    part("TITLE UPDATE 6", "The newest multiplayer program. The online servers need it.", "The package tu00000007_00000000 (13 MB).");
-    part("PS RESTORED PLUGIN", "Signs you in to the online servers.", "psrestored-bfbc2.xex, from their own site.");
-    if (!runtime_there_) {
-      if (form_.Button("runtime", px + 16, 562, pw - 32, "Get Microsoft's Visual C++ runtime", false, 'c', 36)) {
-        ShellExecuteW(nullptr, L"open", L"https://aka.ms/vs/17/release/vc_redist.x64.exe", nullptr, nullptr, SW_SHOWNORMAL);
-      }
-      s.WriteWrapped(px + 16, 524, pw - 32, "The game needs this from Microsoft, and it is not on this PC yet:", 15, ink.note);
-    }
-
-    form_.End();
-
     if (run.done && !run.running && !was_done_) {
-      was_done_ = ready_ = true;
+      was_done_ = true;
       iso_.clear();
       packages_.clear();
+      maps_.clear();
       Remember();
-      form_.Choose("play");
+      Look();
+      note_ = ready_ ? "Installation complete." : "Setup finished but the game is missing. Check the log.";
+      form_.Reset(ready_ ? "play" : "go");
     }
-    if (Clock::now() - looked_ > std::chrono::seconds(1)) Look();
+    if (!run.running && Clock::now() - looked_ > std::chrono::seconds(1)) Look();
+    const auto green = s.Color(146, 214, 134);
+    const auto muted = s.Color(176, 184, 187);
+    const auto panel = s.Color(255, 255, 255, 13);
+    const bool disc = have_.disc || !iso_.empty();
+    const bool pending = Pending();
+    const bool maps_only = ready_ && iso_.empty() && packages_.empty() && !maps_.empty();
+    Title(s, "BFBC2 REMASTERED", run.running ? "INSTALLING" : ready_ ? "GAME LIBRARY" : "GAME SETUP", 760);
+    Fit(s, 780, 73, kRight - 780, run.running ? "SETUP IN PROGRESS" : ready_ && runtime_there_ ? "READY TO PLAY" :
+        older_ ? "UPDATE REQUIRED" : "FIRST INSTALL", 17, ready_ && runtime_there_ ? green : ink.orange, 'r');
+    s.Box(kLeft, 125, kRight - kLeft, 1, s.Color(255, 255, 255, 46));
+    form_.Begin(s, io, true);
+    if (run.running) {
+      s.Box(kLeft, 204, kRight - kLeft, 258, panel);
+      Fit(s, 96, 236, 860, Upper(run.name.empty() ? "Preparing files" : run.name), 26, ink.white);
+      if (run.steps) Fit(s, 966, 240, 218, "STEP " + std::to_string(run.step) + " / " + std::to_string(run.steps), 17, ink.orange, 'r');
+      Progress(s, 96, 294, 1088, float(run.part));
+      Fit(s, 96, 330, 1088, (run.part >= 0 ? std::to_string(int(run.part * 100)) + "%    " : "") + run.doing, 18, ink.white);
+      Fit(s, 96, 367, 1088, run.log, 15, muted);
+      const int gone = int(std::chrono::duration<double>(Clock::now() - began_).count());
+      Fit(s, 96, 412, 900, "Elapsed   " + std::to_string(gone / 60) + " min " + std::to_string(gone % 60) + " sec", 16, muted);
+      if (form_.Button("stop", kRight - 170, 500, 170, "Stop setup", false, 'c', 40)) recipe_.Stop();
+    } else {
+      constexpr float w = 696, x = kLeft + w + 28, right = kRight - x;
+      s.Write(kLeft, 152, "INSTALL SOURCES", 16, muted);
+      const auto source = [&](float y, const char* num, const char* title, const std::string& detail,
+                              const char* id, const char* label, bool chosen) {
+        s.Box(kLeft, y, w, 90, panel);
+        s.Box(kLeft, y, 3, 90, chosen ? ink.orange : s.Color(255, 255, 255, 38));
+        s.Write(kLeft + 20, y + 20, num, 18, ink.orange);
+        s.Write(kLeft + 64, y + 16, title, 21, ink.white);
+        Fit(s, kLeft + 64, y + 49, w - 278, detail, 16, chosen ? ink.orange : muted);
+        return form_.Button(id, kLeft + w - 196, y + 24, 178, label, false, 'c', 42);
+      };
+      if (source(186, "01", "Base game", !iso_.empty() ? NameOf(iso_) : have_.disc ? "Disc installed" : "European Limited Edition for Xbox 360",
+                 "iso", disc ? "Change disc" : "Choose ISO", !iso_.empty())) {
+        const auto files = Choose(window, L"Choose the European Limited Edition ISO or default.xex", false, true);
+        if (!files.empty()) { iso_ = files.front(); Changed(); }
+      }
+      if (source(288, "02", "Updates & DLC", packages_.empty() ? "Update 3, Title Update 6, DLC or online plugin" :
+                 std::to_string(packages_.size()) + " files selected", "dlc", "Add files", !packages_.empty())) {
+        Add(packages_, Choose(window, L"Select updates, DLC, archives or the PS Restored plugin", true, false));
+      }
+      if (source(390, "03", "Map packs", maps_.empty() ? "Optional. Requires Multiplayer Update 3." :
+                 std::to_string(maps_.size()) + " folders selected", "maps", "Add folders", !maps_.empty())) {
+        Add(maps_, Choose(window, L"Select map pack folders (pack_loose or pack_dlc)", true, false, true));
+      }
+      s.Write(x, 152, pending ? "INSTALL QUEUE" : "INSTALLED CONTENT", 16, muted);
+      s.Box(x, 186, right, 294, s.Color(0, 0, 0, 88));
+      if (pending) {
+        const int first = iso_.empty() ? 0 : 1;
+        const int split = first + int(packages_.size()), count = split + int(maps_.size());
+        selected_ = std::clamp(selected_, 0, count - 1);
+        form_.Table("queue", x + 10, 196, right - 20, 220, count, selected_, [&](int i, float tx, float ty, float tw, bool, ImU32 color) {
+          Fit(s, tx + 8, ty + 9, 56, i < first ? "DISC" : i < split ? "DLC" : "MAPS", 13, color);
+          const auto& file = i < first ? iso_ : i < split ? packages_[i - first] : maps_[i - split];
+          Fit(s, tx + 68, ty + 7, tw - 82, NameOf(file), 16, color);
+        }, false, 36);
+        if (form_.Button("remove", x + 12, 428, right - 24, "Remove selected", false, 'c', 38)) {
+          if (selected_ < first) iso_.clear();
+          else if (selected_ < split) packages_.erase(packages_.begin() + (selected_ - first));
+          else maps_.erase(maps_.begin() + (selected_ - split));
+          Changed();
+        }
+      } else {
+        float y = 202;
+        const auto status = [&](const char* label, bool ok, const std::string& value) {
+          Words(s, x + 18, y, 235, 42, label, ink.white, 'l', 17);
+          Words(s, x + 256, y, right - 274, 42, value, ok ? green : muted, 'r', 15);
+          y += 43;
+        };
+        status("Base game", have_.disc, have_.disc ? "Installed" : "Required");
+        status("Multiplayer Update 3", have_.update3, have_.update3 ? "Installed" : "For maps");
+        status("Title Update 6", have_.title_update, have_.title_update ? "Installed" : "Multiplayer");
+        status("PS Restored", have_.plugin, have_.plugin ? "Installed" : "Online only");
+        status("Additional DLC", have_.extras > 0, std::to_string(have_.extras));
+        status("Extra maps", have_.maps > 0, std::to_string(have_.maps));
+      }
+      const bool needs_update = !maps_.empty() && !have_.update3 && packages_.empty();
+      const std::string hint = !note_.empty() ? note_ : run.failed && !edited_ ? run.error :
+          !disc ? "Choose your disc first. You can queue updates and map packs before installing." :
+          needs_update ? "Add Multiplayer Update 3 to install these maps." :
+          maps_only ? "The selected maps will be installed without rebuilding the game." :
+          !older_ ? "Allow about 30 GB and 1-2 hours for the first build. Setup downloads the tools automatically." :
+          pending ? "Check your queue, then apply all changes together." :
+          !ready_ ? "Update the game to use the latest version." :
+          !runtime_there_ ? "Install the Microsoft Visual C++ runtime to play." :
+          have_.Online() ? "Campaign and online multiplayer are ready." : "You can add multiplayer files at any time.";
+      s.list->PushClipRect(s.At(kLeft, 496), s.At(kRight, 566), true);
+      s.WriteWrapped(kLeft, 504, kRight - kLeft, hint, 18, (run.failed && !edited_) || needs_update ? ink.red : ink.white);
+      s.list->PopClipRect();
+      if (ready_ && !pending && runtime_there_) {
+        if (form_.Button("play", kLeft, 576, w, "Play", false, 'c', 54)) start_ = true;
+      } else if (ready_ && !pending) {
+        if (form_.Button("runtime", kLeft, 576, w, "Get Visual C++ runtime", false, 'c', 54))
+          ShellExecuteW(nullptr, L"open", L"https://aka.ms/vs/17/release/vc_redist.x64.exe", nullptr, nullptr, SW_SHOWNORMAL);
+      } else if (form_.Button("go", kLeft, 576, w, maps_only ? "Install maps" : ready_ ? "Apply changes" : older_ ? "Update game" : "Install game",
+                              !disc || needs_update, 'c', 54)) Go();
+      if (run.failed) {
+        if (form_.Button("logs", x, 576, right, "Open setup logs", false, 'c', 54))
+          ShellExecuteW(nullptr, L"open", (folders_.data / "Games" / "bfbc2" / "logs").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      } else if (ready_ && form_.Button("shortcut", x, 576, right, shortcut_ ? "Shortcut created" : "Create desktop shortcut", shortcut_, 'c', 54)) {
+        shortcut_ = MakeShortcut();
+        if (!shortcut_) note_ = "Could not create the shortcut.";
+      }
+      Fit(s, kLeft, 661, kRight - kLeft, Narrow(folders_.data.wstring()), 15, muted);
+    }
+    form_.End();
     SetThreadExecutionState(ES_CONTINUOUS | (run.running ? ES_SYSTEM_REQUIRED : 0));  // the PC does not go to sleep over it
   }
 
@@ -665,13 +648,28 @@ class FilesPage {
   void Look() {
     looked_ = Clock::now();
     have_ = LookAt(folders_);
+    ready_ = Ready(folders_);
+    older_ = Exists(folders_.game());
     runtime_there_ = HasRuntime();
   }
 
-  // One of the chosen files is this part, by its name. (An archive is told apart only when it is unpacked.)
-  bool Chosen(std::string_view named) const {
-    return std::ranges::any_of(packages_, [&](const std::string& file) { return Lower(NameOf(file)).find(Lower(std::string(named))) != std::string::npos; });
+  bool Pending() const { return !iso_.empty() || !packages_.empty() || !maps_.empty(); }
+
+  void Changed() {
+    edited_ = true;
+    note_.clear();
+    Remember();
   }
+
+  void Add(std::vector<std::string>& queue, const std::vector<std::string>& files) {
+    if (files.empty()) return;
+    for (const auto& file : files) {
+      if (std::ranges::none_of(queue, [&](const auto& item) { return Lower(item) == Lower(file); })) queue.push_back(file);
+    }
+    selected_ = int(!iso_.empty()) + int(packages_.size()) + (&queue == &maps_ ? int(maps_.size()) : 0) - 1;
+    Changed();
+  }
+
   static std::string Lower(std::string text) {
     for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
     return text;
@@ -683,6 +681,7 @@ class FilesPage {
     std::ofstream out(folders_.data / "Games" / "chosen.txt", std::ios::binary);
     if (!iso_.empty()) out << "I " << iso_ << "\n";
     for (const std::string& package : packages_) out << "D " << package << "\n";
+    for (const auto& folder : maps_) out << "M " << folder << "\n";
   }
 
   void Go() {
@@ -695,15 +694,17 @@ class FilesPage {
     note_.clear();
     Remember();
     began_ = Clock::now();
-    was_done_ = ready_ = false;
-    recipe_.Start(folders_, iso_, packages_);
+    was_done_ = edited_ = false;
+    recipe_.Start(folders_, iso_, packages_, maps_);
   }
 
   Folders folders_;
   Recipe recipe_;
   Form form_;
   std::string iso_, note_;
-  std::vector<std::string> packages_;
+  std::vector<std::string> packages_, maps_;
+  int selected_ = 0;
+  bool edited_ = false;
   Clock::time_point began_ = Clock::now(), looked_ = began_;
   Installed have_;
   bool older_ = false, runtime_there_ = true, ready_ = false, was_done_ = false, start_ = false, shortcut_ = false;

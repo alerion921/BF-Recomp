@@ -198,7 +198,7 @@ struct UiBridge {
     struct Mate {
       char name[32];
       int8_t kit;            // 0 assault, 1 demolition/engineer, 2 recon, 3 specialist, 4 support/medic; -1: dead
-      bool leader, vehicle;
+      bool leader, vehicle, local;
     };
     bool ammo, low;          // the ammunition is shown; little is left in the magazine
     int clip, reserve, grenades;  // grenades -1: not shown
@@ -362,6 +362,23 @@ struct UiBridge {
   std::atomic<bool> hover{false};
   std::atomic<float> hover_x{0}, hover_y{0}, hover_w{0}, hover_h{0};
   std::atomic<uint32_t> progression_reset{0};  // invalidate pending saves after a host reset
+  // Published from the game thread on request. Consume before clearing players_asked.
+  struct PlayerCard {
+    char name[96]{};
+    int rank = -1, kills = -1, deaths = -1, assists = -1, score = -1;
+    bool enemy = false, squad = false, local = false;
+  };
+  std::array<PlayerCard, 64> cards{};
+  int card_count = 0, card_focus = 0;
+  std::atomic<bool> players_asked{false};
+  // Serialize the last match flush with host menu file edits across modules.
+  struct ProgressionFile {
+    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    void lock() { while (busy.test_and_set(std::memory_order_acquire)) {} }
+    void unlock() { busy.clear(std::memory_order_release); }
+  } progression_file;
+  std::atomic<bool> request_players{false};
+  std::atomic<int> host_destruction{0}, host_spotting{0};
 };
 
 // A click on a page: a prompt's button (its code), a row (list, row), a value's arrows (left or right, list, row), a

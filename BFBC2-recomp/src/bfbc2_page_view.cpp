@@ -11,6 +11,7 @@
 
 #include "bfbc2_apt_codes.h"
 #include "bfbc2_game_images.h"
+#include "bfbc2_icons.h"
 #include "bfbc2_level_movie.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_menu_stage.h"
@@ -75,6 +76,7 @@ bool Has(const std::string& flags, char flag) { return flags.find(flag) != std::
 std::string KeyOf(uint32_t code) {
   const char* row = nullptr;
   switch (code) {
+    case apt::kCancelDeploy:
     case apt::kA: return "ENTER";
     case apt::kB: return "ESC";
     case apt::kLB: return "Q";
@@ -239,8 +241,12 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
       s.Box(x, y + height - 4, w, 1, s.Color(255, 255, 255, 40));
       continue;
     }
-    look::Plate(s, x, y, w, height - 2, here, list.focus, over);
-    const ImU32 color = Has(row.flags, 'm') && !(here && list.focus)   ? c.note
+    const bool spawn = Has(row.flags, 'p');
+    look::Plate(s, x, y, w, height - 2, here && !spawn, list.focus, over);
+    if (spawn && here) s.Box(x, y, 4, height - 2, c.orange);
+    const ImU32 color = spawn ? (Has(row.flags, 'q') ? (off ? s.Color(224, 120, 120) : s.Color(150, 214, 120))
+                                                       : (off ? c.grey : c.white))
+                        : Has(row.flags, 'm') && !(here && list.focus)   ? c.note
                         : Has(row.flags, 'q') && !(here && list.focus) ? s.Color(150, 214, 120)
                                                                        : look::On(s, here, list.focus, off);
     if (takes) c.Take(x, y, w, height - 2, MakeAction(UiAction::kRow, uint32_t(list.id), uint32_t(row.index)));
@@ -642,14 +648,17 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     return;
   }
   ImDrawList* list = ImGui::GetWindowDrawList();
-  const Line *title = nullptr, *cover = nullptr, *figure = nullptr, *wait = nullptr, *next = nullptr;
-  bool half = false, below = false, loadout = false;
+  const Line *title = nullptr, *cover = nullptr, *figure = nullptr, *wait = nullptr, *next = nullptr, *tickets = nullptr, *rules = nullptr;
+  bool half = false, below = false, loadout = false, social = false;
   for (const Line& line : doc.lines) {
     if (line[0] == "page") title = &line;
     if (line[0] == "cover") cover = &line;
     if (line[0] == "figure" && !Field(line, 1).empty()) figure = &line;
     if (line[0] == "wait") wait = &line;
     if (line[0] == "next") next = &line;
+    if (line[0] == "rules") rules = &line;
+    if (line[0] == "tickets") tickets = &line;
+    social = social || line[0] == "social";
     half = half || line[0] == "half";
     below = below || line[0] == "below";
     loadout = loadout || line[0] == "loadout";
@@ -685,12 +694,12 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   constexpr float kLeft = look::kLeft;
   const float right = half ? kLeft + look::kMenu : figure ? 996.f : look::kRight;
   // Without a movie the level's picture, where the movie has its map.
-  if (cover && half && movie == level_movie::State::kNone) (void)c.Framed(Field(*cover, 1), 574, 150, 640, 420);
+  if (cover && half && movie == level_movie::State::kNone) (void)c.Framed(Field(*cover, 1), 574, 150, 640, rules ? 324 : 420);
   if (half) look::HalfSheet(s, io.DisplaySize);
   else if (!frontend && !cover) list->AddRectFilled(ImVec2(0, 0), io.DisplaySize, s.Color(10, 10, 10, 214));
 
   // The parts.
-  std::vector<const Line*> tabs, tiles, groups, prompts, notes, credits, buttons;
+  std::vector<const Line*> tabs, tiles, groups, prompts, notes, credits, buttons, unlocks;
   const Line* grid = nullptr;
   std::vector<List> lists;
   std::vector<Panel> panels;
@@ -698,6 +707,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   for (const Line& line : doc.lines) {
     const std::string& kind = line[0];
     if (kind == "tab") tabs.push_back(&line);
+    else if (kind == "unlock") unlocks.push_back(&line);
     else if (kind == "tile") tiles.push_back(&line);
     else if (kind == "group") groups.push_back(&line);
     else if (kind == "prompt") prompts.push_back(&line);
@@ -729,7 +739,32 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     }
   }
 
-  look::Title(s, FieldText(Field(*title, 1)), FieldText(Field(*title, 2)), right);
+  look::Title(s, FieldText(Field(*title, 1)), FieldText(Field(*title, 2)), social && !half ? right - 254 : right);
+  if (tickets) {
+    const auto colors = icons::Colors();
+    // Match the deployment map's 248-unit square on the 1280 x 720 stage.
+    constexpr float left = 525, top = 309, width = 248;
+    const bool rush = !Field(*tickets, 5).empty();
+    const auto block = [&](float x, float w, int field, icons::Rgb rgb) {
+      const auto tint = s.Color(rgb.r, rgb.g, rgb.b);
+      const auto& count = Field(*tickets, field + 1);
+      s.Box(x, top, w, 49, s.Color(10, 12, 14, 220));
+      s.Box(x, top, w, 2, tint);
+      const auto& label = Field(*tickets, field);
+      c.Fit(x + 5, top + (count.empty() ? 16 : 4), w - 10, label, 14, tint, 'c');
+      if (!count.empty()) c.Fit(x + 5, top + 19, w - 10, count, 22, c.white, 'c');
+    };
+    const float first = rush ? 99.f : 123.f;
+    block(left, first, 1, colors.friendly);
+    block(left + first + 2, width - first - 2, 3, Field(*tickets, 5) == "home" ? colors.friendly : colors.enemy);
+  }
+  if (social) {
+    constexpr float x = look::kRight - 236;
+    const bool over = c.Over(x, 65, 236, 40);
+    look::Plate(s, x, 65, 236, 40, over, true, over);
+    look::Words(s, x, 65, 236, 40, "PLAYERS & FRIENDS", look::On(s, over, true, false), 'c');
+    c.Take(x, 65, 236, 40, MakeAction(UiAction::kPrompt, 0, apt::kPlayers));
+  }
   float top = look::kTop;
   if (!tabs.empty()) {
     float x = kLeft;
@@ -738,8 +773,11 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
       const std::string text = Upper(FieldText(Field(*tabs[i], 1)));
       const bool here = Field(*tabs[i], 2) == "1";
       const float w = s.Width(text, look::kText) + 32;
-      look::Plate(s, x, top - 6, w, 30, here, true, c.Over(x, top - 6, w, 30));
+      const bool over = c.Over(x, top - 6, w, 30);
+      if (cover && !here) s.Box(x, top - 6, w, 30, over ? s.Color(66, 68, 69, 240) : s.Color(12, 14, 16, 220));
+      else look::Plate(s, x, top - 6, w, 30, here, true, over);
       look::Words(s, x + 16, top - 6, w, 30, text, look::On(s, here, true, false));
+      if (here) s.Box(x, top + 26, w, 3, c.orange);
       c.Take(x, top - 6, w, 30, MakeAction(UiAction::kTab, 0, uint32_t(i)));
       x += w + 4;
     }
@@ -762,7 +800,9 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     for (const Line* button : buttons) {
       const bool here = Field(*button, 3) == "1", over = c.Over(x, buttons_from, w, kButton);
       look::Plate(s, x, buttons_from, w, kButton, here || over, true, over);
-      look::Words(s, x + 10, buttons_from, w - 20, kButton, Upper(FieldText(Field(*button, 2))), look::On(s, here || over, true, false), 'c');
+      if (Field(*button, 3) == "cancel" && !over) s.Box(x, buttons_from, w, kButton, s.Color(153, 45, 28, 255));
+      c.Fit(x + 6, buttons_from + (kButton - look::kText) * 0.5f, w - 12, Upper(FieldText(Field(*button, 2))),
+            look::kText, look::On(s, here || over, true, false), 'c');
       c.Take(x, buttons_from, w, kButton, MakeAction(UiAction::kPrompt, 0, uint32_t(Int(Field(*button, 1)))));
       x += w + 8;
     }
@@ -786,12 +826,58 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     if (!team.empty() && y < bottom - 60) y += s.WriteWrapped(x + 16, y, kNext - 32, Upper(team), 17, c.orange) + 4;
     if (!task.empty() && y < bottom - 60) y += s.WriteWrapped(x + 16, y, kNext - 32, task, 16, c.white);
   }
-  if (loadout) {
+  if (rules) {
+    constexpr float x = 574, y = 486, w = 640;
+    std::vector<int> visible;
+    for (int i = 0; i < 8 && 2 * i + 2 < int(rules->size()); ++i) {
+      if (i < 4 || Field(*rules, 2 + i * 2) != "NOT REPORTED") visible.push_back(i);
+    }
+    s.Box(x, y, w, 38 + 27 * float((visible.size() + 1) / 2), s.Color(11, 14, 16, 232));
+    s.Box(x, y, w, 2, c.orange);
+    c.Fit(x + 14, y + 9, w - 28, "SERVER SETTINGS", 17, c.orange);
+    for (int at = 0; at < int(visible.size()); ++at) {
+      const int i = visible[at];
+      const float left = x + 10 + (at % 2) * 314, row = y + 33 + (at / 2) * 27;
+      s.Box(left, row, 306, 25, s.Color(255, 255, 255, 14));
+      c.Fit(left + 7, row + 4, 152, Field(*rules, 1 + i * 2), 15, c.grey);
+      auto value = Field(*rules, 2 + i * 2);
+      if (i == 1 && value == "NOT REPORTED" && cover && Field(*rules, 2) != "NOT REPORTED") {
+        const auto fallback = level_movie::FriendlyFire(Field(*cover, 2), Field(*rules, 2) == "ON");
+        if (!fallback.empty()) value = fallback;
+      }
+      c.Fit(left + 162, row + 4, 136, Upper(FieldText(value)), 15, value == "ON" ? c.orange : c.white, 'r');
+    }
+  }
+  if (!unlocks.empty()) {
+    const float width = end_x - kLeft, step = (bottom - top + 5) / float(unlocks.size());
+    for (size_t i = 0; i < unlocks.size(); ++i) {
+      const Line& row = *unlocks[i];
+      const float y = top + step * float(i), h = step - 5;
+      const float total = Real(Field(row, 4), 0), goal = Real(Field(row, 5), 0), from = Real(Field(row, 6), 0);
+      const bool complete = goal == 0 && from > 0;
+      const float part = goal > from ? std::clamp((total - from) / (goal - from), 0.f, 1.f) : complete ? 1.f : 0.f;
+      s.Box(kLeft, y, width, h, s.Color(11, 14, 16, 226));
+      s.Box(kLeft, y, 3, h, c.orange);
+      s.Box(kLeft + 4, y, 162, h, s.Color(255, 255, 255, 15));
+      c.Fit(kLeft + 15, y + 16, 144, Upper(FieldText(Field(row, 1))), 19, c.white);
+      c.Fit(kLeft + 15, y + 43, 144, Field(row, 7), 14, c.orange);
+      if (!c.Picture(Field(row, 3), kLeft + 176, y + 8, 128, h - 16) && i < 4)
+        look::KitSign(s, kLeft + 240, y + h / 2, int(i), c.grey, 2);
+      const float x = kLeft + 318, w = end_x - x - 16;
+      const std::string name = Upper(FieldText(Field(row, 2)));
+      c.Fit(x, y + 9, w - 152, complete ? "TRACK COMPLETE" : !name.empty() ? "NEXT   " + name : "NEXT UNLOCK UNKNOWN", 18, c.white);
+      if (goal > total) c.Fit(x + w - 148, y + 10, 148, std::to_string(int(goal - total)) + " TO GO", 16, c.orange, 'r');
+      s.Box(x, y + 36, w, 6, s.Color(255, 255, 255, 48));
+      if (part > 0) s.Box(x, y + 36, w * part, 6, c.orange);
+      c.Fit(x, y + 50, w / 2, Field(row, 8), 14, c.grey);
+      c.Fit(x + w / 2, y + 49, w / 2, Field(row, 4) + (goal > 0 ? " / " + Field(row, 5) : ""), 16, c.white, 'r');
+    }
+  } else if (loadout) {
     DrawLoadout(c, lists, panels.empty() ? nullptr : &panels.front(), figure, io.DeltaTime);
   } else if (half) {
     // One under the other: each as high as its rows, the last one takes the rest.
     float y = top;
-    const float end = notes_from - (notes.empty() ? 0.f : 30.f);
+    const float end = notes_from - 30.f * float(notes.size());
     for (size_t i = 0; i < lists.size(); ++i) {
       const float need = (lists[i].title.empty() ? 0.f : 27.f) + float(lists[i].rows.size()) * look::kRow + 4;
       const bool last = i + 1 == lists.size() && panels.empty();

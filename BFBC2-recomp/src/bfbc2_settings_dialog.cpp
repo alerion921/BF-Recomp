@@ -152,8 +152,8 @@ std::string PressedKeyName(bool down) {
 }
 const char* ExtraMouseButton() { return ExtraMouseButtonDown(); }
 
-RuntimeSettingsDialog::RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online)
-    : online_(online), view_(std::move(config_path)) {
+RuntimeSettingsDialog::RuntimeSettingsDialog(std::filesystem::path config_path, OnlineMode& online, rex::ui::IUISystem& ui)
+    : ui_(ui), online_(online), view_(std::move(config_path)) {
   pc_.has_entry = [this](const char* id) { return start_.HasEntry(id); };
 }
 
@@ -245,6 +245,7 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
 }
 
 void RuntimeSettingsDialog::ProgramKey(const char* action) {
+  using Page = PcPages::Page;
   const std::string_view what = action ? action : "";
   if (what == "bfbc2_key_options") {
     Toggle();
@@ -258,6 +259,16 @@ void RuntimeSettingsDialog::ProgramKey(const char* action) {
     const std::string now = REXCVAR_GET(bfbc2_fps_detail);
     view_.Apply("bfbc2_fps_detail", now == "minimal" ? "simple" : now == "simple" ? "advanced" : "minimal");
     if (!rex::cvar::Query<bool>("show_fps_counter")) view_.Apply("show_fps_counter", "true");
+  } else if (what == "bfbc2_key_achievements" || what == "bfbc2_key_console" ||
+             what == "bfbc2_key_debug" || what == "bfbc2_key_runtime") {
+    const std::string name(what == "bfbc2_key_runtime" ? "settings" : what.substr(10));
+    ui_.PostTask([ui = &ui_, name] { ui->ToggleOverlay(name); });
+  } else if (what == "bfbc2_key_mute") {
+    const auto mute = rex::cvar::GetFlagByName("apu.mute");
+    if (!mute.empty()) rex::cvar::SetFlagByName("apu.mute", mute == "true" || mute == "1" ? "false" : "true");
+  } else if (what == "bfbc2_key_players") {
+    if (GetUiBridge().level_there && !PageOpen() && !pages_.dialog_up())
+      GetUiBridge().request_players = true;
   } else if (what == "bfbc2_key_matches") {
     online_.Trigger();
   } else if (what == "bfbc2_key_profile") {
@@ -267,6 +278,12 @@ void RuntimeSettingsDialog::ProgramKey(const char* action) {
     std::snprintf(where, sizeof(where), "%s, %.0f FPS, %.2f ms a frame",
                   rex::cvar::Query<int32_t>("client_phase") == 2 ? "in a level" : "in the menu", stats.fps, stats.frame_time_ms);
     profiler::Now(20, where);
+  } else if (!what.empty() && start_.visible() && start_.ready() && !PageOpen() && !pages_.dialog_up()) {
+    if (what == "bfbc2_key_host" && !online_.private_levels().empty()) pc_.OpenHost();
+    else if (what == "bfbc2_key_browser" && !online_.private_levels().empty()) pc_.OpenMatches();
+    else if (what == "bfbc2_key_friends") pc_.Open(Page::kFriends);
+    else if (what == "bfbc2_key_my_profile") pc_.Open(Page::kProfile);
+    else if (what == "bfbc2_key_files") pc_.Open(Page::kFiles);
   }
 }
 
@@ -379,9 +396,14 @@ void RuntimeSettingsDialog::DrawFrameRate(ImGuiIO& io) {
 bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
   const bool keys_free = !view_.capturing() && !screen_.capturing();
   if (const std::string key = keys_free ? PressedKeyName(false) : std::string(); !key.empty()) {
-    // In the menus only the F keys: the others are for them, and for what is typed there.
+    // Keep letters available to text fields and the console.
     const bool own = key.size() > 1 && key[0] == 'F' && key[1] >= '1' && key[1] <= '9';
-    if (own || !MenusOpen()) ProgramKey(keybinds::ProgramAction(key, io.KeyCtrl, io.KeyShift, io.KeyAlt));
+    const char* action = keybinds::ProgramAction(key, io.KeyCtrl, io.KeyShift, io.KeyAlt);
+    const bool overlay = action && (std::string_view(action) == "bfbc2_key_console" || std::string_view(action) == "bfbc2_key_debug" ||
+                                     std::string_view(action) == "bfbc2_key_runtime" || std::string_view(action) == "bfbc2_key_achievements");
+    if ((!io.WantTextInput || own || io.KeyCtrl || io.KeyAlt) &&
+        (ui_.IsAnyOverlayVisible() ? overlay : own || !MenusOpen() || (start_.visible() && !PageOpen() && !pages_.dialog_up())))
+      ProgramKey(action);
   }
   DrawFrameRate(io);
   DrawHud(io, MenusOpen() || pages_.page_up());
@@ -624,7 +646,7 @@ void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
   if (key.empty() && io.MouseWheel != 0.0f) key = io.MouseWheel > 0.0f ? "WheelUp" : "WheelDown";
   if (key == "F1" || (key == "Escape" && !takes_escape)) {
     capture_done_ = true;
-  } else if (key == "F2" || key == "F4" || key == "F9") {
+  } else if (keybinds::ProgramAction(key, false, false, false)) {
     status_ = key + " already belongs to the recomp. Choose another key.";
     capture_done_ = true;
   } else if (!key.empty()) {
@@ -1434,9 +1456,19 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
           if (!ImGui::BeginTabItem(name)) continue;
           DrawBool("bfbc2_vehicle_mnk", "Native vehicle controls",
                    "Use the vehicle bindings in all seats. Disable for keyboard pad controls.");
+          if (context == keybinds::kGround) {
+            const auto aim_slider = [&](const char* id, const char* label) {
+              if (!IsLiveSetting(id)) return;
+              float value = float(rex::cvar::Query<double>(id));
+              if (ImGui::SliderFloat(label, &value, 0.1f, 5.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+                Apply(id, std::to_string(value));
+            };
+            aim_slider("bfbc2_turret_sensitivity", "Tank / turret sensitivity");
+            aim_slider("bfbc2_gunner_sensitivity", "Gunner sensitivity");
+          }
           if (IsLiveSetting("bfbc2_vehicle_mouse_sensitivity")) {
             float sens = static_cast<float>(rex::cvar::Query<double>("bfbc2_vehicle_mouse_sensitivity"));
-            if (ImGui::SliderFloat("Vehicle mouse speed", &sens, 0.1f, 5.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+            if (ImGui::SliderFloat("Aircraft / camera sensitivity", &sens, 0.1f, 5.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
               Apply("bfbc2_vehicle_mouse_sensitivity", std::to_string(sens));
           }
           DrawBool("bfbc2_vehicle_invert_y", "Invert vehicle mouse Y");
@@ -1445,7 +1477,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
           else if (context == keybinds::kUav)
             ImGui::TextWrapped("On UAV layouts with separate climb and descend controls, these replace reload and alternate fire.");
           else
-            ImGui::TextWrapped("Move the mouse to aim the turret. Secondary fire uses the seat's specialization when available.");
+            ImGui::TextWrapped("Secondary fire operates the Sherman and Chi-Ha coaxial gun. In gunner seats it zooms when available.");
           ImGui::TextWrapped("Common vehicle bindings are shared. The seat keys go to that seat when it is free.");
           DrawKeybinds(context);
           ImGui::EndTabItem();

@@ -240,6 +240,18 @@ class Apt {
 
   // A whole number for a script's argument.
   uint32_t Int(int32_t value) { return installed_ ? Keep(Call(sub_833EAE70, {uint32_t(value)})) : 0; }
+  // Use the movie's own array constructor (count, array of AptValue pointers).
+  // An empty slot is the interpreter's undefined value, never a null pointer.
+  uint32_t BlankArray(unsigned count) {
+    if (!installed_ || !count || count > 32) return 0;
+    const uint32_t blank = Call(sub_830F0468, {});
+    if (!IsObject(blank)) return 0;
+    const uint32_t items = scratch_ + 0x100;
+    for (unsigned i = 0; i < count; ++i) {
+      if (!Put(items + i * 4, blank)) return 0;
+    }
+    return Keep(Call(sub_830F0460, {count, items}));
+  }
   // object.name = value, as the interpreter's SetMember does it.
   void Set(uint32_t object, std::string_view name, uint32_t value) {
     if (!installed_ || !Defined(object) || !value || !Text(scratch_ + 16, name)) return;
