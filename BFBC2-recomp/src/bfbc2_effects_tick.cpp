@@ -172,8 +172,17 @@ bool Bfbc2SkipMissingHostSound(PPCContext& ctx) {
   if (!HostedMatch()) return false;
   const uint32_t sp = ctx.r1.u32 + rex::ppc::kRedZone;
   const uint32_t desc = AudioWord(sp + 80);
-  if (desc && AudioWord(desc + 52)) return false;
+  if (desc && AudioWord(desc + 52) && AudioWord(sp + 84) && AudioWord(sp + 88)) return false;
   ReportMissingAudio("unresolved hosted sound descriptor", desc);
+  return true;
+}
+
+// A missing template leaves the slot in the sound graph empty. The graph
+// still emits notifications for that index. Both queue formats carry the
+// wrapper as their first word, and both listeners read its owner at +8.
+bool Bfbc2MissingHostSoundEvent(PPCRegister& wrapper) {
+  if (!HostedMatch() || (wrapper.u32 && AudioWord(wrapper.u32 + 8))) return false;
+  ReportMissingAudio("orphaned hosted sound event", wrapper.u32);
   return true;
 }
 

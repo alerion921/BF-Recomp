@@ -66,6 +66,7 @@ void Limit(Plan& p) {
   p.tickets = std::clamp(p.tickets, 10, 1000);
   p.rate = p.rate > 30 ? 60 : std::max(p.rate, 0);
   p.xp = std::clamp(p.xp, 10, 1000);
+  if (p.unlocks != Rule::kOn) p.unlocks = Rule::kOff;
   p.kicks = std::clamp(p.kicks, 0, 50);
   p.difficulty = std::clamp(p.difficulty, 0, 3);
   p.enemy_health = std::clamp(p.enemy_health, 25, 500);
@@ -212,7 +213,9 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "master") p.master = value.substr(0, 120);
     else if (key == "destruction") p.destruction = RuleOf(value);
     else if (key == "spotting") p.spotting = RuleOf(value);
-    else if (key == "unlocks") p.unlocks = RuleOf(value);
+    // A dedicated server receives the active session's rule in plan.txt.
+    // Ignore sticky overrides left by older versions in the host menu file.
+    else if (key == "unlocks" && file != PlanFile()) p.unlocks = RuleOf(value);
     else if (key == "kicks") p.kicks = number;
     else if (key == "difficulty") p.difficulty = number;
     else if (key == "enemy_health") p.enemy_health = number;
@@ -228,6 +231,7 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
   Limit(p);
   std::error_code error;
   if (file == PlanFile()) {
+    p.unlocks = Rule::kOff;
     std::lock_guard lock(g_master_mutex);
     g_master = p.master;
     g_master_read = true;
@@ -378,6 +382,32 @@ bool Alive() {
   return false;
 }
 }  // namespace
+
+bool ResetProgression(bool dedicated, std::string& message) {
+  if (dedicated ? Alive() : GetUiBridge().hosting.on.load()) {
+    message = "Stop the hosted session before resetting ranks.";
+    return false;
+  }
+  const auto file = (dedicated ? ServerFolder() : install::GetLayout().root) / "progression.txt";
+  std::error_code error;
+  if (!std::filesystem::exists(file, error) && !error) {
+    if (!dedicated) GetUiBridge().progression_reset.fetch_add(1);
+    message = "There is no saved XP for this host.";
+    return true;
+  }
+  const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+  const auto backup = file.parent_path() / ("progression-" + std::to_string(stamp) + ".bak");
+  if (!error && std::filesystem::is_regular_file(file, error) && !std::filesystem::exists(backup, error) && !error) {
+    std::filesystem::rename(file, backup, error);
+    if (!error) {
+      if (!dedicated) GetUiBridge().progression_reset.fetch_add(1);
+      message = "Ranks reset. XP backed up in " + Utf8(backup.filename());
+      return true;
+    }
+  }
+  message = "Could not back up progression.txt. Ranks were left alone.";
+  return false;
+}
 
 bool StartServer(const Plan& plan, std::string& error) {
 #ifdef _WIN32

@@ -94,6 +94,7 @@ double g_catalog_at = -1;
 bool g_active = false;
 bool g_dirty = false;
 uint32_t g_session = 0;
+uint32_t g_reset = 0;
 std::string g_path;
 double g_clock = 0;
 double g_saved = 0;
@@ -161,7 +162,10 @@ std::string PathOf(const char* text) {
 }
 
 void SaveLocked() {
-  if (g_path.empty()) return;
+  // A stopped listen server can get its last flush when the next one starts.
+  // Never recreate a progression file the host just archived.
+  auto* bridge = GameUiBridge();
+  if (g_path.empty() || !bridge || bridge->progression_reset.load() != g_reset) return;
   std::error_code error;
   const std::filesystem::path path(std::u8string(g_path.begin(), g_path.end()));
   std::filesystem::create_directories(path.parent_path(), error);
@@ -201,9 +205,46 @@ void LoadFile() {
   }
 }
 
+// The hosted save has a total XP counter, without separate class scores.
+// Keep the rank requirements in menu/shared_config for universal unlocks.
+// For class, vehicle and bonus items use a shared hosted rank progression.
+// Converted BC1 choices point to the same persistent IDs. Vietnam's normal
+// weapons and BF1943's fixed kit have no independent rank requirements.
+int HostedRequirement(std::string_view id) {
+  static const std::unordered_map<std::string_view, int> ranks = {
+      {"mcs", 0}, {"s12k", 1}, {"mp443", 2}, {"m1911", 3}, {"sp_sprint", 4},
+      {"sp_ammsupp", 5}, {"sp_grsupp", 6}, {"sp_expsupp", 7}, {"sp_shotgun_c", 8},
+      {"m1a1", 9}, {"trad", 10}, {"mp412", 11}, {"m93r", 12}, {"sp_bodarm", 13},
+      {"sp_buldmplus", 14}, {"sp_shotgun_s", 15}, {"sp_expdmplus", 16}, {"spas12", 17},
+      {"mk14ebr", 18}, {"n2k", 19}, {"u12", 20}, {"g3", 21},
+
+      {"ammb", 1}, {"rept", 1}, {"medk", 1}, {"mots", 1},
+      {"xm8", 2}, {"scar", 2}, {"m249", 2}, {"t194", 2}, {"qby88", 2},
+      {"40mmsmk", 3}, {"atm", 3}, {"defi", 3}, {"mst", 3},
+      {"f2000", 4}, {"aks74u", 4}, {"qju88", 4}, {"sv98", 4},
+      {"sp_assault_r", 5}, {"sp_smg_r", 5}, {"sp_lmg_r", 5}, {"sp_sniper_r", 5},
+      {"40mmsg", 6}, {"m2cg", 6}, {"sp_medheal", 6}, {"svu", 6},
+      {"aug", 7}, {"pp2", 7}, {"m60", 7}, {"sp_sczmplus", 7},
+      {"sp_assault_s", 8}, {"sp_smg_s", 8}, {"sp_lmg_s", 8}, {"sp_sniper_s", 8},
+      {"an94", 9}, {"xm8c", 9}, {"xm8lmg", 9}, {"gol", 9},
+      {"sp_assault_a", 10}, {"sp_smg_a", 10}, {"sp_lmg_aim", 10}, {"sp_spscope", 10},
+      {"m416", 11}, {"uzi", 11}, {"mg36", 11}, {"vss", 11},
+      {"m136", 12}, {"sp_medradius", 12}, {"m16", 13}, {"ump", 13}, {"mg3", 13}, {"m95", 13},
+
+      {"sp_vehmosens", 1}, {"sp_harveharm", 3}, {"sp_tnsmk", 5}, {"sp_vreload", 7},
+      {"sp_tnzm", 9}, {"sp_coaxmg", 11}, {"sp_vdamage", 13},
+      {"bay", 2}, {"c4timed", 5}, {"aui", 6}, {"ld", 8}, {"m1", 10},
+      {"m16k", 14}, {"umpk", 14}, {"mg3k", 14}, {"m95k", 14}, {"sp_alt_a", 14},
+      {"sp_shotgun_f", 15},
+  };
+  const auto it = ranks.find(id);
+  return it == ranks.end() ? -1 : it->second;
+}
+
 void RefreshCatalog() {
   if (g_catalog_at >= 0 && g_clock < g_catalog_at) return;
   g_catalog_at = g_clock + 1.0;
+  const size_t previous = g_catalog.size();
   g_catalog.clear();
   const uint32_t context = Call(&sub_82C7E808, {});
   const uint32_t catalog = context ? Word(context + 28) : 0;
@@ -212,35 +253,43 @@ void RefreshCatalog() {
   if (!array || end <= array || end - array > 4 * 4096) return;
   for (uint32_t at = array; at < end; at += 4) {
     const uint32_t item = Word(at);
-    if (!item) continue;
+    // TU6 PersistentWeapon: +60 is the type, +64 the ID string and
+    // +76 the runtime bit index. Type zero is always usable (82CC8B00).
+    if (!item || !Word(item + 60)) continue;
     const int bit = int(Word(item + 76));
-    if (bit < 0) continue;
-    g_catalog.push_back({bit, int(Word(item + 60))});
+    if (bit < 0 || uint32_t(bit) >= (end - array) / 4) continue;
+    const int need = HostedRequirement(KeyOf(Text(item + 64)));
+    if (need >= 0) g_catalog.push_back({bit, need});
+  }
+  if (previous != g_catalog.size() || g_catalog.empty()) {
+    REXLOG_INFO("[Progression] {} hosted unlocks mapped from {} catalog entries", g_catalog.size(), (end - array) / 4);
   }
 }
 
 void ApplyUnlocks(uint32_t player, int rule, int rank, uint32_t scratch) {
   const uint32_t bits = Word(player + 0x74), count = Word(player + 0x7C), words = Word(player + 0x80);
-  if (!bits || !count || !words || words > 1024 || count > words * 32 || !scratch) return;
-  std::vector<uint32_t> want(words, 0);
-  if (rule == 1) {
-    for (uint32_t w = 0; w < words; ++w) {
-      want[w] = w == words - 1 && count % 32 ? (1u << (count % 32)) - 1 : 0xFFFFFFFFu;
-    }
-  } else {
-    for (const CatalogItem& item : g_catalog) {
-      if (item.need > rank || uint32_t(item.bit) >= count) continue;
-      want[uint32_t(item.bit) >> 5] |= 1u << (uint32_t(item.bit) & 31);
-    }
+  if (!bits || !count || !words || words > 1024 || count > words * 32 || !scratch || g_catalog.empty()) return;
+  // This is the server player's replicated bitset, scoped to this match.
+  // Replace only catalog bits we own. Preserve unrelated flags and licenses.
+  std::vector<uint32_t> managed(words), want(words);
+  for (const CatalogItem& item : g_catalog) {
+    const uint32_t bit = uint32_t(item.bit);
+    if (bit >= count) continue;
+    const uint32_t mask = 1u << (bit & 31);
+    managed[bit >> 5] |= mask;
+    if (rule == 1 || rank >= item.need) want[bit >> 5] |= mask;
   }
-  bool missing = false;
+  bool changed = false;
   for (uint32_t w = 0; w < words; ++w) {
-    if ((want[w] & ~Word(bits + 4 * w)) != 0) {
-      missing = true;
-      break;
-    }
+    const uint32_t current = Word(bits + 4 * w);
+    if ((current & managed[w]) == want[w]) continue;
+    changed = true;
+    // The native update only ORs bits. Revoke stale grants first, then
+    // signal replication and refresh specializations even for removal only.
+    const uint32_t keep = current & (~managed[w] | want[w]);
+    if (keep != current) Store(bits + 4 * w, keep);
   }
-  if (!missing) return;
+  if (!changed) return;
   const uint32_t source = scratch, at = scratch + 0x40;
   for (uint32_t w = 0; w < words; ++w) Store(at + 4 * w, want[w]);
   Store(source, 0);
@@ -252,18 +301,6 @@ void ApplyUnlocks(uint32_t player, int rule, int rank, uint32_t scratch) {
 }
 
 }  // namespace
-
-int RankOfPlayer(uint32_t player) {
-  if (!player) return -1;
-  const std::string key = KeyOf(Text(player + 0xB2C));
-  if (key.empty()) return -1;
-  std::lock_guard lock(g_mutex);
-  const auto it = g_records.find(key);
-  return it == g_records.end() ? -1 : RankFor(it->second.xp);
-}
-
-int RequiredRankOf(uint32_t item) { return int(Word(item + 60)); }
-
 }  // namespace bfbc2::progression
 
 namespace bfbc2::host_kits {
@@ -330,7 +367,7 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
   auto& hosting = bridge->hosting;
   const bool on = hosting.on.load(std::memory_order_relaxed);
   const uint32_t session = hosting.session.load(std::memory_order_relaxed);
-  if (session != g_session) {
+  if (session != g_session || (on && !g_active)) {
     if (g_active) Save();
     {
       std::lock_guard lock(g_mutex);
@@ -339,6 +376,7 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
       g_shown.clear();
     }
     g_session = session;
+    g_reset = bridge->progression_reset.load();
     g_active = false;
     g_dirty = false;
     g_catalog.clear();
@@ -398,14 +436,17 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
     const uint32_t record = number < slots ? Word(begin + 4 * number) : 0;
     const uint32_t points = record ? Word(record + 0x48) : 0;
     if (!points) {
-      int display = -1;
+      int display = -1, earned = 0;
       {
         std::lock_guard lock(g_mutex);
         const auto& table = bot ? g_bot_records : g_records;
         const auto found = table.find(key);
-        if (found != table.end()) display = DisplayRank(RankFor(found->second.xp));
-        else if (const auto was = prior.find(key); was != prior.end()) display = was->second;
+        if (found != table.end()) {
+          earned = RankFor(found->second.xp);
+          display = DisplayRank(earned);
+        } else if (const auto was = prior.find(key); was != prior.end()) display = was->second;
       }
+      if (!bot) ApplyUnlocks(player, rule, earned, scratch);
       if (display > 0) shown[key] = display;
       continue;
     }
@@ -448,7 +489,7 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
         REXLOG_INFO("[Progression] {}{}: {} XP, rank {} ({}%)", name, bot ? " (bot)" : "", xp / 100, rank, xp_percent);
       }
     }
-    ApplyUnlocks(player, rule, real_rank, scratch);
+    if (!bot) ApplyUnlocks(player, rule, real_rank, scratch);
     shown[key] = DisplayRank(rank);
   }
   {
@@ -491,16 +532,8 @@ REX_HOOK_RAW(sub_82CC8B00) {
   const uint32_t player = ctx.r3.u32, item = ctx.r4.u32;
   __imp__sub_82CC8B00(ctx, base);
   auto* bridge = bfbc2::GameUiBridge();
-  if (!bridge || !bridge->hosting.on.load(std::memory_order_relaxed) || !player || !item || ctx.r3.u32) return;
-  if (bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) {
-    ctx.r3.u64 = 1;
-    return;
-  }
-  const uint32_t need = uint32_t(bfbc2::progression::RequiredRankOf(item));
-  if (!need) {
-    ctx.r3.u64 = 1;
-    return;
-  }
-  const int rank = bfbc2::progression::RankOfPlayer(player);
-  if (rank >= 0 && need <= uint32_t(rank)) ctx.r3.u64 = 1;
+  // Native availability reads the replicated bits for both clients and
+  // server players. The unrestricted rule also covers pre-replication UI.
+  if (player && item && bridge && bridge->hosting.on.load(std::memory_order_relaxed) &&
+      bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) ctx.r3.u64 = 1;
 }

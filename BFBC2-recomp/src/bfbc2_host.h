@@ -28,7 +28,7 @@ struct Plan {
   std::string sky = "map";         // kSkies
   std::string weapons = "maps";    // WeaponSets: who the kits and their weapons come from
   std::string master;              // the master server that lists it, as it was typed; empty: the usual one
-  Rule destruction = Rule::kGame, spotting = Rule::kGame, unlocks = Rule::kGame;
+  Rule destruction = Rule::kGame, spotting = Rule::kGame, unlocks = Rule::kOff;
   int difficulty = 1;              // Onslaught's: casual, normal, hard, hardcore
   int enemy_health = 100;          // Onslaught's enemies', in percent of the difficulty's
   int kicks = 0;                   // team kills until a kick, 0: the game's
@@ -82,6 +82,8 @@ void WatchForStop();   // a thread that ends the process when the game asks for 
 // ---- The server beside the game
 bool StartServer(const Plan& plan, std::string& error);
 void StopServer();
+// Archive the selected host's XP file. Only available between sessions.
+bool ResetProgression(bool dedicated, std::string& message);
 struct ServerState {
   bool running = false;
   std::string state, map;

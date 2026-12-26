@@ -180,9 +180,15 @@ void Portraits(int resource, const char* family, int columns) {
     REXLOG_WARN("[GameImages] cannot decode {} portraits", family);
     return;
   }
+  // The BC1 columns have different widths. Cut in the transparent gutters
+  // shared by both factions so Support's elbow stays out of Specialist.
+  const auto edge = [&](int col) {
+    static constexpr int bc1[] = {0, 308, 592, 919, 1188, 1536};
+    return columns == 5 ? int(width) * bc1[col] / 1536 : int(width) * col / columns;
+  };
   for (int i = 0; i < columns * 2; ++i) {
-    const int col = i % columns, left = int(width) * col / columns;
-    WICRect cell{left, int(height / 2) * (i / columns), int(width) * (col + 1) / columns - left, int(height / 2)};
+    const int col = i % columns, left = edge(col);
+    WICRect cell{left, int(height / 2) * (i / columns), edge(col + 1) - left, int(height / 2)};
     Pixels p{cell.Width, cell.Height, {}};
     p.rgba.resize(size_t(p.width) * p.height * 4);
     if (FAILED(rgba->CopyPixels(&cell, UINT(p.width * 4), UINT(p.rgba.size()), p.rgba.data()))) continue;

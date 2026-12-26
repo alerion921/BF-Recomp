@@ -244,7 +244,7 @@ constexpr HintText kHints[] = {
     {"host/rate", "How often each player hears from the server. 60: the match itself runs at 60 steps a second instead of 30. Everybody who joins needs this version of the game."},
     {"host/sky", "The light and weather for everybody who joins with this program. Others see the map's own."},
     {"host/destruction", "Whether buildings and cover can be destroyed."},
-    {"host/unlocks", "Everybody has all the weapons and gadgets from the start."},
+    {"host/unlocks", "Give everyone all gear until this server stops. Earned XP carries over."},
     {"host/spotting", "Whether enemies can be spotted while aiming through a scope."},
     {"host/kicks", "Whoever kills this many of the own team has to leave."},
     {"host/maps", "Enter puts a map on the list or takes it off. They are played in the order in which you chose them."},

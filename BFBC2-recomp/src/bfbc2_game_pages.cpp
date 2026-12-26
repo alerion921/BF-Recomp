@@ -305,15 +305,21 @@ struct Builder {
                Text(apt, stat, 1) + '\x1f' + Text(apt, stat, 2) + '\x1f' + Text(apt, stat, 3) + '\x1f' + Text(apt, stat, 4));
     }
   }
+  // One rank array per sheet. Each extern lookup allocates Flash values.
+  uint32_t rank_data_ = 0;
+  uint32_t RankData() {
+    if (!rank_data_) rank_data_ = Game("rankData");
+    return rank_data_;
+  }
   std::string RankName(int rank) {
     if (rank < 0) return {};
-    const std::string name = Text(apt, apt.At(Game("rankData"), rank), 1);
+    const std::string name = Text(apt, apt.At(RankData(), rank), 1);
     return name;
   }
 
   std::string RankPicture(int rank) {
     if (rank <= 0) return {};
-    const std::string picture = Text(apt, apt.At(Game("rankData"), rank), 2);
+    const std::string picture = Text(apt, apt.At(RankData(), rank), 2);
     if (!picture.empty()) return picture;
     char path[64];
     std::snprintf(path, sizeof(path), "awards/images/ranks/r%03d", std::min(rank, 50));
@@ -902,16 +908,20 @@ struct Builder {
     return true;
   }
 
+  // TU6 writes the replicated rank into live column 3 (82D80930).
+  // The results tables put that field at 2 (82D82C80) and 4 (82DA0430).
+  std::string ScoreRank(std::string_view name, uint32_t row, int column) {
+    int rank = progression::RankOfName(name);
+    if (rank < 0) rank = int(Value(apt, row, column, -1));
+    // Onslaught can use 100 as a state marker. It isn't rank 50.
+    if (rank < 0 || rank > 50) return {};
+    return RankCell(std::max(1, rank));
+  }
+
   void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus, bool deaths) {
     const bool hosted = Hosted();
-    if (hosted) {
-      if (deaths) out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.7:", "@MP_KILLS:0.28:r", "@PC_DEATHS:0.32:r", "@PC_SCORE:0.35:r"});
-      else out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
-    } else if (deaths) {
-      out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@MP_KILLS:0.28:r", "@PC_DEATHS:0.32:r", "@PC_SCORE:0.35:r"});
-    } else {
-      out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_SCORE:0.35:r"});
-    }
+    if (deaths) out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.7:", "@MP_KILLS:0.28:r", "@PC_DEATHS:0.32:r", "@PC_SCORE:0.35:r"});
+    else out.List(id, title, focus, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
     NavList& rows = Nav_(size_t(id));
     rows.selected = int(apt.Number(list, "_cur_sel", 0));
     rows.off.assign(size_t(apt.Length(scores)), false);
@@ -924,28 +934,17 @@ struct Builder {
       else if (Value(apt, row, 6) == 1) flags += 'q';
       const std::string at = std::to_string(i + 1);
       const std::string name = ScoreName(apt, row, hosted && local);
-      std::string rank_cell;
-      if (hosted) {
-        const int rank = std::max(1, progression::RankOfName(name));
-        rank_cell = RankCell(rank);
-      }
+      const std::string rank_cell = ScoreRank(name, row, 3);
       if (!local) nav.players += name + '\n';
-      if (hosted) {
-        if (deaths) out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
-        else out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 2)});
-      } else if (deaths) {
-        out.Row(i, flags, {at, name, Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
-      } else {
-        out.Row(i, flags, {at, name, Text(apt, row, 2)});
-      }
+      if (deaths) out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 9), Text(apt, row, 10), Text(apt, row, 2)});
+      else out.Row(i, flags, {at, name, rank_cell, Text(apt, row, 2)});
     }
   }
 
   // round: the results between two rounds, which have fewer numbers and other places for them.
   void RoundTeam(int id, uint32_t scores, std::string_view title) {
     const bool hosted = Hosted();
-    if (hosted) out.List(id, title, false, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
-    else out.List(id, title, false, 1, {"#:0.16:r", "@PC_NAME::", "@PC_SCORE:0.35:r"});
+    out.List(id, title, false, 1, {"#:0.16:r", "@PC_NAME::", "@PC_RANK:0.75:", "@PC_SCORE:0.35:r"});
     Nav_(size_t(id)).enters = false;
     for (int i = 0; i < apt.Length(scores); ++i) {
       const uint32_t row = apt.At(scores, i);
@@ -953,12 +952,8 @@ struct Builder {
       const bool me = local || Value(apt, row, 7) == 1;
       const std::string name = ScoreName(apt, row, hosted && local);
       if (!local) nav.players += name + '\n';
-      if (hosted) {
-        const int rank = std::max(1, progression::RankOfName(name));
-        out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x", {std::to_string(i + 1), name, RankCell(rank), Text(apt, row, 1)});
-      } else {
-        out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x", {std::to_string(i + 1), name, Text(apt, row, 1)});
-      }
+      out.Row(i, me ? "mx" : Value(apt, row, 5) == 2 ? "qx" : "x",
+              {std::to_string(i + 1), name, ScoreRank(name, row, 2), Text(apt, row, 1)});
     }
   }
 
@@ -967,25 +962,18 @@ struct Builder {
     if (round) Title("@PC_ROUND_OVER", "@MENU_EOR_SCOREBOARD");
     else Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
     if (mode == "tdm") {
-      const bool hosted = Hosted();
       const uint32_t squads = Game("eorSquads"), players = Game("eorSquadPlayers");
       for (int i = apt.Length(squads) - 1, id = 0; i >= 0 && id < 4; --i, ++id) {
         const uint32_t squad = apt.At(squads, i);
         const int number = int(Value(apt, squad, 2));
-        if (hosted) out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_RANK:0.8:", "@PC_SCORE:0.4:r"});
-        else out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_SCORE:0.4:r"});
+        out.List(id, "@MP_LOADING_TEAM_TDM_" + std::to_string((number >> 8) - 1), false, 1, {"@PC_NAME::", "@PC_RANK:0.8:", "@PC_SCORE:0.4:r"});
         Nav_(size_t(id));
-        out.Row(0, "h", {"@EOR_SQUAD_KILLS", Text(apt, squad, 3)});
+        out.Row(0, "h", {"@EOR_SQUAD_KILLS", "", Text(apt, squad, 3)});
         for (int p = 0; p < apt.Length(players); ++p) {
           const uint32_t player = apt.At(players, p);
           if (int(Value(apt, player, 3)) == number) {
             const std::string name = Text(apt, player, 0);
-            if (hosted) {
-              const int rank = std::max(1, progression::RankOfName(name));
-              out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {name, RankCell(rank), Text(apt, player, 1)});
-            } else {
-              out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {name, Text(apt, player, 1)});
-            }
+            out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "", {name, ScoreRank(name, player, 4), Text(apt, player, 1)});
           }
         }
       }

@@ -361,6 +361,7 @@ struct UiBridge {
   // What the pointer is over in the game's menu, in stage units (1280 x 720).
   std::atomic<bool> hover{false};
   std::atomic<float> hover_x{0}, hover_y{0}, hover_w{0}, hover_h{0};
+  std::atomic<uint32_t> progression_reset{0};  // invalidate pending saves after a host reset
 };
 
 // A click on a page: a prompt's button (its code), a row (list, row), a value's arrows (left or right, list, row), a

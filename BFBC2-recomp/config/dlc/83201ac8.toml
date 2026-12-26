@@ -248,6 +248,38 @@ registers = ["ctx"]
 jump_address_on_true = 0x833974E8
 after_instruction = false
 
+# The second pass looks up the wrapper again by index, independently of
+# the start pass. Skip both event types for an unpopulated slot.
+[[midasm_hook]]
+address = 0x833976AC
+name = "Bfbc2MissingHostSoundEvent"
+registers = ["r28"]
+jump_address_on_true = 0x833977DC
+after_instruction = false
+
+# Both notification queues and the optional second listener on queue 2
+# dereference wrapper->owner. Continue each loop with the mixer lock held.
+[[midasm_hook]]
+address = 0x83388454
+name = "Bfbc2MissingHostSoundEvent"
+registers = ["r9"]
+jump_address_on_true = 0x83388468
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x83388504
+name = "Bfbc2MissingHostSoundEvent"
+registers = ["r9"]
+jump_address_on_true = 0x83388518
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x83388588
+name = "Bfbc2MissingHostSoundEvent"
+registers = ["r9"]
+jump_address_on_true = 0x8338859C
+after_instruction = false
+
 # A failed voice allocation can also leave a wrapper without a handle.
 # Advance to the next voice without querying its active bit or gain.
 [[midasm_hook]]

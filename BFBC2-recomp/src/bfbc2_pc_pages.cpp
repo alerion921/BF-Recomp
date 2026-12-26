@@ -456,6 +456,7 @@ void PcPages::Update(bool in_menu, bool dialog) {
       } else if (!weapons || !armory::Select(*weapons)) {
         Note("Could not prepare the weapons for this map. Check the [Armory] log.", true);
       } else if (online_.HostMatch(plan)) {
+        plan_.unlocks = host::Rule::kOff;
         host::WantSky(plan.sky);
         host::WantRate(plan.rate);
         Close();
@@ -1102,8 +1103,10 @@ void PcPages::StartHosting(bool listed) {
   now.start = std::min(now.start, now.players);
   if (p.dedicated) {
     std::string error;
-    if (host::StartServer(now, error)) Note("Your server starts. It is ready in a moment.");
-    else Note(error, true);
+    if (host::StartServer(now, error)) {
+      p.unlocks = host::Rule::kOff;
+      Note("Your server starts. It is ready in a moment.");
+    } else Note(error, true);
   } else {
     try {
       preparing_match_ = std::async(std::launch::async, armory::Prepare, now.weapons, now.maps.front());
@@ -1204,7 +1207,9 @@ void PcPages::DrawHost(const Shown& c) {
     if (const int by = value(id, name, kRules[int(r)])) r = static_cast<host::Rule>((int(r) + by + 3) % 3);
   };
   rule("destruction", "Destruction", p.destruction);
-  rule("unlocks", "Everything unlocked", p.unlocks);
+  if (value("unlocks", "Everything unlocked", p.unlocks == host::Rule::kOn ? "This session" : "Off")) {
+    p.unlocks = p.unlocks == host::Rule::kOn ? host::Rule::kOff : host::Rule::kOn;
+  }
   rule("spotting", "Spotting while aiming", p.spotting);
   if (const int by = value("kicks", "Kick after team kills", p.kicks ? std::to_string(p.kicks) : "Game's own")) p.kicks = StepOf({0, 2, 3, 5, 10, 20}, p.kicks, by);
 
@@ -1308,9 +1313,33 @@ void PcPages::DrawHost(const Shown& c) {
     }
   }
   if (!port_good) c.Fit(x + 346, 184, w - 346, "1024 to 65535", 13, c.red);
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_C, "C", "CLEAR THE MAPS", !p.maps.empty()}, {ImGuiKey_Escape, "ESC", "BACK"}});
+  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_C, "C", "CLEAR THE MAPS", !p.maps.empty()},
+                              {ImGuiKey_Escape, "ESC", "BACK"}, {ImGuiKey_R, "R", "RESET UNLOCKS"}});
   if (key == 1) p.maps.clear();
   if (key == 2) Back();
+  if (key == 3) {
+    const bool dedicated = p.dedicated;
+    const std::string target = dedicated ? "your dedicated server" : "matches hosted in this game";
+    Question("Reset unlocks?", "Restore earned gear for " + target +
+             " next session and keep everyone's XP. Reset ranks also starts everyone over from zero XP.",
+             {"Keep XP", "Reset ranks", "Cancel"}, [this, dedicated, target](int button) {
+      if (button == 2) return;
+      if (button == 0) {
+        plan_.unlocks = host::Rule::kOff;
+        host::Save(host::PlanFile(), plan_);
+        Note("The next session will use earned unlocks. XP is unchanged.");
+        return;
+      }
+      Question("Reset everyone's ranks?", "This backs up progression.txt and clears all earned XP and gear for " + target + ".",
+               {"Reset everyone", "Cancel"}, [this, dedicated](int answer) {
+        if (answer != 0) return;
+        std::string message;
+        const bool reset = host::ResetProgression(dedicated, message);
+        if (reset) plan_.unlocks = host::Rule::kOff;
+        Note(message, !reset);
+      });
+    });
+  }
 }
 
 // ---- Friends
