@@ -256,13 +256,13 @@ registers = ["ctx"]
 jump_address_on_true = 0x833974E8
 after_instruction = false
 
-# With a valid descriptor but missing template, bypass construction and
-# playback only. The range updates at +0x168 still apply to the mix.
+# A cached wrapper bypasses the initial lookup. Guard its handle and
+# template before the gain read, and advance only this slot on failure.
 [[midasm_hook]]
-address = 0x83397350
-name = "Bfbc2HostSoundWithoutWave"
-registers = ["ctx"]
-jump_address_on_true = 0x83397428
+address = 0x83397408
+name = "Bfbc2InvalidHostPlayback"
+registers = ["r30", "r31"]
+jump_address_on_true = 0x833974E8
 after_instruction = false
 
 # The second pass looks up the wrapper again by index, independently of

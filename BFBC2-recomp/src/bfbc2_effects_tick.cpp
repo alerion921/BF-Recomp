@@ -13,6 +13,7 @@
 // smoothing resumes and doesn't count multiple ticks in a catch-up frame.
 #include "bfbc2_recomp_init.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -155,11 +156,16 @@ uint32_t DummyAudioTemplate() {
 }
 
 void ReportMissingAudio(const char* what, uint32_t value) {
+  // Never serialize the audio jobs on the logger once the sample budget
+  // has been exhausted. A single missing effect can recur every tick.
+  static std::atomic<bool> full{false};
+  if (full.load(std::memory_order_relaxed)) return;
   static std::mutex mutex;
   static std::unordered_set<uint64_t> seen;
   const uint64_t key = (uint64_t(uint32_t(what[0])) << 32) | value;
   std::lock_guard lock(mutex);
   if (seen.size() >= 32 || !seen.insert(key).second) return;
+  if (seen.size() == 32) full.store(true, std::memory_order_relaxed);
   REXLOG_WARN("[Audio] {} {:#x}: skipping playback", what, value);
 }
 
@@ -172,20 +178,26 @@ bool Bfbc2SkipMissingHostSound(PPCContext& ctx) {
   if (!HostedMatch()) return false;
   const uint32_t sp = ctx.r1.u32 + rex::ppc::kRedZone;
   const uint32_t desc = AudioWord(sp + 80);
-  if (desc && AudioWord(sp + 84) && AudioWord(sp + 88)) return false;
-  ReportMissingAudio("incomplete hosted sound lookup", desc);
+  if (!desc || !AudioWord(sp + 84) || !AudioWord(sp + 88)) {
+    ReportMissingAudio("incomplete hosted sound lookup", desc);
+    return true;
+  }
+  // A lookup can return a descriptor before its wave is resident. Leave
+  // the slot empty for retry. In particular, don't let a sound we didn't
+  // start clear shared mixer flags at 8339749C.
+  const auto wave = AudioWord(desc + 52);
+  if (wave) return false;
+  ReportMissingAudio("unresolved hosted sound descriptor", desc);
   return true;
 }
 
-// A resolved descriptor can still lack its wave. Keep the native per-channel
-// range updates at 83397428 (including the clears at 8339749C). They use
-// r30 and the graph, not the playback wrapper or the missing template.
-bool Bfbc2HostSoundWithoutWave(PPCContext& ctx) {
+// Both cached and newly created voices arrive here. Check the actual
+// playback descriptor (r30), not a previous lookup's stack scratch.
+bool Bfbc2InvalidHostPlayback(PPCRegister& descriptor, PPCRegister& wrapper) {
   if (!HostedMatch()) return false;
-  const uint32_t desc = AudioWord(ctx.r1.u32 + rex::ppc::kRedZone + 80);
-  if (!desc || AudioWord(desc + 52)) return false;
-  ctx.r30.u64 = desc;
-  ReportMissingAudio("unresolved hosted sound descriptor", desc);
+  if (descriptor.u32 && wrapper.u32 && AudioWord(descriptor.u32 + 52) && AudioWord(wrapper.u32 + 20))
+    return false;
+  ReportMissingAudio("invalid hosted playback slot", descriptor.u32);
   return true;
 }
 
@@ -239,7 +251,9 @@ REX_EXTERN(__imp__sub_833959D0);
 REX_HOOK_RAW(sub_833959D0) {
   const uint32_t desc = ctx.r5.u32, wrapper = ctx.r7.u32;
   if (!desc || !AudioWord(desc + 52)) {
-    if (desc) {
+    // Hosted playback has a pre-dereference check at 83397408. Never
+    // publish a dummy as a resolved template in a shared hosted graph.
+    if (desc && !HostedMatch()) {
       const uint32_t dummy = DummyAudioTemplate();
       if (dummy) AudioStore(desc + 52, dummy);
     }

@@ -1,0 +1,111 @@
+diff --git a/src/kernel/apu.cpp b/src/kernel/apu.cpp
+index 370d87f3..99b4aa26 100644
+--- a/src/kernel/apu.cpp
++++ b/src/kernel/apu.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <cmath>
+ #include <cstddef>
+ 
+ #include <rex/platform/perf.h>
+@@ -28,6 +29,8 @@ namespace {
+ 
+ constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
+ constexpr u32 kDefaultQueuedFrames = 8;
++constexpr u32 kQuietFrames = (3 * rex::apu::kAudioSampleRate + rex::apu::kAudioChannelSamples - 1) /
++                             rex::apu::kAudioChannelSamples;
+ 
+ void FadeOut(std::array<f32, rex::apu::kAudioFrameSamples>& frame) {
+   constexpr u32 kSamples = rex::apu::kAudioChannelSamples;
+@@ -95,6 +98,27 @@ void APU::WorkerMain() {
+       continue;
+     }
+ 
++    // A guest callback normally queues a frame which returns its credit on
++    // playback. If the guest misses every outstanding request during a level
++    // transition, an empty stream can never generate another completion.
++    if (result.first == platform::WaitResult::kTimeout && worker_running_ &&
++        !paused_ && !silenced_ && audio_) {
++      std::lock_guard lock(mutex_);
++      if (audio_->GetStats().queued_frames == 0) {
++        for (u32 i = 0; i < kMaxClients; ++i) {
++          auto& client = clients_[i];
++          if (!client.in_use || !client.callback || !client.submitted) continue;
++          // At most one new request per timeout. Never call the guest from the device thread.
++          semaphores_[i]->Release(1, nullptr);
++          if (!client.stalled_logged) {
++            REXAPU_WARN("[Audio] Empty output queue for 500 ms, requesting a fresh frame for client {}", i);
++            client.stalled_logged = true;
++          }
++        }
++      }
++      continue;
++    }
++
+     bool pumped = false;
+     if (result.first == platform::WaitResult::kSuccess) {
+       const auto index = result.second;
+@@ -221,15 +245,44 @@ void APU::SubmitFrame(u32 index, u32 samples_ptr) {
+   if (!silenced || !client.faded) {
+     const auto* samples =
+         StateOf(runtime_).GetAddressSpace()->TranslateVirtual<const be_f32*>(samples_ptr);
++    // One corrupt effect channel must not trip StreamGuard's whole-frame
++    // rejection on every subsequent period. Keep finite channels and the
++    // normal peak limiter, replacing only non-finite guest samples.
++    bool invalid = false;
++    f32 peak = 0;
+     for (size_t i = 0; i < frame.size(); ++i) {
+-      frame[i] = samples[i];
++      const f32 sample = samples[i];
++      if (!std::isfinite(sample)) {
++        invalid = true;
++        continue;
++      }
++      frame[i] = sample;
++      peak = std::max(peak, std::abs(sample));
++    }
++    if (invalid && !client.invalid_logged) {
++      REXAPU_WARN("[Audio] Replaced non-finite guest samples for client {}, remaining peak {}", index, peak);
++      client.invalid_logged = true;
++    }
++    if (peak <= 0.000001f) {
++      if (++client.quiet_frames == kQuietFrames)
++        REXAPU_WARN("[Audio] Client {} is submitting silent frames for 3 seconds", index);
++    } else {
++      if (client.quiet_frames >= kQuietFrames)
++        REXAPU_INFO("[Audio] Client {} resumed after {} silent frames", index, client.quiet_frames);
++      client.quiet_frames = 0;
+     }
+     if (silenced) {
+       FadeOut(frame);
+       client.faded = true;
+     }
+   }
+-  if (auto submitted = audio_->Submit(client.stream, frame); !submitted && !client.refused_logged) {
++  if (auto submitted = audio_->Submit(client.stream, frame); submitted) {
++    client.submitted = true;
++    if (client.stalled_logged) {
++      REXAPU_INFO("[Audio] Output submissions resumed for client {}", index);
++      client.stalled_logged = false;
++    }
++  } else if (!client.refused_logged) {
+     client.refused_logged = true;
+     REXAPU_WARN("the audio system refused a frame for client {}, {}", index,
+                 submitted.error().message);
+diff --git a/src/kernel/apu.h b/src/kernel/apu.h
+index 92ff5ecd..bf76146b 100644
+--- a/src/kernel/apu.h
++++ b/src/kernel/apu.h
+@@ -128,6 +128,10 @@ class APU : public NonCopyable {
+     bool in_use = false;
+     bool refused_logged = false;
+     bool faded = false;
++    bool invalid_logged = false;
++    bool stalled_logged = false;
++    u32 quiet_frames = 0;
++    bool submitted = false;
+   };
+ 
+   void WorkerMain();
