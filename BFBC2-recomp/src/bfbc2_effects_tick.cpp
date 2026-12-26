@@ -21,6 +21,8 @@
 
 #include "bfbc2_settings_access.h"
 #include "bfbc2_tick_frame.h"
+#include "bfbc2_game_ui.h"
+#include "bfbc2_ui_bridge.h"
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
@@ -117,6 +119,11 @@ bool Bfbc2EffectsTick(PPCContext& ctx) {
 
 namespace {
 
+bool HostedMatch() {
+  const auto* bridge = bfbc2::GameUiBridge();
+  return bridge && bridge->hosting.on.load(std::memory_order_relaxed);
+}
+
 uint32_t AudioWord(uint32_t address) {
   auto* memory = REX_GUEST_MEMORY();
   if (!memory || address < 0x10000) return 0;
@@ -157,6 +164,31 @@ void ReportMissingAudio(const char* what, uint32_t value) {
 }
 
 }  // namespace
+
+// TU6 sub_833972C0, immediately after the descriptor lookup, before either
+// wrapper constructor links it into the playing sounds. Skipping only Start
+// leaves a null handle for the next mix pass (833882C0 -> 82F954E8).
+bool Bfbc2SkipMissingHostSound(PPCContext& ctx) {
+  if (!HostedMatch()) return false;
+  const uint32_t sp = ctx.r1.u32 + rex::ppc::kRedZone;
+  const uint32_t desc = AudioWord(sp + 80);
+  if (desc && AudioWord(desc + 52)) return false;
+  ReportMissingAudio("unresolved hosted sound descriptor", desc);
+  return true;
+}
+
+bool Bfbc2EmptyHostVoice(PPCRegister& handle) {
+  return !handle.u32 && HostedMatch();
+}
+
+// TU6 sub_82E4E4D0 already returns 1 for a missing hit object. Its
+// entity-less branch assumes a material at hit+48, even on converted maps.
+bool Bfbc2EmptyHostHit(PPCRegister& material) {
+  if (material.u32 || !HostedMatch()) return false;
+  static std::once_flag report;
+  std::call_once(report, [] { REXLOG_WARN("[Armory] ignored a hosted hit without entity or material"); });
+  return true;
+}
 
 // SoundTemplate lookup by id: log only misses so the missing pack audio can be identified.
 REX_EXTERN(__imp__sub_833900A8);

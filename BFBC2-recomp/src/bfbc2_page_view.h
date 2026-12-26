@@ -75,7 +75,6 @@ class PageView {
   // middle row, and the soldier beside them.
   void DrawLoadout(const Canvas& c, const std::vector<List>& lists, const Panel* about, const Line* figure, float dt);
   // Battlefield 1943 kits have no soldier art in the installed bundles: draw a 1943 card for them.
-  void Draw1943Figure(const Canvas& c, int side, int sign, float x, float y, float w, float h);
   void DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bool page, bool frontend);
   void DrawCredits(const Canvas& c, const std::vector<const Line*>& credits, float dt);
   void DrawLoading(const Canvas& c, const Line& wait);

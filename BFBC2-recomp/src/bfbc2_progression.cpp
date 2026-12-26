@@ -23,6 +23,7 @@
 #include <rex/types.h>
 
 #include "bfbc2_ui_bridge.h"
+#include "bfbc2_host_kits.h"
 
 namespace bfbc2 {
 UiBridge* GameUiBridge();  // bfbc2_server.cpp
@@ -263,6 +264,66 @@ int RankOfPlayer(uint32_t player) {
 
 int RequiredRankOf(uint32_t item) { return int(Word(item + 60)); }
 
+}  // namespace bfbc2::progression
+
+namespace bfbc2::host_kits {
+// Use the server's actual team tables even when there are no bots. The
+// Flash unlock lists can be empty for a fully equipped converted soldier.
+namespace {
+struct TeamKits {
+  uint32_t session = 0, list = 0;
+  int round = -1;
+  std::vector<Kit> kits;
+};
+std::array<TeamKits, 2> g_teams;
+std::mutex g_kit_mutex;
+
+void ReadKits(uint32_t context, uint32_t session, int round) {
+  using progression::KeyOf;
+  using progression::Text;
+  using progression::Word;
+  const uint32_t level = Word(context + 0x30), parts = Word(level + 0x78), teams = Word(parts + 4);
+  if (!teams) return;
+  for (unsigned side = 1; side <= g_teams.size(); ++side) {
+    const uint32_t team = Word(teams + 4 * side), data = Word(team + 0x88);
+    const uint32_t count = Word(data + 0x2C), list = Word(data + 0x30);
+    if (!list || !count || count > 32) continue;
+    auto& old = g_teams[side - 1];
+    if (old.session == session && old.round == round && old.list == list && old.kits.size() == count) continue;
+    TeamKits next{session, list, round, {}};
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t asset = Word(list + 4 * i), kit = Word(asset + 0x50);
+      const uint32_t places = Word(kit + 0x1B8), weapons = Word(kit + 0x1BC);
+      auto& row = next.kits.emplace_back();
+      row.soldier = KeyOf(Text(asset + 0xC));
+      if (!weapons || places > 16) continue;
+      for (unsigned slot = 0; slot < places && slot < row.weapons.size(); ++slot) {
+        const uint32_t weapon = Word(weapons + 4 * slot);
+        if (!weapon) continue;
+        auto name = KeyOf(Text(weapon + 0xC));
+        row.weapons[slot] = name.substr(name.find_last_of('/') + 1);
+      }
+    }
+    // The level can publish a team before its soldier assets are resolved.
+    // Retry until at least the first kit is populated.
+    if (next.kits.front().weapons[0].empty()) continue;
+    std::lock_guard lock(g_kit_mutex);
+    old = std::move(next);
+  }
+}
+}  // namespace
+
+Kit Selected(uint32_t session, int round, int team, int raw) {
+  std::lock_guard lock(g_kit_mutex);
+  if (team < 1 || team > 4 || raw < 0) return {};
+  const auto& side = g_teams[size_t(team - 1) % 2];
+  if (side.session != session || side.round != round || size_t(raw) >= side.kits.size()) return {};
+  return side.kits[size_t(raw)];
+}
+}  // namespace bfbc2::host_kits
+
+namespace bfbc2::progression {
+
 void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t stack) {
   auto* bridge = GameUiBridge();
   if (!bridge) return;
@@ -304,6 +365,7 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
 
   const uint32_t context = Call(&sub_82C11398, {});
   if (!context || Word(context + 0x2C) != players) return;
+  host_kits::ReadKits(context, session, hosting.round.load(std::memory_order_relaxed));
   const uint32_t statistics = Word(context + 0x48);
   const uint32_t points_list = statistics ? Word(statistics + 0x24) : 0;
   const uint32_t begin = points_list ? Word(points_list + 8) : 0;

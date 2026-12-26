@@ -287,44 +287,6 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
   }
 }
 
-void PageView::Draw1943Figure(const Canvas& c, int side, int sign, float x, float y, float w, float h) {
-  const Stage& s = c.s;
-  const bool jp = side == 2;
-  const ImU32 back = jp ? s.Color(52, 38, 26, 225) : s.Color(34, 44, 30, 225);
-  const ImU32 field = jp ? s.Color(142, 50, 38, 70) : s.Color(150, 158, 92, 62);
-  const ImU32 body = jp ? s.Color(30, 22, 15, 255) : s.Color(19, 25, 16, 255);
-  const ImU32 gear = jp ? s.Color(104, 78, 52, 255) : s.Color(70, 84, 54, 255);
-  const ImU32 ink = jp ? s.Color(240, 222, 188, 255) : s.Color(216, 224, 186, 255);
-  const ImU32 accent = jp ? s.Color(198, 58, 40, 255) : s.Color(200, 142, 46, 255);
-  s.Box(x, y, w, h, back);
-  s.list->AddRect(s.At(x, y), s.At(x + w, y + h), s.Color(255, 255, 255, 54), 3 * s.scale, 0, 1.5f * s.scale);
-  s.Box(x + 1, y + 1, w - 2, 4, accent);
-  const float cx = x + w * 0.5f;
-  s.list->AddCircleFilled(s.At(cx, y + h * 0.34f), w * 0.36f * s.scale, field);
-  s.Box(x + 1, y + h * 0.70f, w - 2, h * 0.30f - 1, s.Color(0, 0, 0, 70));
-  const float shoulder = y + h * 0.34f, hip = shoulder + h * 0.22f;
-  s.list->AddLine(s.At(cx - w * 0.07f, hip), s.At(cx - w * 0.13f, y + h * 0.91f), body, 21 * s.scale);
-  s.list->AddLine(s.At(cx + w * 0.07f, hip), s.At(cx + w * 0.13f, y + h * 0.91f), body, 21 * s.scale);
-  s.list->AddTriangleFilled(s.At(cx - w * 0.24f, shoulder + h * 0.09f), s.At(cx, shoulder - h * 0.035f),
-                            s.At(cx + w * 0.24f, shoulder + h * 0.09f), gear);
-  s.Box(cx - w * 0.17f, shoulder + h * 0.04f, w * 0.34f, h * 0.25f, gear);
-  s.Box(cx - w * 0.17f, shoulder + h * 0.17f, w * 0.34f, 6, body);
-  s.list->AddLine(s.At(cx - w * 0.19f, shoulder + h * 0.07f), s.At(cx - w * 0.28f, shoulder + h * 0.25f), body, 15 * s.scale);
-  s.list->AddLine(s.At(cx + w * 0.19f, shoulder + h * 0.07f), s.At(cx + w * 0.28f, shoulder + h * 0.25f), body, 15 * s.scale);
-  const float head_y = shoulder - h * 0.055f, head_r = w * 0.115f;
-  s.list->AddCircleFilled(s.At(cx, head_y), head_r * s.scale, body);
-  s.list->AddCircleFilled(s.At(cx, head_y - head_r * 0.28f), head_r * 1.22f * s.scale, gear);
-  s.Box(cx - head_r * 1.5f, head_y - head_r * 0.34f, head_r * 3.0f, head_r * 0.30f, gear);
-  s.list->AddLine(s.At(cx - w * 0.26f, shoulder + h * 0.10f), s.At(cx + w * 0.31f, shoulder - h * 0.04f), accent, 5 * s.scale);
-  s.list->AddLine(s.At(cx - w * 0.26f, shoulder + h * 0.10f), s.At(cx - w * 0.34f, shoulder + h * 0.14f), gear, 11 * s.scale);
-  look::KitSign(s, x + 18, y + 18, std::clamp(sign, 0, 4), accent, 1.15f);
-  c.Fit(x + 14, y + 14, w - 28, "BATTLEFIELD 1943", 15, ink, 'r');
-  static constexpr const char* kClass[] = {"RIFLEMAN", "ENGINEER", "RECON", "SCOUT", "INFANTRY"};
-  c.Fit(x + 14, y + h - 62, w - 28, jp ? "JAPAN" : "UNITED STATES", 15, ink, 'c');
-  c.Fit(x + 14, y + h - 40, w - 28, kClass[std::clamp(sign, 0, 4)], 21, accent, 'c');
-  s.Box(x + w * 0.5f - 30, y + h - 16, 60, 2, ink);
-}
-
 void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, const Panel* about, const Line* figure, float dt) {
   const Stage& s = c.s;
   constexpr float kEnd = 990, kGap = 6, kFrom = 150, kTo = 442, kMiddle = (kFrom + kTo) * 0.5f, kBig = 104, kSmall = 44, kRowGap = 4;
@@ -346,7 +308,7 @@ void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, cons
     }
     const auto [slide, fresh] = slides_.try_emplace(l.id, float(selected));
     float& at = slide->second;
-    if (fresh || std::abs(at - float(selected)) > 12) at = float(selected);
+    if (fresh || count == 1 || std::abs(at - float(selected)) > 12) at = float(selected);
     at += (float(selected) - at) * std::min(1.0f, dt * 16);
     if (std::abs(at - float(selected)) < 0.01f) at = float(selected);
 
@@ -361,7 +323,8 @@ void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, cons
       if (y + h < kFrom || y > kTo) continue;
       const bool off = Has(row.flags, 'd'), here = i == selected;
       const float seen_from = std::max(y, kFrom), seen_to = std::min(y + h, kTo);
-      const bool over = !off && c.Over(x, seen_from, w, seen_to - seen_from);
+      const bool fixed = Has(row.flags, 'f');
+      const bool over = !fixed && !off && c.Over(x, seen_from, w, seen_to - seen_from);
       look::Plate(s, x, y, w, h, here, l.focus, over);
       const ImU32 ink = look::On(s, here, l.focus, off);
       const std::string name = Upper(FieldText(Field(row.cells, 0)));
@@ -371,7 +334,7 @@ void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, cons
         const std::string& kit = Field(row.cells, 2);
         const float in = kit.empty() ? 12.f : 32.f + 8 * near;
         if (!kit.empty()) look::KitSign(s, x + 17 + 3 * near, y + h * 0.5f, Int(kit), ink, 1.25f + 0.5f * near);
-        c.Fit(x + in, y + h * 0.5f - 12 - 2 * near, w - in - 6, name, 17 + 4 * near, ink);
+        c.Fit(x + in, y + h * 0.5f - 12 - 2 * near, w - in - 6, name, kit.empty() ? 17 + 4 * near : 15 + 2 * near, ink);
       } else if (near > 0.5f) {
         c.Picture(picture, x + 6, y + 6, w - 12, h - 32, light);
         c.Fit(x + 5, y + h - 23, w - 10, name, 15, ink, 'c');
@@ -384,7 +347,7 @@ void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, cons
         const float lx = x + w - 15, ly = y + 6;
         s.Box(lx, ly + 5, 10, 8, c.grey);
         s.list->AddRect(s.At(lx + 2, ly), s.At(lx + 8, ly + 8), c.grey, 3 * s.scale, 0, 1.5f * s.scale);
-      } else if (seen_to - seen_from > 12) {
+      } else if (!fixed && seen_to - seen_from > 12) {
         c.Take(x, seen_from, w, seen_to - seen_from, MakeAction(UiAction::kRow, uint32_t(l.id), uint32_t(row.index)));
       }
     }
@@ -399,14 +362,7 @@ void PageView::DrawLoadout(const Canvas& c, const std::vector<List>& lists, cons
   if (about) DrawPanel(c, *about, look::kLeft - 8, kEnd - look::kLeft + 16, 456, 616, true);
   if (figure) {
     const std::string& shown = Field(*figure, 1);
-    if (shown.starts_with("bf1943:")) {
-      const size_t a = shown.find(':', 7), b = a == std::string::npos ? a : shown.find(':', a + 1);
-      const int side = a == std::string::npos ? 1 : Int(shown.substr(7, a - 7));
-      const int sign = b == std::string::npos ? 0 : Int(shown.substr(a + 1));
-      Draw1943Figure(c, side, sign, 1006, 108, 208, 456);
-    } else {
-      c.Picture(shown, 1006, 108, 208, 456, 255, true);
-    }
+    c.Picture(shown, 1006, 108, 208, 456, 255, true);
   }
   constexpr float bx = 1010, by = 576, bw = look::kRight - bx, bh = 40;
   look::Plate(s, bx, by, bw, bh, true, !c.Over(bx, by, bw, bh), true);
@@ -794,14 +750,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   DrawCredits(c, credits, io.DeltaTime);
   if (figure && !loadout) {
     const std::string& shown = Field(*figure, 1);
-    if (shown.starts_with("bf1943:")) {
-      const size_t a = shown.find(':', 7), b = a == std::string::npos ? a : shown.find(':', a + 1);
-      const int side = a == std::string::npos ? 1 : Int(shown.substr(7, a - 7));
-      const int sign = b == std::string::npos ? 0 : Int(shown.substr(a + 1));
-      Draw1943Figure(c, side, sign, 1006, 112, 208, 512);
-    } else {
-      c.Picture(shown, 1006, 112, 208, 512, 255, true);
-    }
+    c.Picture(shown, 1006, 112, 208, 512, 255, true);
   }
 
   constexpr float kGap = 22, kButton = 40;

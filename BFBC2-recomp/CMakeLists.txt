@@ -197,6 +197,7 @@ if(WIN32)
     # The icon (made from BFBC2.png). SDL gives the window the program's first icon.
     configure_file(src/bfbc2.rc.in "${CMAKE_CURRENT_BINARY_DIR}/bfbc2.rc" @ONLY)
     target_sources(bfbc2_recomp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/bfbc2.rc")
+    target_link_libraries(bfbc2_recomp PRIVATE windowscodecs ole32)
 endif()
 
 # The game's files' page (bfbc2_install.cpp) tells by these whether a player's programs are the ones that this build was

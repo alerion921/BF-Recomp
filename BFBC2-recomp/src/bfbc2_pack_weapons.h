@@ -13,6 +13,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace bfbc2::pack_weapons {
 
@@ -195,6 +196,47 @@ inline std::string PictureFor(std::string_view id) {
   if (const Weapon* weapon = Find(id)) return Picture(*weapon);
   if (const Alias* alias = FindAlias(id)) return std::string(alias->picture);
   return {};
+}
+
+// SoldierEntityData.Weapons holds asset names, unlike the catalog ids in
+// the native menu. Keep this mapping local to the hosted equipment display.
+inline std::pair<std::string, std::string> Carried(std::string_view asset) {
+  if (asset.empty()) return {"None", {}};
+  static constexpr std::pair<std::string_view, std::string_view> converted[] = {
+      {"bf1943_springfield", "m1903"}, {"bf1943_nambupistol", "Nambu"},
+      {"bf1943_m18jap", "M18"}, {"bf1943_m1garandgrenade", "US_riflegrenade"},
+      {"bf1943_type5grenade", "JAP_riflegrenade"}, {"bf1943_wrench", "Wrench_US"},
+      {"bf1943_expack", "Expack_US"}, {"bf1943_longknife", "US_LongKnife"},
+      {"bf1943_bayonetjp", "JAP_Bayonet"}, {"bf1943_bayonetus", "US_Bayonet"},
+      {"bf1943_pineapple", "US_Pineapple"}, {"bf1943_type97", "JAP_Type97"}};
+  for (const auto& [path, key] : converted) {
+    if (asset == path) return {Name(key), PictureFor(key)};
+  }
+  struct Icon { std::string_view id, name, file; };
+  static constexpr Icon weapons[] = {
+      {"ru_rgl_aek971", "AEK-971", "aek971"}, {"ul_rif_hk416", "M416", "hk416"},
+      {"mec_rgl_steyraug", "AUG", "aug"}, {"ru_shg_saiga12", "Saiga 12", "saiga12"},
+      {"us_shg_remington870mcs", "870MCS", "870mcs"}, {"mec_shg_toz194", "TOZ-194", "toz194"},
+      {"us_sni_m24", "M24", "m24"}, {"ru_sni_sv98", "SV98", "sv98"}, {"mec_sni_gol", "GOL", "gol"},
+      {"us_hg_m9beretta", "M9", "m9beretta"}, {"ru_hg_mp443grach", "MP-443", "mp443grach"},
+      {"mec_hg_mp412rex", "MP-412", "mp412rex"}, {"ru_rif_aks74u", "AKS-74U", "aks74u"},
+      {"ul_rif_fnscarl", "SCAR-L", "fnscarl"}, {"mec_rif_9a91", "9A-91", "9a91"},
+      {"ul_lmg_fnminimi", "M249", "m249fnminimi"}, {"ru_lmg_pkm", "PKM", "pkm"},
+      {"mec_lmg_qjy88", "QJY-88", "qjy88"}};
+  static constexpr Icon items[] = {
+      {"ru_rgl_gp30", "GP-30", "gl_frag"}, {"ul_rgl_hk416", "40mm GL", "gl_frag"},
+      {"mec_rgl_m203", "M203", "gl_frag"}, {"ru_at_rpg7", "RPG-7", "rpg7"},
+      {"us_at_m136", "M136", "m136"}, {"mec_at_carlgustaf", "M2 CG", "carlgustaf"},
+      {"motionsensor", "Sensor", "motionsensor"}, {"tracerdartgun", "Tracer dart", "tracerdartgun"},
+      {"powertool", "Repair tool", "powertool"}, {"medkit", "Medkit", "medkit"},
+      {"knife", "Knife", "knife"}, {"handgrenade", "Grenade", "grenade"},
+      {"c4_explosives", "C4", "c4"}, {"at_mine", "Mine", "atmine"}};
+  for (const auto& w : weapons)
+    if (asset == w.id) return {std::string(w.name), "awards/images/weapons/size2/" + std::string(w.file)};
+  for (const auto& w : items)
+    if (asset == w.id) return {std::string(w.name), "awards/images/items/size2/" + std::string(w.file)};
+  const std::string name = Name(asset);
+  return {name.empty() ? std::string(asset) : name, PictureFor(asset)};
 }
 
 }  // namespace bfbc2::pack_weapons

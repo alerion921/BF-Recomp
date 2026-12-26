@@ -22,6 +22,13 @@ $starter = 'BFBC2-recomp/out/build/win-amd64-release/starter/BFBC2Remastered.exe
 $zip = Join-Path $ship 'BFBC2-Remastered.zip'
 $utf8 = New-Object Text.UTF8Encoding($false)
 
+# Original menu artwork embedded by bfbc2.rc.in. Only these two reviewed
+# files are allowed through the picture checks, including after copying.
+$portraits = @{
+    'BFBC2-recomp/src/kit_1943.png' = 'B26B47B577E39A784678C809D1410F0483B71F769125AB9EF9B833ECE1B8EE15'
+    'BFBC2-recomp/src/kit_bc1.png' = 'D7A8D87AA3FAC4AE661DE11EA5BD68851DA833FBBFB744099AF93B13BACED0F2'
+}
+
 # What goes along: files (from, to), then folders. Everything else stays; a new folder is added here on purpose.
 $files = @(
     @('Launcher/setup.js', 'Setup/setup.js'),
@@ -99,6 +106,14 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $root 'BFBC2-recomp/CMakeLists.txt'))) { throw 'Start this from the BF-Recomp folder.' }
     $exe = Join-Path $root $starter
     if (-not (Test-Path -LiteralPath $exe)) { throw 'Build Bad Company 2 in the launcher first: that makes the BFBC2Remastered.exe to send as well.' }
+    foreach ($asset in $portraits.Keys) {
+        $source = Join-Path $root $asset
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing menu portrait sheet: $asset" }
+        if (((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $portraits[$asset]) {
+            throw "Unexpected menu artwork: $asset. Check the file before releasing."
+        }
+    }
     foreach ($part in 'bfbc2_starter.cpp', 'bfbc2_form.cpp', 'bfbc2_menu_stage.cpp') {
         if ((Get-Item -LiteralPath (Join-Path $root "BFBC2-recomp/src/$part")).LastWriteTimeUtc -gt (Get-Item -LiteralPath $exe).LastWriteTimeUtc) {
             throw "$part is newer than the last build. Build Bad Company 2 in the launcher first."
@@ -115,7 +130,7 @@ try {
     foreach ($folder in $folders) {
         foreach ($f in @(Under $folder)) {
             $name = [IO.Path]::GetFileName($f)
-            if (($named -ccontains $name) -or ($kinds -contains [IO.Path]::GetExtension($f))) { Copy-One $f '' } else { $left += $f }
+            if ($portraits.ContainsKey($f) -or ($named -ccontains $name) -or ($kinds -contains [IO.Path]::GetExtension($f))) { Copy-One $f '' } else { $left += $f }
         }
     }
     foreach ($f in $files) { Copy-One $f[0] $f[1] }
@@ -171,10 +186,16 @@ try {
     [IO.File]::WriteAllText((Join-Path $data 'Setup/version.txt'), (Get-FileHash -LiteralPath $list -Algorithm SHA256).Hash.ToLowerInvariant() + "`n", $utf8)
 
     Write-Host '  [3/4] Checking that nothing of the game is in it...'
+    foreach ($asset in $portraits.Keys) {
+        if ((Get-FileHash -LiteralPath (Join-Path $data $asset) -Algorithm SHA256).Hash -ne $portraits[$asset]) {
+            throw "Missing or changed menu artwork in the release: $asset"
+        }
+    }
     $bad = @(); $size = 0; $count = 0
     foreach ($file in Get-ChildItem -LiteralPath $out -Recurse -File -Force) {
         $count++; $size += $file.Length
         $short = $file.FullName.Substring($out.Length + 1)
+        if ($short.StartsWith('data\') -and $portraits.ContainsKey($short.Substring(5).Replace('\', '/'))) { continue }
         if ($short -eq 'data\Setup\node.exe') { continue }  # signed, from nodejs.org
         if ($short -eq 'BFBC2Remastered.exe') {
             # The starter, not the game: small, and with none of the game's or the SDK's libraries.

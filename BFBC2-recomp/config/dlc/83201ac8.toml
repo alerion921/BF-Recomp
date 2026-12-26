@@ -239,6 +239,32 @@ name = "Bfbc2EffectsTick"
 registers = ["ctx"]
 jump_address_on_true = 0x82CE93DC
 
+# Hosted armories. Skip a missing sound before inserting its wrapper into the
+# mixer's list. The destination increments the index of this sound only.
+[[midasm_hook]]
+address = 0x8339734C
+name = "Bfbc2SkipMissingHostSound"
+registers = ["ctx"]
+jump_address_on_true = 0x833974E8
+after_instruction = false
+
+# A failed voice allocation can also leave a wrapper without a handle.
+# Advance to the next voice without querying its active bit or gain.
+[[midasm_hook]]
+address = 0x833882C4
+name = "Bfbc2EmptyHostVoice"
+registers = ["r3"]
+jump_address_on_true = 0x833882F8
+after_instruction = false
+
+# A hit with neither an entity nor material uses the no-target return.
+[[midasm_hook]]
+address = 0x82E4E5E4
+name = "Bfbc2EmptyHostHit"
+registers = ["r11"]
+jump_address_on_true = 0x82E4E51C
+after_instruction = false
+
 # Interface updates (r11) since the Onslaught clock was last sent to the HUD.
 [[midasm_hook]]
 address = 0x82D9C938

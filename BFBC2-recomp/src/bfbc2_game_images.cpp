@@ -14,6 +14,15 @@
 #include <unordered_map>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+#endif
+
 #include <imgui_internal.h>
 #include <rex/logging.h>
 
@@ -34,6 +43,7 @@ struct Pixels {
 };
 
 std::unordered_map<std::string, Source> g_sources;  // written before g_ready
+std::unordered_map<std::string, Pixels> g_portraits;  // image worker only
 std::atomic<bool> g_ready{false};
 
 std::mutex g_mutex;
@@ -145,7 +155,47 @@ void Halve(Pixels& p) {
   p = {w, h, std::move(half)};
 }
 
+#ifdef _WIN32
+// The converted games have no kitselection pictures in ondemand_awards.
+// Decode the original portrait sheets on the image worker and use the
+// normal texture upload queue. Rows are factions, columns are classes.
+void Portraits(int resource, const char* family, int columns) {
+  using Microsoft::WRL::ComPtr;
+  const auto module = GetModuleHandleW(nullptr);
+  const auto info = FindResourceW(module, MAKEINTRESOURCEW(resource), MAKEINTRESOURCEW(10));
+  if (!info) return;
+  auto* bytes = static_cast<BYTE*>(LockResource(LoadResource(module, info)));
+  ComPtr<IWICImagingFactory> factory;
+  ComPtr<IWICStream> stream;
+  ComPtr<IWICBitmapDecoder> decoder;
+  ComPtr<IWICBitmapFrameDecode> frame;
+  ComPtr<IWICFormatConverter> rgba;
+  UINT width = 0, height = 0;
+  if (!bytes || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+      FAILED(factory->CreateStream(&stream)) || FAILED(stream->InitializeFromMemory(bytes, SizeofResource(module, info))) ||
+      FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) ||
+      FAILED(decoder->GetFrame(0, &frame)) || FAILED(factory->CreateFormatConverter(&rgba)) ||
+      FAILED(rgba->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0,
+                              WICBitmapPaletteTypeCustom)) || FAILED(rgba->GetSize(&width, &height))) {
+    REXLOG_WARN("[GameImages] cannot decode {} portraits", family);
+    return;
+  }
+  for (int i = 0; i < columns * 2; ++i) {
+    const int col = i % columns, left = int(width) * col / columns;
+    WICRect cell{left, int(height / 2) * (i / columns), int(width) * (col + 1) / columns - left, int(height / 2)};
+    Pixels p{cell.Width, cell.Height, {}};
+    p.rgba.resize(size_t(p.width) * p.height * 4);
+    if (FAILED(rgba->CopyPixels(&cell, UINT(p.width * 4), UINT(p.rgba.size()), p.rgba.data()))) continue;
+    Crop(p);
+    const std::string key = std::string("hostkits/") + family + "/" + std::to_string(i);
+    g_sources.emplace(key, Source{});
+    g_portraits.emplace(key, std::move(p));
+  }
+}
+#endif
+
 Pixels Read(const std::string& name) {
+  if (auto portrait = g_portraits.extract(name); !portrait.empty()) return std::move(portrait.mapped());
   Pixels out;
   const auto it = g_sources.find(name);
   if (it == g_sources.end()) return out;
@@ -171,6 +221,13 @@ Pixels Read(const std::string& name) {
 }
 
 void Work(const std::vector<std::filesystem::path>& archives) {
+#ifdef _WIN32
+  if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+    Portraits(201, "bc1", 5);
+    Portraits(202, "bf1943", 3);
+    CoUninitialize();
+  }
+#endif
   for (const auto& path : archives) {
     FbrbArchive archive;
     std::string error;

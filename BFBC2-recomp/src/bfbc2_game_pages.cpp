@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "bfbc2_game_ui.h"
+#include "bfbc2_host_kits.h"
 #include "bfbc2_kits.h"
 #include "bfbc2_pack_weapons.h"
 #include "bfbc2_progression.h"
@@ -1029,8 +1030,16 @@ struct Builder {
     return 1;
   }
 
-  std::string KitFigure(std::string_view name, int raw, int count, std::string_view set, bool vietnam, int side) {
+  std::string KitFigure(std::string_view name, int raw, int count, std::string_view set, bool vietnam, int side,
+                        const std::string& soldier) {
     const int sign = std::max(kits::SignFor(name, raw, set, vietnam, count), 0);
+    // The map faction and the kit's actual army can differ. Use the team's
+    // soldier asset in preference to the faction from the loading screen.
+    if (!soldier.empty()) {
+      side = soldier.find("/ru/") != std::string::npos || soldier.find("/bc1_ru/") != std::string::npos ||
+             soldier.find("/bc1_mec/") != std::string::npos || soldier.find("/jp/") != std::string::npos ||
+             soldier.find("/nam_nva/") != std::string::npos ? 2 : 1;
+    }
     const auto class_for = [](int value) -> const char* {
       switch (value) {
         case kits::kAssault: return "assault";
@@ -1046,12 +1055,11 @@ struct Builder {
       return std::string("awards/images/kitselection/vietnam/") + (side == 2 ? "vc" : "us") + "_" + class_for(sign);
     }
     if (kits::Is1943Kit(raw, count, set, vietnam)) {
-      // There is no Battlefield 1943 kitselection art in the installed bundles; the loadout draws its own 1943 card
-      // instead of showing a Bad Company soldier.
-      return std::string("bf1943:") + (side == 2 ? "2" : "1") + ":" + std::to_string(sign);
+      const int col = sign == kits::kSupport ? 0 : sign == kits::kAssault ? 1 : 2;
+      return "hostkits/bf1943/" + std::to_string((side == 2 ? 3 : 0) + col);
     }
     if (kits::IsBC1Kit(raw, count, set)) {
-      return std::string("awards/images/kitselection/") + (side == 2 ? "rus" : "us") + "_" + class_for(sign) + "_desert";
+      return "hostkits/bc1/" + std::to_string((side == 1 ? 0 : 5) + sign);
     }
     if (const std::string native = KitImage(name); !native.empty()) return native;
     const bool upgrade = (raw & 1) != 0;
@@ -1078,18 +1086,59 @@ struct Builder {
         if (raw >= team_total) team_total = raw + 1;
       }
     }
+    host_kits::Kit carried;
+    bool show_carried = false;
     if (!crate) {
       out.Line({"loadout"});
       nav.slots = owner;
       const int count = int(apt.Length(apt.Member(apt.At(slots, 0), "_data")));
       const int total = team_total > 0 ? team_total : count;
       if (const uint32_t row = Chosen(apt.At(slots, 0))) {
-        const std::string figure = KitFigure(Text(apt, row, 0), int(Value(apt, row, 1)), total, set, vietnam, TeamSide());
+        const int raw = int(Value(apt, row, 1));
+        if (Hosted()) {
+          const auto& host = GameUiBridge()->hosting;
+          const int team = int(apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 0));
+          const int loading = int(apt.Number(apt.At(apt.Member(game, "loadingFaction"), 2), 0));
+          const int side = team >= 1 && team <= 4 ? team : loading;
+          const auto session = host.session.load();
+          const int round = host.round.load();
+          carried = host_kits::Selected(session, round, side, raw);
+          if (carried.soldier.empty() && (side < 1 || side > 4)) {
+            // Before team assignment the loading movie may expose only
+            // the faction. Attackers are not always the US team.
+            const bool us = TeamSide() == 1;
+            for (int t : {1, 2}) {
+              auto candidate = host_kits::Selected(session, round, t, raw);
+              if (candidate.soldier.empty()) continue;
+              const bool american = candidate.soldier.find("/us/") != std::string::npos ||
+                                    candidate.soldier.find("_us/") != std::string::npos;
+              if (american == us) {
+                carried = std::move(candidate);
+                break;
+              }
+            }
+          }
+          show_carried = !carried.soldier.empty() &&
+                         (kits::Is1943Kit(raw, total, set, vietnam) || kits::IsBC1Kit(raw, total, set) ||
+                          kits::IsVietnamKit(raw, total, set, vietnam));
+        }
+        const std::string figure = KitFigure(Text(apt, row, 0), raw, total, set, vietnam, TeamSide(), carried.soldier);
         if (!figure.empty()) out.Line({"figure", figure});
       }
     }
     nav.focus = int(apt.Number(owner, "curSlot", 0));
-    for (int c = 0; c < columns; ++c) {
+    // Keep all native lists selectable. Empty unlock lists describe fixed
+    // gear, not missing weapons. Never send a synthetic row to dice.KitMenu.
+    for (int c = 0; c < (show_carried ? std::max(columns, 7) : columns); ++c) {
+      if (show_carried && c > 0 && c <= 6 &&
+          (c >= columns || apt.Length(apt.Member(apt.At(slots, c), "_data")) == 0)) {
+        static constexpr int places[] = {0, 0, 1, 2, 5, 7, 8};
+        static constexpr const char* labels[] = {"", "Primary", "Secondary", "Gadget", "Tool", "Melee", "Grenade"};
+        const auto [name, picture] = pack_weapons::Carried(carried.weapons[places[c]]);
+        out.List(c, labels[c], false, 1.f, {});
+        out.Row(0, "sf", {name, picture});
+        continue;
+      }
       const uint32_t slot = apt.At(slots, c), data = apt.Member(slot, "_data");
       const int kit_count = int(apt.Length(data));
       const int selected = int(apt.Number(slot, "_cur_sel", 0));
@@ -1099,7 +1148,7 @@ struct Builder {
       rows.off.assign(size_t(apt.Length(data)), false);
       if (apt.Length(data) < 1) continue;
       std::string title = crate ? apt.Caption(apt.Member(owner, c ? "rheader" : "lheader")) : c ? apt.Caption(apt.At(heads, c)) : "@PC_KIT";
-      out.List(c, title, c == nav.focus, c || crate ? 1.f : 1.15f, {});
+      out.List(c, title, c == nav.focus, c || crate ? 1.f : set == "all" ? 1.55f : 1.15f, {});
       if (const uint32_t row = apt.At(data, selected)) {
         const std::string id = crate ? Text(apt, row, 0) : c ? Text(apt, row, 4) : std::string();
         if (crate || c) out.Line({"top", WeaponPicture(id), WeaponName(id)});
@@ -1134,7 +1183,15 @@ struct Builder {
         out.Line({"below"});
         out.Panel(kits::WithGame(name, kit, total, set, vietnam));
         out.Line({"text", kits::DescriptionKey(name, kit, set, vietnam, total)});
-        if (const std::string contents = kits::KitContents(name, kit, total, set, vietnam); !contents.empty()) {
+        if (show_carried) {
+          std::string gear;
+          for (int slot : {0, 1, 2, 5, 7, 8}) {
+            if (carried.weapons[slot].empty()) continue;
+            if (!gear.empty()) gear += ", ";
+            gear += pack_weapons::Carried(carried.weapons[slot]).first;
+          }
+          if (!gear.empty()) out.Line({"text", gear});
+        } else if (const std::string contents = kits::KitContents(name, kit, total, set, vietnam); !contents.empty()) {
           out.Line({"text", contents});
         }
       }
