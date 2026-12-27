@@ -214,6 +214,39 @@ bool Bfbc2EmptyHostVoice(PPCRegister& handle) {
   return !handle.u32 && HostedMatch();
 }
 
+// TU6 82B9ECE0 constructs the DBX reader in place at r31+36 and caches
+// that pointer at +14520. Successful parses return that same reader.
+// On a null reload, accept only an intact binary reader whose root points
+// back to it. Never substitute an empty partition or bypass the parser.
+void Bfbc2HostedBf3Reader(PPCRegister& reader, PPCRegister& owner, PPCRegister& stream) {
+  if (reader.u32 || !HostedMatch()) return;
+  const auto& host = bfbc2::GameUiBridge()->hosting;
+  const int index = host.map;
+  if (host.difficulty.load() >= 0 || index < 0 || index >= host.map_count || index >= 32 ||
+      (std::strncmp(host.maps[index], "BF3_", 4) && std::strncmp(host.maps[index], "bf3_", 4))) return;
+  if (owner.u32 < 0x10000 || owner.u32 > UINT32_MAX - 14524) return;
+  // Same inline / heap stream name selection as 82B9ED1C.
+  char name[192]{};
+  uint32_t address = AudioWord(stream.u32 + 72);
+  if (!address) address = stream.u32 + 8;
+  for (size_t i = 0; i + 1 < sizeof(name); ++i) {
+    const uint32_t at = address + uint32_t(i);
+    const uint32_t ch = (AudioWord(at & ~3u) >> (24 - 8 * (at & 3))) & 255;
+    if (ch < 32 || ch > 126) break;
+    name[i] = static_cast<char>(ch);
+  }
+  const uint32_t embedded = owner.u32 + 36;
+  const uint32_t root = AudioWord(embedded + 16);
+  const uint32_t format = AudioWord(embedded + 28);
+  if ((format != 1 && format != 2) || !root || AudioWord(root) != embedded ||
+      !AudioWord(root + 16) || !AudioStore(owner.u32 + 14520, embedded)) {
+    REXLOG_WARN("[BF3] Invalid DBX reader for {} owner={:#x} root={:#x} format={}", name, owner.u32, root, format);
+    return;
+  }
+  reader.u64 = embedded;
+  REXLOG_WARN("[BF3] Restored embedded DBX reader {:#x} at 82B9ED58 for {}", embedded, name);
+}
+
 // TU6 82EDE2DC loads the section's draw data from r30+76. The submit
 // helper assumes it is present and reads r4+20 after advancing its arena.
 // Skip the call before allocation, but still pop the state pushed at 82EDE2D4.
@@ -221,10 +254,10 @@ bool Bfbc2MissingArmoryDraw(PPCRegister& data, PPCRegister& section) {
   if (data.u32) return false;
   const auto* bridge = bfbc2::GameUiBridge();
   if (!bridge || bridge->kit_set.load(std::memory_order_relaxed) != 4) return false;
-  static std::once_flag report;
-  std::call_once(report, [&] {
-    REXLOG_WARN("[Armory] Skipped empty draw data for mixed kit section {} at 82EDE2E0", section.u32);
-  });
+  static std::atomic<uint32_t> missing{0};
+  const auto count = missing.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (count <= 4 || (count & (count - 1)) == 0)
+    REXLOG_WARN("[Armory] Skipped empty draw data for mixed kit section {} at 82EDE2E0 (total {})", section.u32, count);
   return true;
 }
 

@@ -237,7 +237,12 @@ struct Match {
   std::unordered_map<uint32_t, Ride::Kind> kinds;     // by a vehicle's data
   std::unordered_map<uint32_t, float> whole;          // the same
   std::unordered_map<uint32_t, double> banned;        // vehicles that did not get on, until when
-  struct Launch { double check = 0; float height = 0; bool tried = false, reported = false; };
+  struct Launch {
+    double check = 0, retry = 0;
+    float height = 0;
+    int scans = 0;
+    bool released = false, reported = false;
+  };
   std::unordered_map<uint32_t, Launch> launches;
   struct Past {
     Vec at;
@@ -1222,6 +1227,14 @@ const Goal* ChooseGoal(const Bot& bot, const Vec& from) {
     for (const Goal& goal : g_match.goals)
       if (goal.entity == bot.ordered) return &goal;
   }
+  // Attackers close to a live charge cover it while others move to arm the next.
+  for (const Goal& goal : g_match.goals) {
+    if (goal.kind != Goal::kDisarm || goal.interaction_team == bot.team || Flat(from, goal.at) > 24) continue;
+    const auto guards = std::ranges::count_if(g_bots, [&](const Bot& other) {
+      return &other != &bot && other.team == bot.team && other.state == Bot::kAlive && other.goal_entity == goal.entity;
+    });
+    if (guards < 2) return &goal;
+  }
   const Goal* best = nullptr;
   float least = std::numeric_limits<float>::max();
   for (const Goal& goal : g_match.goals) {
@@ -1566,14 +1579,14 @@ void NewGoal(Bot& bot) {
     bot.hold = goal->hold;
     if (!bot.work) {
       // Around it.
-      const float angle = Random(-kPi, kPi), far = goal->kind == Goal::kFlag ? Random(0, 2) : Random(4, 22);
+      const float angle = Random(-kPi, kPi), far = goal->kind == Goal::kFlag ? Random(0, 2) : Random(4, goal->kind == Goal::kDisarm ? 9.f : 22.f);
       bot.goal.x += std::sin(angle) * far;
       bot.goal.z += std::cos(angle) * far;
       // At a flag it stays until that is its side's.
       if (left < 25 && goal->kind != Goal::kFlag) bot.goal_until = g_now + Random(5, 12);
     }
     bot.step_again = g_now + Random(2, 5);
-    if (!bot.work || left > 65) FindRide(bot, left);
+    if (!bot.work || (goal->kind == Goal::kArm && left > 65)) FindRide(bot, left);
     return;
   }
   // Nothing to take: where the nearest enemy is.
@@ -2958,15 +2971,17 @@ void Live(Bot& bot, const Someone& self) {
     bot.step_again = g_now + Random(2, 5);
     const auto goal = std::ranges::find(g_match.goals, bot.goal_entity, &Goal::entity);
     if (goal != g_match.goals.end()) {
-      const float angle = Random(-kPi, kPi), far = goal->kind == Goal::kFlag ? Random(1, bot.defends ? 5.f : 2.5f) : Random(4, 20);
+      const float angle = Random(-kPi, kPi), far = goal->kind == Goal::kFlag ? Random(1, bot.defends ? 5.f : 2.5f) : Random(4, goal->kind == Goal::kDisarm ? 9.f : 20.f);
       bot.goal = {goal->at.x + std::sin(angle) * far, goal->at.y, goal->at.z + std::cos(angle) * far};
       NewWay(bot);
     }
   }
-  const bool helps = !holding_flag && Help(bot, visible && enemy_far < 45, left);
+  const bool rush_priority = bot.goal_entity && bot.goal_kind != Goal::kFlag &&
+      (bot.goal_kind == Goal::kDisarm || (bot.work && left < 30));
+  const bool helps = !holding_flag && !rush_priority && Help(bot, visible && enemy_far < 45, left);
   if (Word(bot.player + kVehicle)) return Push(bot, {});  // it sits now
   if (helps) walks = false;
-  if (!holding_flag) Hunt(bot);
+  if (!holding_flag && !rush_priority) Hunt(bot);
   Input input;
   float want_yaw = bot.yaw, want_pitch = 0;
   bool fire = false;
@@ -2990,8 +3005,8 @@ void Live(Bot& bot, const Someone& self) {
   if (bot.work && g_now < bot.reposition_until) {
     heading = bot.escape;
     walks = true;
-  } else if (bot.work && left < 1.55f && std::abs(bot.goal.y - bot.at.y) < 2.2f &&
-             (bot.work_since || !visible || enemy_far > 4)) {
+  } else if (bot.work && left < 1.65f && Far(bot.at, bot.goal) < 1.95f &&
+             (bot.work_since || bot.goal_kind == Goal::kDisarm || !visible || enemy_far > 4)) {
     working = true;
     walks = false;
     want_yaw = -Heading(bot.at, bot.goal);
@@ -3348,7 +3363,12 @@ void FindGoals() {
     // TU6 GameInteractionEntityData (8357A0D0): TeamId, HoldToInteractTime,
     // InteractionEntityType. Converted maps can reverse the attacking side.
     const auto data = Word(entity + 0xC);
-    const uint32_t kind = Word(data + 0xAC);
+    if (!data) continue;
+    uint32_t kind = Word(data + 0xAC);
+    // Converted Rush stations also retain their explicit Arm / Defuse names.
+    const auto name = Small(Text(data + 0xC));
+    if (name == "arm") kind = 2;
+    else if (name == "defuse") kind = 3;
     if (kind != 2 && kind != 3) continue;
     charges = true;
     if (!Active(entity)) continue;
@@ -3357,6 +3377,13 @@ void FindGoals() {
     const int team = side == 1 || side == 2 ? int(side) : (kind == 2 ? 1 : 2);
     m.goals.push_back({kind == 2 ? Goal::kArm : Goal::kDisarm, entity, Place(entity), 0, team,
                        hold > 0 && hold <= 15 ? hold : (kind == 2 ? 2.f : 5.f)});
+  }
+  if (charges && !m.logged_flags && !m.goals.empty() && g_now - m.began > 5) {
+    m.logged_flags = true;
+    for (const auto& goal : m.goals)
+      REXLOG_INFO("[Bots] Rush active {} team {} at {:.1f} {:.1f} {:.1f}, hold {:.1f}s",
+                  goal.kind == Goal::kArm ? "arm" : "defuse", goal.interaction_team,
+                  goal.at.x, goal.at.y, goal.at.z, goal.hold);
   }
   if (!charges || (m.carrier && m.goals.empty())) {  // the flags of such a match are only the two bases
     for (const uint32_t entity : All(kFlagClass)) {
@@ -3442,9 +3469,12 @@ void CheckLaunches(bool wake) {
       launch.reported = true;
       REXLOG_INFO("[Carrier] occupied hull height {:.1f} -> {:.1f}", launch.height, ride.at.y);
     }
-    if (launch.tried || g_now < launch.check) continue;
-    launch.tried = true;
+    // The static list can still be streaming on the first seat update.
+    // Retry lookup only, never destroy the same support twice per boarding.
+    if (launch.released || launch.scans >= 3 || g_now < launch.check || g_now < launch.retry) continue;
     if (ride.at.y < launch.height - 0.5f) continue;
+    ++launch.scans;
+    launch.retry = g_now + 0.8;
     // Static lists can be much larger than the dynamic entity lists.
     const auto lists = Word(Word(Word(g_match.context + 4) + 4) + 0x30A4);
     if (!lists) continue;
@@ -3462,7 +3492,10 @@ void CheckLaunches(bool wake) {
       shell = model;
       break;
     }
-    if (shell) Call(&sub_82E39DA8, {shell, 0});
+    if (shell) {
+      launch.released = true;
+      Call(&sub_82E39DA8, {shell, 0});
+    }
     REXLOG_INFO("[Carrier] occupied LCVP at {:.1f} {:.1f} {:.1f}: {}", ride.at.x, ride.at.y, ride.at.z,
                 shell ? "released support" : "no matching support");
   }
@@ -3604,7 +3637,7 @@ void SquadOrders() {
           std::ranges::any_of(g_match.goals, [&](const Goal& g) { return g.entity == order.goal; }))
         goal = order.goal;
     }
-    if (goal != bot.ordered) {
+    if (goal != bot.ordered && !bot.work_since) {
       bot.ordered = goal;
       bot.goal_entity = 0;
       bot.goal_until = 0;

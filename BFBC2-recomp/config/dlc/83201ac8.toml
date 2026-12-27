@@ -306,6 +306,13 @@ registers = ["r3"]
 jump_address_on_true = 0x833882F8
 after_instruction = false
 
+# Hosted BF3 only. Validate the embedded DBX reader before the partition call.
+[[midasm_hook]]
+address = 0x82B9ED58
+name = "Bfbc2HostedBf3Reader"
+registers = ["r3", "r31", "r30"]
+after_instruction = false
+
 # Missing section data in the combined armory. Keep the matching state
 # pop and loop increment, skipping only the submit that reads through null.
 [[midasm_hook]]

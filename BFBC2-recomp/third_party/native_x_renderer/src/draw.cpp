@@ -1226,9 +1226,18 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
       }
     }
   }
-  if (primitives.index_buffer_type == rg::PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {
-    const uint32_t index_bytes = primitives.host_index_format == xenos::IndexFormat::kInt16 ? 2u : 4u;
-    memory_->CheckGeometryRange(primitives.guest_index_base, primitives.host_draw_vertex_count * index_bytes);
+  // The translated vertex shader can fetch guest indices even when the host
+  // draws a converted or built-in index buffer. Check the source DMA span
+  // (same units as AddDrawRanges), never the expanded host vertex count.
+  using IndexSource = rg::PrimitiveProcessor::ProcessedIndexBufferType;
+  if (primitives.index_buffer_type == IndexSource::kGuestDMA ||
+      primitives.index_buffer_type == IndexSource::kHostBuiltinForDMA ||
+      primitives.index_buffer_type == IndexSource::kHostConverted) {
+    const auto dma = regs.Get<reg::VGT_DRAW_INITIATOR>();
+    if (dma.source_select == xenos::SourceSelect::kDMA) {
+      const uint32_t width = dma.index_size == xenos::IndexFormat::kInt16 ? 2u : 4u;
+      memory_->CheckGeometryRange(primitives.guest_index_base, uint32_t(dma.num_indices) * width);
+    }
   }
   // An inline draw's data, if the game reused its memory since the draw was captured (D71).
   for (const Copy& copy : copies) {
