@@ -866,8 +866,11 @@ struct Builder {
     for (int i = 0; i < apt.Length(squad); ++i) {
       const uint32_t mate = apt.At(squad, i);
       const std::string kit = Text(apt, mate, 1);
+      const auto name = Text(apt, mate, 0);
+      const bool local = Hosted() && GameUiBridge()->hosting.difficulty.load() < 0 &&
+                         name.find_first_not_of(" \t\r\n") == std::string::npos;
       out.Row(i, focus && i == selected ? "s" : "",
-              {Text(apt, mate, 0) + (Value(apt, mate, 2) != 0 ? "  *" : ""), kit.empty() ? std::string() : SquadKit(int(Value(apt, mate, 1)))});
+              {ScoreName(apt, mate, local) + (Value(apt, mate, 2) != 0 ? "  *" : ""), kit.empty() ? std::string() : SquadKit(int(Value(apt, mate, 1)))});
     }
     if (!apt.Length(squad)) out.Row(0, "d", {"@PC_NO_SQUAD"});
   }
@@ -912,6 +915,25 @@ struct Builder {
     const uint32_t display = apt.Path(owner, {"squadDisplay", "squad"});
     Members(1, Game("squad"), "@PC_YOUR_SQUAD", int(apt.Number(display, "curSel", 0)), members);
     nav.focus = members ? 1 : 0;
+    if (members && Hosted() && GameUiBridge()->hosting.difficulty.load() < 0) {
+      const auto squad = Game("squad");
+      const int at = int(apt.Number(display, "curSel", -1));
+      if (at >= 0 && at < apt.Length(squad)) {
+        const auto row = apt.At(squad, at);
+        const auto target = Text(apt, row, 0);
+        const auto profile = ReadSetting<std::string>("bfbc2.user_profile_name", "");
+        bool leader = apt.Number(Game("isSquadLeader"), 0) != 0;
+        for (int i = 0; i < apt.Length(squad); ++i) {
+          const auto member = apt.At(squad, i);
+          const auto who = Text(apt, member, 0);
+          if (who.empty() || who == profile) leader |= Value(apt, member, 2) != 0;
+        }
+        if (leader && !Value(apt, row, 2) && target.find_first_not_of(" \t") != std::string::npos && target != profile) {
+          nav.remove_mate = target;
+          out.Line({"prompt", std::to_string(apt::kRemoveMate), "Remove " + target + " from squad"});
+        }
+      }
+    }
     return true;
   }
 

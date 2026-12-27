@@ -580,8 +580,8 @@ bool RepairTankCoax(DbxDocument& doc) {
   return true;
 }
 
-// Carrier boats rest on an invisible support. Bypass only the BF1943
-// occupant-input relay, preserving the map's drop, sound and respawn logic.
+// Carrier boats rest on an invisible support. Bypass the BF1943
+// input and trigger relays, preserving the map's drop, sound and respawn logic.
 int RepairBoatLaunch(DbxDocument& doc) {
   const auto field = [&](uint32_t parent, const char* name) {
     return parent < doc.nodes.size() ? DbxFieldIndex(doc, doc.nodes[parent], name) : UINT32_MAX;
@@ -609,19 +609,33 @@ int RepairBoatLaunch(DbxDocument& doc) {
     if (event(link, "SourceEvent") == "OnOccupantInputTriggered" && event(link, "TargetEvent") == "Trigger")
       launches.emplace(ref(link, "Source"), link);
   }
-  std::unordered_set<uint32_t> replaced;
+  // Reuse both existing outputs. The BF1943 multiple trigger is not
+  // required by BC2. Leave OnDestroy -> delay -> Heal intact for respawns.
+  std::unordered_map<std::string, uint32_t> entries;
   for (auto link : links->children) {
     if (event(link, "SourceEvent") != "OnPlayerEnter" || event(link, "TargetEvent") != "StartOccupantInputCheck" ||
         !boats.contains(ref(link, "Source"))) continue;
     const auto it = launches.find(ref(link, "Target"));
-    if (it == launches.end()) continue;
-    const auto target = ref(it->second, "Target");
-    if (target.empty() || !DbxSetFieldText(doc, field(link, "TargetEvent"), "Name", "Trigger")) continue;
-    DbxSetAttr(doc, doc.nodes[field(link, "Target")], "ref", target);
-    replaced.insert(it->second);
+    if (it != launches.end()) entries.emplace(ref(it->second, "Target"), link);
   }
-  std::erase_if(links->children, [&](uint32_t link) { return replaced.contains(link); });
-  return int(replaced.size());
+  std::unordered_set<std::string> shells;
+  for (uint32_t i = 0; i < doc.nodes.size(); ++i)
+    if (ref(i, "ReferencedObject").find("/lcvp_shell/") != std::string::npos)
+      shells.insert(LowerText(DbxAttrText(doc, doc.nodes[i], "guid")));
+
+  std::unordered_set<uint32_t> retired;
+  for (auto link : links->children) {
+    const auto it = entries.find(ref(link, "Source"));
+    if (it == entries.end() || event(link, "SourceEvent") != "OnTrigger") continue;
+    const bool drop = event(link, "TargetEvent") == "Destroy" && shells.contains(ref(link, "Target"));
+    if (!drop && event(link, "TargetEvent") != "Start") continue;
+    if (!DbxSetFieldText(doc, field(link, "SourceEvent"), "Name", "OnPlayerEnter")) continue;
+    const auto boat = ref(it->second, "Source");
+    DbxSetAttr(doc, doc.nodes[field(link, "Source")], "ref", boat);
+    if (drop) retired.insert(it->second);
+  }
+  std::erase_if(links->children, [&](uint32_t link) { return retired.contains(link); });
+  return int(retired.size());
 }
 
 bool DbxSetFieldBytes(DbxDocument& document, uint32_t owner_index, std::string_view field_name,
@@ -1240,7 +1254,7 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
   };
   // Change when the overlay logic changes so old overlays are not reused.
   mix(id == "all" || id == "bf1943" || id == "vietnam" ? 20 : 18);
-  if (level_lower.starts_with("bf1943_")) mix_text("carrier-coax-2");
+  if (level_lower.starts_with("bf1943_")) mix_text("carrier-awake-4");
   mix(target_slots.size());
   mix_text(id);
   mix_text(level_lower);
@@ -1967,7 +1981,21 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
         REXLOG_WARN("[Armory] Cannot read vehicle data '{}': {}", key, why);
         return;
       }
-      const int changes = boats ? RepairBoatLaunch(doc) : int(RepairTankCoax(doc));
+      // The rack disappears under a stationary hull. Keep the LCVP
+      // simulating gravity even when the driver hasn't touched the throttle.
+      const bool hull = key.ends_with("/lcvp-landingcraft.dbx");
+      int changes = 0;
+      if (hull) {
+        for (auto& node : doc.nodes) {
+          if (DbxAttrText(doc, node, "name") != "UseStandStillSleep") continue;
+          if (auto* flag = std::get_if<DbxByteValue>(&node.value); flag && flag->value) {
+            flag->value = 0;
+            ++changes;
+          }
+        }
+      } else {
+        changes = boats ? RepairBoatLaunch(doc) : int(RepairTankCoax(doc));
+      }
       if (!changes) return;
       std::vector<uint8_t> bytes;
       if (!WriteDbx(doc, bytes, why)) {
@@ -1976,12 +2004,14 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
       }
       overlay[key] = AliasRef{row.slot, row.entry, entry.path};
       overlay_data[key] = std::move(bytes);
-      REXLOG_INFO("[Armory] {}: repaired {} {} in {}", level, changes, boats ? "carrier launches" : "coax binding", key);
+      REXLOG_INFO("[Armory] {}: repaired {} {} in {}", level, changes, hull ? "LCVP sleep setting" : boats ? "carrier launches" : "coax binding", key);
     };
     repair("objects/vehicles/beach/m4-sherman/m4-sherman_coax-mg_firing.dbx", false);
     repair("objects/vehicles/beach/type97-chiha/type97-chiha_coax-mg_firing.dbx", false);
-    if (level_lower == "bf1943_wake_island_s" || level_lower == "bf1943_iwo_jima_s")
+    if (level_lower == "bf1943_wake_island_s" || level_lower == "bf1943_iwo_jima_s") {
       repair("levels/" + level_lower + ".dbx", true);
+      repair("objects/vehicles/beach/lcvp-landingcraft/lcvp-landingcraft.dbx", false);
+    }
   }
 
   if (overlay.empty()) {

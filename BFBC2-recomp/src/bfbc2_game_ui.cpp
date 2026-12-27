@@ -57,6 +57,8 @@
 #include <windows.h>
 #endif
 
+namespace bfbc2 { void RemoveHostedMate(const std::string& target); }
+
 REX_EXTERN(sub_82CED8F0);
 REX_EXTERN(sub_82D70C40);
 REX_EXTERN(sub_82D70AD8);
@@ -411,7 +413,7 @@ struct State {
   int tab = -1;  // the tab to go to
   Clock::time_point tab_since{}, tab_step{};
   Clock::time_point built{};  // the page's sheet
-  std::string page_text, dialog_text, players;
+  std::string page_text, dialog_text, players, remove_mate;
   uint32_t typed = 0;  // what was taken of the form's text
   std::string level_page;  // as the last poll found them (pages::Place)
   bool browser = false;
@@ -1190,7 +1192,11 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
     case UiAction::kPrompt:
       if (bridge.dialog_sheet.version.load()) Answer(apt, ui, uint32_t(b));
       else if (place.in_level && (b == kPlayers || (b <= kRB && SocialKey(apt, place.common, b)))) ShowPlayers(apt, bridge, place.common);
-      else if (b == kCancelDeploy) CancelDeployment(apt, place.common);
+      else if (b == kRemoveMate && place.in_level) {
+        bfbc2::pages::Nav nav;
+        if (!bfbc2::pages::Build(apt, place, nav).empty() && !nav.remove_mate.empty() && nav.remove_mate == g.remove_mate)
+          bfbc2::RemoveHostedMate(nav.remove_mate);
+      } else if (b == kCancelDeploy) CancelDeployment(apt, place.common);
       else if (b == kSwapTeam) {
         const auto owner = apt.Member(place.common, "dpadVObj");
         if (!apt.Defined(apt.Member(owner, "splist"))) return;
@@ -1546,6 +1552,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       } else if (in_level ? !place.level_page.empty() && !start && !options_page : up && !main_up && !options_page) {
         bfbc2::pages::Nav nav;
         text = bfbc2::pages::Build(apt, place, nav);
+        g.remove_mate = nav.remove_mate;
         if (!nav.players.empty() && nav.players != g.players) {
           g.players = nav.players;
           while (bridge->match_lock.test_and_set(std::memory_order_acquire)) {}

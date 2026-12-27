@@ -56,6 +56,7 @@
 #endif
 
 namespace bfbc2 {
+void SaveBotNavigation();  // bfbc2_bots.cpp, server thread
 // The program's one (bfbc2_ui_bridge.h).
 UiBridge* GameUiBridge() {
 #ifdef _WIN32
@@ -491,6 +492,7 @@ REX_HOOK_RAW(sub_82C4C3D8) {
     // The end of a round; anything else that asks names its level.
     constexpr uint32_t kRoundEnd = 0x82E1A370;
     if (begin == end || uint32_t(ctx.lr) == kRoundEnd) {
+      if (bridge->hosting.difficulty.load() < 0) bfbc2::SaveBotNavigation();
       bfbc2::progression::RoundEnd();
       auto& hosting = bridge->hosting;
       hosting.map = (hosting.map + 1) % hosting.map_count;
