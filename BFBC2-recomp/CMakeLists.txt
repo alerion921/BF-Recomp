@@ -345,37 +345,6 @@ if(WIN32)
         shell32
     )
     target_compile_definitions(bfbc2_launcher PRIVATE UNICODE _UNICODE)
-
-    # starter/BFBC2Remastered.exe: what others get in place of the game (src/bfbc2_starter.cpp, Make-Release.bat). Nothing
-    # that is generated from the game's programs may be linked into it. It runs on its own: a static C++ runtime.
-    set(_bc2_imgui "${REXSDK_DIR}/thirdparty/imgui")
-    if(EXISTS "${_bc2_imgui}/backends/imgui_impl_dx11.cpp")
-        set(BC2_STARTER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/src/bfbc2.ico")
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../Launcher/icon.ico")
-            set(BC2_STARTER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../Launcher/icon.ico")
-        endif()
-        configure_file(src/bfbc2_starter.rc.in "${CMAKE_CURRENT_BINARY_DIR}/bfbc2_starter.rc" @ONLY)
-        add_executable(bfbc2_starter WIN32
-            src/bfbc2_starter.cpp
-            src/bfbc2_form.cpp
-            src/bfbc2_menu_stage.cpp
-            "${_bc2_imgui}/imgui.cpp"
-            "${_bc2_imgui}/imgui_draw.cpp"
-            "${_bc2_imgui}/imgui_tables.cpp"
-            "${_bc2_imgui}/imgui_widgets.cpp"
-            "${_bc2_imgui}/backends/imgui_impl_win32.cpp"
-            "${_bc2_imgui}/backends/imgui_impl_dx11.cpp"
-            "${CMAKE_CURRENT_BINARY_DIR}/bfbc2_starter.rc"
-        )
-        target_include_directories(bfbc2_starter PRIVATE src "${_bc2_imgui}" "${_bc2_imgui}/backends")
-        target_compile_definitions(bfbc2_starter PRIVATE UNICODE _UNICODE NDEBUG)
-        target_link_libraries(bfbc2_starter PRIVATE d3d11 d3dcompiler dxgi dwmapi gdi32 ole32 shell32 user32 uuid)
-        set_target_properties(bfbc2_starter PROPERTIES
-            OUTPUT_NAME BFBC2Remastered
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/starter"
-            MSVC_RUNTIME_LIBRARY MultiThreaded
-        )
-    endif()
 endif()
 
 if(WIN32 AND TARGET xxHash::xxhash)

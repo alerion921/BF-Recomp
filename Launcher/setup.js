@@ -15,6 +15,7 @@ const id = 'bfbc2';
 const [folder, ...rest] = process.argv.slice(2);
 if (!folder) { console.error('usage: node setup.js <folder> [--pipe] [--iso <file>] [--dlc <file>...] [--maps <folder>...]'); process.exit(2); }
 const root = path.resolve(folder);
+const workspace = path.relative(path.join(root, 'Launcher'), __dirname) === '';
 let source = null, into = null, pipe = false;
 const packages = [], maps = [];
 for (const a of rest) {
@@ -127,18 +128,23 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
 
 (async () => {
   const began = Date.now();
-  const mapsOnly = maps.length && !source && !packages.length && fs.existsSync(path.join(L.app, 'bfbc2_recomp.exe')) &&
+  const pending = path.join(L.dir, 'build.pending');
+  const current = workspace ? !fs.existsSync(pending) :
     fs.existsSync(version) && fs.existsSync(made) && fs.readFileSync(version, 'utf8').trim() &&
     fs.readFileSync(version, 'utf8').trim() === fs.readFileSync(made, 'utf8').trim();
+  const mapsOnly = maps.length && !source && !packages.length && current && fs.existsSync(path.join(L.app, 'bfbc2_recomp.exe'));
   for (const dir of maps) dlc.mapFolder(dir);
   if (!mapsOnly) {
     dropLocks();
-    takeSource();
+    if (!workspace) takeSource();
   }
   // Before anything is downloaded.
   const wrong = source && checkSource(id, source).error;
   if (wrong) throw new Error(wrong);
-  if (!mapsOnly) fs.rmSync(made, { force: true });
+  if (!mapsOnly) {
+    if (workspace) fs.writeFileSync(pending, 'Building game\n');
+    else fs.rmSync(made, { force: true });
+  }
   if (packages.length) {
     if (pipe) tell('S', 0, 0, 'Updates and DLC'); else console.log('\nUpdates and DLC');
     // The packages are unpacked with one of the tools.
@@ -159,9 +165,21 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
     await dlc.install(job, root, id, maps, { mapsOnly: true });
   }
   if (!mapsOnly) {
+    // A copied checkout can still point at another workspace's extracted disc.
+    // Preserve explicitly selected external folders and validate before rebinding.
+    if (workspace && !source) {
+      const old = games.loadState(root, id).data;
+      const managed = !old || /[\\/]Games[\\/]bfbc2[\\/]files[\\/]?$/i.test(old);
+      if (managed && old !== L.files && fs.existsSync(path.join(L.files, 'default.xex')) &&
+          game.checkData(L.files) === null) {
+        games.saveState(root, id, { data: L.files });
+        job.log('Using workspace game files in ' + L.files);
+      }
+    }
     await game.install(root, job, step, { source, jobs: 'auto' });
     fs.rmSync(unpacked, { force: true });
-    if (fs.existsSync(version)) fs.copyFileSync(version, made);
+    if (workspace) fs.rmSync(pending, { force: true });
+    else if (fs.existsSync(version)) fs.copyFileSync(version, made);
   }
   job.log(`Ready after ${Math.round((Date.now() - began) / 60000)} minutes.`);
   job.close();

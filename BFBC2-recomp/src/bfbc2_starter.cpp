@@ -1,4 +1,4 @@
-// BFBC2Remastered.exe as it is given to others: a program without any of the game in it (CMake target bfbc2_starter).
+// BFBC2Remastered.exe for the workspace and release ZIPs: a program without any of the game in it (CMake target bfbc2_starter).
 //
 // The real bfbc2_recomp.exe and its DLLs are translated from the game's own programs, so they cannot be passed on. This
 // one queues the disc, updates, DLC and map folders for Launcher/setup.js. After installation the library can start
@@ -105,6 +105,9 @@ fs::path ProgramFolder() {
 // ---- Where everything is
 
 struct Folders {
+  bool workspace = false;
+  fs::path setup() const { return data / (workspace ? "Launcher" : "Setup") / "setup.js"; }
+  fs::path node() const { return workspace ? data / "Tools" / "node" / "node.exe" : data / "Setup" / "node.exe"; }
   fs::path given;  // "data" as it came
   fs::path data;   // the one that is worked in: the same, or a short one on the same drive
   fs::path game() const { return data / "Games" / "bfbc2" / "app" / "bfbc2_recomp.exe"; }
@@ -120,7 +123,13 @@ bool GoodPlace(const fs::path& path) {
 
 Folders FindFolders() {
   Folders f;
-  f.given = ProgramFolder() / "data";
+  const auto root = ProgramFolder();
+  if (Exists(root / "Launcher" / "setup.js") && Exists(root / "BFBC2-recomp" / "CMakeLists.txt")) {
+    f.workspace = true;
+    f.given = f.data = root;
+    return f;
+  }
+  f.given = root / "data";
   f.data = f.given;
   if (!GoodPlace(f.given)) f.data = f.given.root_path() / "BFBC2-Remastered";
   return f;
@@ -143,6 +152,7 @@ bool BringSource(const Folders& f, std::string& why) {
 
 // Made from this version of the source.
 bool Ready(const Folders& f) {
+  if (f.workspace) return Exists(f.game()) && !Exists(f.data / "Games" / "bfbc2" / "build.pending");
   const std::string made = Trimmed(ReadText(f.data / "Games" / "bfbc2" / "app" / "version.txt"));
   return Exists(f.game()) && !made.empty() && made == Trimmed(ReadText(f.given / "Setup" / "version.txt"));
 }
@@ -247,9 +257,9 @@ class Recipe {
   void Run(const Folders& f, const std::string& iso, const std::vector<std::string>& packages, const std::vector<std::string>& maps) {
     StopServer();
     if (std::string why; !BringSource(f, why)) return Fail(why);
-    const fs::path node = f.data / "Setup" / "node.exe", script = f.data / "Setup" / "setup.js";
+    const fs::path node = f.node(), script = f.setup();
     if (stop_) return Fail(kStopped);
-    if (!Exists(node) || !Exists(script)) return Fail("Files are missing. Unpack the whole zip again and start this program from there.");
+    if (!Exists(node) || !Exists(script)) return Fail(f.workspace ? "Run Build-Launcher.bat to restore the build tools." : "Files are missing. Unpack the whole zip again and start this program from there.");
     std::wstring line = L"\"" + node.wstring() + L"\" \"" + script.wstring() + L"\" \"" + f.data.wstring() + L"\" --pipe";
     if (!iso.empty()) line += L" --iso \"" + Wide(iso) + L"\"";
     if (!packages.empty()) line += L" --dlc";
@@ -455,7 +465,7 @@ std::string JsonValue(const std::string& text, const std::string& key) {
 Installed LookAt(const Folders& f) {
   Installed out;
   const fs::path game = f.data / "Games" / "bfbc2";
-  out.disc = !JsonValue(ReadText(game / "state.json"), "data").empty();
+  out.disc = (f.workspace && Exists(game / "files" / "default.xex")) || !JsonValue(ReadText(game / "state.json"), "data").empty();
   out.plugin = Exists(game / "userdata" / "plugins" / "454108A8" / "psrestored-bfbc2.xex");
   std::error_code error;
   for (fs::directory_iterator it(game / "title-update", error), end; !error && it != end; it.increment(error)) {
@@ -533,7 +543,7 @@ class FilesPage {
     const bool disc = have_.disc || !iso_.empty();
     const bool pending = Pending();
     const bool maps_only = ready_ && iso_.empty() && packages_.empty() && !maps_.empty();
-    Title(s, "BFBC2 REMASTERED", run.running ? "INSTALLING" : ready_ ? "GAME LIBRARY" : "GAME SETUP", 760);
+    Title(s, "BFBC2 REMASTERED", run.running ? "INSTALLING" : folders_.workspace ? "WORKSPACE" : ready_ ? "GAME LIBRARY" : "GAME SETUP", 760);
     Fit(s, 780, 73, kRight - 780, run.running ? "SETUP IN PROGRESS" : ready_ && runtime_there_ ? "READY TO PLAY" :
         older_ ? "UPDATE REQUIRED" : "FIRST INSTALL", 17, ready_ && runtime_there_ ? green : ink.orange, 'r');
     s.Box(kLeft, 125, kRight - kLeft, 1, s.Color(255, 255, 255, 46));
@@ -613,12 +623,15 @@ class FilesPage {
           pending ? "Check your queue, then apply all changes together." :
           !ready_ ? "Update the game to use the latest version." :
           !runtime_there_ ? "Install the Microsoft Visual C++ runtime to play." :
+          folders_.workspace ? "Play starts your current build. Choose Build changes after editing game source." :
           have_.Online() ? "Campaign and online multiplayer are ready." : "You can add multiplayer files at any time.";
       s.list->PushClipRect(s.At(kLeft, 496), s.At(kRight, 566), true);
       s.WriteWrapped(kLeft, 504, kRight - kLeft, hint, 18, (run.failed && !edited_) || needs_update ? ink.red : ink.white);
       s.list->PopClipRect();
       if (ready_ && !pending && runtime_there_) {
-        if (form_.Button("play", kLeft, 576, w, "Play", false, 'c', 54)) start_ = true;
+        const float playWidth = folders_.workspace ? w - 268 : w;
+        if (form_.Button("play", kLeft, 576, playWidth, "Play", false, 'c', 54)) start_ = true;
+        if (folders_.workspace && form_.Button("build", kLeft + playWidth + 12, 576, 256, "Build changes", !disc, 'c', 54)) Go();
       } else if (ready_ && !pending) {
         if (form_.Button("runtime", kLeft, 576, w, "Get Visual C++ runtime", false, 'c', 54))
           ShellExecuteW(nullptr, L"open", L"https://aka.ms/vs/17/release/vc_redist.x64.exe", nullptr, nullptr, SW_SHOWNORMAL);
@@ -787,7 +800,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     return 0;
   }
   (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  DropOldProgram();
+  if (!folders.workspace) DropOldProgram();
   ImGui_ImplWin32_EnableDpiAwareness();
   const float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
   WNDCLASSEXW c{};
@@ -826,7 +839,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   {
     FilesPage page(folders);
     g_page = &page;
-    if (!Exists(folders.given / "Setup" / "setup.js")) page.Tell("The folder \"data\" is missing. Unpack the whole zip and start this program from there.");
+    if (!folders.workspace && !Exists(folders.given / "Setup" / "setup.js")) page.Tell("The folder \"data\" is missing. Unpack the whole zip and start this program from there.");
     for (bool on = true; on;) {
       for (MSG message; PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE);) {
         TranslateMessage(&message);

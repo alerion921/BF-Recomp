@@ -274,6 +274,10 @@ void OptionsScreen::BuildControls() {
          0.1, 5.0, 0.05, "%.2f");
   Toggle("bfbc2_vehicle_invert_y", "Invert mouse in vehicles", "Moving the mouse forward looks or flies down.");
   Toggle("mnk_capture_mouse", "Keep the mouse in the game", "The pointer stays in the window during play.");
+  Toggle("bfbc2_hold_to_aim", "Hold to aim",
+         "Hold Aim to use the sights. Turn off to aim with one click and lower the weapon with the next. Requires native keys and direct mouse aim.");
+  Toggle("bfbc2_hold_to_crouch", "Hold to crouch",
+         "Hold Crouch to stay low and release to stand. Turn off to toggle crouch with each press. Requires native keys and direct mouse aim.");
   Toggle("bfbc2_native_keys", "Own keys on foot", "The keys press the game's own actions. Off: they press a pretended controller's buttons.");
   Toggle("bfbc2_vehicle_mnk", "Own keys in vehicles", "W and S are the throttle, the mouse turns turrets and flies. Off: as a controller.");
   Toggle("mnk_raw_aim", "Direct mouse aim", "The mouse turns the soldier itself. Off: it moves a pretended controller stick.");

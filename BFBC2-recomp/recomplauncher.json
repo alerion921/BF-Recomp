@@ -592,6 +592,26 @@
       "defaults": { "mnk_mode": "true", "mnk_capture_mouse": "true" }
     },
     {
+      "id": "bfbc2_hold_to_aim", "label": "Hold to aim", "group": "Controls",
+      "help": "Hold the bound key to aim or toggle with each press.",
+      "choices": [
+        { "label": "Hold", "set": { "bfbc2_hold_to_aim": "true" } },
+        { "label": "Toggle", "set": { "bfbc2_hold_to_aim": "false" } }
+      ],
+      "defaults": { "bfbc2_hold_to_aim": "true" },
+      "when": { "mnk_mode": "true", "mnk_raw_aim": "true", "bfbc2_native_keys": "true" }
+    },
+    {
+      "id": "bfbc2_hold_to_crouch", "label": "Hold to crouch", "group": "Controls",
+      "help": "Hold the bound key to crouch or toggle with each press.",
+      "choices": [
+        { "label": "Hold", "set": { "bfbc2_hold_to_crouch": "true" } },
+        { "label": "Toggle", "set": { "bfbc2_hold_to_crouch": "false" } }
+      ],
+      "defaults": { "bfbc2_hold_to_crouch": "true" },
+      "when": { "mnk_mode": "true", "mnk_raw_aim": "true", "bfbc2_native_keys": "true" }
+    },
+    {
       "id": "bfbc2_native_keys", "label": "Infantry input", "group": "Controls",
       "help": "Use direct movement and combat keys with 1:1 mouse aim. Menus always use the keyboard pad.",
       "choices": [

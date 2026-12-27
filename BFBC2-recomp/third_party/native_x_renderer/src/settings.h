@@ -182,8 +182,8 @@ class Settings final : public rex::SettingOwner {
               "Keep the shaders and pipelines used between runs, and prepare them at startup (read at startup)");
   // renderer.cpp
   REX_SETTING(double, scene_pipeline_wait_ms, 4.0,
-              "How long the draws of a frame into the game's own picture may wait, in all, for shaders and pipelines that are "
-                    "not ready (BF1943 Reborn's D266), in milliseconds; after that they are left out of the frame. 0: never wait");
+              "Scene shader and pipeline wait budget per frame in milliseconds (up to 50). "
+              "-1 waits per draw with a 3 second safety timeout. 0 skips pending draws.");
   REX_SETTING(bool, wait_offscreen_pipelines, true,
               "A draw into a target not of the game's output size (post-processing, masks, shadows) waits for "
                     "its shaders and pipeline instead of being skipped (D101); false: skipped, as the scene's draws");

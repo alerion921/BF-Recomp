@@ -1441,6 +1441,8 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
           if (direct) {
             DrawBool("bfbc2_native_keys", "Native infantry keys",
                      "Read keys directly during play. Menus still use the keyboard pad.");
+            DrawBool("bfbc2_hold_to_aim", "Hold to aim", "With native keys, turn off to toggle sights with each click.");
+            DrawBool("bfbc2_hold_to_crouch", "Hold to crouch", "With native keys, turn off to toggle crouch with each press.");
           } else {
             ImGui::TextDisabled("Stick emulation uses the keyboard pad. Enable 1:1 aim for native infantry keys.");
           }

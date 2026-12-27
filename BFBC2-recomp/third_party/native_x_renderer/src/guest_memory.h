@@ -266,7 +266,15 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   // the guest CPU copy is stale until the allocation is released or overwritten.
   static constexpr uint8_t kHostOnly = 1, kParticleMirror = 2;
   std::vector<uint8_t> resolve_marked_;
+  // One bit per physical page. Only the renderer thread updates these words.
   std::vector<uint32_t> geometry_checked_;
+  void MarkHostOnly(uint32_t page) {
+    resolve_marked_[page] = kHostOnly;
+    // A resolve after a geometry draw can reuse the page in the same frame.
+    if (!geometry_checked_.empty()) geometry_checked_[page / 32] &= ~(1u << (page % 32));
+  }
+  uint64_t geometry_bytes_ = 0;
+  std::chrono::steady_clock::duration geometry_time_{};
   uint32_t geometry_reports_ = 0, lost_watch_reports_ = 0;
   uint64_t copy_committed_bytes_ = 0;
   bool compare_unwatched_ = false;

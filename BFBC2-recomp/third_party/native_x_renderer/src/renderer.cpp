@@ -1225,12 +1225,12 @@ void ExecuteDraw(const Command& c) {
     }
     steady = first_target->drawn_frames > kSteadyPassFrames && GetSettings().skip_steady_passes.Get();
   }
-  // BF1943 Reborn's D266: a draw into the game's own picture waits too, a few milliseconds a frame in all, instead of
-  // leaving a building or a tree out until its pipeline is ready. Most come from the driver's cache within that.
-  const double scene_wait = offscreen ? 0.0 : std::clamp(GetSettings().scene_pipeline_wait_ms.Get(), 0.0, 50.0);
-  g_draw->SetWaitForPipelines(
-      offscreen ? GetSettings().wait_offscreen_pipelines.Get() && !steady : first_target && scene_wait > 0.0, steady,
-      scene_wait);
+  // A negative scene setting opts out of the shared frame budget. DrawPath
+  // uses a zero budget with waiting enabled for the per-draw timeout only.
+  const double scene_wait = offscreen ? 0.0 : std::clamp(GetSettings().scene_pipeline_wait_ms.Get(), -1.0, 50.0);
+  const bool wait = offscreen ? GetSettings().wait_offscreen_pipelines.Get() && !steady
+                              : first_target && scene_wait != 0.0;
+  g_draw->SetWaitForPipelines(wait, steady, std::max(0.0, scene_wait));
   g_draw->SetAspectBox(g_aspect_box);
   // The main view's draws: their targets kept for the upscaler, and jittered (a view found from the draws only after a
   // frame whose view reached the upscale point, D119). D174's spatial filter keeps the targets, without jitter.
@@ -5050,7 +5050,7 @@ void ExecuteFrameEnd(const Command& c) {
     REXLOG_INFO("[native_x_renderer] renderer: frame {}: created on the render thread: {} shader analyses ({:.1f} ms, "
                 "max {:.1f}), {} pipelines ({:.1f} ms, max {:.1f}); on worker threads: {} translations ({:.1f} ms, "
                 "max {:.1f}); draws skipped: {} while a shader was translated, {} while their pipeline compiled; "
-                "offscreen draws that waited for theirs (D101): {} ({:.1f} ms, max {:.1f}), of steady passes that "
+                "draws that waited for shaders or pipelines: {} ({:.1f} ms, max {:.1f}), of steady passes that "
                 "did not (D126): {}",
                 frame, g_creation.analyses.count, g_creation.analyses.ms, g_creation.analyses.max_ms,
                 g_creation.pipelines.count, g_creation.pipelines.ms, g_creation.pipelines.max_ms,

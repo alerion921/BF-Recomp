@@ -1,5 +1,4 @@
-// Unpacks an Xbox 360 disc image (XDVDFS, XGD2/XGD3) to a folder, as
-// bf1943-recomp/tools/xiso_extract.py does, with progress. Files already there
+// Unpacks an Xbox 360 disc image (XDVDFS, XGD2/XGD3) to a folder with progress. Files already there
 // at the right size are kept, so an interrupted unpack carries on.
 'use strict';
 const fs = require('fs');

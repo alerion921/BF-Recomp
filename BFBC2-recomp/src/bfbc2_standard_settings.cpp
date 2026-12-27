@@ -28,6 +28,10 @@ constexpr Entry kEntries[] = {
     {"native_x_renderer.sharpness", "1"},
     {"native_x_renderer.resolution_scale", "2"},
     {"native_x_renderer.scene_scale", "0"},
+    // A single slow compile can exhaust the whole frame's budget. Wait for
+    // BC2's scene and recurring offscreen passes, including depth and shadows.
+    {"native_x_renderer.scene_pipeline_wait_ms", "-1"},
+    {"native_x_renderer.skip_steady_passes", "false"},
     {"native_x_renderer.shadow_scale", "0.5"},
     {"native_x_renderer.shadow_lift", "0"},
     {"native_x_renderer.film_grain", "0"},

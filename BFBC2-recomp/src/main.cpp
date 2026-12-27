@@ -136,6 +136,8 @@ REXCVAR_DEFINE_DOUBLE(bfbc2_sun, 1.0, "BFBC2",
     .range(0.0, 2.0);
 REXCVAR_DEFINE_STRING(bfbc2_precipitation, "on", "BFBC2",
                       "Ambient rain and snow emitters (Off stops them; existing particles fade)");
+REXCVAR_DEFINE_BOOL(bfbc2_hold_to_aim, true, "BFBC2", "Hold to aim with a personal weapon. Off toggles aim on each press.");
+REXCVAR_DEFINE_BOOL(bfbc2_hold_to_crouch, true, "BFBC2", "Hold to crouch on foot. Off toggles crouch on each press.");
 REXCVAR_DEFINE_BOOL(bfbc2_native_keys, true, "BFBC2",
                     "On foot the keys press the game's own actions, not a pretend controller (false: as a controller)");
 REXCVAR_DEFINE_BOOL(bfbc2_vehicle_mnk, true, "BFBC2",

@@ -72,8 +72,10 @@ namespace keybinds = bfbc2::keybinds;
 // EntryInputActionEnum (Title Update 6's reflection, the names' records 0x18 apart from 0x83D501F0).
 enum Concept : uint32_t {
   kThrottle = 0, kStrafe = 1, kBrake = 2, kHandBrake = 3, kYaw = 4, kPitch = 5, kRoll = 6, kFire = 7,
-  kCountermeasure = 8, kAltFire = 9, kZoom = 11, kChangeVehicle = 13, kChangeEntry = 14, kReload = 18,
-  kToggleCamera = 19, kStaticGadget = 25, kIngameMenu = 21, kScoreboard = 22, kSwitchWeapon = 23, kOrder = 30, kSnapView = 31,
+  kCountermeasure = 8, kAltFire = 9, kZoom = 11, kJump = 12, kChangeVehicle = 13, kChangeEntry = 14, kChangePose = 15, kReload = 18,
+  kToggleCamera = 19, kSprint = 20, kIngameMenu = 21, kScoreboard = 22, kSwitchWeapon = 23,
+  kLauncher = 24, kStaticGadget = 25, kGadget1 = 26, kGadget2 = 27, kMelee = 28, kGrenade = 29,
+  kOrder = 30, kSnapView = 31,
 };
 constexpr uint32_t kConcepts = 32;
 // InputNodeType (from 0x83D50508): 0 Start ... 16 LeftThumbX, 17 LeftThumbY, 20 RightThumbX, 21 RightThumbY,
@@ -112,7 +114,61 @@ static_assert(aActionCount == keybinds::kVehicleActions.size());
 
 enum Role { kUnknown, kOnFoot, kDriver, kPassenger, kGunner };
 
+struct PersonalControls {
+  uint32_t soldier = 0;
+  bool aim_down = false, aiming = false, confirmed = false;
+  uint32_t started = 0;
+  int slot = -1;
+  bool crouch_requested = false, pose_pulse = false;
+
+  bool Aim(bool down, bool cancel, uint32_t updates) {
+    const bool pressed = down && !aim_down;
+    aim_down = down;
+    if (bfbc2::ReadSetting<bool>("bfbc2.bfbc2_hold_to_aim", true)) {
+      aiming = false;
+      return down;
+    }
+    const int current = bfbc2::g_weapon_slot.load(std::memory_order_relaxed);
+    if (cancel || (aiming && current != slot)) aiming = false;
+    if (pressed && !cancel) {
+      aiming = !aiming;
+      confirmed = false;
+      started = updates;
+      slot = current;
+    }
+    if (!aiming) return false;
+
+    // The trigger also operates explosives. Only extend a tap during sight
+    // acquisition for the two firearm slots. Other slots must actually zoom.
+    if (updates != started && bfbc2::ReadSetting<bool>("bfbc2.zoomed", false)) {
+      confirmed = true;
+    } else if (confirmed || (!down && (slot < 0 || slot > 1 || updates - started >= 4))) {
+      aiming = false;
+    }
+    return aiming;
+  }
+
+  bool Pose(bool down, bool stand, bool controller) {
+    // ChangePose toggles on a rising edge. Leave a low tick between pulses,
+    // even if the key was tapped for only one simulation update.
+    const bool gap = std::exchange(pose_pulse, false);
+    if (controller || !bfbc2::ReadSetting<bool>("bfbc2.bfbc2_hold_to_crouch", true)) {
+      crouch_requested = false;
+      return down;
+    }
+    if (stand) {
+      crouch_requested = false;
+      return false;
+    }
+    if (gap || down == crouch_requested) return false;
+    crouch_requested = down;
+    pose_pulse = true;
+    return true;
+  }
+};
+
 struct State {
+  PersonalControls personal;
   // Each concept's pad inputs in this seat (InputNodeType, kUndefined-free; at most 4 kept) and the one its
   // direction is taken from (a stick's first, else the first; kUndefined: none; 255: a list this cannot read).
   std::array<std::array<uint8_t, 4>, kConcepts> nodes{};
@@ -414,6 +470,7 @@ Role RoleOf(bool soldier_aims) {
 // Where the local player sits, from the player himself (Title Update 6): the game's own test for its HUD
 // (sub_82D5EC18: sub_82CE95B0, sub_82CF4708) and its list of a vehicle's seats (sub_82DAA7F0, sub_82DAA7D8).
 struct Seat {
+  uint32_t soldier = 0;
   uint32_t vehicle = 0;
   bool mounted = false;  // he drives or fires the vehicle's gun; else he sits there with his own weapon
   int index = -1, count = 0;
@@ -433,6 +490,7 @@ Seat ReadSeat(Memory& memory) {
   const uint32_t holder = at(player + 2900), body = holder ? at(holder) : 0, soldier = body ? body - 4 : 0;
   const uint32_t moves = at(player + 2920);  // what his controls move: the soldier or the vehicle
   if (!moves || !soldier) return seat;
+  seat.soldier = soldier;
   seat.mounted = moves != soldier;
   seat.vehicle = seat.mounted ? moves : at(player + 2912);
   if (!seat.vehicle) return seat;
@@ -527,6 +585,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   const uint32_t state = state_reg.u32;
   if (!memory || !in || !state || !g.node_reset) return;
   if (!in->GetSettings().mnk_mode.Get()) {
+    g.personal = {};
     g.in_seat = g.awaiting_aim = false;
     bfbc2::g_aim_motion.mounted.store(false, std::memory_order_relaxed);
     bfbc2::g_place.store(0, std::memory_order_relaxed);
@@ -585,6 +644,12 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     }
   }
   const bool on_foot = role == kOnFoot;
+  const bool changed_seat = role != kUnknown && (g.in_seat != !on_foot);
+  if (g.personal.soldier != seat.soldier || now - g.last_layout > std::chrono::milliseconds(500) ||
+      (!on_foot && !soldier_aims) || changed_seat) {
+    g.personal = {};
+    g.personal.soldier = seat.soldier;
+  }
   // An unmapped tick can occur between the pilot and soldier layouts. Keep
   // the transition through that tick, but never carry it across a loading screen.
   if (now - g.last_layout > std::chrono::milliseconds(500)) g.in_seat = g.awaiting_aim = false;
@@ -618,6 +683,8 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   const bool blocked = in->GetPointerModeToApply() == rex::PointerMode::kFree &&
                        bfbc2::ReadSetting<bool>("bfbc2.mnk_capture_mouse", false);
   auto leave = [&]() {
+    g.personal.aiming = false;
+    g.personal.aim_down = false;
     g.seek = -1;
     g.pulse = false;
     g.stick_x = g.stick_y = 0;
@@ -708,6 +775,8 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   g.move_held = moving ? g.move_held + dt : 0.0;
   if (g.menu && (g.move_held >= 0.4 || (firing && !menu_key))) g.menu = false;
   if (g.menu || now < g.menu_release) {
+    g.personal.aiming = false;
+    g.personal.aim_down = false;
     g.seek = -1;
     g.stick_x = g.stick_y = 0;
     SetFeed(*in, true);
@@ -734,6 +803,20 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       if (PadRowHeld(*in, g.nodes[c][k])) return true;
     }
     return false;
+  };
+  // Resolve after weapon changes so a latched sight cannot operate the next gadget.
+  const auto personal = [&]() {
+    const auto active = [&](uint32_t c) { return (bits & (uint64_t(1) << c)) != 0; };
+    const bool stand = on_foot && (active(kJump) || (moving && active(kSprint)));
+    const bool interrupt = stand || active(kSwitchWeapon) || active(kReload) ||
+                           active(kLauncher) || active(kGadget1) || active(kGadget2) ||
+                           active(kMelee) || active(kGrenade) || FootHeld(*in, fSpecial);
+    if (g.node[kZoom] != kUndefined)
+      press(kZoom, g.personal.Aim(buttons(kZoom), interrupt, aim_updates));
+    else
+      g.personal.aiming = false;
+    if (on_foot && g.node[kChangePose] != kUndefined)
+      press(kChangePose, g.personal.Pose(buttons(kChangePose), stand, active(kChangePose)));
   };
   // The soldier's own actions: Back and Y have several, each with its key (InputNodeType 1 and 2).
   const auto foot = [&](uint32_t c) {
@@ -767,10 +850,11 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
         else v = buttons(c);
         if (node.half) v = std::max(0.0, v * node.half);
         analog(c, v);
-      } else {
+      } else if (c != kZoom && c != kChangePose) {
         press(c, foot(c));
       }
     }
+    personal();
     (void)memory->Store(state + 0x68, rex::be_u64(bits));
     return;
   }
@@ -884,8 +968,9 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       // Number keys belong to seats here, even when firing a personal weapon.
       if (c == kChangeEntry || c == kChangeVehicle) continue;
       if (seat_key && (c == kSwitchWeapon || HasButton(c, 8) || HasButton(c, 9) || HasButton(c, 1))) continue;
-      if (g.node[c] != kUndefined) press(c, foot(c));
+      if (c != kZoom && g.node[c] != kUndefined) press(c, foot(c));
     }
+    personal();
     if (g.node[kFire] != kUndefined && NodeOf(g.node[kFire]).family == kOther) analog(kFire, buttons(kFire));
   } else {
     press(kCountermeasure, held[aCountermeasure]);

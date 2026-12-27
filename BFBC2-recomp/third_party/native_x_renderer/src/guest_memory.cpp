@@ -7,6 +7,7 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -139,7 +140,7 @@ bool GuestMemory::Initialize() {
   copy_committed_.assign(kBufferSize / kCopyCommitSize, false);
   copy_valid_.assign(kBufferSize >> GetPageSizeLog2(), false);
   resolve_marked_.assign(kBufferSize >> GetPageSizeLog2(), 0);
-  if (internal::Guest().title_id == 0x454108A8) geometry_checked_.resize(resolve_marked_.size());
+  if (internal::Guest().title_id == 0x454108A8) geometry_checked_.resize((resolve_marked_.size() + 31) / 32);
   compare_unwatched_ = copy_ && GetSettings().compare_unwatched.Get();
   int32_t threads = GetSettings().memory_check_threads.Get();
   if (threads < 0) threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 4 - 1, 0, 3);
@@ -416,7 +417,7 @@ void GuestMemory::ResolveWritten(uint32_t start, uint32_t length, bool rearm) {
       Watch(page);
       page_writes_[page].watching = Watching::kAlways;
       page_writes_[page].always_for |= kAlwaysForResolve;
-      if (!rearm || resolve_marked_[page] != kParticleMirror) resolve_marked_[page] = kHostOnly;
+      if (!rearm || resolve_marked_[page] != kParticleMirror) MarkHostOnly(page);
     }
   }
   MarkRangeValid(start, length, true);
@@ -441,7 +442,7 @@ void GuestMemory::ResolveReleased(uint32_t start, uint32_t length) {
   uint32_t last = std::min(start + (length - 1), kBufferSize - 1);
   for (uint32_t page = start >> page_shift; page <= last >> page_shift; ++page) {
     PageWrites& writes = page_writes_[page];
-    if (resolve_marked_[page] == kParticleMirror) resolve_marked_[page] = kHostOnly;
+    if (resolve_marked_[page] == kParticleMirror) MarkHostOnly(page);
     writes.always_for &= uint8_t(~kAlwaysForResolve);
     // Texture data too: KeepUnwatched decides. Neither: watched as any page; its next validation is a plain one.
     if (writes.watching == Watching::kAlways && !writes.always_for) {
@@ -483,9 +484,15 @@ void GuestMemory::SyncResolveMarkedRange(uint32_t start, uint32_t length) {
 // BC2 reuses physical allocations across levels. A host resolve sets a valid bit without
 // copying any bytes, so RequestRanges alone is insufficient for geometry, just as for
 // texture loads. Also check watched geometry against the mirror's existing page hashes
-// (Reborn's CheckMirror), staggered across frames. Never inspect unreferenced pages.
+// on first use each frame. A lost write watch used to leave the old geometry
+// visible for up to 128 frames. Never inspect unreferenced pages.
 void GuestMemory::CheckGeometryRange(uint32_t start, uint32_t length) {
   if (geometry_checked_.empty() || !length || start >= kBufferSize || length > kBufferSize - start) return;
+  // Sample one frame in 60. Time all range checks on that frame, including
+  // lock contention and repairs, without reading the clock on every draw.
+  const bool sample = frame_ % 60 == 0;
+  const auto begin = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const uint32_t first = start >> GetPageSizeLog2();
   const uint32_t shift = GetPageSizeLog2(), bytes = 1u << shift;
   const uint32_t last = (start + length - 1) >> shift;
   uint32_t run_first = 0, run_count = 0;
@@ -511,25 +518,53 @@ void GuestMemory::CheckGeometryRange(uint32_t start, uint32_t length) {
     Upload(run_first, run_count);
     run_count = 0;
   };
-  for (uint32_t page = start >> shift; page <= last; ++page) {
-    if (resolve_marked_[page] == kParticleMirror) continue;
-    const bool resolve = resolve_marked_[page] == kHostOnly;
-    const uint32_t now = frame_ + 1;
-    const uint32_t previous = geometry_checked_[page];
-    if (!resolve && previous && ((now + page) >> 7) == ((previous + page) >> 7)) continue;
-    geometry_checked_[page] = now;
-    if (!resolve && (!page_hashes_[page] || page_writes_[page].watching == Watching::kUnwatched)) continue;
-    const uint32_t address = page << shift;
+  // Repeated vertex and index ranges typically overlap. Skip up to 32
+  // already verified pages with one mask. Bound each lock to one word and
+  // release it before rearming watches or recording any uploads.
+  for (uint32_t word = first / 32; word <= last / 32; ++word) {
+    uint32_t pending = ~geometry_checked_[word];
+    if (word == first / 32) pending &= UINT32_MAX << (first % 32);
+    if (word == last / 32) pending &= UINT32_MAX >> (31 - last % 32);
+    if (!pending) continue;
+
+    const uint32_t base = word * 32;
+    // Leave unwatched pages to UploadRanges and never overwrite a GPU
+    // particle mirror. Neither is cached here in case its ownership changes.
+    for (uint32_t bits = pending; bits; bits &= bits - 1) {
+      const uint32_t bit = std::countr_zero(bits);
+      const uint32_t page = base + bit;
+      if (resolve_marked_[page] == kParticleMirror ||
+          (resolve_marked_[page] != kHostOnly &&
+           (!page_hashes_[page] || page_writes_[page].watching == Watching::kUnwatched))) {
+        pending &= ~(1u << bit);
+      }
+    }
+    if (!pending) continue;
+
+    uint32_t refresh = 0;
     {
       const auto lock = AcquireLock();
-      if (!IsRangeValid(lock, address, bytes)) continue;
-      if (!resolve && XXH3_64bits(internal::PhysicalPointer(address), bytes) == page_hashes_[page]) continue;
+      for (; pending; pending &= pending - 1) {
+        const uint32_t bit = std::countr_zero(pending);
+        const uint32_t page = base + bit, address = page << shift;
+        if (!IsRangeValid(lock, address, bytes)) continue;
+        geometry_checked_[word] |= 1u << bit;
+        if (resolve_marked_[page] != kHostOnly) {
+          geometry_bytes_ += bytes;
+          if (XXH3_64bits(internal::PhysicalPointer(address), bytes) == page_hashes_[page]) continue;
+        }
+        refresh |= 1u << bit;
+      }
     }
-    if (run_count && page != run_first + run_count) flush();
-    if (!run_count) run_first = page;
-    ++run_count;
+    for (; refresh; refresh &= refresh - 1) {
+      const uint32_t page = base + std::countr_zero(refresh);
+      if (run_count && page != run_first + run_count) flush();
+      if (!run_count) run_first = page;
+      ++run_count;
+    }
   }
   flush();
+  if (sample) geometry_time_ += std::chrono::steady_clock::now() - begin;
 }
 
 void GuestMemory::UploadRange(uint32_t start, uint32_t length) {
@@ -542,6 +577,16 @@ void GuestMemory::UploadRange(uint32_t start, uint32_t length) {
 
 void GuestMemory::EndFrame() {
   ++frame_;
+  if (!geometry_checked_.empty()) {
+    std::fill(geometry_checked_.begin(), geometry_checked_.end(), 0u);
+    if (frame_ % 600 == 0) {
+      const double ms = std::chrono::duration<double, std::milli>(geometry_time_).count();
+      REXLOG_INFO("[nxr-geometry] frame {}: {:.2f} MiB hashed per frame, {:.3f} ms checking geometry per "
+                  "sampled frame (10 of 600)", frame_, double(geometry_bytes_) / (600 * 1048576.0), ms / 10);
+      geometry_time_ = {};
+      geometry_bytes_ = 0;
+    }
+  }
   unwatch_ = GetSettings().unwatch_rewritten.Get();
   // D97's frame counts are 60 FPS's (D109): at 160 FPS GH5 rewrites most of its ring buffer's pages every 17 to 32
   // frames, which at 16 were never left unwatched. The frame's time, smoothed over about 64 frames, scales them (from

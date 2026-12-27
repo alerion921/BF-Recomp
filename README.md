@@ -1,59 +1,29 @@
-# BF Recomp
+# BFBC2 Remastered
 
-One Windows launcher for three Xbox 360 recompilations:
+## Build and play on Windows x64
 
-| Game | Project folder | How it is built |
-|---|---|---|
-| Battlefield 1943 | `bf1943-recomp` | XenonRecomp → clang-cl + Ninja |
-| Battlefield: Bad Company | `bfbc1-recomp` (uses `bf1943-recomp` as its engine) | XenonRecomp → clang-cl + Ninja |
-| Battlefield: Bad Company 2 | `BFBC2-recomp` | ReXGlue SDK codegen → clang + Ninja |
+1. Run **Build-Launcher.bat** to create **BFBC2Remastered.exe** in this folder. Use `Build-Launcher.bat run` to open it immediately. This downloads any missing launcher tools and builds only the launcher. Run it again after editing the launcher itself.
+2. Open **BFBC2Remastered.exe**. **Play** starts the existing build in `Games\bfbc2\app`. Choose **Build changes** after editing game source to update that build in place.
+3. For a first install, choose your own European Limited Edition Xbox 360 ISO or default.xex. Queue multiplayer updates, DLC and optional map folders together, then choose **Install game**. The first build needs about 30 GB free. Maps require Multiplayer Update 3.
+4. Add more map folders later with **Install maps**. This skips compilation for an installed game.
 
-The launcher installs each game from **your own** disc image, package or unpacked folder, builds it on your PC and starts it. No game files are included or downloaded.
+The workspace uses `Games\bfbc2` for game files, maps, DLC, profiles, logs and the playable build. Build tools stay in Tools and SDK. A separate extracted release has its own installation and saves.
 
-## Getting started
+## Update the external test installation
 
-1. Run **`Build-Launcher.bat`**. It installs Node.js if needed, builds the launcher and puts `BF Recomp Launcher.exe` in this folder (optionally with a desktop shortcut). `Build-Launcher run` starts it afterwards.
-2. For Bad Company 2 it has to be the European Limited Edition disc; the USA and Korea discs do not work.
-3. Open the launcher, pick a game, click **Choose game files** and select your disc image (`.iso`), package, or `default.xex`.
-4. Click **Install & build**. The first build downloads the tools (about 1 GB) and takes a while; after that it only rebuilds what changed.
-5. Click **Play**.
+Close the game, server and launcher in `G:\Recomps\BFBC2-Remastered`. Run **Update-Test.bat** in BF-Recomp. It builds the launcher if needed and updates changed launcher, setup and project files directly. It leaves `data\Games` (settings, profile, maps, DLC and saves), installed SDK and tools alone. It does not create a ZIP or start a game build.
 
-Windows 10/11 x64 only. Nothing is installed into Windows: Visual Studio, LLVM, Python and so on are not needed.
+Open `G:\Recomps\BFBC2-Remastered\BFBC2Remastered.exe` and select **Update game** if offered. Otherwise choose **Play**.
 
-## Folders
+## Share the project
 
-```
-BF Recomp\
-  BF Recomp Launcher.exe   the launcher (built by Build-Launcher.bat)
-  Launcher\                its source (Electron)
-  Tools\                   llvm, cmake, ninja, git, python (+ .downloads cache), shared by all games
-  SDK\                     msvc, winsdk, vulkan, rexglue-sdk, shared by all games
-  Games\<game>\            files (unpacked game), app (the built game), userdata, logs
-  bf1943-recomp\  bfbc1-recomp\  BFBC2-recomp\   the projects' source
-```
+Run **Make-Release.bat** directly. It updates the native launcher as needed and creates `Ship\BFBC2-Remastered.zip`. It does not compile the game or require an installed copy. Send only that ZIP. Keep your game, profiles and console.key private.
 
-Deleting `Tools` or `SDK` is safe; the launcher downloads them again. The **Build tools** page shows what is installed and can install everything up front. Every download is checked against a pinned SHA-256 (`Launcher\toolchain.json`).
+A friend extracts the ZIP and opens **BFBC2Remastered.exe** beside the data folder. They install from their own disc once. For updates, extract over the same installation to reuse files and build caches.
 
-## Giving Bad Company 2 to others
+## Source
 
-Build the game in the launcher, then run `Make-Release.bat`: it makes `Ship\BFBC2-Remastered.zip` with a `BFBC2Remastered.exe` that has
-nothing of the game in it. The other player starts it, chooses their own disc image, updates and DLC on its Game files page, and it
-builds the game on their PC once. From then on it starts the game at once; the launcher is not needed. Never pass on
-`Games\<game>\app`: the built game is translated from the game's own programs.
-
-## Developing the launcher
-
-```
-cd Launcher
-npm install
-npm start          # run from source
-npm run check      # quick self-test (no downloads)
-npm run dist       # Launcher\dist\BF Recomp Launcher.exe
-```
-
-- `lib\toolchain.js`: downloads and unpacks the shared tools; MSVC and the Windows SDK come straight from Microsoft's Visual Studio package feed.
-- `lib\games.js`: one recipe per game (install steps, play, settings, folders). A new game is a new recipe here.
-- `lib\identify.js`, `lib\xiso.js`: recognise and unpack the game files.
-- `main.js`, `preload.js`, `ui\`: the app.
-
-Build logs are in `Games\<game>\logs\build.log`, and the game's own output is in `logs\game.log`.
+- `Launcher\starter` and `BFBC2-recomp\src\bfbc2_starter.cpp` define the native Windows launcher.
+- `Launcher\setup.js` and `Launcher\lib` handle installation and compilation.
+- `BFBC2-recomp` contains the game source, configuration and SDK patches.
+- `Games\bfbc2\logs\build.log` records setup output. Game logs are under `Games\bfbc2\app\logs`.
