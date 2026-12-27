@@ -124,7 +124,8 @@ constexpr Kind kKinds[] = {{"All", "", ""},
                            {"Onslaught", "Onslaught", ""},
                            {"Vietnam", "", "Vietnam"},
                            {"Battlefield 1943", "", "", "BF1943_"},
-                           {"Bad Company 1", "", "", "BFBC1_", "BC1_"}};  // the pack's, and the game's own two
+                           {"Bad Company 1", "", "", "BFBC1_", "BC1_"},  // the pack's, and the game's own two
+                           {"Battlefield 3", "", "", "BF3_"}};
 bool Shows(const Kind& kind, const std::string& id, std::string_view mode, std::string_view map) {
   if (*kind.mode && mode != kind.mode) return false;
   if (*kind.ids && !id.starts_with(kind.ids) && !(*kind.more && id.starts_with(kind.more))) return false;

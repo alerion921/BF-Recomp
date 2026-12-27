@@ -300,6 +300,11 @@ std::vector<std::string> GameGraphicsSettingsDirectives() {
   // VisualTerrain.OccludedMinDistance on. The picture is a tick's, with few pixels: far ground and mountains that could
   // be seen were left out until the player came nearer (Atacama Desert, Arica Harbor).
   lines.emplace_back("VisualTerrain.OccludedEnable false");
+  // The same picture hides houses, trees, their parts and vehicles that seem to be behind others. It is drawn for the
+  // camera of a tick, but the world is seen from between two ticks: at a run or in a vehicle things that could be seen
+  // were left out for a moment. Without it the renderer makes no picture and tests nothing (sub_833AC750, the setting
+  // at +0x38); it costs the drawing of what is hidden, which a PC has no trouble with.
+  lines.emplace_back("Occlusion.Enable false");
   return lines;
 }
 

@@ -61,7 +61,6 @@ namespace bfbc2 {
 UiBridge* GameUiBridge();  // bfbc2_server.cpp
 }
 
-REX_EXTERN(sub_82E39DA8);  // ServerStaticModelEntity Destroy (82E3E150)
 REX_EXTERN(sub_82C11398);  // the server's context
 REX_EXTERN(sub_82C2E048);  // a new player: (players, 0)
 REX_EXTERN(sub_82C24250);  // into the match, with a name: (players, player, string)
@@ -79,6 +78,8 @@ REX_EXTERN(sub_82C1C678);  // a kit: (player, its number, weapons, 0)
 REX_EXTERN(sub_82C1C788);  // a spawn point: (player, its number)
 REX_EXTERN(sub_82C2CEA8);  // into a vehicle: (player, vehicle, seat)
 REX_EXTERN(sub_82C2A668);  // out of it: (player, 0)
+REX_EXTERN(sub_82C6BEB0);  // the health of a vehicle: (armour), in f1
+REX_EXTERN(sub_82C6BF88);  // and its health when whole
 REX_EXTERN(sub_82CAE5D0);  // whether he may have a seat: (vehicle, player, seat)
 REX_EXTERN(sub_82CA09B8);  // the weapon in the hands: (weapon switching, place, only if it can be)
 REX_EXTERN(sub_82C454B0);  // the number of a thing of the game's files: (all of them, the thing)
@@ -211,9 +212,10 @@ struct Ride {
   enum Kind { kOther, kCar, kTank, kBoat, kHeli, kGun, kRocketGun, kPlane } kind = kOther;
   uint32_t entity = 0;
   Vec at, front, up;
-  float heading = 0, health = 0, whole = 0;      // whole: the most it was seen with
+  float heading = 0, health = 0, whole = 0;      // whole: undamaged
   float speed = 0;
   double stood = 0;                              // how long nobody has sat in it
+  bool hangs = false;                            // a boat in its rack under the carrier
   int seats = 0, team = 0;                       // the side of who sits in it
   std::array<uint32_t, 10> who{};
 };
@@ -235,15 +237,8 @@ struct Match {
   std::vector<Goal> goals;
   std::vector<Ride> rides;
   std::unordered_map<uint32_t, Ride::Kind> kinds;     // by a vehicle's data
-  std::unordered_map<uint32_t, float> whole;          // the same
   std::unordered_map<uint32_t, double> banned;        // vehicles that did not get on, until when
-  struct Launch {
-    double check = 0, retry = 0;
-    float height = 0;
-    int scans = 0;
-    bool released = false, reported = false;
-  };
-  std::unordered_map<uint32_t, Launch> launches;
+  float rack_low = 0, rack_high = 0;                  // where the boats hang under a carrier
   struct Past {
     Vec at;
     double time = 0, used = 0;
@@ -1547,7 +1542,7 @@ bool FindRide(Bot& bot, float left) {
     if (free < 0 || Reserved(bot, ride.entity, free)) continue;
     const float cost = far - (ride.kind == Ride::kTank ? 25.f : flies ? 45.f : 0.f) + Random(0, 15);
     // On the carrier the sea is below the rack, outside WaterLine's probe.
-    if (cost >= least || (swims && !ride.team && !g_match.launches.contains(ride.entity) && !GoesByWater(ride, bot.goal))) continue;
+    if (cost >= least || (swims && !ride.team && !ride.hangs && !GoesByWater(ride, bot.goal))) continue;
     least = cost;
     best = &ride;
     seat = free;
@@ -2647,7 +2642,7 @@ void Sit(Bot& bot, const Someone& self) {
     return;
   }
   if (seat == 0 && ride.kind == Ride::kBoat) {
-    if (g_match.launches.contains(ride.entity) && g_now - bot.in_since < 5) {
+    if (ride.hangs && g_now - bot.in_since < 5) {
       bot.aground = g_now;
       input.level[kThrottle] = 0.35f;
     } else if (can_leave) Steer(bot, ride, input);
@@ -3253,11 +3248,17 @@ void SeeRides() {
     ride.front = {Real(at + 0x20), Real(at + 0x24), Real(at + 0x28)};
     ride.heading = std::atan2(ride.front.x, ride.front.z);
     if (!std::isfinite(ride.heading)) continue;
-    ride.health = Real(entity + 0x34);
-    if (!std::isfinite(ride.health)) ride.health = 0;
-    float& whole = m.whole[data];
-    whole = std::max(whole, ride.health);
-    ride.whole = whole;
+    // A soldier has his health in himself, a vehicle in its armour at +0x114
+    // (its virtual functions sub_82C9DD08 and sub_82C9DD00 ask that).
+    if (const uint32_t armour = Word(entity + 0x114)) {
+      Call(&sub_82C6BF88, {armour});
+      ride.whole = float(g_ctx->f1.f64);
+      Call(&sub_82C6BEB0, {armour});
+      ride.health = float(g_ctx->f1.f64);
+    }
+    if (!std::isfinite(ride.whole) || !std::isfinite(ride.health)) ride.whole = ride.health = 0;
+    if (ride.whole <= 0) ride.whole = ride.health = 1;  // nothing can hurt it; the game lets people in as well
+    ride.hangs = m.carrier && ride.kind == Ride::kBoat && ride.at.y > m.rack_low && ride.at.y < m.rack_high;
     Match::Past& past = m.past[entity];
     if (!past.time) past = {ride.at, g_now, g_now, 0};
     if (const double time = g_now - past.time; time > 0.25) past = {ride.at, g_now, past.used, Far(ride.at, past.at) / float(time)};
@@ -3297,10 +3298,8 @@ bool See(uint32_t players) {
     m.logged_flags = false;
     m.goals.clear();
     m.kinds.clear();
-    m.whole.clear();
     m.banned.clear();
     m.past.clear();
-    m.launches.clear();
     m.lost.clear();
     m.bounds_at = 0;
     m.goals_at = 0;
@@ -3442,63 +3441,6 @@ Bot* WhoGoes(int team, bool dead) {
     if (far > most) most = far, best = &bot;
   }
   return best;
-}
-
-// Both carrier maps have four suspended LCVPs per side. Use the map
-// event first. If a seat remains occupied at rack height, run the same
-// Destroy operation as the static model's event handler, once per boarding.
-// The map's existing Heal event still restores the support on respawn.
-void CheckLaunches(bool wake) {
-  constexpr uint32_t kStaticModelClass = 0x83D18068;
-  for (const auto& ride : g_match.rides) {
-    if (ride.kind != Ride::kBoat) continue;
-    const bool raised = wake ? ride.at.y > 224 && ride.at.y < 232 : ride.at.y > 15 && ride.at.y < 23;
-    if (!raised) {
-      if (auto it = g_match.launches.find(ride.entity); it != g_match.launches.end() && it->second.check)
-        REXLOG_INFO("[Carrier] hull left rack at height {:.1f}", ride.at.y);
-      g_match.launches.erase(ride.entity);
-      continue;
-    }
-    auto& launch = g_match.launches[ride.entity];
-    if (!ride.team) { launch = {}; continue; }
-    if (!launch.check) {
-      launch.check = g_now + 0.65;
-      launch.height = ride.at.y;
-    }
-    if (!launch.reported && g_now > launch.check + 2) {
-      launch.reported = true;
-      REXLOG_INFO("[Carrier] occupied hull height {:.1f} -> {:.1f}", launch.height, ride.at.y);
-    }
-    // The static list can still be streaming on the first seat update.
-    // Retry lookup only, never destroy the same support twice per boarding.
-    if (launch.released || launch.scans >= 3 || g_now < launch.check || g_now < launch.retry) continue;
-    if (ride.at.y < launch.height - 0.5f) continue;
-    ++launch.scans;
-    launch.retry = g_now + 0.8;
-    // Static lists can be much larger than the dynamic entity lists.
-    const auto lists = Word(Word(Word(g_match.context + 4) + 4) + 0x30A4);
-    if (!lists) continue;
-    const auto list = lists + 16 * (Word(kStaticModelClass + 0x1C) >> 16);
-    const auto begin = Word(list), end = Word(list + 4);
-    if (!begin || end < begin || end - begin > 65536 * 4) continue;
-    uint32_t shell = 0;
-    for (auto at = begin; at < end; at += 4) {
-      const auto model = Word(at);
-      if (!model || Word(Word(model) + 0x14) != 0x82E3DE48) continue;
-      const auto pos = Place(model);
-      if (!Good(pos) || Flat(pos, ride.at) > 2 || std::abs(pos.y - ride.at.y) > 3) continue;
-      const auto id = Small(Text(Word(model + 0xC) + 0xC));
-      if (id != "lcvp_shell" && id != "objects/beach_objects/invisible_boat_wall/lcvp_shell") continue;
-      shell = model;
-      break;
-    }
-    if (shell) {
-      launch.released = true;
-      Call(&sub_82E39DA8, {shell, 0});
-    }
-    REXLOG_INFO("[Carrier] occupied LCVP at {:.1f} {:.1f} {:.1f}: {}", ride.at.x, ride.at.y, ride.at.z,
-                shell ? "released support" : "no matching support");
-  }
 }
 
 // UI and simulation run on different threads. Never pass guest pointers
@@ -3657,20 +3599,16 @@ void Step(uint32_t players) {
                     map_index < int(std::size(bridge->hosting.maps)) ? bridge->hosting.maps[map_index] : "";
   const bool wake = !std::strcmp(map, "BF1943_WAKE_ISLAND_S") || !std::strcmp(map, "bf1943_wake_island_s");
   const bool carrier = wake || !std::strcmp(map, "BF1943_IWO_JIMA_S") || !std::strcmp(map, "bf1943_iwo_jima_s");
-  if (!some && !wanted && !g_remove_pending && !carrier) return;
-  if (!some && !wanted && carrier) {
-    static double next_check = 0;
-    if (g_now < next_check && !g_remove_pending) return;
-    next_check = g_now + 0.2;
-  }
+  if (!some && !wanted && !g_remove_pending) return;
   g_match.carrier = carrier;
+  g_match.rack_low = wake ? 224.f : 15.f;
+  g_match.rack_high = wake ? 232.f : 23.f;
   if (!bridge || !Block() || !See(players)) return;
 
   // Whom the game took away itself.
   for (Bot& bot : g_bots) {
     if (bot.state != Bot::kGone && !PlayerOf(bot.player)) Forget(bot);
   }
-  if (carrier) CheckLaunches(wake);
   if (hosted && g_remove_pending) RemoveMate();
   if (!some && !wanted) return;
   FindGoals();

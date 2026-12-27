@@ -960,3 +960,18 @@ Converter:
 - Ascension, End of the Line and Over and Out had moving volumetric clouds: they get mp_004's or mp_007's cloud picture with its mask, as strong as their own sky is bright (`tidy._bc1_clouds`).
 - **Small maps of BFBC1**: the converter used the loading screen's map picture. `minimap.py` draws the 2048 m picture from the old map's models (houses, roads, trees) and ground picture. u = 0.5 - x/2048, v = 0.5 - z/2048, checked with spawns of mp_004 and Wake Island.
 - **Coral Sea**: 1.0 has four combat areas (two on each carrier) and 3 s to return; every BFBC2 level has one. Now one area just inside the surrounding one, 10 s (`tidy._one_area`). That BFBC2 takes a soldier in one of several as outside is concluded from the log and this difference, not read in the code.
+
+
+## 27 Dec: BF3 maps, green sea, flicker, invisible soldiers (recomp syntax-checked, NOT built; nothing run)
+
+Recomp:
+- `src/main.cpp`: `Occlusion.Enable false` in `GameGraphicsSettingsDirectives`. The occlusion picture belongs to a tick's camera, the drawn view lies between ticks, so things at the edge were hidden for a frame. Costs some FPS. The log shows no skipped draws, so it is not the shaders.
+- `src/bfbc2_pc_pages.cpp` (`kKinds`) and `src/bfbc2_map_packs.cpp` (`NameOf`): filter "Battlefield 3" in Host game.
+- `src/bfbc2_effects_tick.cpp`: ChatGPT's reader hook removed. `src/bfbc2_bots.cpp` and `config/dlc/83201ac8.toml`: vehicle health and carrier boats.
+
+Map Conversion Tool (both packs must be installed again):
+- BF3: see its `docs/BF3.md`. The main fault was that every object was written to one spot.
+- 1943 sea maps: the sea is drawn as a lake with 1943's own shader; `shader_merge.replace_lakes` gives it BC2's lake shader from Oasis.
+- Invisible soldiers: some MEC and Russian parts came from BC2's campaign library, whose lower detail levels have no shader programs. `armory.py` now takes BFBC1's own parts first.
+
+Still open: shadows (109), white marks in hair (130), collision for BF3 objects.
