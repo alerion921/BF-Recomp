@@ -16,6 +16,13 @@
 // itself), fixed ones at +76, 8 bytes each, with +72 how many; bit 30 of +16: always the first. The two functions that
 // look one up check neither the number nor what they find. On Strike at Karkand a soldier touched one that was not
 // there anymore (log 156, 28 December 2026). Such a part now counts as nothing in particular.
+//
+// What that part is made of, for the hole, the dust and the sound of a bullet. sub_832ACA08(body, part) finds the
+// part's shape (+112, one or a list of as many as +100 says), reads the number of its material out of it (+8, or +32 of
+// a piece of a mesh, whose pieces are 64 bytes each at +80, with +84 how many) and looks that up in the table at +120.
+// sub_832ABC88(body, part) does it for fixed bodies. Neither checks anything. A bullet on Strike at Karkand came to the
+// number 0xFFFFFF (log 160, 28 December 2026). All who ask compare the answer with the materials they know and take the
+// usual one when it is none of them, so a part without a material answers with a number that no material has.
 #include "bfbc2_recomp_init.h"
 
 #include <atomic>
@@ -83,4 +90,49 @@ REX_EXTERN(__imp__sub_832A71D8);
 REX_HOOK_RAW(sub_832A71D8) {
   const uint32_t body = ctx.r3.u32;
   Part(ctx, base, body, ctx.r4.u32, REX_LOAD_U32(body + 72), __imp__sub_832A71D8);
+}
+
+namespace {
+constexpr uint32_t kMesh = 15, kNoMaterial = 0xFFFFFFFF, kMostMaterials = 0x10000;
+
+void Without(PPCContext& ctx, uint32_t body, uint32_t part, uint32_t parts, uint32_t found) {
+  static std::atomic<uint32_t> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 5) {
+    REXLOG_WARN("[Maps] part {:X} of {} of the body {:08X} has no material ({:X}): the usual one is taken", part, parts, body, found);
+  }
+  ctx.r3.u64 = kNoMaterial;
+}
+}  // namespace
+
+REX_EXTERN(sub_832A6CB0);
+REX_EXTERN(__imp__sub_832ACA08);
+REX_HOOK_RAW(sub_832ACA08) {
+  const uint32_t body = ctx.r3.u32, parts = REX_LOAD_U32(body + 100), shapes = REX_LOAD_U32(body + 112);
+  const uint32_t part = REX_LOAD_U32(body + 16) & kAlwaysFirst ? 0 : ctx.r4.u32;
+  if (!shapes || (parts != 1 && part >= parts)) return Without(ctx, body, part, parts, 0);
+  const uint32_t shape = parts == 1 ? shapes : uint32_t(REX_LOAD_U32(shapes + 4 * part));
+  if (!shape) return Without(ctx, body, part, parts, 0);
+  uint32_t material = 0;
+  if (REX_LOAD_U32(shape + 12) == kMesh) {
+    // The piece of the mesh where its part-th material begins; behind the last one when it has fewer.
+    const uint32_t end = REX_LOAD_U32(shape + 80) + 64 * REX_LOAD_U32(shape + 84);
+    PPCContext asked = ctx;
+    asked.r3.u64 = shape;
+    asked.r4.u64 = part;
+    sub_832A6CB0(asked, base);
+    if (asked.r3.u32 >= end) return Without(ctx, body, part, parts, 0);
+    material = REX_LOAD_U32(asked.r3.u32 + 32);
+  } else {
+    material = REX_LOAD_U32(shape + 8);
+  }
+  if (REX_LOAD_U32(body + 120) && material >= kMostMaterials) return Without(ctx, body, part, parts, material);
+  __imp__sub_832ACA08(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_832ABC88);
+REX_HOOK_RAW(sub_832ABC88) {
+  const uint32_t body = ctx.r3.u32, parts = REX_LOAD_U32(body + 72), list = REX_LOAD_U32(body + 76);
+  const uint32_t part = REX_LOAD_U32(body + 16) & kAlwaysFirst ? 0 : ctx.r4.u32;
+  if (!list || part >= parts || !REX_LOAD_U32(list + 8 * part + 4)) return Without(ctx, body, part, parts, 0);
+  __imp__sub_832ABC88(ctx, base);
 }

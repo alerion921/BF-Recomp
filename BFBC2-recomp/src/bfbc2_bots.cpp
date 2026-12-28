@@ -1160,6 +1160,8 @@ bool ChooseKit(Bot& bot) {
       if (c.place == 0 && (c.name.find("_shg_") != std::string::npos || c.name.find("mk14ebr") != std::string::npos || c.name.find("rif_g3") != std::string::npos ||
                            c.name.starts_with("thompson") || c.name.starts_with("m1garand"))) c.weight = 0.12f;
       if (c.name == "at_mine") c.weight = 0.4f;
+      // Battlefield 3's small ones are every class's too: a class mostly takes its own.
+      if (c.place == 0 && c.name.starts_with("bf3_smg_")) c.weight = 0.2f;
       choices.push_back(std::move(c));
     }
   }
@@ -1173,10 +1175,22 @@ bool ChooseKit(Bot& bot) {
   bot.slow = bot.close = false;
   bot.second = bot.fifth = Tool::kNone;
   std::string first, second, fifth;
+  // The kits of the converted maps have little to choose: what the kit itself carries (its nine places, the weapon's file
+  // at each) is what the soldier gets.
+  const auto carried = [&](uint32_t place) {
+    const uint32_t places = Word(kit + 0x1AC + 0xC), list = Word(kit + 0x1AC + 0x10);
+    const uint32_t weapon = list && place < places && places <= 16 ? Word(list + 4 * place) : 0;
+    std::string name = weapon ? Small(Text(weapon + 0xC)) : std::string();
+    name.erase(0, name.find_last_of('/') + 1);
+    return name;
+  };
   for (uint32_t place = 0; place < 8; ++place) {
     float all = 0;
     for (const Choice& c : choices) all += c.place == place && c.free ? c.weight : 0;
     if (all <= 0) continue;
+    // What Battlefield 3's classes start with is not among the choices: it is as likely as another. Taking none gives it.
+    if (const std::string own = carried(place); own.starts_with("bf3_") &&
+        std::none_of(choices.begin(), choices.end(), [&](const Choice& c) { return c.name == own; }) && Random(0, all + 1) < 1) continue;
     float at = Random(0, all);
     const Choice* one = nullptr;
     for (const Choice& c : choices) {
@@ -1192,15 +1206,6 @@ bool ChooseKit(Bot& bot) {
     if (place == 2) second = one->name;
     if (place == 5) fifth = one->name;
   }
-  // The kits of the converted maps have little to choose: what the kit itself carries (its nine places, the weapon's file
-  // at each) is what the soldier gets.
-  const auto carried = [&](uint32_t place) {
-    const uint32_t places = Word(kit + 0x1AC + 0xC), list = Word(kit + 0x1AC + 0x10);
-    const uint32_t weapon = list && place < places && places <= 16 ? Word(list + 4 * place) : 0;
-    std::string name = weapon ? Small(Text(weapon + 0xC)) : std::string();
-    name.erase(0, name.find_last_of('/') + 1);
-    return name;
-  };
   if (first.empty()) first = carried(0);
   bot.slow = first.find("_sni_") != std::string::npos || first == "bf1943_springfield" || first == "bf1943_k98";
   bot.close = first.find("_shg_") != std::string::npos;

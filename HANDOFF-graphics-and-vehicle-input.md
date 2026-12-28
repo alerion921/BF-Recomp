@@ -1045,3 +1045,11 @@ BFBC2 is the one game; Bad Company 1, Battlefield 1943 and Battlefield 3 are DLC
 - **Fixed** in `bfbc2_graphics_memory.cpp` (new): the game's general allocator takes physical blocks first and falls back to VirtualAlloc when there are none (sub_82B75AD0, its own code). Its physical blocks now end at 416 MB in use, so the last 96 MB are for textures, shadow maps and streamed weapons. XMA data from ordinary memory is copied to a physical block for the decoder (sub_8322F1F0). `[Memory]` in the log says when it switched.
 - **BF3 weapons were not installed**: the launcher (`Launcher/lib/dlc.js`) took only `bf1943_` and `bfbc1_` bundles from a pack ("23 maps, 0 weapons" in the log). It takes `bf3_` too now; the pack has to be installed again.
 - Known waste, not needed for this: a BF3 map's shader database still has some 660 materials of objects of its donor map (about 2.5 MB), and the terrain's materials keep Oasis' ground textures (about 4 MB).
+
+## 28 December, 19:33: Karkand Rush with all weapons loads and plays; crash after six minutes (log 160)
+
+- The memory switch came at 415 MB; no failed allocations. All 59 BF3 bundles are installed.
+- **Crash after six minutes**: a bullet hit a part of a body whose material number was 0xFFFFFF; sub_832ACA08 looked that up in the body's table without a check. Both look-ups of a part's material (sub_832ACA08, sub_832ABC88) are guarded in `bfbc2_map_guards.cpp` now and give the usual material; `[Maps] part ... has no material` in the log names the body, to find out which object of the map it is.
+- **Weapons twice in the list**: BFBC2 lists what a class starts with by itself (its own kits leave it out of WeaponUnlocks); the BF3 classes named it there too. Fixed in the converter's `bf3/weapons.py`; the BF3 pack has to be built again.
+- **Bots** took BF3 weapons already. Their classes now mostly take their own rifles instead of the submachine guns that everybody has, and may keep the starting weapon.
+- BF3's classes still wear BFBC2's soldiers; BF3's own characters are not converted.
