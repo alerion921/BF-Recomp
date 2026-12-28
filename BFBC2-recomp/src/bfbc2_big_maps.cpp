@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 
 #include <rex/kernel/guest_memory.h>
@@ -25,6 +26,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/ppc/recompiled_code.h>
 
+#include "bfbc2_cull.h"
 #include "bfbc2_settings_access.h"
 
 namespace {
@@ -51,9 +53,10 @@ constexpr uint32_t kDrawMemory = 0x88, kDrawMemorySize = 5u << 20;  // ShaderSys
 // Each frame's list of visible objects that are in no cull tree (all of a converted map's): of the list's owner +0x336C
 // its length, +0x3370 how many are in it, +0x3374 where it is; 32 bytes each. The game never compares the first two.
 constexpr uint32_t kListLength = 0x336C, kListCount = 0x3370;
-// Before that, an object is left out that takes up less of the picture than its mesh says: +0x70 of the caller's own copy
-// of the object, 0.02 for 2 % of the picture's width or height, 0 for WorldRender.MinScreenArea, -1 for never. Soldiers,
-// tanks, helicopters and weapons have -1, so what the player chooses for the rest hides none of them.
+// Before that, an object is left out that takes up less of the picture than it says: +0x70 of the caller's own copy of
+// the object, 0.02 for 2 % of the picture's width or height, -1 for WorldRender.MinScreenArea (the owner's +0x3330; the
+// game's Game.cfg says 0.015). Everything of a converted map had -1 (log 147): the converted meshes named the game's own
+// settings, whatever their DBX said. Any other number below 0 leaves out nothing (bfbc2_cull.cpp).
 constexpr uint32_t kSmallest = 0x70;
 
 // The setting, looked up now and then: some ten thousand objects a frame ask for it, from several threads.
@@ -61,8 +64,44 @@ float ObjectDistance() {
   thread_local uint32_t asked = 0;
   thread_local float distance = 1.0f;
   if (asked++ % 4096 == 0)
-    distance = std::clamp(float(bfbc2::ReadSetting<double>("bfbc2.bfbc2_object_distance", 1.0)), 0.5f, 3.0f);
+    distance = std::clamp(float(bfbc2::ReadSetting<double>("bfbc2.bfbc2_object_range", 1.0)), 0.5f, 2.0f);
   return distance;
+}
+
+// The objects of a level that never move are in trees of their own, looked through by another job (sub_831F8740, of its
+// job +0xF784 the size for objects that name none, 0.015, and +0xF788 what the level's weather makes of the others'). The
+// sizes were chosen for 720 lines and 55 degrees of view. In a wider view and a sharper picture one sees things come and
+// go, also while standing still, since a thing is larger at the edge of the picture than in the middle. So these are
+// drawn twice as far away.
+constexpr uint32_t kSmallestStill = 0xF784, kSmallestScale = 0xF788, kSmallestOther = 0x3330;
+constexpr float kFurther = 2.0f;
+constexpr float kUnnamed = -1.0f;
+
+// That size only counts for the player's own view: the game draws an object into the shadow maps however small it is, and
+// with it all of a converted map's small things far away. On Karkand 3850 of 9200 draws read no texture (log 145). So
+// an object casts no shadow (the owner's +0x3318: all views but the player's) when its largest side is less than this
+// part of its distance, 1 m at 25 m. The distance is along the view, so what stands beside the player always casts one.
+constexpr float kSmallestShadow = 0.04f;
+constexpr uint32_t kOtherViews = 0x3318, kViewProjection = 0x3100, kPlace = 0x20, kLists = 0x3374;
+
+float Number(uint8_t* base, uint32_t address) { return std::bit_cast<float>(uint32_t(REX_LOAD_U32(address))); }
+
+bool ShadowTooSmall(uint8_t* base, uint32_t owner, uint32_t object) {
+  float side = 0, place[3] = {};
+  for (uint32_t axis = 0; axis < 3; ++axis) {
+    const float low = Number(base, object + 4 * axis), high = Number(base, object + 16 + 4 * axis);
+    float scale = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+      const float along = Number(base, object + kPlace + 16 * axis + 4 * i);
+      scale += along * along;
+      place[i] += (low + high) * 0.5f * along;
+    }
+    side = std::max(side, (high - low) * std::sqrt(scale));
+  }
+  float away = Number(base, owner + kViewProjection + 60);
+  for (uint32_t i = 0; i < 3; ++i)
+    away += (place[i] + Number(base, object + kPlace + 48 + 4 * i)) * Number(base, owner + kViewProjection + 16 * i + 12);
+  return side < kSmallestShadow / ObjectDistance() * std::abs(away);
 }
 
 // A world's objects by number: +4 a table of chains, +8 how many chains, +0xC how many objects, +0x10 how many objects a
@@ -76,6 +115,43 @@ constexpr double kObjectsInChain = 100000.0;
 constexpr uint32_t kFirstChains = 4096;
 }  // namespace
 
+bfbc2::SizeRule bfbc2::MakeSizeRule(uint8_t* base, uint32_t owner) {
+  SizeRule rule;
+  float rows[4][4];
+  for (uint32_t i = 0; i < 16; ++i) rows[i / 4][i % 4] = Number(base, owner + kViewProjection + 4 * i);
+  for (uint32_t i = 0; i < 4; ++i) rule.depth[i] = rows[i][3];
+  const auto column = [&rows](uint32_t c) { return std::hypot(rows[0][c], rows[1][c], rows[2][c]); };
+  rule.along = column(3);
+  rule.widest = std::max(column(0), column(1)) + rule.along;
+  rule.other = Number(base, owner + kSmallestOther);
+  rule.distance = ObjectDistance();
+  return rule;
+}
+
+// Two points of the thing that are in the picture are less than 2 * radius * widest / (the nearest one's distance)
+// apart, of the 2 that the picture is wide and high.
+bool bfbc2::SizeRule::TooSmall(const float* middle, float radius, float smallest, bool casts) const {
+  const float size = smallest == kUnnamed ? other : smallest;
+  if (!(size > 0.0f)) return false;
+  const float away = middle[0] * depth[0] + middle[1] * depth[1] + middle[2] * depth[2] + depth[3];
+  const float nearest = std::abs(away) - radius * along;
+  if (!(nearest > 0.0f)) return false;
+  if (radius * widest >= size / distance * nearest) return false;
+  return !casts || 2.0f * radius < kSmallestShadow / distance * nearest;
+}
+
+// How small a model may become: MinScreenArea of its mesh's settings. The game takes for granted that there are any. A
+// converted mesh names settings of the Map Converter's own, and when those were not found the game would read address 0.
+REX_EXTERN(__imp__sub_82CEB528);
+REX_HOOK_RAW(sub_82CEB528) {
+  const uint32_t used = REX_LOAD_U32(ctx.r3.u32 + 0xF4), mesh = used ? uint32_t(REX_LOAD_U32(used)) : 0;
+  if (!mesh || !uint32_t(REX_LOAD_U32(mesh + 0x58))) {
+    ctx.f1.f64 = kUnnamed;
+    return;
+  }
+  __imp__sub_82CEB528(ctx, base);
+}
+
 REX_EXTERN(__imp__sub_833A0F18);
 REX_HOOK_RAW(sub_833A0F18) {
   const uint32_t owner = REX_LOAD_U32(ctx.r3.u32);
@@ -87,8 +163,26 @@ REX_HOOK_RAW(sub_833A0F18) {
   }
   const uint32_t object = ctx.r4.u32;
   const float smallest = std::bit_cast<float>(uint32_t(REX_LOAD_U32(object + kSmallest)));
-  if (smallest > 0.0f) REX_STORE_U32(object + kSmallest, std::bit_cast<uint32_t>(smallest / ObjectDistance()));
+  const float size = smallest == kUnnamed ? Number(base, owner + kSmallestOther) : smallest;
+  if (size > 0.0f) REX_STORE_U32(object + kSmallest, std::bit_cast<uint32_t>(size / ObjectDistance()));
   __imp__sub_833A0F18(ctx, base);
+  // What it put in the list: +4 the views that draw the object.
+  if (smallest == 0.0f || uint32_t(REX_LOAD_U32(owner + kListCount)) != count + 1) return;
+  const uint32_t entry = REX_LOAD_U32(owner + kLists) + 32 * count;
+  const uint32_t views = REX_LOAD_U16(entry + 4), others = REX_LOAD_U32(owner + kOtherViews);
+  if (!(views & others) || !ShadowTooSmall(base, owner, object)) return;
+  if (views & ~others) REX_STORE_U16(entry + 4, uint16_t(views & ~others));
+  else REX_STORE_U32(owner + kListCount, count);
+}
+
+REX_EXTERN(__imp__sub_831F8740);  // (the job)
+REX_HOOK_RAW(sub_831F8740) {
+  const uint32_t places[] = {ctx.r3.u32 + kSmallestStill, ctx.r3.u32 + kSmallestScale};
+  const uint32_t before[] = {REX_LOAD_U32(places[0]), REX_LOAD_U32(places[1])};
+  for (int i = 0; i < 2; ++i)
+    REX_STORE_U32(places[i], std::bit_cast<uint32_t>(std::bit_cast<float>(before[i]) / (kFurther * ObjectDistance())));
+  __imp__sub_831F8740(ctx, base);
+  for (int i = 0; i < 2; ++i) REX_STORE_U32(places[i], before[i]);
 }
 
 REX_EXTERN(__imp__sub_831FB1E0);  // (table, for how many objects)

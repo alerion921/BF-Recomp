@@ -387,7 +387,11 @@ void StateTracker::Enter(Call call, uint32_t device, const uint8_t* base, bool n
       if (inside_segment_change) return;
       uint32_t segment_end = Load32(base, outer.device + d.command_buffer_write) + 4;
       if (segment_end >= outer.scan_from && segment_end - outer.scan_from < 0x400000) {
-        ScanPackets(base, outer.scan_from, segment_end, scan_, Collect{scan_}, 0, outer.draw, true);
+        if ((Info(outer.call).flags & kReplay) && replay_draw_) {
+          Replay(outer, outer.scan_from, segment_end, base, replay_draw_);
+        } else {
+          ScanPackets(base, outer.scan_from, segment_end, scan_, Collect{scan_}, 0, outer.draw, true);
+        }
         outer.scan_from = segment_end;
       } else {
         scan_.complete = false;
@@ -426,6 +430,7 @@ void StateTracker::Enter(Call call, uint32_t device, const uint8_t* base, bool n
   }
   p.active = true;
   p.draw = draw;
+  p.call = call;
   p.device = device;
   // The write pointer holds the address of the last dword written (the library writes with stwu): the
   // call's packets start right after it.
@@ -629,6 +634,29 @@ struct StateTracker::Direct {
   }
 };
 
+// Each draw: the packets before it (since the last draw) are sent straight to the records by the Direct sink; the
+// draw's loads and programs are applied, then the draw is handed on.
+void StateTracker::Replay(const Pending& p, uint32_t begin, uint32_t end, const uint8_t* base,
+                          const std::function<void(const TrackedCall&)>& on_draw) {
+  Gather(p, p.call, false, base);
+  scan_.Clear();
+  TrackedCall draw_call{};
+  draw_call.call = p.call;
+  draw_call.draw = true;
+  draw_call.device = p.device;
+  draw_call.scan = &scan_;
+  draw_call.replayed = true;
+  DrawFound found = [&](uint32_t packet, uint32_t packet_end) {
+    Gather(p, p.call, false, base);
+    draw_call.begin = GpuAddress(packet);
+    draw_call.end = GpuAddress(packet_end - 4) + 4;
+    on_draw(draw_call);
+    scan_.Clear();
+  };
+  ScanPackets(base, begin, end, scan_, Direct{*this}, 0, false, false, &found);
+  Gather(p, p.call, false, base);
+}
+
 const TrackedCall* StateTracker::LeaveReplay(Call call, const uint8_t* base, bool nested,
                                              const std::function<void(const TrackedCall&)>& on_draw) {
   if (nested || stack_.empty() || stack_.back().kick || !stack_.back().active) return Leave(call, base, nested);
@@ -648,25 +676,7 @@ const TrackedCall* StateTracker::LeaveReplay(Call call, const uint8_t* base, boo
     last_.replayed = false;
     return &last_;
   }
-  // Each draw: the packets before it (since the last draw) are sent straight to the records by the Direct
-  // sink; the draw's loads and programs are applied, then the draw is handed on.
-  Gather(p, call, false, base);
-  scan_.Clear();
-  TrackedCall draw_call{};
-  draw_call.call = call;
-  draw_call.draw = true;
-  draw_call.device = p.device;
-  draw_call.scan = &scan_;
-  draw_call.replayed = true;
-  DrawFound found = [&](uint32_t packet, uint32_t packet_end) {
-    Gather(p, call, false, base);
-    draw_call.begin = GpuAddress(packet);
-    draw_call.end = GpuAddress(packet_end - 4) + 4;
-    on_draw(draw_call);
-    scan_.Clear();
-  };
-  ScanPackets(base, p.scan_from, end, scan_, Direct{*this}, 0, false, false, &found);
-  Gather(p, call, false, base);
+  Replay(p, p.scan_from, end, base, on_draw);
   last_.call = call;
   last_.draw = false;
   last_.device = p.device;

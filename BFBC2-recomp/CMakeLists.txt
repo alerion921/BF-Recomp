@@ -71,6 +71,10 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_job_scan.cpp)
     # Room for maps with more objects than BFBC2's own (Battlefield 3's).
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_big_maps.cpp)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_occlusion.cpp)
+    # The search for the visible objects, which the game's main thread waits for.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_cull.cpp)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effect_pool.cpp)
     target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)
     # The game's menus with the keyboard and mouse, and what the PC menus read of them.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp src/bfbc2_game_hud.cpp)

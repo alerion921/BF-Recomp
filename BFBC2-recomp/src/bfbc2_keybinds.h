@@ -98,7 +98,7 @@ inline constexpr std::array<Action, 18> kProgramActions = {{
     {"bfbc2_key_fps", "Frame rate on or off", "F2"},
     {"bfbc2_key_fps_detail", "Frame rate: how much of it", ""},
     {"bfbc2_key_matches", "Host or join a match", ""},
-    {"bfbc2_key_profile", "Measure the performance", ""},
+    {"bfbc2_key_profile", "Measure the performance", "F8"},
     {"bfbc2_key_report", "Report after a freeze", ""},
     {"bfbc2_key_debug", "Debug overlay", ""},
     {"bfbc2_key_console", "Command console", ""},

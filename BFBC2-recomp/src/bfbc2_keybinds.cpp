@@ -14,7 +14,7 @@ REXCVAR_DEFINE_STRING(bfbc2_key_all_settings, "", "BFBC2", "Key: the window with
 REXCVAR_DEFINE_STRING(bfbc2_key_fps, "F2", "BFBC2", "Key: the frame rate on the screen on or off");
 REXCVAR_DEFINE_STRING(bfbc2_key_fps_detail, "", "BFBC2", "Key: the frame rate with less or more beside it");
 REXCVAR_DEFINE_STRING(bfbc2_key_matches, "", "BFBC2", "Key: host or join a match");
-REXCVAR_DEFINE_STRING(bfbc2_key_profile, "", "BFBC2", "Key: measure for 20 seconds where the time of a frame goes, into the log");
+REXCVAR_DEFINE_STRING(bfbc2_key_profile, "F8", "BFBC2", "Key: measure for 20 seconds where the time of a frame goes, into the log");
 REXCVAR_DEFINE_STRING(bfbc2_key_debug, "", "BFBC2", "Key: Debug overlay");
 REXCVAR_DEFINE_STRING(bfbc2_key_console, "", "BFBC2", "Key: Command console");
 REXCVAR_DEFINE_STRING(bfbc2_key_runtime, "", "BFBC2", "Key: Runtime settings");

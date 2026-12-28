@@ -4,13 +4,15 @@
 // a processor or more) about 1000 times a second: suspends each, reads its instruction pointer, resumes it, and walks
 // its stack to the first frame in our own modules (the game's, the runtime's, the renderer's: those in the
 // executable's folder) for a thread that waits. Then it logs each busy thread with the functions it was in most and
-// the callers of its waits. The build writes no PDBs, so a function is named as module+offset; the linker's map files
+// the callers of its waits. Last it says what the other threads did while the busiest one, the game's main thread, waited
+// in each place: that is what a frame waits for. The build writes no PDBs, so a function is named as module+offset; the linker's map files
 // (CMakeLists.txt: /MAP) give the names. Nothing changes in the game while it runs but the sampling's own cost.
 #include "bfbc2_profiler.h"
 
 #if defined(_WIN32)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -76,6 +78,21 @@ bool IsOurs(DWORD64 image) {
   return ours;
 }
 
+// Where the function begins that an address is in, by the module's unwind table.
+DWORD64 FunctionOf(DWORD64 pc) {
+  DWORD64 image = 0;
+  const PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(pc, &image, nullptr);
+  return fn ? image + fn->BeginAddress : pc;
+}
+
+// One round of samples: for each thread the function in our own modules it was in or waited for, and whether it waited.
+struct Moment {
+  DWORD thread;
+  DWORD64 function = 0;
+  std::array<DWORD64, 3> way{};  // the first functions of ours up the stack
+  bool waits = false;
+};
+
 struct Thread {
   HANDLE handle;
   std::string name;
@@ -128,27 +145,42 @@ void Run(double start, double seconds) {
   }
   REXLOG_INFO("BC2 profile: threads using 5% of a processor or more over a second:{}", shares);
   REXLOG_INFO("BC2 profile: sampling {} threads for {:.0f} s", threads.size(), seconds);
+  // Windows' own calls are in this module: a thread that is in it sits in a wait, but for a moment now and then.
+  const auto system = reinterpret_cast<DWORD64>(GetModuleHandleW(L"ntdll.dll"));
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+      system + reinterpret_cast<const IMAGE_DOS_HEADER*>(system)->e_lfanew);
+  const DWORD64 system_end = system + nt->OptionalHeader.SizeOfImage;
   timeBeginPeriod(1);
   const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
   uint32_t rounds = 0;
+  std::vector<std::vector<Moment>> moments;
   while (std::chrono::steady_clock::now() < end) {
     ++rounds;
+    auto& moment = moments.emplace_back();
+    moment.reserve(threads.size());
     for (auto& [id, t] : threads) {
+      // Nothing is allocated while the thread stands still: it may have been stopped with the heap's lock.
+      DWORD64 pc = 0, caller = 0;
       if (SuspendThread(t.handle) == DWORD(-1)) continue;
       CONTEXT c{};
       c.ContextFlags = CONTEXT_FULL;
       if (GetThreadContext(t.handle, &c)) {
         // A thread that waits sits in a kernel call: counted under that function like any other, and its stack walked
         // to the first frame in our own modules.
-        ++t.pcs[c.Rip];
-        ++t.samples;
+        pc = c.Rip;
+        Moment& now = moment.emplace_back(Moment{.thread = id});
+        size_t steps = 0;
         CONTEXT u = c;
         for (int depth = 0; depth < 24; ++depth) {
           DWORD64 image = 0;
           PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(u.Rip, &image, nullptr);
-          if (depth > 0 && image && IsOurs(image)) {
-            ++t.callers[u.Rip];
-            break;
+          if (image && IsOurs(image)) {
+            if (!now.function) now.function = u.Rip, now.waits = depth > 0 && (c.Rip >= system && c.Rip < system_end);
+            if (depth > 0) {
+              if (!steps) caller = u.Rip;
+              now.way[steps++] = u.Rip;
+              if (steps == now.way.size()) break;
+            }
           }
           if (!fn) {
             u.Rip = *reinterpret_cast<DWORD64*>(u.Rsp);
@@ -162,6 +194,8 @@ void Run(double start, double seconds) {
         }
       }
       ResumeThread(t.handle);
+      if (pc) ++t.pcs[pc], ++t.samples;
+      if (caller) ++t.callers[caller];
     }
     Sleep(1);
   }
@@ -199,9 +233,8 @@ void Run(double start, double seconds) {
   std::sort(order.begin(), order.end(), [](Thread* a, Thread* b) { return a->cpu_share > b->cpu_share; });
   for (size_t i = 0; i < order.size() && i < 12; ++i) {
     Thread& t = *order[i];
-    // By function: samples within 0x100 bytes of each other merged under the lowest (without symbols, a function's
-    // samples would otherwise be spread over many offsets).
-    std::map<DWORD64, uint32_t> sorted(t.pcs.begin(), t.pcs.end());
+    std::map<DWORD64, uint32_t> sorted;
+    for (const auto& [pc, n] : t.pcs) sorted[FunctionOf(pc)] += n;
     std::vector<std::pair<uint32_t, std::string>> top;
     std::map<std::string, uint32_t> by_function;
     for (const auto& [pc, n] : sorted) by_function[name_of(pc)] += n;
@@ -219,6 +252,50 @@ void Run(double start, double seconds) {
     for (size_t k = 0; k < callers.size() && k < 10; ++k)
       text += std::format("\n    {:5.1f}%  {}", 100.0 * callers[k].first / std::max(1u, t.samples), callers[k].second);
     REXLOG_INFO("BC2 profile: {} ({:.0f}% busy, {} samples):{}", t.name, t.cpu_share * 100, t.samples, text);
+  }
+  if (!order.empty()) {
+    // The main thread's places by the three functions up its stack, and in each the others' functions at that time.
+    struct Place {
+      uint32_t samples = 0;
+      std::map<DWORD64, uint32_t> others;
+      uint32_t idle = 0;  // nobody else was at work
+    };
+    std::map<std::array<DWORD64, 3>, Place> places;
+    DWORD main = 0;
+    for (auto& [id, t] : threads)
+      if (&t == order[0]) main = id;
+    for (const auto& moment : moments) {
+      const auto it = std::find_if(moment.begin(), moment.end(), [main](const Moment& m) { return m.thread == main; });
+      if (it == moment.end()) continue;
+      std::array<DWORD64, 3> way{};
+      for (size_t i = 0; i < way.size(); ++i) way[i] = it->way[i] ? FunctionOf(it->way[i]) : 0;
+      Place& place = places[way];
+      ++place.samples;
+      bool idle = true;
+      for (const Moment& m : moment) {
+        if (m.thread == main || m.waits || !m.function) continue;
+        ++place.others[FunctionOf(m.function)];
+        idle = false;
+      }
+      if (idle) ++place.idle;
+    }
+    std::vector<std::pair<uint32_t, std::array<DWORD64, 3>>> most;
+    for (const auto& [way, place] : places) most.push_back({place.samples, way});
+    std::sort(most.rbegin(), most.rend());
+    for (size_t i = 0; i < most.size() && i < 10; ++i) {
+      const Place& place = places[most[i].second];
+      std::string text;
+      for (const DWORD64 pc : most[i].second)
+        if (pc) text += "\n    in " + name_of(pc);
+      text += std::format("\n    meanwhile, of {} samples ({:.0f}% with nobody at work):", place.samples,
+                          100.0 * place.idle / place.samples);
+      std::vector<std::pair<uint32_t, DWORD64>> others;
+      for (const auto& [pc, n] : place.others) others.push_back({n, pc});
+      std::sort(others.rbegin(), others.rend());
+      for (size_t k = 0; k < others.size() && k < 14; ++k)
+        text += std::format("\n    {:5.1f}%  {}", 100.0 * others[k].first / place.samples, name_of(others[k].second));
+      REXLOG_INFO("BC2 profile: the busiest thread, {:.1f}% of the time:{}", 100.0 * most[i].first / rounds, text);
+    }
   }
   for (auto& [id, t] : threads) CloseHandle(t.handle);
 }

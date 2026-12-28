@@ -134,7 +134,9 @@ class CommandQueue {
   // Called on the renderer's thread whenever it wakes with no command to run (Wake, or every few milliseconds
   // while it waits): work that does not come from a command (D86).
   using Poller = void (*)();
-  static constexpr uint32_t kSlots = 4096;
+  // Some frames' draws: Bad Company 2's own maps have about 3000 a frame, Battlefield 3's converted ones 11000. With 4096
+  // the game's thread stood still here for 2.5 ms of each of those frames (log 146).
+  static constexpr uint32_t kSlots = 16384;
 
   CommandQueue();
   ~CommandQueue();

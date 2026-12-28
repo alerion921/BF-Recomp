@@ -38,6 +38,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <xxhash.h>
 
@@ -1929,22 +1930,25 @@ bool DrawPath::DrawInternal(const StateTracker::Program& vertex_program, const S
     viewport.MinDepth = z[0];
     viewport.MaxDepth = z[1];
   }
-  // Arica's panorama uses a finite dome and GEQUAL, with depth writes
-  // disabled. A dome fragment nearer than the far hills can cover them.
-  // Test just these panorama programs at clear depth. Keep the original
-  // projection, clipping, terrain partitions and any offscreen views.
+  // The game's sky (Systems/Weather/Shaders/Surface/EnvironmentMain) is a finite
+  // dome, its vertices times 0.9 of the view distance, drawn with GEQUAL and
+  // no depth writes. A dome fragment nearer than far hills and trees covers
+  // them. Test all of its pixel programs, with a panorama or with a colour
+  // gradient, at clear depth. Keep the original projection, clipping, terrain
+  // partitions and any offscreen views.
   if (pixel_shader && state.depth_enable && !state.depth_write &&
       state.depth_func == Compare(xenos::CompareFunction::kGreaterEqual) &&
       sized->guest_width == 1280 && sized->guest_height == 720 &&
       viewport_info.xy_extent[0] == 1280 && viewport_info.xy_extent[1] == 720) {
     const auto ps = pixel_shader->GetUcodeDataHash();
-    const auto vs = vertex_shader->GetUcodeDataHash();
-    if ((ps == 0xD04C1D2A66F9D0CBull || ps == 0xF6F19DC90F99F2F4ull) &&
-        (vs == 0x1B99A23647CD81A1ull || vs == 0x20FC5C564AE89D33ull) &&
-        GetSettings().panoramic_far_depth.Get()) {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
+    static constexpr uint64_t kSky[] = {0xD04C1D2A66F9D0CBull, 0xF6F19DC90F99F2F4ull, 0x16DDE44C1E671CDEull,
+                                        0x5AE377A89FFE1459ull, 0x9E10B57A0D2AAA01ull, 0x90938EBF8C334A94ull,
+                                        0xBF3648697910988Aull};
+    const auto sky = std::find(std::begin(kSky), std::end(kSky), ps);
+    if (sky != std::end(kSky) && GetSettings().panoramic_far_depth.Get()) {
+      static uint32_t logged = 0;  // each program once
+      if (const uint32_t bit = 1u << (sky - std::begin(kSky)); !(logged & bit)) {
+        logged |= bit;
         REXLOG_INFO("[nxr-panorama] ps {:016X}, original depth {:.8f} to {:.8f}, testing at far depth",
                     ps, viewport.MinDepth, viewport.MaxDepth);
       }

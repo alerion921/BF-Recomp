@@ -161,6 +161,11 @@ class StateTracker {
   // an indirect buffer to on_draw (as a replayed draw); returns the run itself as a non-draw call.
   const TrackedCall* LeaveReplay(Call call, const uint8_t* base, bool nested,
                                  const std::function<void(const TrackedCall&)>& on_draw);
+  // Before Enter for such a call: where its draws go when the library changes to a new command buffer segment inside
+  // it. What the call had written until then is read at that moment (Enter), and the draws in it were counted but
+  // handed on to nobody: a whole part of the picture, 180 to 200 draws, was missing for one frame now and then, on
+  // every map of BC2 (log 151, 28 December 2026).
+  void ExpectReplay(std::function<void(const TrackedCall&)> on_draw) { replay_draw_ = std::move(on_draw); }
 
   // A state setter followed lean (D140; with skip_empty_calls, by the caller's choice): EnterLean notes the device and
   // returns where its packets would start, nothing else. LeaveLean returns nullptr if the setter wrote none (the
@@ -224,6 +229,7 @@ class StateTracker {
     bool active = false;  // an outermost device call being tracked
     bool kick = false;    // a nested segment change (KickSegment, NewSegment) of the active call
     bool draw = false;    // the call is a draw: its float constant writes are its flush, not needed (D72)
+    Call call{};          // of an active one
     uint32_t device = 0;
     uint32_t begin = 0;      // CPU address of the call's first packet
     uint32_t scan_from = 0;  // CPU address of the first packet not read yet
@@ -248,6 +254,10 @@ class StateTracker {
   }
   // Applies a packet's writes straight to the records while a recorded run is scanned (LeaveReplay).
   struct Direct;
+  // The packets of a run's call from `begin` to `end`, each draw of its recorded buffers handed on in its place.
+  void Replay(const Pending& p, uint32_t begin, uint32_t end, const uint8_t* base,
+              const std::function<void(const TrackedCall&)>& on_draw);
+  std::function<void(const TrackedCall&)> replay_draw_;  // of the run that is being tracked (ExpectReplay)
 
   const Profile& profile_;
   std::unique_ptr<rex::xenos::RegisterFile> registers_;

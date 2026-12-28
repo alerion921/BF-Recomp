@@ -144,6 +144,47 @@ class CameraPicker {
   size_t chosen_ = 0;
 };
 
+// What stands still, which is nearly everything: 6900 of 6920 objects a frame on Strike at Karkand (log 147). A thing
+// whose transform is the same, bit for bit, for two ticks on end needs nothing more than to be found here, and does not
+// go through a BlendStore, where each one took a lock, a search in a table and three comparisons.
+class StillThings {
+ public:
+  using Raw = std::array<std::byte, 64>;  // a transform as the game keeps it
+  enum class Found { kStill, kMoves, kStartsToMove };
+
+  // kStartsToMove: it stood still up to now, and `before` is where.
+  Found Look(uint32_t owner, const TickFrame& f, const std::byte* transform, Raw& before) {
+    Entry& e = entries_[(owner * 0x9E3779B1u) >> (32 - kBits)];
+    // Another thread with the same entry: the long way does as well.
+    if (e.busy.exchange(true, std::memory_order_acquire)) return Found::kMoves;
+    Found found = Found::kMoves;
+    const bool known = e.owner == owner && f.tick - e.seen <= 1;
+    if (known && std::memcmp(e.transform.data(), transform, e.transform.size()) == 0) {
+      if (f.tick - e.since >= 2) found = Found::kStill;
+    } else {
+      if (known && f.tick - e.since >= 2) {
+        before = e.transform;
+        found = Found::kStartsToMove;
+      }
+      e.owner = owner;
+      e.since = f.tick;
+      std::memcpy(e.transform.data(), transform, e.transform.size());
+    }
+    e.seen = f.tick;
+    e.busy.store(false, std::memory_order_release);
+    return found;
+  }
+
+ private:
+  static constexpr uint32_t kBits = 14;
+  struct alignas(64) Entry {
+    Raw transform{};
+    uint32_t owner = 0, since = 0, seen = 0;  // the ticks since when it has been there, and when it was last asked for
+    std::atomic<bool> busy{false};
+  };
+  std::vector<Entry> entries_ = std::vector<Entry>(size_t(1) << kBits);
+};
+
 // Remembers where the ticks put things, and gives the place between the last two.
 class BlendStore {
  public:
@@ -156,7 +197,9 @@ class BlendStore {
   // False when they are to be shown as they are.
   // With always, what also changes between ticks is not taken to be smooth
   // already: it is shown as the last two ticks had it, like the rest.
-  bool Blend(uint64_t key, const TickFrame& f, std::span<float> values, Layout layout, bool always = false) {
+  // With before, a thing that was not remembered stood there until the last tick (StillThings).
+  bool Blend(uint64_t key, const TickFrame& f, std::span<float> values, Layout layout, bool always = false,
+             const float* before = nullptr) {
     const size_t n = values.size();
     if (!n) return false;
     Shard& shard = shards_[(key ^ (key >> 7) ^ (key >> 13) ^ (key >> 32)) % shards_.size()];
@@ -185,7 +228,13 @@ class BlendStore {
       return false;
     };
     // New, or not drawn for a whole tick.
-    if (!t.known || f.tick - t.tick > 1) return restart();
+    if (!t.known || f.tick - t.tick > 1) {
+      if (!before) return restart();
+      restart();
+      for (float* place : {previous, current, last}) std::memcpy(place, before, bytes);
+      t.tick = f.tick - 1;
+      t.frame = f.frame - 1;
+    }
 
     const bool same = std::memcmp(last, values.data(), bytes) == 0;
     if (t.frame == f.frame) {

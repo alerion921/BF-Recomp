@@ -505,9 +505,10 @@ void OptionsScreen::BuildGraphics() {
            Save::kNative, -2, 1, 0.1, "%.2f");
   }
   Header("View distance");
-  Slider("bfbc2_object_distance", "Object distance",
-         "How far walls, fences and props are drawn on maps from map packs. Lower gives a higher frame rate.", Save::kLive,
-         0.5, 3, 0.1, "%.1f");
+  Slider("bfbc2_object_range", "Object distance",
+         "How far away walls, trees and small things are drawn: 1 is the map's own. Lower gives a higher frame rate, "
+         "more than 1 costs a lot on large maps.", Save::kLive,
+         0.5, 2, 0.1, "%.1f");
   Header("Shadows");
   const std::vector<std::string> states = {"game", "on", "off"}, names = {"Game", "On", "Off"};
   Choice("bfbc2_shadows", "Shadows", "Game keeps the game's own setting.", Save::kRestart, states, names);

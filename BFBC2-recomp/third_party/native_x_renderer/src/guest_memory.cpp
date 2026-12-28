@@ -140,7 +140,10 @@ bool GuestMemory::Initialize() {
   copy_committed_.assign(kBufferSize / kCopyCommitSize, false);
   copy_valid_.assign(kBufferSize >> GetPageSizeLog2(), false);
   resolve_marked_.assign(kBufferSize >> GetPageSizeLog2(), 0);
-  if (internal::Guest().title_id == 0x454108A8) geometry_checked_.resize((resolve_marked_.size() + 31) / 32);
+  if (internal::Guest().title_id == 0x454108A8) {
+    geometry_checked_.resize((resolve_marked_.size() + 31) / 32);
+    geometry_pages_.resize(resolve_marked_.size());
+  }
   compare_unwatched_ = copy_ && GetSettings().compare_unwatched.Get();
   int32_t threads = GetSettings().memory_check_threads.Get();
   if (threads < 0) threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 4 - 1, 0, 3);
@@ -549,10 +552,19 @@ void GuestMemory::CheckGeometryRange(uint32_t start, uint32_t length) {
         const uint32_t page = base + bit, address = page << shift;
         if (!IsRangeValid(lock, address, bytes)) continue;
         geometry_checked_[word] |= 1u << bit;
+        GeometryPage& known = geometry_pages_[page];
+        const bool drawn_before = uint32_t(frame_) - known.frame <= 1;
+        known.frame = uint32_t(frame_);
         if (resolve_marked_[page] != kHostOnly) {
+          if (!drawn_before) known.same = 0;
+          if (known.same >= kGeometrySettled && ((page ^ uint32_t(frame_)) & 3)) continue;
           geometry_bytes_ += bytes;
-          if (XXH3_64bits(internal::PhysicalPointer(address), bytes) == page_hashes_[page]) continue;
+          if (XXH3_64bits(internal::PhysicalPointer(address), bytes) == page_hashes_[page]) {
+            if (known.same < kGeometrySettled) ++known.same;
+            continue;
+          }
         }
+        known.same = 0;
         refresh |= 1u << bit;
       }
     }

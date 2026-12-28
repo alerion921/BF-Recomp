@@ -282,6 +282,12 @@ void Enter(Call call, PPCContext& ctx, uint8_t* base) {
     renderer::OnQueryGetDataEnter(ctx);
   }
   if (!t_tracked) return;
+  if (g_tracker && !nested && (info.flags & internal::kReplay)) {
+    g_tracker->ExpectReplay([&ctx, base](const TrackedCall& draw) {
+      if (g_observer) observer::OnLeave(draw, *g_tracker);
+      if (g_renderer) renderer::OnLeave(draw, *g_tracker, ctx, base);
+    });
+  }
   if (g_tracker) g_tracker->Enter(call, ctx.r3.u32, base, nested);
   if (g_renderer) renderer::OnEnter(call, ctx, base, nested);
 }

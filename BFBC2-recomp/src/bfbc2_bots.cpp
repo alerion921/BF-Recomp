@@ -94,6 +94,8 @@ REX_EXTERN(__imp__sub_82C2AB88);
 REX_EXTERN(__imp__sub_82BF26A0);
 REX_EXTERN(__imp__sub_82BF1A68);
 REX_EXTERN(__imp__sub_82BDF4D8);
+REX_EXTERN(__imp__sub_831FC1C8);
+REX_EXTERN(__imp__sub_831F7150);
 
 namespace {
 
@@ -214,6 +216,7 @@ struct Ride {
   Vec at, front, up;
   float heading = 0, health = 0, whole = 0;      // whole: undamaged
   float speed = 0;
+  Vec moves;                                     // the same, m/s each way
   double stood = 0;                              // how long nobody has sat in it
   bool hangs = false;                            // a boat in its rack under the carrier
   int seats = 0, team = 0;                       // the side of who sits in it
@@ -230,6 +233,7 @@ struct Match {
   std::array<SquadOrder, kNoSquad> orders{};
   double squads_at = 0;
   int rush_logs = 0;
+  std::unordered_map<uint32_t, double> live_since;  // each charge that can be defused
   bool carrier = false, logged_flags = false;
   int carrier_logs = 0;
   uint32_t context = 0, players = 0, level = 0, teams = 0, spawns = 0, rays = 0, step = 0;
@@ -243,6 +247,7 @@ struct Match {
     Vec at;
     double time = 0, used = 0;
     float speed = 0;
+    Vec moves;
   };
   std::unordered_map<uint32_t, Past> past;            // where a vehicle was, and when somebody last sat in it
   std::unordered_map<uint32_t, int> lost;             // how often a kind of helicopter got out of hand
@@ -309,8 +314,9 @@ struct Bot {
     enum Stage { kNone, kBack, kAim, kCharge, kCheck } stage = kNone;
   } breach;
   Vec progress_from;
-  double progress_at = 0, cut_again = 0;
+  double progress_at = 0, cut_again = 0, cut_since = 0;
   bool cut = false;
+  int cuts = 0;
   float escape = 0, wall_side = 0;
   double wall_until = 0, wall_report = 0;
   double escape_until = 0, probe_at = 0, jump_again = 0;
@@ -326,6 +332,7 @@ struct Bot {
   // A tool in its hands
   int tool = -1;                      // its place
   Vec tool_at;
+  uint32_t tool_on = 0;               // the vehicle that a rocket is for
   float tool_time = 0;                // how long it is used
   double tool_since = 0, tool_used = 0, tool_taken = 0, hands = 0;
   double second_again = 0, fifth_again = 0;
@@ -417,9 +424,32 @@ Vec Place(uint32_t entity) {
 bool Active(uint32_t entity) { return Half(entity + 0x26) & 0x1000; }
 bool Good(const Vec& v) { return std::isfinite(v.x + v.y + v.z) && std::abs(v.x) < 20000 && std::abs(v.y) < 20000 && std::abs(v.z) < 20000; }
 
+// What can be armed and defused. The game keeps no list of these: only of the classes that say so (their virtual function
+// at +0x3C, asked by sub_831FCF58), and the flags and vehicles do, GameInteractionEntity does not. Without them the bots
+// took the two bases of a Rush for flags, went to stand there and did nothing else (log 146). So they are noted here as
+// they come into a world and leave it (sub_831FC1C8 and sub_831F7150: world r3, thing r4, class r8).
+constexpr uint32_t kInteractionFunctions = 0x82A1C558;
+std::mutex g_interactions_lock;
+std::unordered_map<uint32_t, uint32_t> g_interactions;  // the world that each is in
+
+void NoteInteraction(uint32_t world, uint32_t thing, uint32_t type, bool comes) {
+  if (type != kInteractionClass) return;
+  std::lock_guard lock(g_interactions_lock);
+  if (comes) g_interactions[thing] = world;
+  else if (const auto it = g_interactions.find(thing); it != g_interactions.end() && it->second == world) g_interactions.erase(it);
+}
+
 // All things of a class, as sub_831F1820 and sub_831EF250 walk them.
 std::vector<uint32_t> All(uint32_t type) {
   std::vector<uint32_t> out;
+  if (type == kInteractionClass) {
+    const uint32_t world = Word(Word(g_match.context + 4) + 4);
+    std::lock_guard lock(g_interactions_lock);
+    for (const auto& [thing, in] : g_interactions)
+      if (in == world && Word(thing) == kInteractionFunctions) out.push_back(thing);
+    std::ranges::sort(out);
+    return out;
+  }
   const uint32_t lists = Word(Word(Word(g_match.context + 4) + 4) + 0x30A4);
   if (!lists) return out;
   const uint32_t list = lists + 16 * (Word(type + 0x1C) >> 16), begin = Word(list), end = Word(list + 4);
@@ -1411,6 +1441,7 @@ bool UseTool(Bot& bot, int place, const Vec& at, float time) {
   if (bot.tool >= 0 || bot.charge != Bot::kNoCharge || g_now < bot.grenade_until || !Take(bot.soldier, place)) return false;
   bot.tool = place;
   bot.tool_at = at;
+  bot.tool_on = 0;
   bot.tool_time = time;
   bot.tool_since = g_now;
   bot.tool_used = 0;
@@ -1578,7 +1609,7 @@ void NewGoal(Bot& bot) {
     bot.hold = goal->hold;
     if (!bot.work) {
       // Around it.
-      const float angle = Random(-kPi, kPi), far = goal->kind == Goal::kFlag ? Random(0, 2) : Random(4, goal->kind == Goal::kDisarm ? 9.f : 22.f);
+      const float angle = Random(-kPi, kPi), far = goal->kind == Goal::kFlag ? Random(0, 2) : Random(4, goal->kind == Goal::kDisarm || Chance(0.5f) ? 9.f : 22.f);
       bot.goal.x += std::sin(angle) * far;
       bot.goal.z += std::cos(angle) * far;
       // At a flag it stays until that is its side's.
@@ -1678,19 +1709,24 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
     bot.wall_until = 0;
     return;
   }
-  // Try a single melee strike on a thin, bullet-permeable barrier.
-  // If it survives, the next probe takes the detour instead.
+  // The knife on what is thin and lets bullets through: a fence, or the pane of a window, whose sill is a solid wall
+  // with glass from the chest up. Up to three strikes; what is still there then is walked around.
   if (blocked && !bot.enemy && bot.tool < 0 && bot.charge == Bot::kNoCharge &&
       g_now >= bot.cut_again && std::abs(Turn(heading + bot.yaw)) < 0.35f) {
-    const Vec chest{bot.at.x, bot.at.y + 1.05f, bot.at.z};
-    const Vec end{chest.x + 1.3f * std::sin(heading), chest.y, chest.z + 1.3f * std::cos(heading)};
-    if (Ray(chest, end, 0x18, nullptr, nullptr, bot.soldier) &&
-        !Ray(chest, end, 0x1A, nullptr, nullptr, bot.soldier) &&
-        std::ranges::none_of(g_match.all, [&](const Someone& one) {
+    const auto thin = [&](float height) {
+      const Vec from{bot.at.x, bot.at.y + height, bot.at.z};
+      const Vec end{from.x + 1.3f * std::sin(heading), from.y, from.z + 1.3f * std::cos(heading)};
+      return Ray(from, end, 0x18, nullptr, nullptr, bot.soldier) && !Ray(from, end, 0x1A, nullptr, nullptr, bot.soldier);
+    };
+    if ((thin(1.05f) || thin(1.5f)) && std::ranges::none_of(g_match.all, [&](const Someone& one) {
           return one.soldier && one.player != bot.player && one.team == bot.team && Far(bot.at, one.at) < 2.5f;
         })) {
+      if (g_now - bot.cut_since > 6) {
+        bot.cut_since = g_now;
+        bot.cuts = 0;
+      }
       bot.cut = true;
-      bot.cut_again = g_now + 5;
+      bot.cut_again = g_now + (++bot.cuts < 3 ? 0.9 : 6);
       bot.probe_at = g_now + 0.55;
       return;
     }
@@ -1880,14 +1916,24 @@ void CallShells(Bot& bot) {
   }
 }
 
-// An enemy's vehicle for a rocket, for its C4, for shells.
-void Hunt(Bot& bot) {
+// Where to aim a rocket or a grenade of a launcher at a vehicle: where it will be, and above it.
+Vec Ahead(const Bot& bot, const Ride& ride) {
+  const bool rocket = bot.second == Tool::kRocket;
+  const float speed = rocket ? 140.f : 75.f, far = Far(bot.at, ride.at), time = std::min(far / speed, 1.2f);
+  const bool goes = ride.speed > 1.5f && ride.speed < 90;
+  return {ride.at.x + (goes ? ride.moves.x * time : 0), ride.at.y + 1.1f + (goes ? ride.moves.y * time : 0) + Over(far, speed, rocket ? 0.35f : 1.f),
+          ride.at.z + (goes ? ride.moves.z * time : 0)};
+}
+
+// An enemy's vehicle for a rocket, for its C4, for shells. stays: it holds a flag, and only shoots from there.
+void Hunt(Bot& bot, bool stays) {
   if (bot.second == Tool::kNone && g_now >= bot.second_again) {
     bot.second_again = g_now + 4;
     if (IsC4(FiringOf(bot.soldier, 2))) bot.second = Tool::kC4;  // the kit's own
     return;
   }
   if (bot.tool >= 0 || bot.charge != Bot::kNoCharge) return;
+  if (stays && bot.second != Tool::kRocket && bot.second != Tool::kLauncher) return;
   if (bot.second == Tool::kMortar && bot.errand == Bot::kNothing && !bot.work) return CallShells(bot);
   if (bot.second == Tool::kC4 && bot.errand == Bot::kNothing && !(bot.work && Flat(bot.at, bot.goal) < 30) && g_now >= bot.second_again) {
     bot.second_again = g_now + Random(0.8f, 1.3f);
@@ -1909,9 +1955,16 @@ void Hunt(Bot& bot) {
     const float far = Far(bot.at, ride.at);
     if (far > reach || far < 9) continue;
     const Vec at{ride.at.x, ride.at.y + 1.1f, ride.at.z};
-    if (Ray(eye, at, 0xA, nullptr, nullptr, bot.soldier, ride.entity) || FriendBetween(bot, eye, at)) continue;
-    const float over = bot.second == Tool::kRocket ? Over(far, 140, 0.35f) : Over(far, 75, 1);
-    if (UseTool(bot, 2, {at.x, at.y + over, at.z}, 0.2f)) bot.second_again = g_now + Random(6, 10);
+    // What the ray meets close to it is a part of it or of who sits in it.
+    Vec hit;
+    if (Ray(eye, at, 0xA, &hit, nullptr, bot.soldier, ride.entity) && Far(hit, at) > 4.5f) continue;
+    if (FriendBetween(bot, eye, at)) continue;
+    if (UseTool(bot, 2, Ahead(bot, ride), 0.2f)) {
+      bot.tool_on = ride.entity;
+      bot.second_again = g_now + Random(6, 10);
+      static int said = 0;
+      if (said++ < 12) REXLOG_INFO("[Bots] {} of team {} shoots at a vehicle (kind {}), {:.0f} m", bot.second == Tool::kRocket ? "a rocket" : "a launcher", bot.team, int(ride.kind), far);
+    }
     return;
   }
 }
@@ -2980,7 +3033,7 @@ void Live(Bot& bot, const Someone& self) {
   const bool helps = !holding_flag && !rush_priority && Help(bot, visible && enemy_far < 45, left);
   if (Word(bot.player + kVehicle)) return Push(bot, {});  // it sits now
   if (helps) walks = false;
-  if (!holding_flag && !rush_priority) Hunt(bot);
+  if (!rush_priority) Hunt(bot, holding_flag);
   Input input;
   float want_yaw = bot.yaw, want_pitch = 0;
   bool fire = false;
@@ -3018,7 +3071,7 @@ void Live(Bot& bot, const Someone& self) {
     } else if (bot.work_since || std::abs(Turn(want_yaw - bot.yaw)) < 0.45f) {
       if (!bot.work_since) {
         bot.work_since = g_now;
-        if (g_match.rush_logs < 24) {
+        if (g_match.rush_logs < 48) {
           ++g_match.rush_logs;
           REXLOG_INFO("[Bots] Rush team {} attempting {} at {:.1f} {:.1f} {:.1f}, hold {:.1f}s",
                       bot.team, bot.goal_kind == Goal::kArm ? "arm" : "defuse", bot.goal.x, bot.goal.y, bot.goal.z, bot.hold);
@@ -3038,9 +3091,11 @@ void Live(Bot& bot, const Someone& self) {
   } else if (bot.tool >= 0) {
     // The tool has the trigger until it is done with.
     const bool rocket = bot.tool == 2 && (bot.second == Tool::kRocket || bot.second == Tool::kLauncher || bot.second == Tool::kMortar);
+    const Ride* ride_at = bot.tool_on ? RideOf(bot.tool_on) : nullptr;
+    if (ride_at && !bot.tool_used) bot.tool_at = Ahead(bot, *ride_at);
     want_yaw = -Heading(eye, bot.tool_at);
     want_pitch = std::atan2(bot.tool_at.y - eye.y, std::max(Flat(eye, bot.tool_at), 0.3f));
-    const bool on_it = std::abs(Turn(want_yaw - bot.yaw)) < (rocket ? 0.02f : 0.25f) && std::abs(std::clamp(want_pitch, -1.4f, 1.4f) - bot.pitch) < (rocket ? 0.02f : 0.3f);
+    const bool on_it = std::abs(Turn(want_yaw - bot.yaw)) < (ride_at ? 0.04f : rocket ? 0.02f : 0.25f) && std::abs(std::clamp(want_pitch, -1.4f, 1.4f) - bot.pitch) < (ride_at ? 0.04f : rocket ? 0.02f : 0.3f);
     if (g_now - bot.tool_since > bot.tool_time + (rocket ? 5 : 3.5) || working || (visible && enemy_far < (!rocket ? 14.f : bot.second == Tool::kMortar ? 30.f : 0.f))) {
       PutAway(bot);
     } else if (Held(bot.soldier) != bot.tool) {
@@ -3108,8 +3163,8 @@ void Live(Bot& bot, const Someone& self) {
       }
     }
     if (far > 28 && visible && g_now >= bot.grenade_until) input.Press(kZoom);
-    // Not into him, and slower while it shoots far.
-    if (far < 6) walks = false;
+    // Not into him, and slower while it shoots far. To a live charge it goes on, whoever stands there.
+    if (far < (bot.work && bot.goal_kind == Goal::kDisarm ? 1.5f : 6.f)) walks = false;
     if (!bot.work && bot.slow && visible && far > 30) walks = false;
   } else if (!working && walks) {
     want_yaw = -heading;
@@ -3264,8 +3319,12 @@ void SeeRides() {
     if (ride.whole <= 0) ride.whole = ride.health = 1;  // nothing can hurt it; the game lets people in as well
     ride.hangs = m.carrier && ride.kind == Ride::kBoat && ride.at.y > m.rack_low && ride.at.y < m.rack_high;
     Match::Past& past = m.past[entity];
-    if (!past.time) past = {ride.at, g_now, g_now, 0};
-    if (const double time = g_now - past.time; time > 0.25) past = {ride.at, g_now, past.used, Far(ride.at, past.at) / float(time)};
+    if (!past.time) past = {ride.at, g_now, g_now, 0, {}};
+    if (const double time = g_now - past.time; time > 0.25) {
+      const float each = 1 / float(time);
+      const Vec moves{(ride.at.x - past.at.x) * each, (ride.at.y - past.at.y) * each, (ride.at.z - past.at.z) * each};
+      past = {ride.at, g_now, past.used, Far(ride.at, past.at) * each, moves};
+    }
     ride.seats = int(std::min<uint32_t>((end - begin) / 4, uint32_t(ride.who.size())));
     for (int i = 0; i < ride.seats; ++i) {
       const uint32_t seat = Word(begin + 4 * uint32_t(i)), who = seat ? Word(seat + 0xE8) : 0;
@@ -3274,6 +3333,7 @@ void SeeRides() {
     }
     if (ride.team) past.used = g_now;
     ride.speed = past.speed;
+    ride.moves = past.moves;
     ride.stood = g_now - past.used;
     m.rides.push_back(ride);
   }
@@ -3299,6 +3359,7 @@ bool See(uint32_t players) {
     m.orders = {};
     m.squads_at = 0;
     m.rush_logs = m.carrier_logs = 0;
+    m.live_since.clear();
     m.logged_flags = false;
     m.goals.clear();
     m.kinds.clear();
@@ -3380,6 +3441,25 @@ void FindGoals() {
     const int team = side == 1 || side == 2 ? int(side) : (kind == 2 ? 1 : 2);
     m.goals.push_back({kind == 2 ? Goal::kArm : Goal::kDisarm, entity, Place(entity), 0, team,
                        hold > 0 && hold <= 15 ? hold : (kind == 2 ? 2.f : 5.f)});
+  }
+  // Whoever has to defuse: how far away they are when a charge is set, and whether they come (Rush, 28 Dec 2026: of the
+  // first four charges none was even tried).
+  for (const auto& goal : m.goals) {
+    if (goal.kind != Goal::kDisarm) continue;
+    double& since = m.live_since.try_emplace(goal.entity, g_now - 1000).first->second;
+    const bool known = g_now - since < 60;
+    if (known) continue;
+    since = g_now;
+    float nearest = 1000;
+    int alive = 0;
+    for (const Bot& bot : g_bots) {
+      if (bot.state != Bot::kAlive || bot.team != goal.interaction_team) continue;
+      ++alive;
+      nearest = std::min(nearest, Flat(bot.at, goal.at));
+    }
+    if (m.rush_logs < 48)
+      REXLOG_INFO("[Bots] Rush: a charge is live at {:.1f} {:.1f} {:.1f}; team {} has {} bots alive, the nearest {:.0f} m away",
+                  goal.at.x, goal.at.y, goal.at.z, goal.interaction_team, alive, nearest);
   }
   if (charges && !m.logged_flags && !m.goals.empty() && g_now - m.began > 5) {
     m.logged_flags = true;
@@ -3790,6 +3870,15 @@ REX_HOOK_RAW(sub_82CC2AC0) {
   __imp__sub_82CC2AC0(ctx, base);
   if (!Ours(player)) return;
   if (const uint32_t body = Word(soldier + 0x120)) StoreByte(body + 0xDE, 0);
+}
+// A thing comes into a world, and leaves it.
+REX_HOOK_RAW(sub_831FC1C8) {
+  NoteInteraction(ctx.r3.u32, ctx.r4.u32, ctx.r8.u32, true);
+  __imp__sub_831FC1C8(ctx, base);
+}
+REX_HOOK_RAW(sub_831F7150) {
+  NoteInteraction(ctx.r3.u32, ctx.r4.u32, ctx.r8.u32, false);
+  __imp__sub_831F7150(ctx, base);
 }
 // Whether a soldier takes his input with those steps only: (soldier).
 REX_HOOK_RAW(sub_82CAD530) {

@@ -105,9 +105,16 @@ void BlendTransform(uint32_t owner, uint32_t address) {
   if (!f.objects || !owner) return;
   auto* data = Writable(address, 64);
   if (!data) return;
-  Matrix values;
+  static bfbc2::StillThings still;
+  bfbc2::StillThings::Raw stood;
+  const auto found = still.Look(owner, f, data, stood);
+  if (found == bfbc2::StillThings::Found::kStill) return;
+  Matrix values, before;
   Read(data, values);
-  if (g_objects.Blend(Key(kObject, owner, 0), f, values, Layout::kTransforms)) Write(data, values);
+  const bool starts = found == bfbc2::StillThings::Found::kStartsToMove;
+  if (starts) Read(stood.data(), before);
+  if (g_objects.Blend(Key(kObject, owner, 0), f, values, Layout::kTransforms, false, starts ? before.data() : nullptr))
+    Write(data, values);
 }
 
 // Bones as the shaders take them: three rows of four, in the world.

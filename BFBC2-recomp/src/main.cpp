@@ -109,9 +109,10 @@ REXCVAR_DEFINE_DOUBLE(bfbc2_shadow_distance, 0.0, "BFBC2",
                       "WorldRender.ShadowmapViewDistance (0 keeps the game's own value)")
     .range(0.0, 400.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_DOUBLE(bfbc2_object_distance, 1.0, "BFBC2",
-                      "How far away the objects of converted maps are drawn, times the map's own distances")
-    .range(0.5, 3.0);
+// Not bfbc2_object_distance any more: what was chosen there was chosen while it did nothing on converted maps.
+REXCVAR_DEFINE_DOUBLE(bfbc2_object_range, 1.0, "BFBC2",
+                      "How far away objects are drawn, times the map's own distances")
+    .range(0.5, 2.0);
 REXCVAR_DEFINE_STRING(bfbc2_reflections, "game", "BFBC2",
                       "The world in shiny surfaces: off or game")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);

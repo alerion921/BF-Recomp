@@ -268,10 +268,22 @@ class GuestMemory final : public rex::gpu::SharedMemory {
   std::vector<uint8_t> resolve_marked_;
   // One bit per physical page. Only the renderer thread updates these words.
   std::vector<uint32_t> geometry_checked_;
+  // How often on end a page of geometry was found as it had been, and in which frame it was last asked for. One that
+  // was the same 60 times and is drawn all the time is looked at in every fourth frame: on Strike at Karkand 20 MB
+  // were hashed in every frame, a fifth of the renderer's time (log 149), and a write watch is lost seldom.
+  static constexpr uint8_t kGeometrySettled = 60;
+  struct GeometryPage {
+    uint32_t frame = 0;
+    uint8_t same = 0;
+  };
+  std::vector<GeometryPage> geometry_pages_;
   void MarkHostOnly(uint32_t page) {
     resolve_marked_[page] = kHostOnly;
     // A resolve after a geometry draw can reuse the page in the same frame.
-    if (!geometry_checked_.empty()) geometry_checked_[page / 32] &= ~(1u << (page % 32));
+    if (!geometry_checked_.empty()) {
+      geometry_checked_[page / 32] &= ~(1u << (page % 32));
+      geometry_pages_[page].same = 0;
+    }
   }
   uint64_t geometry_bytes_ = 0;
   std::chrono::steady_clock::duration geometry_time_{};
