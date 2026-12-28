@@ -82,3 +82,4 @@ BFBC2-recomp/third_party/native_x_renderer/thirdparty/diligent-core/
 
 # --- What Make-Release.bat makes for others ---
 /Ship/
+HANDOFF-graphics-and-vehicle-input.md
