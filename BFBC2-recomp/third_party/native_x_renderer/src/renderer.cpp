@@ -58,6 +58,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <cstring>
 #include <condition_variable>
@@ -1622,6 +1623,67 @@ float DebugHalfToFloat(uint16_t h) {
   else v = std::ldexp(float(man + 1024), int(exp) - 25);
   return sign ? -v : v;
 }
+// What a reflection cube holds, once for each cube, when it has been drawn some thirty times: the least and the most of
+// every colour in each face of each level, and where. For the green spot that the 1943 maps reflect at the horizon
+// (28 December 2026), which none of the programs that draw the cube explains. Goes when that is solved.
+void LogCube(uint32_t address, ITexture* texture) {
+  const TextureDesc& d = texture->GetDesc();
+  if (d.Format != TEX_FORMAT_RGBA16_FLOAT) return;
+  for (uint32_t level = 0; level < d.MipLevels; ++level) {
+    const uint32_t size = std::max(1u, d.Width >> level);
+    TextureDesc desc;
+    desc.Name = "NativeXRenderer cube staging";
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    desc.Width = desc.Height = size;
+    desc.Format = d.Format;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Usage = USAGE_STAGING;
+    desc.CPUAccessFlags = CPU_ACCESS_READ;
+    desc.BindFlags = BIND_NONE;
+    RefCntAutoPtr<ITexture> staging;
+    g_device->device()->CreateTexture(desc, nullptr, &staging);
+    if (!staging) return;
+    for (uint32_t face = 0; face < 6; ++face) {
+      std::string line;
+      g_device->queue().Sync([&](IDeviceContext* context) {
+        context->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+        CopyTextureAttribs copy{texture, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, staging,
+                                RESOURCE_STATE_TRANSITION_MODE_TRANSITION};
+        copy.SrcSlice = face;
+        copy.SrcMipLevel = level;
+        context->CopyTexture(copy);
+        context->WaitForIdle();
+        MappedTextureSubresource mapped{};
+        context->MapTextureSubresource(staging, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, mapped);
+        if (!mapped.pData) return;
+        for (uint32_t channel = 0; channel < 4; ++channel) {
+          float least = INFINITY, most = -INFINITY;
+          uint32_t least_x = 0, least_y = 0, most_x = 0, most_y = 0, broken = 0;
+          for (uint32_t y = 0; y < size; ++y) {
+            const uint8_t* row = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * size_t(mapped.Stride);
+            for (uint32_t x = 0; x < size; ++x) {
+              uint16_t half;
+              std::memcpy(&half, row + 8 * size_t(x) + 2 * channel, 2);
+              const float value = DebugHalfToFloat(half);
+              if (!std::isfinite(value)) {
+                ++broken;
+                continue;
+              }
+              if (value < least) least = value, least_x = x, least_y = y;
+              if (value > most) most = value, most_x = x, most_y = y;
+            }
+          }
+          line += std::format(" {} {:.3f} ({},{}) to {:.3f} ({},{})", "RGBA"[channel], least, least_x, least_y, most,
+                              most_x, most_y);
+          if (broken) line += std::format(" and {} not numbers", broken);
+        }
+        context->UnmapTextureSubresource(staging, 0, 0);
+      });
+      REXLOG_INFO("[nxr-cube] {:#x} level {} ({}) face {}:{}", address, level, size, face, line);
+    }
+  }
+}
+
 void DebugDumpTarget(const char* tag, ITexture* texture, bool save_file = false, uint32_t slice = 0) {
   if (!texture) return;
   const TextureDesc& d = texture->GetDesc();
@@ -2451,6 +2513,10 @@ void ExecuteResolve(const Command& c) {
   if (cube && target->LevelWritten(slice, level)) g_resolved.ViewsChanged();
   if (cube_level) {
     g_resolved.MarkUsed(target);
+    if (level == 1 && !slice) {
+      static std::map<uint32_t, uint32_t> drawn;  // by address; the maps' cubes lie at different ones
+      if (drawn.size() < 24 && ++drawn[address] == 30) LogCube(address, target->texture);
+    }
     if (g_draw) g_draw->TargetsChanged();
     ++g_stats.resolves;
     return;

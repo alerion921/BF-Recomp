@@ -1101,7 +1101,7 @@ std::string Small(std::string text) {
 }
 Tool ToolOf(std::string_view name) {
   constexpr static std::pair<std::string_view, Tool> kTools[] = {
-      {"rpg7", Tool::kRocket},     {"carlgustaf", Tool::kRocket}, {"m136", Tool::kRocket},     {"_rgl_", Tool::kLauncher},
+      {"rpg7", Tool::kRocket},     {"carlgustaf", Tool::kRocket}, {"m136", Tool::kRocket},     {"bf3_at_smaw", Tool::kRocket}, {"_rgl_", Tool::kLauncher},
       {"at_mine", Tool::kMine},    {"defib", Tool::kDefibrillator}, {"ammobox", Tool::kAmmo},  {"medkit", Tool::kMedkit},
       {"powertool", Tool::kRepair}, {"motionsensor", Tool::kSensor}, {"c4_explosives", Tool::kC4}, {"mortarstrike", Tool::kMortar},
       // The converted maps' own (Battlefield 1943)

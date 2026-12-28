@@ -28,9 +28,10 @@ constexpr Entry kEntries[] = {
     {"native_x_renderer.sharpness", "1"},
     {"native_x_renderer.resolution_scale", "2"},
     {"native_x_renderer.scene_scale", "0"},
-    // A single slow compile can exhaust the whole frame's budget. Wait for
-    // BC2's scene and recurring offscreen passes, including depth and shadows.
-    {"native_x_renderer.scene_pipeline_wait_ms", "-1"},
+    // How long a frame waits for the programs of things that were never shown before; what is not ready by then shows
+    // up a moment later. Waiting for each (-1) stood still for as long as all of them took, one after the other: 4.4
+    // seconds when the next part of a Rush map came into view (Ascension, log 157, 28 December 2026).
+    {"native_x_renderer.scene_pipeline_wait_ms", "8"},
     {"native_x_renderer.skip_steady_passes", "false"},
     {"native_x_renderer.shadow_scale", "0.5"},
     {"native_x_renderer.shadow_lift", "0"},

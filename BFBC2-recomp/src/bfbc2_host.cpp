@@ -100,11 +100,12 @@ const std::vector<Sky>& Skies() {
 const std::vector<WeaponSet>& WeaponSets() {
   static const std::vector<WeaponSet> sets = {
       {"maps", "The map's own"},
-      {"bc2", "Battlefield: Bad Company 2"},
-      {"bc1", "Bad Company"},
+      {"bc2", "Bad Company 2"},
+      {"bc1", "Bad Company 1"},
       {"bf1943", "Battlefield 1943"},
+      {"vietnam", "Vietnam"},
+      {"bf3", "Battlefield 3"},
       {"all", "All of them"},
-      {"vietnam", "Battlefield: Bad Company 2 Vietnam"},
   };
   return sets;
 }
@@ -673,8 +674,9 @@ void UpdateRate(bool in_level, bool in_menu) {
   else if (in_menu && (g_rate_on || Clock::now() - g_rate_at > std::chrono::seconds(60))) WantRate(0);
 }
 
-void WantWeapons(std::string_view id, std::string_view map) {
+void WantWeapons(std::string_view id, std::string_view map, std::string_view contents) {
   g_weapons_on = false;
+  armory::Limit(contents);
   armory::Select(id, map);
 }
 

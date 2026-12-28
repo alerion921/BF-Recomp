@@ -24,6 +24,7 @@
 #endif
 
 #include "bfbc2_online.h"
+#include "bfbc2_armory.h"
 #include "bfbc2_host.h"
 #include "bfbc2_map_packs.h"
 #include "bfbc2_package_manifest.h"
@@ -1270,6 +1271,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
       return;
     }
     REXLOG_INFO("[Online] beacon: answering on UDP port {}", beacon_port);
+    const std::string contents = armory::Contents(weapons);  // who joins has to have the same
     while (!stop_ && !services_stop_) {
       fd_set readable{};
       FD_ZERO(&readable);
@@ -1288,6 +1290,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
                             std::to_string(players_now()) + "|" + std::to_string(max);
         if (sky != "map") reply += "|sky=" + sky;
         if (weapons != "maps") reply += "|w=" + weapons;
+        if (!contents.empty()) reply += "|wc=" + contents;
         if (rate > 30) reply += "|hz=" + std::to_string(rate);
         if (g_on_internet) reply += "|on=1";
         sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,

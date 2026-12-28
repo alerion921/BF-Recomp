@@ -1,6 +1,6 @@
 #pragma once
 
-// The weapons that only the converted maps have (Battlefield 1943's, bfbc2_map_packs.h). The game's list of weapons, from
+// The weapons that only the converted maps and weapon sets have (Battlefield 1943's and 3's, bfbc2_map_packs.h). The game's list of weapons, from
 // which the menus and the HUD take names, pictures and the words of the kill messages, does not know them: here is what
 // they are called, and which of the game's own weapons lends its numbers (damage, accuracy, rate of fire). Their
 // pictures come with the pack (async/weapon/bf1943_pictures-00.fbrb).
@@ -39,7 +39,86 @@ inline bool ContainsToken(const std::string& text, std::string_view token) {
   return false;
 }
 
+// Battlefield 3's, which the map conversion tool makes from that game's disc (its bfconvert/bf3/weapons.py has the same
+// table). Their files are called after the kind of weapon, and so are the names the server's kits give.
+struct Bf3Weapon {
+  Weapon weapon;
+  std::string_view asset;
+};
+inline const Weapon* FindBf3(std::string_view id) {
+  static constexpr Bf3Weapon kWeapons[] = {
+      {{"BF3_M16A4", "M16A4", "M16"}, "bf3_rif_m16a4"},
+      {{"BF3_AK74M", "AK-74M", "AKS74u"}, "bf3_rif_ak74m"},
+      {{"BF3_M416", "M416", "M416"}, "bf3_rif_m416"},
+      {{"BF3_AEK971", "AEK-971", "AEK971"}, "bf3_rif_aek971"},
+      {{"BF3_AN94", "AN-94", "AN94"}, "bf3_rif_an94"},
+      {{"BF3_F2000", "F2000", "F2000"}, "bf3_rif_f2000"},
+      {{"BF3_G3A3", "G3A3", "G3"}, "bf3_rif_g3a3"},
+      {{"BF3_KH2002", "KH2002", "F2000"}, "bf3_rif_kh2002"},
+      {{"BF3_L85A2", "L85A2", "AUG"}, "bf3_rif_l85a2"},
+      {{"BF3_FAMAS", "FAMAS", "AUG"}, "bf3_rif_famas"},
+      {{"BF3_M4A1", "M4A1", "M16"}, "bf3_rif_m4a1"},
+      {{"BF3_AKS74U", "AKS-74U", "AKS74u"}, "bf3_rif_aks74u"},
+      {{"BF3_SCARH", "SCAR-H", "SCAR"}, "bf3_rif_scarh"},
+      {{"BF3_SG553", "SG553", "M416"}, "bf3_rif_sg553"},
+      {{"BF3_A91", "A-91", "F2000"}, "bf3_rif_a91"},
+      {{"BF3_G36C", "G36C", "XM8C"}, "bf3_rif_g36c"},
+      {{"BF3_G53", "G53", "G3"}, "bf3_rif_g53"},
+      {{"BF3_QBZ95B", "QBZ-95B", "AUG"}, "bf3_rif_qbz95b"},
+      {{"BF3_M27IAR", "M27 IAR", "M416"}, "bf3_lmg_m27iar"},
+      {{"BF3_RPK74M", "RPK-74M", "AKS74u"}, "bf3_lmg_rpk74m"},
+      {{"BF3_M249", "M249", "M249"}, "bf3_lmg_m249"},
+      {{"BF3_PKP", "PKP PECHENEG", "PKM"}, "bf3_lmg_pkp"},
+      {{"BF3_M240B", "M240B", "M60"}, "bf3_lmg_m240b"},
+      {{"BF3_M60E4", "M60E4", "M60"}, "bf3_lmg_m60e4"},
+      {{"BF3_TYPE88", "TYPE 88 LMG", "QJU88"}, "bf3_lmg_type88"},
+      {{"BF3_QBB95", "QBB-95", "AUG"}, "bf3_lmg_qbb95"},
+      {{"BF3_MG36", "MG36", "MG36"}, "bf3_lmg_mg36"},
+      {{"BF3_MK11", "MK11 MOD 0", "Mk14EBR"}, "bf3_sni_mk11"},
+      {{"BF3_SVD", "SVD", "Mk14EBR"}, "bf3_sni_svd"},
+      {{"BF3_SV98", "SV98", "SV98"}, "bf3_sni_sv98"},
+      {{"BF3_M40A5", "M40A5", "M24"}, "bf3_sni_m40a5"},
+      {{"BF3_L96", "L96", "GOL"}, "bf3_sni_l96"},
+      {{"BF3_M98B", "M98B", "GOL"}, "bf3_sni_m98b"},
+      {{"BF3_M39EMR", "M39 EMR", "Mk14EBR"}, "bf3_sni_m39emr"},
+      {{"BF3_SKS", "SKS", "Mk14EBR"}, "bf3_sni_sks"},
+      {{"BF3_QBU88", "QBU-88", "QBU88"}, "bf3_sni_qbu88"},
+      {{"BF3_MP7", "MP7", "PP2000"}, "bf3_smg_mp7"},
+      {{"BF3_PP2000", "PP-2000", "PP2000"}, "bf3_smg_pp2000"},
+      {{"BF3_UMP45", "UMP-45", "UMP"}, "bf3_smg_ump45"},
+      {{"BF3_P90", "P90", "AUG"}, "bf3_smg_p90"},
+      {{"BF3_PDWR", "PDW-R", "AUG"}, "bf3_smg_pdwr"},
+      {{"BF3_ASVAL", "AS VAL", "9A91"}, "bf3_smg_asval"},
+      {{"BF3_PP19", "PP-19", "AKS74u"}, "bf3_smg_pp19"},
+      {{"BF3_M1014", "M1014", "SPAS12"}, "bf3_shg_m1014"},
+      {{"BF3_870MCS", "870MCS", "870MCS"}, "bf3_shg_870mcs"},
+      {{"BF3_S12K", "SAIGA 12K", "S20K"}, "bf3_shg_s12k"},
+      {{"BF3_USAS12", "USAS-12", "USAS12"}, "bf3_shg_usas12"},
+      {{"BF3_DAO12", "DAO-12", "USAS12"}, "bf3_shg_dao12"},
+      {{"BF3_MK3A1", "MK3A1", "USAS12"}, "bf3_shg_mk3a1"},
+      {{"BF3_M9", "M9", "M9"}, "bf3_hg_m9"},
+      {{"BF3_MP443", "MP443", "MP443"}, "bf3_hg_mp443"},
+      {{"BF3_M1911", "M1911", "M1911"}, "bf3_hg_m1911"},
+      {{"BF3_G18", "G18", "M9-3"}, "bf3_hg_g18"},
+      {{"BF3_93R", "93R", "M9-3"}, "bf3_hg_93r"},
+      {{"BF3_MP412", "MP412 REX", "MP412"}, "bf3_hg_mp412"},
+      {{"BF3_44MAG", ".44 MAGNUM", "MP412"}, "bf3_hg_44mag"},
+      {{"BF3_RPG7V2", "RPG-7V2", "RPG7"}, "bf3_at_rpg7v2"},
+      {{"BF3_SMAW", "SMAW", "M2CG"}, "bf3_at_smaw"},
+  };
+  const std::string key = Lower(id);
+  if (key.find("bf3_") == std::string::npos) return nullptr;
+  for (const Bf3Weapon& entry : kWeapons) {
+    if (key == Lower(entry.weapon.id) || key == entry.asset) return &entry.weapon;
+  }
+  for (const Bf3Weapon& entry : kWeapons) {
+    if (ContainsToken(key, entry.asset)) return &entry.weapon;
+  }
+  return nullptr;
+}
+
 inline const Weapon* Find(std::string_view id) {
+  if (const Weapon* weapon = FindBf3(id)) return weapon;
   static constexpr Weapon kWeapons[] = {
       {"Type5", "TYPE 5 RIFLE", "Garand"},
       {"Nambu100", "TYPE 100 SMG", "M1A1 Thompson"},
@@ -180,7 +259,7 @@ inline std::string Listed(const std::string& id) {
 
 // Its picture's name for game_images::Find.
 inline std::string Picture(const Weapon& weapon) {
-  std::string name = "/bf1943/size2/";
+  std::string name = weapon.id.starts_with("BF3_") ? "/bf3/size2/" : "/bf1943/size2/";
   for (const char c : weapon.id) name += c >= 'A' && c <= 'Z' ? char(c + 32) : c;
   return name;
 }
@@ -202,6 +281,7 @@ inline std::string PictureFor(std::string_view id) {
 // the native menu. Keep this mapping local to the hosted equipment display.
 inline std::pair<std::string, std::string> Carried(std::string_view asset) {
   if (asset.empty()) return {"None", {}};
+  if (const Weapon* weapon = FindBf3(asset)) return {std::string(weapon->name), Picture(*weapon)};
   static constexpr std::pair<std::string_view, std::string_view> converted[] = {
       {"bf1943_springfield", "m1903"}, {"bf1943_nambupistol", "Nambu"},
       {"bf1943_m18jap", "M18"}, {"bf1943_m1garandgrenade", "US_riflegrenade"},
@@ -227,8 +307,8 @@ inline std::pair<std::string, std::string> Carried(std::string_view asset) {
       {"ru_rgl_gp30", "GP-30", "gl_frag"}, {"ul_rgl_hk416", "40mm GL", "gl_frag"},
       {"mec_rgl_m203", "M203", "gl_frag"}, {"ru_at_rpg7", "RPG-7", "rpg7"},
       {"us_at_m136", "M136", "m136"}, {"mec_at_carlgustaf", "M2 CG", "carlgustaf"},
-      {"motionsensor", "Sensor", "motionsensor"}, {"tracerdartgun", "Tracer dart", "tracerdartgun"},
-      {"powertool", "Repair tool", "powertool"}, {"medkit", "Medkit", "medkit"},
+      {"defibrillator", "Defibrillator", "defib"}, {"motionsensor", "Sensor", "motionsensor"}, {"tracerdartgun", "Tracer dart", "tracerdartgun"},
+      {"powertool", "Repair tool", "powertool"}, {"medkit", "Medkit", "medkit"}, {"ammobox", "Ammo box", "ammobox"},
       {"knife", "Knife", "knife"}, {"handgrenade", "Grenade", "grenade"},
       {"c4_explosives", "C4", "c4"}, {"at_mine", "Mine", "atmine"}};
   for (const auto& w : weapons)

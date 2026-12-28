@@ -87,6 +87,7 @@ bool ReadBeacon(std::string_view text, Match& m) {
     if (more == "on=1") m.online = true;
     if (more.starts_with("hz=")) m.rate = RateOf(more.substr(3));
     if (more.starts_with("w=")) m.weapons = Clean(more.substr(2), 10);
+    if (more.starts_with("wc=")) m.weapon_contents = Clean(more.substr(3), 16);
   }
   return m.port > 0 && m.port < 65536;
 }
@@ -164,7 +165,7 @@ void AskBeacons(std::vector<Match>& list) {
     m.listed = same->listed;
     m.online = m.online || same->online;
     if (!m.rate) m.rate = same->rate;
-    if (m.weapons.empty()) m.weapons = same->weapons;
+    if (m.weapons.empty()) m.weapons = same->weapons, m.weapon_contents = same->weapon_contents;
     m.mode = same->mode;
     m.added = same->added;
     // From inside it is reached by its address there; a router often lets nobody out and in again.

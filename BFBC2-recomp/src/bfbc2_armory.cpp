@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -110,14 +112,67 @@ fs::path EmptyArmoryFile() {
 fs::path FindArmoryFile(std::string_view id) {
   if (id == "maps") return {};
   const std::string name = std::string(id) + "-00.fbrb";
+  // Several packs can have the sets: the ones that were made last know the most weapons.
+  fs::path newest;
+  fs::file_time_type when{};
   for (const map_packs::Pack& pack : map_packs::Installed(g_store)) {
     for (const fs::path& at : {pack.folder / "dist" / "xenon" / "armory" / name, pack.folder / "armory" / name}) {
       std::error_code ec;
-      if (fs::is_regular_file(at, ec)) return at;
+      if (!fs::is_regular_file(at, ec)) continue;
+      const auto time = fs::last_write_time(at, ec);
+      if (newest.empty() || (!ec && time > when)) newest = at, when = ec ? fs::file_time_type{} : time;
     }
   }
-  return {};
+  return newest;
 }
+
+// The older games' DLCs that "all" can hold beside Bad Company 2's own and Vietnam's, which are always there. The order
+// is the one the files are read in: the first that has an entry gives it.
+struct Dlc {
+  std::string_view set, name;
+  uint32_t bit;
+  std::string_view maps;
+};
+constexpr std::array<Dlc, 3> kDlcs = {{{"bf1943", "Battlefield 1943", 2, "bf1943_"},
+                                       {"bc1", "Bad Company", 1, "bfbc1_"},
+                                       {"bf3", "Battlefield 3", 4, "bf3_"}}};
+std::atomic<uint32_t> g_mix{0};  // the DLCs that the host of a joined match has in his "all"; 0: every one that is installed here
+
+// Packs of earlier versions carry other games' sets too. Without that game's own maps there are no shaders for its
+// soldiers, so it does not count as installed.
+bool Installed(const Dlc& dlc) {
+  if (FindArmoryFile(dlc.set).empty()) return false;
+  for (const map_packs::Pack& pack : map_packs::Installed(g_store)) {
+    for (const map_packs::Map& map : pack.maps) {
+      if (LowerText(map.id).starts_with(dlc.maps)) return true;
+    }
+  }
+  return false;
+}
+
+uint32_t InstalledDlcs() {
+  uint32_t mix = 0;
+  for (const Dlc& dlc : kDlcs) {
+    if (Installed(dlc)) mix |= dlc.bit;
+  }
+  return mix;
+}
+
+// "All of them" is made here from the DLCs that are installed; no pack holds it. Files named all-00.fbrb of earlier
+// packs hold the same as the single ones beside them and are not read.
+std::vector<fs::path> AllArmoryFiles(uint32_t mix) {
+  std::vector<fs::path> files;
+  if (const fs::path teams = FindArmoryFile("bc2"); !teams.empty()) files.push_back(teams);
+  for (const Dlc& dlc : kDlcs) {
+    if (!(mix & dlc.bit)) continue;
+    if (const fs::path file = FindArmoryFile(dlc.set); !file.empty()) files.push_back(file);
+  }
+  return files;
+}
+
+// The shader database of Battlefield 3's weapons travels in the armory file: no installed map has their programs. It is
+// merged into the level's own and never handed to the game itself.
+constexpr std::string_view kArmoryPrograms = "bf3_weapons/shaders/single.res";
 
 bool WriteEmpty() {
   if (!WriteAll(g_cache / kArmoryFile, kEmptyFbrb.data(), kEmptyFbrb.size())) {
@@ -893,21 +948,28 @@ std::vector<std::string> MergeKits(const std::vector<std::string>& have,
   return out;
 }
 
-// The combined set's team documents must hold every game's kits in the menu's order: BC2 (8), BC1 (5), BF1943 (3),
-// Vietnam (4). Names without a BC2 or Vietnam block are filled by the team's side, while an existing block (such as
-// the onslaught soldiers) is kept as it is.
-bool ExpandAllTeamKits(DbxDocument& document) {
+// The combined set's team documents must hold the kits in the menu's order: BC2 (8), then of the installed DLCs BC1 (5)
+// and BF1943 (3), Vietnam (4), and Battlefield 3 (4). more: the kits that the DLCs' own documents of this team have.
+// Names without a BC2 or Vietnam block are filled by the team's side, while an existing block (such as the onslaught
+// soldiers) is kept as it is.
+bool ExpandAllTeamKits(DbxDocument& document, const std::vector<std::string>& more, uint32_t mix) {
   const uint32_t instance = DbxTeamInstance(document);
   if (instance == std::numeric_limits<uint32_t>::max()) return false;
   const uint32_t kits_index = DbxFieldIndex(document, document.nodes[instance], "Kits");
   if (kits_index == std::numeric_limits<uint32_t>::max()) return false;
   auto* kits = std::get_if<DbxContainerValue>(&document.nodes[kits_index].value);
   if (!kits) return false;
-  std::vector<std::string> bc2, bc1, bf1943, nam;
+  std::vector<std::string> bc2, bc1, bf1943, nam, bf3;
   bool us = false, ru = false;
+  std::vector<std::string> named;
   for (const uint32_t child : kits->children) {
-    if (child >= document.nodes.size()) continue;
-    const std::string ref = DbxAttrText(document, document.nodes[child], "ref");
+    if (child < document.nodes.size()) named.push_back(DbxAttrText(document, document.nodes[child], "ref"));
+  }
+  for (const std::string& ref : more) {
+    const auto same = [&](const std::string& other) { return LowerText(other) == LowerText(ref); };
+    if (std::none_of(named.begin(), named.end(), same)) named.push_back(ref);
+  }
+  for (const std::string& ref : named) {
     const std::string low = LowerText(ref);
     if (low.empty() || low == "null") continue;
     if (low.find("/nam_us/") != std::string::npos) us = true;
@@ -916,11 +978,14 @@ bool ExpandAllTeamKits(DbxDocument& document) {
     else if (low.find("/bc1_ru/") != std::string::npos || low.find("/bc1_mec/") != std::string::npos) ru = true;
     else if (low.find("/bf1943/us/") != std::string::npos) us = true;
     else if (low.find("/bf1943/jp/") != std::string::npos) ru = true;
+    else if (low.find("/bf3_us/") != std::string::npos) us = true;
+    else if (low.find("/bf3_ru/") != std::string::npos) ru = true;
     else if (low.find("/soldiers/us/") != std::string::npos || low.find("/ons_us/") != std::string::npos) us = true;
     else if (low.find("/soldiers/ru/") != std::string::npos) ru = true;
     if (low.find("/soldiers/nam_") != std::string::npos) nam.push_back(ref);
     else if (low.find("/soldiers/bc1_") != std::string::npos) bc1.push_back(ref);
     else if (low.find("/soldiers/bf1943/") != std::string::npos) bf1943.push_back(ref);
+    else if (low.find("/soldiers/bf3_") != std::string::npos) bf3.push_back(ref);
     else bc2.push_back(ref);
   }
   if (!us && !ru) {
@@ -930,12 +995,15 @@ bool ExpandAllTeamKits(DbxDocument& document) {
     us = faction.starts_with("factionus");
   }
   const std::vector<std::string> final_bc2 = MergeKits(bc2, us ? kBC2UsKits : kBC2RuKits);
-  const std::vector<std::string> final_bc1 = MergeKits(bc1, us ? kBC1UsKits : kBC1RuKits);
-  const std::vector<std::string> final_1943 = MergeKits(bf1943, us ? k1943UsKits : k1943JpKits);
+  std::vector<std::string> final_bc1, final_1943;
+  if (mix & 1) final_bc1 = MergeKits(bc1, us ? kBC1UsKits : kBC1RuKits);
+  if (mix & 2) final_1943 = MergeKits(bf1943, us ? k1943UsKits : k1943JpKits);
+  if (!(mix & 4)) bf3.clear();
   const std::vector<std::string> final_nam = MergeKits(nam, us ? kNamUsKits : kNamNvaKits);
   std::vector<std::string> wanted;
-  wanted.reserve(20);
-  for (const auto* list : {&final_bc2, &final_bc1, &final_1943, &final_nam}) {
+  wanted.reserve(24);
+  for (const std::vector<std::string>* list : std::initializer_list<const std::vector<std::string>*>{
+           &final_bc2, &final_bc1, &final_1943, &final_nam, &bf3}) {
     for (const std::string& ref : *list) wanted.push_back(ref);
   }
   std::vector<std::string> current;
@@ -1193,8 +1261,24 @@ bool EnsureVietnamArmory(std::string& error) {
   return true;
 }
 
-bool BuildOverlay(const std::string& id, const std::string& level, const fs::path& armory_file, fs::path& result,
-                  std::string& error) {
+// The kits that a team document names.
+std::vector<std::string> TeamKits(const DbxDocument& document) {
+  std::vector<std::string> out;
+  const uint32_t instance = DbxTeamInstance(document);
+  if (instance == std::numeric_limits<uint32_t>::max()) return out;
+  const uint32_t kits = DbxFieldIndex(document, document.nodes[instance], "Kits");
+  if (kits == std::numeric_limits<uint32_t>::max()) return out;
+  if (const auto* rows = std::get_if<DbxContainerValue>(&document.nodes[kits].value)) {
+    for (const uint32_t child : rows->children) {
+      if (child < document.nodes.size()) out.push_back(DbxAttrText(document, document.nodes[child], "ref"));
+    }
+  }
+  return out;
+}
+
+// armory_files: one for a game's own set; for "all" one for each DLC of mix, behind the BC2 teams.
+bool BuildOverlay(const std::string& id, const std::string& level, const std::vector<fs::path>& armory_files, uint32_t mix_of,
+                  fs::path& result, std::string& error) {
   result.clear();
   error.clear();
   const std::string level_lower = LowerText(level);
@@ -1210,7 +1294,8 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
   };
 
   std::vector<size_t> target_slots, donor_slots, base_donor_slots;
-  size_t armory_slot = kNoSlot, dlc_slot = kNoSlot, disc_slot = kNoSlot, nam_slot = kNoSlot;
+  std::vector<size_t> armory_slots;
+  size_t dlc_slot = kNoSlot, disc_slot = kNoSlot, nam_slot = kNoSlot;
   const std::string target_prefix = "levels/" + level_lower + "/";
   const fs::path disc = PackageFile(g_packages, "levels/mp_common/level-00.fbrb",
                                     g_game_root / "dist" / "xenon" / "levels" / "mp_common" / "level-00.fbrb");
@@ -1221,8 +1306,9 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
   for (const fs::path& path : TargetBundles(level_lower, dlc, disc)) {
     target_slots.push_back(add_slot(path, Role::kTarget, target_prefix));
   }
-  armory_slot = add_slot(armory_file, Role::kArmory, {});
+  for (const fs::path& file : armory_files) armory_slots.push_back(add_slot(file, Role::kArmory, {}));
   for (const NamedBundle& bundle : DonorBundles(id, level)) {
+    if (id == "all" && !(mix_of & (bundle.id.starts_with("bfbc1_") ? 1u : 2u))) continue;
     donor_slots.push_back(add_slot(bundle.path, Role::kDonor, "levels/" + bundle.id + "/"));
   }
   for (const NamedBundle& bundle : BaseDonorBundles(g_game_root, g_packages)) {
@@ -1253,7 +1339,8 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     for (const unsigned char c : text) mix(c);
   };
   // Change when the overlay logic changes so old overlays are not reused.
-  mix(id == "all" || id == "bf1943" || id == "vietnam" ? 20 : 18);
+  mix(id == "all" ? 22 : id == "bf1943" || id == "vietnam" ? 21 : 19);
+  if (id == "all") mix(mix_of);
   if (level_lower.starts_with("bf1943_")) mix_text("carrier-awake-4");
   mix(target_slots.size());
   mix_text(id);
@@ -1285,7 +1372,9 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
     return true;
   }
   REXLOG_INFO("[Armory] '{}' for '{}': preparing its bundle", id, level);
-  if (!slots[armory_slot].LoadIndex(error)) return false;
+  for (size_t index : armory_slots) {
+    if (!slots[index].LoadIndex(error)) return false;
+  }
   for (size_t index : target_slots) {
     if (!slots[index].LoadIndex(error)) return false;
   }
@@ -1350,7 +1439,7 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
   for (size_t index : target_slots) {
     add_normal_rows(index, target_rows, true);
   }
-  add_normal_rows(armory_slot, armory_rows, false);
+  for (size_t index : armory_slots) add_normal_rows(index, armory_rows, false);
   for (size_t index : donor_slots) {
     add_normal_rows(index, donor_rows, false);
   }
@@ -1380,7 +1469,7 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
       }
     }
   };
-  add_aliases(armory_slot, nullptr);
+  for (size_t index : armory_slots) add_aliases(index, nullptr);
   for (size_t index : target_slots) add_aliases(index, nullptr);
   for (size_t index : donor_slots) add_aliases(index, &donor_alias_by_rel);
   for (size_t index : base_donor_slots) add_aliases(index, &base_alias_by_rel);
@@ -1420,8 +1509,11 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
       }
     }
   } else {
-    for (const FbrbEntry& entry : slots[armory_slot].index.entries) {
-      if (entry.active) todo.push_back(EntryStem(LowerText(entry.path)));
+    for (size_t index : armory_slots) {
+      for (const FbrbEntry& entry : slots[index].index.entries) {
+        const std::string low = LowerText(entry.path);
+        if (entry.active && low != kArmoryPrograms) todo.push_back(EntryStem(low));
+      }
     }
     // The armory bundles hold no persistence tables, so the game would fall back to the older
     // common bundle that lacks the Vietnam weapon and specialization entries.
@@ -1523,6 +1615,27 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
                 double(slot.payload.size()) / (1024.0 * 1024.0));
     return true;
   };
+  // Each DLC's file names its own kits in every team's document. The first file's document is the one that is used; it
+  // gets the others' kits too, so that an army keeps its own soldiers (Bad Company's third one is not the Russians).
+  std::unordered_map<std::string, std::vector<std::string>> team_kits;
+  if (id == "all") {
+    for (size_t index : armory_slots) {
+      if (!ensure_payload(index, error)) return false;
+      const ArchiveSlot& slot = slots[index];
+      for (const FbrbEntry& entry : slot.index.entries) {
+        const std::string low = LowerText(entry.path);
+        if (!entry.active || !low.starts_with("objects/teams/") || !low.ends_with(".dbx")) continue;
+        DbxDocument document;
+        if (uint64_t(entry.payload_offset) + entry.payload_size > slot.payload.size() ||
+            !ParseDbx(std::span<const uint8_t>(slot.payload.data() + entry.payload_offset, entry.payload_size), document, error)) {
+          error = "cannot read '" + entry.path + "' from '" + Utf8(slot.path) + "'";
+          return false;
+        }
+        std::vector<std::string>& kits = team_kits[low];
+        for (std::string& kit : TeamKits(document)) kits.push_back(std::move(kit));
+      }
+    }
+  }
   std::unordered_set<std::string> meshes;
   const auto enqueue_entry = [&](const Picked& chosen, const std::string& stem_context, const std::string& out_key,
                                  const std::string& out_path, bool record) {
@@ -1583,7 +1696,7 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
           fixed_any |= Repair1943SoldierUnlocks(document);
         }
         if (id == "all" && path_low.starts_with("objects/teams/")) {
-          fixed_any |= ExpandAllTeamKits(document);
+          fixed_any |= ExpandAllTeamKits(document, team_kits[path_low], mix_of);
         }
         if (fixed_any) {
           std::vector<uint8_t> fixed;
@@ -1768,7 +1881,19 @@ bool BuildOverlay(const std::string& id, const std::string& level, const fs::pat
         add_db_slot(coral);
       }
     }
-    if (id == "bc2" || id == "bc1" || id == "all") {
+    if (id == "bf3" || id == "all") {
+      for (size_t index : armory_slots) {
+        const ArchiveSlot& slot = slots[index];
+        for (size_t entry = 0; entry < slot.index.entries.size(); ++entry) {
+          const FbrbEntry& candidate = slot.index.entries[entry];
+          if (!candidate.active || LowerText(candidate.path) != kArmoryPrograms) continue;
+          db_slots.push_back(index);
+          db_entries.push_back(entry);
+          break;
+        }
+      }
+    }
+    if (id == "bc2" || id == "bc1" || id == "bf3" || id == "all") {
       for (size_t index : base_donor_slots) {
         const size_t before = db_slots.size();
         add_db_slot(index);
@@ -2152,36 +2277,142 @@ void Install(rex::filesystem::IFileSystem& files, const fs::path& cache, const f
   REXLOG_INFO("[Armory] the game reads '{}' with the armory bundle first in every level", Utf8(g_cache / kManifestFile));
 }
 
+namespace {
+
+// What a DLC's file says to the game: its documents. Pictures, meshes and shaders may differ between two PCs.
+uint32_t DocumentsOf(const fs::path& file) {
+  static std::map<std::string, std::pair<std::string, uint32_t>> known;
+  const std::string key = Utf8(file), stamp = FileStamp(file);
+  if (const auto it = known.find(key); it != known.end() && it->second.first == stamp) return it->second.second;
+  uint32_t hash = 2166136261u;
+  const auto mix = [&hash](const uint8_t* data, size_t size) {
+    for (size_t i = 0; i < size; ++i) hash = (hash ^ data[i]) * 16777619u;
+  };
+  FbrbArchive archive;
+  std::vector<uint8_t> payload;
+  std::string error;
+  if (!ReadFbrbArchiveIndex(file, archive, error) || !ReadFbrbPayload(archive, archive.uncompressed_payload_size, payload, error)) {
+    REXLOG_WARN("[Armory] cannot read '{}': {}", key, error);
+    return 0;
+  }
+  for (const FbrbEntry& entry : archive.entries) {
+    const std::string low = LowerText(entry.path);
+    if (!entry.active || !low.ends_with(".dbx") || uint64_t(entry.payload_offset) + entry.payload_size > payload.size()) continue;
+    mix(reinterpret_cast<const uint8_t*>(low.data()), low.size());
+    mix(payload.data() + entry.payload_offset, entry.payload_size);
+  }
+  known[key] = {stamp, hash};
+  return hash;
+}
+
+uint32_t DlcsOf(std::string_view id) {
+  if (id == "all") return InstalledDlcs();
+  for (const Dlc& dlc : kDlcs) {
+    if (id == dlc.set) return Installed(dlc) ? dlc.bit : 0;
+  }
+  return 0;
+}
+
+std::string ContentsOf(uint32_t mix) {
+  uint32_t hash = 2166136261u;
+  for (const Dlc& dlc : kDlcs) {
+    if (mix & dlc.bit) hash = (hash ^ DocumentsOf(FindArmoryFile(dlc.set))) * 16777619u;
+  }
+  char text[24];
+  std::snprintf(text, sizeof(text), "%x.%08x", mix, hash);
+  return text;
+}
+
+std::string NamesOf(uint32_t mix) {
+  std::string out;
+  for (const Dlc& dlc : kDlcs) {
+    if (!(mix & dlc.bit)) continue;
+    mix &= ~dlc.bit;
+    if (!out.empty()) out += mix ? ", " : " and ";
+    out += dlc.name;
+  }
+  return out;
+}
+
+}  // namespace
+
 bool Available(std::string_view id) {
-  if (id != "bc1" && id != "bf1943" && id != "all") return true;
+  if (id != "bc1" && id != "bf1943" && id != "bf3" && id != "all" && id != "vietnam") return true;
   std::lock_guard lock(g_build_mutex);
-  return g_cache.empty() || !FindArmoryFile(id).empty();
+  if (g_cache.empty()) return true;
+  if (id == "vietnam") return !(FindArmoryFile("bc2").empty() && FindArmoryFile("all").empty()) && !NamCommonFile().empty();
+  return DlcsOf(id) != 0;
+}
+
+std::string Contents(std::string_view id) {
+  std::lock_guard lock(g_build_mutex);
+  const uint32_t mix = g_cache.empty() ? 0 : DlcsOf(id);
+  return mix ? ContentsOf(mix) : std::string();
+}
+
+std::string WhyNot(std::string_view id, std::string_view contents) {
+  if (contents.empty()) {
+    return Available(id) ? std::string() : "This match uses weapons of a map pack that you do not have. Install the host's map packs on the Game files page.";
+  }
+  std::lock_guard lock(g_build_mutex);
+  if (g_cache.empty()) return {};
+  const uint32_t mix = static_cast<uint32_t>(std::strtoul(std::string(contents.substr(0, contents.find('.'))).c_str(), nullptr, 16)) & 7u;
+  if (const uint32_t missing = mix & ~InstalledDlcs()) {
+    return "This match uses the weapons of " + NamesOf(missing) + ". Install the map pack" + (missing & (missing - 1) ? "s" : "") +
+           " of " + NamesOf(missing) + " on the Game files page to join it.";
+  }
+  if (mix && ContentsOf(mix) != contents) {
+    return "Your map pack" + std::string(mix & (mix - 1) ? "s" : "") + " of " + NamesOf(mix) +
+           " and the host's are not the same version, so the weapons do not match. Both of you need the same.";
+  }
+  return {};
+}
+
+void Limit(std::string_view contents) {
+  const uint32_t mix = static_cast<uint32_t>(std::strtoul(std::string(contents.substr(0, contents.find('.'))).c_str(), nullptr, 16)) & 7u;
+  if (g_mix.exchange(mix) == mix) return;
+  std::lock_guard lock(g_mutex);
+  if (g_current == "all") g_level.clear();  // the next Select makes it again
 }
 
 std::optional<Selection> Prepare(std::string_view id, std::string_view level) {
-  if (id != "bc2" && id != "bc1" && id != "bf1943" && id != "all" && id != "vietnam") id = "maps";
+  if (id != "bc2" && id != "bc1" && id != "bf1943" && id != "bf3" && id != "all" && id != "vietnam") id = "maps";
   Selection next{std::string(id), std::string(level), {}};
   if (id == "maps" && kits::SetForLevel("maps", level) != "bf1943") return next;
 
   std::lock_guard lock(g_build_mutex);
   if (g_cache.empty()) return std::nullopt;
-  fs::path armory_file;
+  std::vector<fs::path> armory_files;
+  uint32_t mix = 0;
   std::string error;
   if (id == "vietnam") {
     if (!EnsureVietnamArmory(error)) {
       REXLOG_WARN("[Armory] cannot prepare the Vietnam kits ({})", error);
       return std::nullopt;
     }
-    armory_file = SyntheticVietnamFile();
+    armory_files = {SyntheticVietnamFile()};
   } else if (id == "maps") {
-    armory_file = EmptyArmoryFile();
-  } else {
-    armory_file = FindArmoryFile(id);
+    armory_files = {EmptyArmoryFile()};
+  } else if (id == "all") {
+    mix = InstalledDlcs();
+    if (const uint32_t theirs = g_mix.load()) {
+      if (const uint32_t missing = theirs & ~mix) {
+        REXLOG_WARN("[Armory] the match has the weapons of {}, which are not installed", NamesOf(missing));
+        return std::nullopt;
+      }
+      mix = theirs;
+    }
+    if (mix) {
+      armory_files = AllArmoryFiles(mix);
+      REXLOG_INFO("[Armory] all of them: Bad Company 2, Vietnam, {}", NamesOf(mix));
+    }
+  } else if (const fs::path file = FindArmoryFile(id); !file.empty()) {
+    armory_files = {file};
   }
-  if (armory_file.empty()) {
+  if (armory_files.empty()) {
     if (id == "bc2") {
       if (kits::SetForLevel("maps", level) != "bf1943") return next;
-      if (!BuildOverlay("maps", next.level, EmptyArmoryFile(), next.overlay, error))
+      if (!BuildOverlay("maps", next.level, {EmptyArmoryFile()}, 0, next.overlay, error))
         REXLOG_WARN("[Armory] Cannot prepare BF1943 vehicle fixes for '{}': {}", level, error);
       return next;
     }
@@ -2189,8 +2420,8 @@ std::optional<Selection> Prepare(std::string_view id, std::string_view level) {
     return std::nullopt;
   }
   if (level.empty()) {
-    next.overlay = armory_file;
-  } else if (!BuildOverlay(next.id, next.level, armory_file, next.overlay, error)) {
+    if (armory_files.size() == 1) next.overlay = armory_files.front();  // "all" is put together when the level is known
+  } else if (!BuildOverlay(next.id, next.level, armory_files, mix, next.overlay, error)) {
     REXLOG_WARN("[Armory] cannot prepare '{}' for '{}' ({})", id, level, error);
     return std::nullopt;
   }

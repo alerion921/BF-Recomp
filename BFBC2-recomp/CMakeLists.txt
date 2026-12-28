@@ -75,6 +75,10 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     # The search for the visible objects, which the game's main thread waits for.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_cull.cpp)
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effect_pool.cpp)
+    # What the game takes for granted of its own levels and a converted map can lack.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_map_guards.cpp)
+    # Room in the console's 512 MB for textures and shadow maps when a level fills them.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_graphics_memory.cpp)
     target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)
     # The game's menus with the keyboard and mouse, and what the PC menus read of them.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp src/bfbc2_game_hud.cpp)

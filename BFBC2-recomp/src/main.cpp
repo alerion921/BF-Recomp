@@ -678,7 +678,7 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
       auto movie_folders = folders;
       // And the packs' maps those of their own weapons.
       for (const auto& pack : bfbc2::map_packs::Installed(bfbc2::install::GetLayout().maps)) {
-        if (!pack.pictures.empty()) pictures.push_back(pack.pictures);
+        pictures.insert(pictures.end(), pack.pictures.begin(), pack.pictures.end());
         for (const auto& map : pack.maps) {
           const auto root = map.folder.parent_path().parent_path();
           if (std::find(movie_folders.begin(), movie_folders.end(), root) == movie_folders.end()) movie_folders.push_back(root);

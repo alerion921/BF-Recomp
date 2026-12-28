@@ -39,7 +39,7 @@ constexpr std::array<std::string_view, 4> kBundles = {"level-00.fbrb", "loader-0
 // disc error without one; its own maps have them from the common levels alone.
 constexpr std::array<std::string_view, 7> kVoices = {"en", "de", "es", "fr", "it", "pl", "ru"};
 constexpr std::string_view kSounds = "streaming_sounds-00.fbrb";
-constexpr std::string_view kPictures = "bf1943_pictures-00.fbrb";
+constexpr std::string_view kPictures = "_pictures-00.fbrb";
 constexpr std::string_view kMapsDevice = "\\Device\\Bfbc2MapPacks", kListDevice = "\\Device\\Bfbc2MapPackList";
 constexpr std::string_view kCleanDevice = "\\Device\\Bfbc2MapClean";
 constexpr std::string_view kListName = "GAME:\\map_packs.mft";
@@ -676,7 +676,7 @@ bool OwnLevel(std::string_view id) {
 // A weapon that only a pack has: never one of the game's own.
 bool PackWeapon(const std::string& file) {
   constexpr std::string_view end = "-00.fbrb";
-  return (file.starts_with("bf1943_") || file.starts_with("bfbc1_")) && file.ends_with(end) && file.size() < 64 &&
+  return (file.starts_with("bf1943_") || file.starts_with("bfbc1_") || file.starts_with("bf3_")) && file.ends_with(end) && file.size() < 64 &&
          std::ranges::all_of(file.substr(0, file.size() - end.size()), [](unsigned char c) { return std::islower(c) || std::isdigit(c) || c == '_'; });
 }
 bool PackArmory(const std::string& file) {
@@ -797,7 +797,7 @@ Pack Look(const fs::path& folder) {
   }
   std::ranges::sort(pack.weapons);
   for (const fs::path& weapon : pack.weapons) {
-    if (Lower(Utf8(weapon.filename())) == kPictures) pack.pictures = weapon;
+    if (Lower(Utf8(weapon.filename())).ends_with(kPictures)) pack.pictures.push_back(weapon);
   }
   const fs::path armory_dir = root / "armory";
   {
@@ -907,7 +907,7 @@ void Register(rex::filesystem::IFileSystem& files, const fs::path& store, const 
   for (const Pack& pack : packs) {
     for (const fs::path& weapon : pack.weapons) {
       const std::string file = Lower(Utf8(weapon.filename()));
-      if (file == kPictures || std::ranges::find(weapons, file) != weapons.end()) continue;
+      if (file.ends_with(kPictures) || std::ranges::find(weapons, file) != weapons.end()) continue;
       std::string inside = Utf8(weapon.lexically_relative(store));
       std::ranges::replace(inside, '/', '\\');
       if (!link("game:\\dist\\xenon\\async\\weapon\\" + file, std::string(kMapsDevice) + "\\" + inside)) continue;

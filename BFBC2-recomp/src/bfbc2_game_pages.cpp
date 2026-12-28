@@ -1059,7 +1059,7 @@ struct Builder {
     // The map faction and the kit's actual army can differ. Use the team's
     // soldier asset in preference to the faction from the loading screen.
     if (!soldier.empty()) {
-      side = soldier.find("/ru/") != std::string::npos || soldier.find("/bc1_ru/") != std::string::npos ||
+      side = soldier.find("/ru/") != std::string::npos || soldier.find("/bc1_ru/") != std::string::npos || soldier.find("/bf3_ru/") != std::string::npos ||
              soldier.find("/bc1_mec/") != std::string::npos || soldier.find("/jp/") != std::string::npos ||
              soldier.find("/nam_nva/") != std::string::npos ? 2 : 1;
     }
@@ -1097,7 +1097,7 @@ struct Builder {
   // game returns no choices for any of the six equipment columns.
   void ExtendKitSelection(int count) {
     constexpr int stock = 8;
-    if (count <= stock || count > 20) return;
+    if (count <= stock || count > 32) return;
     const uint32_t config = apt.Member(owner, "currentConfig");
     if (apt.Length(config) < stock || apt.TypeOf(apt.At(config, 0)) != apt::kTypeArray) return;
     const int current = int(apt.Number(owner, "currentKit", -1));
@@ -1184,7 +1184,7 @@ struct Builder {
             }
           }
           show_carried = !carried.soldier.empty() &&
-                         (kits::Is1943Kit(raw, total, set, vietnam) || kits::IsBC1Kit(raw, total, set) ||
+                         (kits::Is1943Kit(raw, total, set, vietnam) || kits::IsBC1Kit(raw, total, set) || kits::IsBF3Kit(raw, total, set) ||
                           kits::IsVietnamKit(raw, total, set, vietnam));
         }
         const std::string figure = KitFigure(Text(apt, row, 0), raw, total, set, vietnam, TeamSide(), carried.soldier);

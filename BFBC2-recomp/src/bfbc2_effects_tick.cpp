@@ -220,7 +220,8 @@ bool Bfbc2EmptyHostVoice(PPCRegister& handle) {
 bool Bfbc2MissingArmoryDraw(PPCRegister& data, PPCRegister& section) {
   if (data.u32) return false;
   const auto* bridge = bfbc2::GameUiBridge();
-  if (!bridge || bridge->kit_set.load(std::memory_order_relaxed) != 4) return false;
+  const int set = bridge ? bridge->kit_set.load(std::memory_order_relaxed) : 0;
+  if (set != 4 && set != 6) return false;  // all of them, or Battlefield 3's
   static std::atomic<uint32_t> missing{0};
   const auto count = missing.fetch_add(1, std::memory_order_relaxed) + 1;
   if (count <= 4 || (count & (count - 1)) == 0)

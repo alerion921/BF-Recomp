@@ -55,9 +55,9 @@ struct Pack {
   std::filesystem::path vo;       // vo-00.fbrb, or empty
   std::vector<VoiceFile> voice_streams;   // streaming_vo_<lang>-00.fbrb
   std::vector<VoiceFile> common_voices;   // levels/mp2_common/vo/<lang>-00.fbrb
-  std::vector<std::filesystem::path> weapons;   // async/weapon/bf1943_..-00.fbrb
-  std::filesystem::path pictures;   // async/weapon/bf1943_pictures-00.fbrb: those weapons for the PC menus, or empty
-  std::vector<std::filesystem::path> armory;   // armory/{bc2,bc1,bf1943,all}-00.fbrb
+  std::vector<std::filesystem::path> weapons;   // async/weapon/bf1943_..-00.fbrb, bf3_..
+  std::vector<std::filesystem::path> pictures;   // async/weapon/{bf1943,bf3}_pictures-00.fbrb: those weapons for the PC menus
+  std::vector<std::filesystem::path> armory;   // armory/{bc2,bc1,bf1943,bf3,all}-00.fbrb
   std::vector<Map> maps;
 };
 

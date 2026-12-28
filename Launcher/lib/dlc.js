@@ -267,7 +267,7 @@ function lookMaps(dir) {
   const sounds = [path.join(dir, SOUNDS), path.join(dir, 'dist', 'xenon', SOUNDS)].find(isFile) || null;
   // What the game loads with a weapon that only the maps have, when somebody carries it.
   const arms = [path.join(dir, 'async', 'weapon'), path.join(dir, 'dist', 'xenon', 'async', 'weapon')].find(isDir);
-  const weapons = arms ? fs.readdirSync(arms).filter((n) => /^(bf1943|bfbc1)_[a-z0-9_]+-00\.fbrb$/i.test(n)).map((n) => path.join(arms, n)) : [];
+  const weapons = arms ? fs.readdirSync(arms).filter((n) => /^(bf1943|bfbc1|bf3)_[a-z0-9_]+-00\.fbrb$/i.test(n)).map((n) => path.join(arms, n)) : [];
   // The weapon and class sets that can be put over any hosted map.
   const armoryDir = [path.join(dir, 'armory'), path.join(dir, 'dist', 'xenon', 'armory')].find(isDir);
   const armory = armoryDir ? fs.readdirSync(armoryDir).filter((n) => /^[a-z0-9_]+-00\.fbrb$/i.test(n)).map((n) => path.join(armoryDir, n)) : [];

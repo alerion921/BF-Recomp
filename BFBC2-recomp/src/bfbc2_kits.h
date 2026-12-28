@@ -1,12 +1,14 @@
 #pragma once
 
-// The classes that a kit can be, across Bad Company 2, Bad Company, Battlefield 1943 and the combined set. The game's
+// The classes that a kit can be, across Bad Company 2, Bad Company, Battlefield 1943, Battlefield 3 and the combined set. The game's
 // menus and HUD number them as normalized signs: 0 assault, 1 demolition/engineer, 2 recon, 3 specialist, 4
 // support/medic. A custom armory names its kits; these helpers read those names and fall back to the set's order.
 
+#include <array>
 #include <cctype>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace bfbc2::kits {
 
@@ -67,16 +69,16 @@ inline std::string Lower(std::string_view text) {
 // The armory set as a number, for the shared bridge (UiBridge::kit_set) and back.
 inline int SetNumber(std::string_view id) {
   const std::string key = Lower(id);
-  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all", "vietnam"};
-  for (int i = 0; i < 6; ++i) {
+  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all", "vietnam", "bf3"};
+  for (int i = 0; i < 7; ++i) {
     if (key == kSets[i]) return i;
   }
   return 0;
 }
 
 inline std::string_view SetName(int set) {
-  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all", "vietnam"};
-  return set >= 0 && set < 6 ? kSets[set] : kSets[0];
+  static constexpr std::string_view kSets[] = {"maps", "bc2", "bc1", "bf1943", "all", "vietnam", "bf3"};
+  return set >= 0 && set < 7 ? kSets[set] : kSets[0];
 }
 
 // For "maps", the converted map's own kits: BF1943, Bad Company and Vietnam levels keep their game's class names.
@@ -116,16 +118,39 @@ inline const ClassInfo* Find(std::string_view text) {
   return nullptr;
 }
 
-// Which game a row of the combined set comes from: BC2's eight, Bad Company's five, Battlefield 1943's three, then
-// Vietnam's four.
+// A row of the combined set: which game's kit it is, and its place among that game's.
+struct AllRow {
+  std::string_view game;
+  int at = -1;
+};
+
+// The combined set has BC2's eight kits, then Bad Company's five and Battlefield 1943's three where those DLCs are
+// installed, Vietnam's four, and Battlefield 3's four where that one is. Each combination has another number of kits,
+// so the number tells which they are. No game: it is not one of those numbers.
+inline AllRow RowOfAll(int raw, int count) {
+  if (raw < 0 || raw >= count) return {};
+  for (int with = 0; with < 8; ++with) {
+    const std::array<std::pair<std::string_view, int>, 5> games = {{{"BC2", 8},
+                                                                    {"BC1", with & 1 ? 5 : 0},
+                                                                    {"1943", with & 2 ? 3 : 0},
+                                                                    {"Vietnam", 4},
+                                                                    {"BF3", with & 4 ? 4 : 0}}};
+    int total = 0;
+    for (const auto& game : games) total += game.second;
+    if (total != count) continue;
+    int at = raw;
+    for (const auto& [game, kits] : games) {
+      if (at < kits) return {game, at};
+      at -= kits;
+    }
+  }
+  return {};
+}
+
+// Which game a row of the combined set comes from.
 inline std::string_view SourceGame(int raw, int count, std::string_view set) {
   if (Lower(set) != "all" || raw < 0) return {};
-  if (count == 20) {
-    if (raw >= 16) return "Vietnam";
-    if (raw >= 13) return "1943";
-    if (raw >= 8) return "BC1";
-    return "BC2";
-  }
+  if (const AllRow row = RowOfAll(raw, count); !row.game.empty()) return row.game;
   if (count >= 8) {
     if (raw >= count - 3) return "1943";
     if (raw >= count - 8) return "BC1";
@@ -144,19 +169,20 @@ inline int SignFor(std::string_view name, int raw, std::string_view set, bool vi
     constexpr int kOrder[] = {kSupport, kAssault, kSpecialist};
     return raw >= 0 && raw < 3 ? kOrder[raw] : -1;
   }
+  if (which == "bf3") {
+    constexpr int kOrder[] = {kAssault, kDemolition, kSupport, kRecon};
+    return raw >= 0 && raw < 4 ? kOrder[raw] : -1;
+  }
   if (which == "all") {
     const int total = count > 0 ? count : 16;
     if (raw < 0 || raw >= total) return -1;
-    if (total == 20) {
-      constexpr int kBC2[] = {kAssault, kDemolition, kSupport, kRecon};
-      if (raw < 8) return kBC2[raw / 2];
-      if (raw < 13) return raw - 8;
-      if (raw < 16) {
-        constexpr int k1943[] = {kSupport, kAssault, kSpecialist};
-        return k1943[raw - 13];
-      }
-      constexpr int kNam[] = {kAssault, kDemolition, kSupport, kRecon};
-      return kNam[raw - 16];
+    if (const AllRow row = RowOfAll(raw, total); !row.game.empty()) {
+      constexpr int kBC2[] = {kAssault, kDemolition, kSupport, kRecon};  // Vietnam's and Battlefield 3's order too
+      constexpr int k1943[] = {kSupport, kAssault, kSpecialist};
+      if (row.game == "BC2") return kBC2[row.at / 2];
+      if (row.game == "BC1") return row.at;
+      if (row.game == "1943") return k1943[row.at];
+      return kBC2[row.at];
     }
     if (total >= 8 && raw >= total - 3) {
       constexpr int kOrder[] = {kSupport, kAssault, kSpecialist};
@@ -205,6 +231,10 @@ inline std::string_view LabelKey(int sign, std::string_view set) {
     static constexpr std::string_view kNames[] = {"KIT_ASSAULT_NAM", "KIT_ENGINEER_NAM", "KIT_RECON_NAM", "KIT_RECON_NAM", "KIT_MEDIC_NAM"};
     return kNames[sign];
   }
+  if (which == "bf3") {
+    static constexpr std::string_view kNames[] = {"KIT_ASSAULT", "KIT_ENGINEER", "KIT_RECON", "KIT_SPECIALIST", "KIT_SUPPORT"};
+    return kNames[sign];
+  }
   static constexpr std::string_view kNames[] = {"KIT_ASSAULT", "KIT_ENGINEER", "KIT_RECON", "KIT_SPECIALIST", "KIT_MEDIC"};
   return kNames[sign];
 }
@@ -218,6 +248,7 @@ inline std::string_view LabelKey(int sign, std::string_view set, int raw, int co
     if (source == "1943") return LabelKey(sign, "bf1943");
     if (source == "BC1") return LabelKey(sign, "bc1");
     if (source == "Vietnam") return LabelKey(sign, "vietnam");
+    if (source == "BF3") return LabelKey(sign, "bf3");
     return LabelKey(sign, "bc2");
   }
   return LabelKey(sign, set);
@@ -232,6 +263,11 @@ inline bool Is1943Kit(int raw, int count, std::string_view set, bool vietnam) {
 inline bool IsBC1Kit(int raw, int count, std::string_view set) {
   if (Lower(set) == "bc1") return true;
   return SourceGame(raw, count, set) == "BC1";
+}
+
+inline bool IsBF3Kit(int raw, int count, std::string_view set) {
+  if (Lower(set) == "bf3") return raw >= 0 && raw < 4;
+  return SourceGame(raw, count, set) == "BF3";
 }
 
 inline bool IsVietnamKit(int raw, int count, std::string_view set, bool vietnam) {
@@ -268,6 +304,20 @@ inline std::string KitContents(std::string_view name, int raw, int count, std::s
         return "Submachine gun or carbine, tracer dart gun, C4 explosives, handgun and combat knife.";
       case kSupport:
         return "Light machine gun, medkit, repair tool, handgun and combat knife.";
+      default:
+        return {};
+    }
+  }
+  if (IsBF3Kit(raw, count, set)) {
+    switch (sign) {
+      case kAssault:
+        return "Battlefield 3's assault rifles, defibrillator, medkit, handgun, combat knife and hand grenades.";
+      case kDemolition:
+        return "Battlefield 3's carbines, SMAW or RPG-7V2, repair tool, handgun, combat knife and hand grenades.";
+      case kSupport:
+        return "Battlefield 3's light machine guns, C4 explosives, ammunition box, handgun, combat knife and hand grenades.";
+      case kRecon:
+        return "Battlefield 3's sniper and marksman rifles, C4 explosives, motion sensor, handgun, combat knife and hand grenades.";
       default:
         return {};
     }

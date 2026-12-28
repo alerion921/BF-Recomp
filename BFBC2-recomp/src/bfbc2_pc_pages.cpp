@@ -186,6 +186,8 @@ void PcPages::Open(Page page) {
       asked_ = -100;
       ReadPlan();
       port_text_ = std::to_string(plan_.port);
+      // A DLC that is gone takes its weapons with it.
+      if (!preparing_match_.valid() && !armory::Available(plan_.weapons)) plan_.weapons = "maps";
       form_.Reset(host_tab_ == HostTab::kRules ? "master" : "where_runs");
       break;
     case Page::kPlayers:
@@ -318,7 +320,8 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
   return out;
 }
 
-void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate, const std::string& weapons) {
+void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate, const std::string& weapons,
+                        const std::string& weapon_contents) {
   // A map of a pack that is not installed here: the game would wait for files that do not come.
   const auto& levels = online_.private_levels();
   const bool own = map.starts_with("MP_") || map.starts_with("NAM_") || map.starts_with("ONS_") || map.starts_with("BC1_") || map.find('_') == std::string::npos;
@@ -326,12 +329,19 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
     Note("This server plays " + map + ", a map of a pack that you do not have. Install the same map pack on the Game files page.", true);
     return;
   }
+  if (!weapons.empty() && weapons != "maps") {
+    if (const std::string why = armory::WhyNot(weapons, weapon_contents); !why.empty()) {
+      Note(why, true);
+      return;
+    }
+  }
   join_server_.clear();
   join_rate_ = rate;
   join_address_ = address + ":" + std::to_string(port);
   join_map_ = map;
   join_sky_ = sky;
   join_weapons_ = weapons;
+  join_contents_ = weapon_contents;
   join_name_ = name;
   join_at_ = ImGui::GetTime();
   Note("Joining " + name + " ...");
@@ -501,7 +511,7 @@ void PcPages::Update(bool in_menu, bool dialog) {
     if (browser) {
       if (now - browser_at_ > 1.5) bridge.browse_back = true, browser_at_ = now;
     } else if (in_menu) {
-      host::WantWeapons(join_weapons_, join_map_);
+      host::WantWeapons(join_weapons_, join_map_, join_contents_);
       if (!online_.JoinServer(join_address_, join_map_)) return;
       host::WantSky(join_sky_);
       host::WantRate(join_rate_);
@@ -1100,7 +1110,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   if ((chosen >= 0 || key == 0) && !list.empty() && join_address_.empty()) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
     if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
-    else JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons);
+    else JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -1114,10 +1124,11 @@ void PcPages::StartHosting(bool listed) {
   if (preparing_match_.valid() || plan_.maps.empty()) return;
   host::Plan& p = plan_;
   if (!armory::Available(p.weapons)) {
-    Note("These weapons come with the map packs of Battlefield 1943, Bad Company and Battlefield 3, and none that is "
-         "installed has them. Install such a pack on the page Game files, or choose the weapons of Bad Company 2.", true);
+    Note("These weapons come with a map pack that is not installed, or was made before it had them. Install it again on "
+         "the page Game files, or choose other weapons.", true);
     return;
   }
+  armory::Limit({});  // a match that was joined before could have had fewer DLCs
   if (p.where != host::Where::kThisPc) p.where = listed ? host::Where::kInternet : host::Where::kLan;
   host::Save(host::PlanFile(), p);
   host::Plan now = p;
@@ -1224,7 +1235,10 @@ void PcPages::DrawHost(const Shown& c) {
       for (int i = 0; i < n; ++i) {
         if (p.weapons == sets[size_t(i)].id) at = i;
       }
-      p.weapons = sets[size_t((at + by + n) % n)].id;
+      // Only what is installed; the first one, the map's own, always is.
+      do at = (at + (by < 0 ? n - 1 : 1)) % n;
+      while (!armory::Available(sets[size_t(at)].id));
+      p.weapons = sets[size_t(at)].id;
     }
     const std::string gear = p.unlocks == host::Rule::kOn ? "All gear this session" : "Earned gear";
     if (form_.Button("gear_summary", x, y + 12, w, gear + "   /   " + (p.xp ? std::to_string(p.xp) + "% XP" : "XP paused") + "   /   Edit", false, 'c', 38)) {
