@@ -152,6 +152,7 @@ struct UiBridge {
   struct Hosting {
     std::atomic<bool> on{false};
     char maps[32][24]{};
+    uint32_t marks[32]{};                   // of a map pack's map: the size of its level file; else 0
     int map_count = 0, map = 0;             // the one that is played
     std::atomic<int> port{0};               // the server's own UDP port
     std::atomic<int> tickets{100};          // of the level's own, in percent

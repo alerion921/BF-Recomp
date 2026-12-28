@@ -2152,6 +2152,12 @@ void Install(rex::filesystem::IFileSystem& files, const fs::path& cache, const f
   REXLOG_INFO("[Armory] the game reads '{}' with the armory bundle first in every level", Utf8(g_cache / kManifestFile));
 }
 
+bool Available(std::string_view id) {
+  if (id != "bc1" && id != "bf1943" && id != "all") return true;
+  std::lock_guard lock(g_build_mutex);
+  return g_cache.empty() || !FindArmoryFile(id).empty();
+}
+
 std::optional<Selection> Prepare(std::string_view id, std::string_view level) {
   if (id != "bc2" && id != "bc1" && id != "bf1943" && id != "all" && id != "vietnam") id = "maps";
   Selection next{std::string(id), std::string(level), {}};

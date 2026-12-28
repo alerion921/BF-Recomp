@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -35,6 +36,7 @@
 
 #include "bfbc2_install.h"
 #include "bfbc2_armory.h"
+#include "bfbc2_map_packs.h"
 #include "bfbc2_ui_bridge.h"
 
 REXCVAR_DEFINE_BOOL(server, false, "BFBC2/Online", "Run as a dedicated server: no picture, sound or player (the host page starts it)");
@@ -297,6 +299,13 @@ void Publish(const Plan& p) {
   hosting.map_count = 0;
   for (const std::string& map : p.maps) {
     if (hosting.map_count == int(std::size(hosting.maps))) break;
+    uint32_t& mark = hosting.marks[hosting.map_count];
+    mark = 0;
+    if (const auto* pack_map = map_packs::Find(map)) {
+      std::error_code error;
+      const auto size = std::filesystem::file_size(pack_map->folder / "level-00.fbrb", error);
+      if (!error) mark = uint32_t(size);
+    }
     char(&to)[24] = hosting.maps[hosting.map_count++];
     std::snprintf(to, sizeof(to), "%s", map.c_str());
   }

@@ -109,6 +109,9 @@ REXCVAR_DEFINE_DOUBLE(bfbc2_shadow_distance, 0.0, "BFBC2",
                       "WorldRender.ShadowmapViewDistance (0 keeps the game's own value)")
     .range(0.0, 400.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(bfbc2_object_distance, 1.0, "BFBC2",
+                      "How far away the objects of converted maps are drawn, times the map's own distances")
+    .range(0.5, 3.0);
 REXCVAR_DEFINE_STRING(bfbc2_reflections, "game", "BFBC2",
                       "The world in shiny surfaces: off or game")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -305,6 +308,16 @@ std::vector<std::string> GameGraphicsSettingsDirectives() {
   // were left out for a moment. Without it the renderer makes no picture and tests nothing (sub_833AC750, the setting
   // at +0x38); it costs the drawing of what is hidden, which a PC has no trouble with.
   lines.emplace_back("Occlusion.Enable false");
+  // Each frame's list of the visible objects that are in none of the level's cull trees has room for 2000. The job that
+  // fills it (sub_833A0F18) never looks at the length: the game stores it at +0x336C and nothing reads it. BFBC2's own
+  // levels bring trees with nearly everything in them; converted maps have none, so all of their objects come here:
+  // 3200 at the start of Battlefield 3's Strike at Karkand (log 141). What did not fit was written over the memory
+  // behind it. GenericEntityMaxStaticEntityCount is the length for what comes out of the trees. Only with map packs: it
+  // takes 32 bytes for each, 576 KB more. (bfbc2_big_maps.cpp has the other limits, and keeps to this one.)
+  std::error_code no_maps;
+  const auto maps = bfbc2::install::GetLayout().maps;
+  if (std::filesystem::is_directory(maps, no_maps) && !std::filesystem::is_empty(maps, no_maps))
+    lines.emplace_back("WorldRender.GenericEntityMaxDynamicEntityCount 20000");
   return lines;
 }
 

@@ -504,6 +504,10 @@ void OptionsScreen::BuildGraphics() {
     Slider("native_x_renderer.upscaler_lod_bias", "Texture detail with DLSS or FSR", "Lower brings back detail.",
            Save::kNative, -2, 1, 0.1, "%.2f");
   }
+  Header("View distance");
+  Slider("bfbc2_object_distance", "Object distance",
+         "How far walls, fences and props are drawn on maps from map packs. Lower gives a higher frame rate.", Save::kLive,
+         0.5, 3, 0.1, "%.1f");
   Header("Shadows");
   const std::vector<std::string> states = {"game", "on", "off"}, names = {"Game", "On", "Off"};
   Choice("bfbc2_shadows", "Shadows", "Game keeps the game's own setting.", Save::kRestart, states, names);

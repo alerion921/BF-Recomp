@@ -1113,6 +1113,11 @@ void PcPages::DrawMatches(const Shown& c, float top) {
 void PcPages::StartHosting(bool listed) {
   if (preparing_match_.valid() || plan_.maps.empty()) return;
   host::Plan& p = plan_;
+  if (!armory::Available(p.weapons)) {
+    Note("These weapons come with the map packs of Battlefield 1943, Bad Company and Battlefield 3, and none that is "
+         "installed has them. Install such a pack on the page Game files, or choose the weapons of Bad Company 2.", true);
+    return;
+  }
   if (p.where != host::Where::kThisPc) p.where = listed ? host::Where::kInternet : host::Where::kLan;
   host::Save(host::PlanFile(), p);
   host::Plan now = p;

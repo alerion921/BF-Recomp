@@ -28,6 +28,9 @@ struct Selection {
   std::filesystem::path overlay;
 };
 
+// Whether an installed map pack has these kits ("bc2", "maps" and "vietnam" need none).
+bool Available(std::string_view id);
+
 // Preparation can run in the background; only Select changes what the game reads.
 std::optional<Selection> Prepare(std::string_view id, std::string_view level);
 bool Select(const Selection& selection);

@@ -811,7 +811,11 @@ void KeepWalking() {
       std::error_code error;
       std::filesystem::create_directories(folder, error);
       try {
-        g_walk.file = (folder / (std::string(map) + ".nav")).string();  // as fopen takes it
+        std::string name = map;
+        // A pack's map can be another one after the pack is installed anew: what was learnt on the old one does not
+        // fit it.
+        if (const uint32_t mark = hosting.marks[hosting.map]) name += "-" + std::to_string(mark);
+        g_walk.file = (folder / (name + ".nav")).string();  // as fopen takes it
       } catch (const std::exception&) {
         g_walk.file.clear();
       }
