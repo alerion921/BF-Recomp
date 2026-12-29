@@ -343,6 +343,13 @@ std::string FieldText(std::string_view field) {
     const bool is_key = key.size() > 6 && key.find('_') != std::string_view::npos &&
                         std::ranges::all_of(key, [](char c) { return c == '_' || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); });
     text = is_key ? MenuText(key) : std::string(key);
+    // What a class carries is a list, and some of its items are keys (ABBR_Defib).
+    for (size_t at = text.find("ABBR_"); at != std::string::npos; at = text.find("ABBR_", at + 1)) {
+      const size_t end = std::min(text.find(',', at), text.size());
+      if (const std::string words = game_text::Find(std::string_view(text).substr(at, end - at)); !words.empty()) {
+        text.replace(at, end - at, words);
+      }
+    }
   }
   std::string out;
   for (size_t i = 0; i < text.size(); ++i) {

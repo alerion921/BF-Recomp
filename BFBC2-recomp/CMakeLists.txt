@@ -77,6 +77,8 @@ if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effect_pool.cpp)
     # What the game takes for granted of its own levels and a converted map can lack.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_map_guards.cpp)
+    # Sounds that ask XAudio2 for what is no number.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_sound_guards.cpp)
     # Room in the console's 512 MB for textures and shadow maps when a level fills them.
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_graphics_memory.cpp)
     target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)

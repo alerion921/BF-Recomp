@@ -46,6 +46,8 @@ constexpr Entry kEntries[] = {
     {"gpu.vsync", "false"},
     {"gpu.frame_limit", "300"},
     {"gpu.anisotropic_override", "-1"},
+    // The ears: sound eight times as loud as the loudest there is can only be broken, and is not played.
+    {"apu.peak_limit", "8"},
     // The game.
     {"bfbc2.bfbc2_fov", "30"},
     {"bfbc2.bfbc2_camera_shake", "0"},

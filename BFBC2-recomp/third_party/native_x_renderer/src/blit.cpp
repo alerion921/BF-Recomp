@@ -38,7 +38,8 @@ layout(set = 0, binding = 1) uniform BlitConstants {
   vec4 scale;            // x: color factor; y: not 0 for a 2_10_10_10_FLOAT source; z: kPackedToDepth's tile scale;
                          // w: not 0 for a 16-bit fixed-point source (D139)
   ivec4 gamma;           // x: the gamma ramp to apply, 0: the 256-entry table, 1: piecewise linear
-  ivec4 depth;           // x: kDepthStencilPacked, 1 for float24 (20e4) depth, 0 for unorm24
+  ivec4 depth;           // x: kDepthStencilPacked, 1 for float24 (20e4) depth, 0 for unorm24; y: kColor, a cube's face:
+                         // 1 + how many of its last columns and rows are taken from the one before them
   vec4 fill;             // kFillColor: the color; kFillDepthStencil: x the depth
   vec4 grade;            // kColorGamma: x look mode, y gamma, z brightness, w seconds
 };
@@ -65,7 +66,10 @@ constexpr const char* kColorBody = R"(
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(location = 0) out vec4 color;
 void main() {
-  vec4 c = GuestRange(texelFetch(source, ivec2(gl_FragCoord.xy) - target_origin.xy + source_origin.xy, 0));
+  ivec2 p = ivec2(gl_FragCoord.xy) - target_origin.xy + source_origin.xy;
+  if (depth.y != 0) p = min(p, source_origin.xy + source_origin.zw - ivec2(depth.y));
+  vec4 c = GuestRange(texelFetch(source, p, 0));
+  if (depth.y != 0) c.rgb = max(c.rgb, vec3(0.0));
   if (options.x != 0) c = c.bgra;
   color = c * scale.x;
 }
@@ -676,6 +680,7 @@ void Blitter::Copy(IDeviceContext* context, ITextureView* source, Source kind, c
     c.gamma[0] = options.gamma_pwl ? 1 : 0;
     c.gamma[1] = options.gamma_half ? 1 : 0;
     c.depth[0] = options.depth_float24 ? 1 : 0;
+    c.depth[1] = options.cube_edge;
     c.grade[0] = float(options.look);
     c.grade[1] = options.look_gamma;
     c.grade[2] = options.look_brightness;

@@ -23,10 +23,18 @@
 // sub_832ABC88(body, part) does it for fixed bodies. Neither checks anything. A bullet on Strike at Karkand came to the
 // number 0xFFFFFF (log 160, 28 December 2026). All who ask compare the answer with the materials they know and take the
 // usual one when it is none of them, so a part without a material answers with a number that no material has.
+//
+// The looks of a mesh. The game draws a mesh in one of its looks: +80 the looks, 20 bytes each, +78 how many; each has
+// a list with something for every piece of the mesh (+4 its begin). What is drawn
+// says which mesh (+12) and which look (+9). None of the functions that draw one checks that the mesh has that look,
+// or that the look is there: with all weapons in one match, a mesh was drawn in a look that it does not have, and the
+// game read address 0 (sub_82EDE040, log 162, 28 December 2026). Such a mesh is now drawn in its first look; one that
+// has none stays out of the picture. The log names it.
 #include "bfbc2_recomp_init.h"
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/recompiled_code.h>
@@ -135,4 +143,57 @@ REX_HOOK_RAW(sub_832ABC88) {
   const uint32_t part = REX_LOAD_U32(body + 16) & kAlwaysFirst ? 0 : ctx.r4.u32;
   if (!list || part >= parts || !REX_LOAD_U32(list + 8 * part + 4)) return Without(ctx, body, part, parts, 0);
   __imp__sub_832ABC88(ctx, base);
+}
+
+namespace {
+bool HasLook(uint8_t* base, uint32_t mesh, uint32_t look) {
+  const uint32_t looks = REX_LOAD_U32(mesh + 80);
+  return looks && look < REX_LOAD_U8(mesh + 78) && REX_LOAD_U32(looks + 20 * look + 4);
+}
+
+// The look to draw the mesh in: the one that is asked for where it is there, else the first; -1 without any.
+int Look(uint8_t* base, uint32_t mesh, uint32_t look) {
+  if (mesh && HasLook(base, mesh, look)) return int(look);
+  const int instead = mesh && look && HasLook(base, mesh, 0) ? 0 : -1;
+  static std::atomic<uint32_t> told{0};
+  const uint32_t count = told.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (count <= 8 || !(count & (count - 1))) {
+    std::string name;
+    if (const uint32_t text = mesh ? uint32_t(REX_LOAD_U32(mesh + 48)) : 0) {
+      for (uint32_t i = 0; i < 120; ++i) {
+        const char c = char(REX_LOAD_U8(text + i));
+        if (c < ' ' || c > '~') break;
+        name += c;
+      }
+    }
+    REXLOG_WARN("[Maps] the mesh '{}' has no look {} (it has {}): {} (number {})", name, look,
+                mesh ? uint32_t(REX_LOAD_U8(mesh + 78)) : 0, instead ? "not drawn" : "drawn in its first", count);
+  }
+  return instead;
+}
+
+void Draw(PPCContext& ctx, uint8_t* base, PPCFunc* draw) {
+  const uint32_t what = ctx.r3.u32, look = REX_LOAD_U8(what + 9);
+  const int good = Look(base, REX_LOAD_U32(what + 12), look);
+  if (good < 0) return;
+  if (uint32_t(good) != look) REX_STORE_U8(what + 9, uint8_t(good));
+  draw(ctx, base);
+}
+}  // namespace
+
+REX_EXTERN(__imp__sub_82EDE040);
+REX_HOOK_RAW(sub_82EDE040) { Draw(ctx, base, __imp__sub_82EDE040); }
+
+REX_EXTERN(__imp__sub_82EDDE78);
+REX_HOOK_RAW(sub_82EDDE78) { Draw(ctx, base, __imp__sub_82EDDE78); }
+
+REX_EXTERN(__imp__sub_82EE1328);
+REX_HOOK_RAW(sub_82EE1328) { Draw(ctx, base, __imp__sub_82EE1328); }
+
+REX_EXTERN(__imp__sub_82EDE338);
+REX_HOOK_RAW(sub_82EDE338) {
+  const int good = Look(base, ctx.r4.u32, ctx.r7.u32);
+  if (good < 0) return;
+  ctx.r7.u64 = uint32_t(good);
+  __imp__sub_82EDE338(ctx, base);
 }

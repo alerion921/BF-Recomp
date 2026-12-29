@@ -43,6 +43,8 @@ struct BlitOptions {
   // The source is a 16-bit fixed-point render target, kept in a wider host format: its values are brought to
   // the guest's -32 to 32 range before the copy, as the Xenos stores them (D139).
   bool fixed16 = false;
+  // kColor, a cube's face: 1 + how many of its last columns and rows are taken from the one before them; 0: none.
+  int32_t cube_edge = 0;
   // kColorScaled, kColorBox, kColorGamma: a guest texture swizzle (3 bits per component,
   // xenos::REXGPU_SWIZZLE_*), the default being RGBA.
   uint32_t swizzle = 0 | 1 << 3 | 2 << 6 | 3 << 9;

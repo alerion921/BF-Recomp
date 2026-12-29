@@ -1053,3 +1053,35 @@ BFBC2 is the one game; Bad Company 1, Battlefield 1943 and Battlefield 3 are DLC
 - **Weapons twice in the list**: BFBC2 lists what a class starts with by itself (its own kits leave it out of WeaponUnlocks); the BF3 classes named it there too. Fixed in the converter's `bf3/weapons.py`; the BF3 pack has to be built again.
 - **Bots** took BF3 weapons already. Their classes now mostly take their own rifles instead of the submachine guns that everybody has, and may keep the starting weapon.
 - BF3's classes still wear BFBC2's soldiers; BF3's own characters are not converted.
+
+## 28 Dec, 19:46: Valparaiso Onslaught crash, sights of BF3's weapons, kit texts (syntax-checked, NOT built or run by Claude)
+- **Crash on ONS_MP_002 with all weapons** (log 162): `sub_82EDE040` drew a mesh in a look (variation) that is not there and read address 0. The mesh object has its looks at +80 (20 bytes each, list at +4) and their number at +78; what is drawn names the look at +9. `bfbc2_map_guards.cpp` (`Look`, `Draw`) checks it for `sub_82EDE040`, `sub_82EDDE78`, `sub_82EE1328` and `sub_82EDE338`: first look instead, or not drawn. Which mesh it was is not known; the log now names it: `[Maps] the mesh '...' has no look N`.
+- **BF3 weapons shot above their sights** (AKS-74U 2.5 mm low over 0.6 m): `lift` of 23 weapons measured again, now on the tip of the front sight against that of the BC2 weapon whose aiming animation they use. The muzzle flash also follows the height of the barrel now (`_muzzle`, `_firing`), before only its length. BF3's weapons have to be made again (not the maps).
+- **Kit page**: keys inside the list of what a class carries (ABBR_Defib, ABBR_DTN-4) become words (`FieldText`); BF3's classes have their own descriptions (`kits::DescriptionKey`).
+- **Green water**: Coral Sea is right, Wake Island is not. `LogCube` never wrote anything because the cube is drawn only a few times after loading; it now reads it 120 frames after the last time. Difference in the maps' weather: Coral Sea has sun `Gain` 0, no cloud layer and `HorizontalCoefficients` 0; Wake (`sunny_day`) 1.6, clouds, and G -0.241 / B 0.052.
+
+## 28 Dec, 21:32: green on Wake, orange stars and static on Sharqi (syntax-checked, NOT built or run by Claude)
+- **Green on Wake Island: measured** (log 164, `[nxr-cube]`): in the live reflection cube only the last host column and row of the faces hold -32 for red and blue and up to 16 for green. At render scale 2 the faces are drawn half a guest pixel short, so those pixels keep what the EDRAM held before; the smaller levels spread it into the spot. `Blitter::Options::cube_edge` (`blit.cpp` `kColorBody`, set in `renderer.cpp`) takes them from the column and row before, and no colour of a cube is below 0. If the next log still has values below 0 or above ~2 in a 1943 cube, the cause is another one; else remove `LogCube`.
+- **Orange stars on Sharqi Peninsula**: BF3's `lightcone_on_mesh`, the cone of light below a wall lamp, drawn solid. `convert.py` `_ONLY_LIGHT` leaves out all models that are only light, glare, haze or far smoke (cones, sunbeams, lens flares, light planes, clouds, smoke). Those maps must be converted again.
+- **Static on Sharqi**: cause not proven. At 21:32:30 the game's own mix began to hold samples that are no numbers, as in logs 128, 152, 160 and 161 (always maps or weapons of other games). `bfbc2_sound_guards.cpp` checks volumes, pitches, filters and effect settings on their way into XAudio2 and logs who sent a bad one (`[Audio] a sound asks for ... (from X)`). Setting `apu.peak_limit` 8 silences what is far too loud. Not excluded: the XMA copies in `bfbc2_graphics_memory.cpp`.
+
+## 28 Dec, 21:52: the static on Sharqi (converter; NOT run by Claude)
+- The game mixes its world sounds with EA's `rw::audio::core`, not with XAudio2 (that is only the way out): `bfbc2_sound_guards.cpp` sees little of it.
+- **Found in the data**: `modes.place_rush` moved every `AreaGeometryEntityData` within 45 m of a donor M-COM station with it, or dropped it with a base the map has not. Those are also the points of the rings in which ambient sounds live. On the rush of MP_007, MP_012, XP1_002, XP1_003, XP1_004 and XP5_002 `bc1_oasis_ambient_area_village_water_01` lost its outer ring (`OuterGeometry` empty) while its inner one was stretched across the match. Karkand (four bases) kept it. How the game computes the fade without it was not found in the code; the match with the map that has static is the evidence.
+- **Fix**: `gameplay.one_ambience`: one ambience (`bc1_oasis_ambient_area_base_01`) with two rings of 3 km around the whole map, for all modes; the donor's other fourteen go. The rush maps must be converted again.
+
+## 29 Dec, 06:37: weapon keys and native vehicle aim (not built, not tested)
+
+`bfbc2_vehicle_input.cpp`:
+
+- Numbers choose a weapon (`ChooseWeapon`). The game evaluates `DefaultWeaponSwitching` in `sub_82CB0298` (called by
+  `sub_82CB3BA0(switcher, input, may switch)`): rising edge only, forgotten while running or firing and for
+  `SwitchToGadgetCooldownTime` (1 s) after a gadget. The keys now read the soldier's switcher (soldier +588: +332 place,
+  +344 cooldown; list +608) and press the action until the weapon is in the hands. The cooldown is cleared only where
+  this machine runs the match (`UiBridge::hosting`).
+- Turrets (`Turn`, `Curve`): the pad's `InputCurveData` (`sub_82CD9678`, client and server) and `ChildRotationBodyData`
+  (`sub_82C68E60`, step `sub_832CD500`) are read from the seat's own data and undone, so one mouse count is
+  0.07 degrees x foot sensitivity x vehicle sensitivity, up to the vehicle's own acceleration and speed. Only the input
+  that is sent changes, nothing in the vehicle. Defaults of the two sliders are 1.0 now.
+- Helicopters and UAVs keep the spring stick. A seat whose turret the game does not describe that way keeps the old path.
+- Log: `[NativeInput] seat curve: ...` and `[NativeInput] input N turns a part of the vehicle at up to ...`.

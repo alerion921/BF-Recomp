@@ -1623,9 +1623,12 @@ float DebugHalfToFloat(uint16_t h) {
   else v = std::ldexp(float(man + 1024), int(exp) - 25);
   return sign ? -v : v;
 }
-// What a reflection cube holds, once for each cube, when it has been drawn some thirty times: the least and the most of
+// What a reflection cube holds, once it has been drawn and rests: the least and the most of
 // every colour in each face of each level, and where. For the green spot that the 1943 maps reflect at the horizon
 // (28 December 2026), which none of the programs that draw the cube explains. Goes when that is solved.
+uint64_t g_cube_drawn = 0;  // the frame in which one was last drawn; 0: read already
+uint32_t g_cube_address = 0;
+
 void LogCube(uint32_t address, ITexture* texture) {
   const TextureDesc& d = texture->GetDesc();
   if (d.Format != TEX_FORMAT_RGBA16_FLOAT) return;
@@ -2311,6 +2314,15 @@ void ExecuteResolve(const Command& c) {
       if (c.r[1] & 0x300) ResolveClears(c, source, copied);
     }
   } clears{c, source, copied};
+  if (g_cube_drawn && g_device->frames_presented() > g_cube_drawn + 120) {
+    g_cube_drawn = 0;
+    static uint32_t logged = 0;
+    ResolvedTexture* rested = logged < 8 ? g_resolved.FindNewest(g_cube_address, true) : nullptr;
+    if (rested && rested->texture) {
+      ++logged;
+      LogCube(g_cube_address, rested->texture);
+    }
+  }
   // The smaller levels of a cube are written too: a game softens its reflections in them. Without them each surface had
   // the sharpest one, however rough it is.
   const bool cube_level = level && c.has_texture && ((c.fetch[5] >> 9) & 3) == uint32_t(rex::xenos::DataDimension::kCube);
@@ -2481,6 +2493,14 @@ void ExecuteResolve(const Command& c) {
     exp_bias -= 5;
   }
   options.scale = std::ldexp(1.0f, exp_bias);
+  // A face of a reflection cube is drawn with rectangles that end half a guest pixel before its right and lower edge:
+  // on the console no pixel's middle lies behind that, at a render scale the last host pixels do. They kept what the
+  // EDRAM held before, on 1943's Wake Island -32 for red and blue, and the smaller levels spread it into a green spot
+  // in the water and on the weapons (log 164, 28 December 2026: only the last column and row held such values).
+  if (cube && !source->depth && source->scale.x > 1.0f && !to.x && !to.y &&
+      to.width == LevelSize(target->width, level) && to.height == LevelSize(target->height, level) && to.width > 4) {
+    options.cube_edge = 1 + int32_t(std::ceil(source->scale.x / 2.0f));
+  }
   const bool dump_resolves = GetSettings().dump_resolves.Get();
   if (dump_resolves) {
     uint64_t dbg_fr = g_device->frames_presented();
@@ -2513,10 +2533,9 @@ void ExecuteResolve(const Command& c) {
   if (cube && target->LevelWritten(slice, level)) g_resolved.ViewsChanged();
   if (cube_level) {
     g_resolved.MarkUsed(target);
-    if (level == 1 && !slice) {
-      static std::map<uint32_t, uint32_t> drawn;  // by address; the maps' cubes lie at different ones
-      if (drawn.size() < 24 && ++drawn[address] == 30) LogCube(address, target->texture);
-    }
+    // A map draws its cube only a few times, right after loading: it is read when it has rested for some frames.
+    g_cube_drawn = g_device->frames_presented();
+    g_cube_address = address;
     if (g_draw) g_draw->TargetsChanged();
     ++g_stats.resolves;
     return;

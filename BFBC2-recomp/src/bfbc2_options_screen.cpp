@@ -266,9 +266,9 @@ void OptionsScreen::BuildControls() {
            "The same scale as the mouse sensitivity: with the same number it feels the same, also in a scope.", Save::kLive, 0.1, 5.0, 0.05, "%.2f");
   }
   Toggle("mnk_invert_y", "Invert mouse", "Moving the mouse forward looks down.");
-  Slider("bfbc2_turret_sensitivity", "Tank / turret sensitivity", "Aim from the driver seat. The turret's maximum turn speed still applies.", Save::kLive,
+  Slider("bfbc2_turret_sensitivity", "Tank / turret sensitivity", "At 1.00 as fast as on foot. The turret's maximum turn speed still applies.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
-  Slider("bfbc2_gunner_sensitivity", "Gunner sensitivity", "Mouse speed for mounted weapons, including heavy machine guns.", Save::kLive,
+  Slider("bfbc2_gunner_sensitivity", "Gunner sensitivity", "At 1.00 as fast as on foot. Mounted weapons, including heavy machine guns.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
   Slider("bfbc2_vehicle_mouse_sensitivity", "Aircraft / camera sensitivity", "Helicopters, planes, UAVs and vehicle cameras.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");

@@ -149,9 +149,9 @@ REXCVAR_DEFINE_BOOL(bfbc2_vehicle_mnk, true, "BFBC2",
 REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_mouse_sensitivity, 1.0, "BFBC2",
                       "Mouse speed for aircraft, UAVs and free cameras")
     .range(0.1, 5.0);
-REXCVAR_DEFINE_DOUBLE(bfbc2_turret_sensitivity, 1.5, "BFBC2", "Ground and boat driver turret mouse sensitivity")
+REXCVAR_DEFINE_DOUBLE(bfbc2_turret_sensitivity, 1.0, "BFBC2", "Ground and boat driver turret mouse sensitivity")
     .range(0.1, 5.0);
-REXCVAR_DEFINE_DOUBLE(bfbc2_gunner_sensitivity, 1.25, "BFBC2", "Mounted gunner mouse sensitivity")
+REXCVAR_DEFINE_DOUBLE(bfbc2_gunner_sensitivity, 1.0, "BFBC2", "Mounted gunner mouse sensitivity")
     .range(0.1, 5.0);
 REXCVAR_DEFINE_BOOL(bfbc2_vehicle_invert_y, false, "BFBC2", "Invert the mouse's vertical axis in vehicles");
 // Register the same defaults that the DLLs and the in-game reset buttons use.

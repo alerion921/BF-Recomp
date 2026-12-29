@@ -354,6 +354,16 @@ inline std::string KitContents(std::string_view name, int raw, int count, std::s
 inline std::string DescriptionKey(std::string_view name, int raw, std::string_view set, bool vietnam, int count = -1) {
   const std::string which = Lower(set);
   const int sign = SignFor(name, raw, set, vietnam, count);
+  if (sign >= 0 && sign <= 4 && (which == "bf3" || (which == "all" && SourceGame(raw, count, set) == "BF3"))) {
+    // The words themselves: Bad Company 2's own tell of other equipment.
+    static constexpr const char* kBf3[] = {
+        "The first into the fight, and the squad's medic. Carries assault rifles, a medkit and a defibrillator to bring fallen soldiers back.",
+        "Destroys enemy vehicles with rockets and keeps friendly ones running with the repair tool. Carries carbines.",
+        "A marksman who stays hidden. Finds enemies with motion sensors and plants C4 on their vehicles.",
+        "A marksman who stays hidden. Finds enemies with motion sensors and plants C4 on their vehicles.",
+        "Light machine guns and ammunition to keep the squad supplied, and C4 for vehicles and walls."};
+    return kBf3[sign];
+  }
   if (which == "all") {
     if (sign < 0 || sign > 4) return "@MP_KIT_UNKNOWN";
     return "@" + std::string(LabelKey(sign, set, raw, count)) + "_DESC";

@@ -15,7 +15,8 @@
 // soldier's aim, bfbc2_mouse_look.cpp):
 //   - by the concept and the pad input this seat reads it from: W and S throttle and brake/reverse a land
 //     vehicle and climb and descend a helicopter (its throttle is a stick), A and D steer and yaw;
-//   - turrets and mounted guns read mouse velocity. Flight retains the spring stick response.
+//   - turrets and mounted guns turn by as many degrees as the mouse says, as the soldier's aim does, as fast as the
+//     vehicle can (Turret below). Flight retains the spring stick response.
 //   - the buttons from the Vehicle keys (bfbc2_vkey_*, F1 > Controls), each written where the seat has it;
 //   - 1 to 5 are the seats, as the HUD lists them. The game has no "seat N" action: Change seat is pressed until
 //     the player sits there (ReadSeat), and which free seat comes next is its own.
@@ -31,7 +32,8 @@
 // because the layout jumps on the pad's A), so the bindings and the HUD's key prompts stay one; the movement keys
 // give exactly +1 or -1 (no stick curve or dead zone), the wheel's notches press their action for a tick. Where the
 // pad has one button for several actions (Back: spot, scoreboard, special equipment; Y: the two weapons in turn) each
-// has a key of its own (bfbc2_fkey_*): 1 and 2 press Switch weapon until that weapon is in the hands.
+// has a key of its own (bfbc2_fkey_*). A number is the weapon that comes to the hands, whatever is in them
+// (ChooseWeapon below).
 //
 // While the player is in the world with these (alive on foot, the soldier's aim running, or in a vehicle seat),
 // the keyboard and mouse stop feeding the SDK's pad (IInputSystem::SetKeyboardPadFeed, our SDK patch
@@ -48,6 +50,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -59,11 +62,13 @@
 #include <rex/input_keys.h>
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include "bfbc2_aim_motion.h"
 #include "bfbc2_game_ui.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_settings_access.h"
+#include "bfbc2_ui_bridge.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -167,6 +172,79 @@ struct PersonalControls {
   }
 };
 
+// A part of a vehicle that an input turns (ChildRotationBodyData), and how the game turns it. In each step of
+// sub_832CD500 its momentum first loses a share (kept, or kept_less when the input asks for less than there is, or for
+// the other way), then the input's force adds to it (sub_82C68E60). A stick held over needs half a second to bring a
+// turret to its speed, and it runs on after. The mouse does not want that: Turn asks for the force that gives the speed
+// that the mouse has now, as far as the vehicle has it, and remembers what is still to turn.
+struct Turret {
+  double force = 0;  // of the whole input
+  double kept = 0, kept_less = 0, limit = 0, inertia = 0, mass = 0;
+  bool linear = true;  // else the input counts squared
+  bool known = false;
+};
+struct Turning {
+  double momentum = 0, left = 0;  // left: radians the mouse has asked for and the turret has not turned yet
+};
+
+// The input (-1 to 1, at most most) with which the turret follows the mouse by angle radians in a step of dt seconds.
+double Turn(const Turret& t, Turning& now, double angle, double most, double dt) {
+  const double strongest = t.linear ? most : most * most, step = t.force * dt;
+  if (angle * now.left < 0) now.left = 0;  // the other way at once
+  now.left += angle;
+  const double top = std::min(t.limit, step * strongest / (1 - t.kept)) / t.inertia;
+  now.left = std::clamp(now.left, -0.2 * top, 0.2 * top);
+  if (angle == 0 && std::abs(now.left) < 2e-5 && std::abs(now.momentum) * dt < 2e-5 * t.inertia) {
+    now = {};
+    return 0;
+  }
+  const double wanted = now.left * t.inertia / dt, m = now.momentum;
+  const auto stronger = [&](double u) { return u * m > 0 && t.force * std::abs(u) >= std::abs(m); };
+  const auto ask = [&](double kept) { return std::clamp((wanted - 1.5 * kept * m) / step, -strongest, strongest); };
+  double u = ask(t.kept), kept = t.kept;
+  if (m != 0 && !stronger(u)) {
+    kept = t.kept_less;
+    u = ask(kept);
+    if (stronger(u)) u = std::copysign(0.999 * std::abs(m) / t.force, m);
+  }
+  now.momentum = std::clamp(kept * m + step * u, -t.limit, t.limit);
+  now.left -= dt * 0.5 * (kept * m + now.momentum) / t.inertia;
+  return t.linear ? u : std::copysign(std::sqrt(std::abs(u)), u);
+}
+
+// The answer of a pad's stick in this seat (InputCurveData): half way over is an eighth of the way in one of them. Every
+// machine that moves the vehicle puts it on the input it gets (sub_82CD9678), so the mouse is written as the place of a
+// stick with which the wanted value comes out.
+struct Curve {
+  std::vector<uint32_t> inputs;
+  std::vector<std::array<float, 2>> points;
+  bool square = false;  // the inputs' length together, else the largest
+
+  double Before(double value) const {
+    for (size_t i = 0; i + 1 < points.size(); ++i) {
+      const auto [x, y] = points[i];
+      const auto [x2, y2] = points[i + 1];
+      if (value <= y2 && y2 > y) return std::clamp(x + (value - y) * (x2 - x) / (y2 - y), 0.0, 1.0);
+    }
+    return value;
+  }
+};
+
+// What the game's own functions tell of the player's seat (below): his entry in the vehicle, its curves, what turns with
+// each input, and which part of an input is left while he looks through a sight (sub_82DB5078).
+struct SeatWorks {
+  std::mutex lock;
+  uint32_t entry = 0, data = 0;
+  bool curves_known = false;
+  std::vector<Curve> curves;
+  std::array<Turret, 8> turrets{};
+  std::array<double, 8> share{};
+};
+SeatWorks g_works;
+std::atomic<uint32_t> g_entry{0};
+[[maybe_unused]] std::atomic<uint32_t> g_switcher{0}, g_switcher_seen{0};
+std::atomic<bool> g_may_switch{false};
+
 struct State {
   PersonalControls personal;
   // Each concept's pad inputs in this seat (InputNodeType, kUndefined-free; at most 4 kept) and the one its
@@ -183,6 +261,7 @@ struct State {
   uint32_t aim_vehicle = 0;
   int aim_seat = -1;
   double quiet_x = 0, quiet_y = 0;
+  Turning turn_x, turn_y;
   Clock::time_point last{};
   uint32_t aim_updates = 0;
   Clock::time_point aim_seen{};
@@ -203,6 +282,11 @@ struct State {
   int weapon = -1, weapon_from = -1, weapon_presses = 0;
   bool weapon_pressed = false, primary_was = false, sidearm_was = false;
   Clock::time_point weapon_at{};
+  // The place in the hands that a number asks for (Place), -1 none, and the numbers held in the last tick.
+  int ask = -1;
+  bool ask_pressed = false;
+  unsigned ask_presses = 0, ask_was = 0;
+  Clock::time_point ask_at{};
   // Give consecutive wheel detents separate rising edges.
   int wheel_up = 0, wheel_down = 0;
   int pending_wheel = 0;
@@ -386,6 +470,93 @@ bool SwitchWeapon(rex::hid::IInputSystem& in, bool numbers, Clock::time_point no
   return true;
 }
 
+// What the soldier has in his hands, from the game's own object for it (soldier +588, sub_82CB8350).
+struct Hands {
+  bool known = false;
+  int place = -1;       // WeaponSwitchingEnum: 0 the first weapon, 1 the sidearm, 2 and 3 the launchers below them,
+                        // 4 the special equipment, 5 and 6 the gadgets, 7 knife, 8 grenade
+  float cooldown = 0;   // seconds until the next gadget can be chosen
+  std::array<bool, 9> has{};
+};
+
+template <typename Memory>
+Hands ReadHands(Memory& memory, uint32_t soldier) {
+  Hands hands;
+#ifdef BFBC2_TU6_EFFECTS
+  const auto at = [&](uint32_t address) -> uint32_t {
+    if (address < 0x10000) return 0;
+    const auto value = memory.template Load<rex::be_u32>(address);
+    return value ? static_cast<uint32_t>(*value) : 0;
+  };
+  const uint32_t switcher = soldier ? at(soldier + 588) : 0;
+  g_switcher.store(switcher, std::memory_order_relaxed);
+  if (!switcher || g_switcher_seen.load(std::memory_order_acquire) != switcher) return hands;
+  const uint32_t list = at(soldier + 608), end = at(soldier + 612), place = at(switcher + 332);
+  if (!list || end < list || end - list > 4 * 32 || place > 8) return hands;
+  hands.known = true;
+  hands.place = int(place);
+  hands.cooldown = std::bit_cast<float>(at(switcher + 344));
+  for (uint32_t i = 0; i < hands.has.size(); ++i) hands.has[i] = list + 4 * i < end && at(list + 4 * i) != 0;
+#else
+  (void)memory;
+  (void)soldier;
+#endif
+  return hands;
+}
+
+// The concept that is pressed in this tick for the weapon that a number asked for, or kConcepts. The game knows only
+// actions: Switch weapon goes from the first weapon to the sidearm and back, and from a gadget to the one of the two that
+// was used last; a gadget's action takes it, or puts it away again. It also forgets a press while the soldier runs,
+// fires, or has just taken another gadget (sub_82CB3BA0, sub_82CB0298). So the action is pressed until the weapon is in
+// the hands: once, or twice in a row where there is one in between.
+uint32_t ChooseWeapon(rex::hid::IInputSystem& in, const Hands& hands, bool launcher, bool gadget1, bool gadget2,
+                      Clock::time_point now) {
+  enum Place { kPrimary, kSidearm, kUnder, kUnder2, kSpecial, kFirst, kSecond };
+  const std::array<std::pair<Place, bool>, 6> keys{{{kPrimary, FootHeld(in, fPrimary)},
+                                                    {kSidearm, FootHeld(in, fSidearm)},
+                                                    {kUnder, launcher},
+                                                    {kSpecial, FootHeld(in, fSpecial)},
+                                                    {kFirst, gadget1},
+                                                    {kSecond, gadget2}}};
+  unsigned held = 0;
+  for (const auto& [place, down] : keys) {
+    if (!down) continue;
+    held |= 1u << place;
+    if (g.ask_was & (1u << place)) continue;
+    g.ask = place;
+    g.ask_presses = 0;
+    g.ask_at = now;
+  }
+  g.ask_was = held;
+  const bool released = !std::exchange(g.ask_pressed, false);
+  if (FootHeld(in, fNextWeapon)) {
+    g.ask = -1;
+    g.ask_pressed = true;
+    return kSwitchWeapon;
+  }
+  if (g.ask < 0) return kConcepts;
+  const bool under = g.ask == kUnder, there = hands.place == g.ask || (under && hands.place == kUnder2);
+  const bool has = hands.has[size_t(g.ask)] || (under && hands.has[kUnder2]);
+  if (there || !has || now - g.ask_at > std::chrono::milliseconds(2500)) {
+    g.ask = -1;
+    return kConcepts;
+  }
+  // The knife or a grenade first does what it does; the first press also ends a run, and the next waits for that.
+  if (!released || hands.place > kSecond || (g.ask > kSidearm && hands.cooldown > 0) ||
+      (g.ask_presses && !g_may_switch.load(std::memory_order_acquire))) {
+    return kConcepts;
+  }
+  ++g.ask_presses;
+  g.ask_pressed = true;
+  switch (g.ask) {
+    case kUnder: return kLauncher;
+    case kSpecial: return kStaticGadget;
+    case kFirst: return kGadget1;
+    case kSecond: return kGadget2;
+    default: return kSwitchWeapon;
+  }
+}
+
 bool RowHeld(rex::hid::IInputSystem& in, const char* row) {
   for (uint8_t n = 0; n < 16; ++n) {
     if (std::string_view(PadRow(n)) == row) return PadRowHeld(in, n);
@@ -472,6 +643,7 @@ Role RoleOf(bool soldier_aims) {
 struct Seat {
   uint32_t soldier = 0;
   uint32_t vehicle = 0;
+  uint32_t entry = 0;  // his place in it
   bool mounted = false;  // he drives or fires the vehicle's gun; else he sits there with his own weapon
   int index = -1, count = 0;
 };
@@ -498,6 +670,7 @@ Seat ReadSeat(Memory& memory) {
   const uint32_t index = at(player + (seat.mounted ? 2924 : 2916));
   if (begin && end > begin && (end - begin) % 4 == 0 && end - begin <= 4 * 16) seat.count = int((end - begin) / 4);
   if (index < uint32_t(seat.count)) seat.index = int(index);
+  if (seat.index >= 0) seat.entry = at(begin + 4 * index);
 #else
   (void)memory;
 #endif
@@ -521,6 +694,120 @@ void StoreF(Memory& m, uint32_t a, double v) {
   (void)m.Store(a, bits);
 }
 }  // namespace
+
+#ifdef BFBC2_TU6_EFFECTS
+namespace {
+// The input object that the player's own entry works with, on the thread that does.
+thread_local uint32_t t_input = 0;
+
+float InputValue(uint8_t* base, uint32_t input, uint32_t c) {
+  const uint32_t state = REX_LOAD_U32(input + 320);
+  return state ? std::bit_cast<float>(uint32_t(REX_LOAD_U32(state + 8 + 4 * c))) : 0.0f;
+}
+float DataFloat(uint8_t* base, uint32_t address) { return std::bit_cast<float>(uint32_t(REX_LOAD_U32(address))); }
+}  // namespace
+
+// Each step's choice of a weapon: (the soldier's switcher, his input, whether he may change now). The second after a
+// gadget in which there is no other is the console's; where this machine runs the match, there is none.
+REX_EXTERN(__imp__sub_82CB3BA0);
+REX_HOOK_RAW(sub_82CB3BA0) {
+  const uint32_t switcher = ctx.r3.u32;
+  const bool may = (ctx.r5.u32 & 0xFF) != 0;
+  __imp__sub_82CB3BA0(ctx, base);
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (bridge && bridge->hosting.on.load(std::memory_order_relaxed)) REX_STORE_U32(switcher + 344, 0);
+  if (switcher != g_switcher.load(std::memory_order_relaxed)) return;
+  g_may_switch.store(may, std::memory_order_release);
+  g_switcher_seen.store(switcher, std::memory_order_release);
+}
+
+// (input, a pointer to the curves of an entry's data, +192): the pad's curves. Those of the player's seat are read once.
+REX_EXTERN(__imp__sub_82CD9678);
+REX_HOOK_RAW(sub_82CD9678) {
+  const uint32_t list = REX_LOAD_U32(ctx.r4.u32), entry = g_entry.load(std::memory_order_acquire);
+  __imp__sub_82CD9678(ctx, base);
+  if (!entry || !list || REX_LOAD_U32(entry + 12) + 192 != list) return;
+  std::lock_guard lock(g_works.lock);
+  if (g_works.entry != entry || g_works.curves_known) return;
+  const PPCContext before = ctx;
+  const auto count = [&](uint32_t array) -> uint32_t {
+    ctx.r3.u64 = array;
+    const uint32_t function = REX_LOAD_U32(REX_LOAD_U32(array));
+    ctx.ctr.u64 = function;
+    REX_CALL_INDIRECT_FUNC(function);
+    return std::min<uint32_t>(ctx.r3.u32, 32);
+  };
+  const uint32_t curves = count(list), begin = REX_LOAD_U32(list + 16);
+  for (uint32_t i = 0; i < curves && begin; ++i) {
+    const uint32_t data = REX_LOAD_U32(begin + 4 * i);
+    if (!data) continue;
+    Curve curve;
+    curve.square = REX_LOAD_U8(data + 44) != 0;
+    const uint32_t inputs = count(data + 28), points = count(data + 12);
+    for (uint32_t k = 0; k < inputs; ++k) curve.inputs.push_back(REX_LOAD_U32(REX_LOAD_U32(data + 36) + 4 * k));
+    for (uint32_t k = 0; k < points; ++k) {
+      const uint32_t point = REX_LOAD_U32(data + 20) + 8 * k;
+      curve.points.push_back({DataFloat(base, point), DataFloat(base, point + 4)});
+    }
+    std::string inputs_text, points_text;
+    for (uint32_t c : curve.inputs) inputs_text += std::to_string(c) + ' ';
+    for (const auto& [x, y] : curve.points) points_text += std::format("{:.2f}>{:.2f} ", x, y);
+    REXLOG_INFO("[NativeInput] seat curve: inputs {}{}: {}", inputs_text, curve.square ? "together" : "each", points_text);
+    if (curve.points.size() >= 2) g_works.curves.push_back(std::move(curve));
+  }
+  g_works.curves_known = true;
+  ctx = before;
+}
+
+// (entry, input): takes from the inputs what the camera in use holds back, a sight's half for example.
+REX_EXTERN(__imp__sub_82DB5078);
+REX_HOOK_RAW(sub_82DB5078) {
+  const uint32_t entry = ctx.r3.u32, input = ctx.r4.u32;
+  const bool own = entry && entry == g_entry.load(std::memory_order_acquire);
+  t_input = own ? input : 0;
+  std::array<float, 3> was{};
+  if (own) for (uint32_t i = 0; i < 3; ++i) was[i] = InputValue(base, input, kYaw + i);
+  __imp__sub_82DB5078(ctx, base);
+  if (!own) return;
+  std::lock_guard lock(g_works.lock);
+  if (g_works.entry != entry) return;
+  for (uint32_t i = 0; i < 3; ++i) {
+    if (std::abs(was[i]) < 0.01f) continue;
+    const double share = InputValue(base, input, kYaw + i) / was[i];
+    g_works.share[kYaw + i] = share >= 0.05 && share < 1 ? share : 1;
+  }
+}
+
+// (what turns a part of a vehicle, input): +16 its data. What turns with the player's inputs is written down.
+REX_EXTERN(__imp__sub_82C68F90);
+REX_HOOK_RAW(sub_82C68F90) {
+  const uint32_t data = REX_LOAD_U32(ctx.r3.u32 + 16), input = ctx.r4.u32;
+  if (t_input && input == t_input && data) {
+    const uint32_t c = REX_LOAD_U32(data + 56);
+    const float mass = DataFloat(base, data + 16), inertia = DataFloat(base, data + 12);
+    const bool damped = REX_LOAD_U8(data + 48) != 0, limited = REX_LOAD_U8(data + 51) != 0;
+    if (c >= kYaw && c <= kRoll && damped && mass > 0 && inertia > 0 && DataFloat(base, data + 68) == 0) {
+      Turret t;
+      t.force = double(DataFloat(base, data + 44)) * DataFloat(base, data + 64) / mass;
+      t.kept = DataFloat(base, data + 40);
+      t.kept_less = DataFloat(base, data + 32);
+      t.limit = limited && DataFloat(base, data + 36) > 0 ? DataFloat(base, data + 36) : 1e9;
+      t.inertia = inertia;
+      t.mass = mass;
+      t.linear = REX_LOAD_U8(data + 72) != 0;
+      t.known = t.force > 0 && t.kept >= 0 && t.kept < 0.99 && t.kept_less >= 0 && t.kept_less < 0.99;
+      std::lock_guard lock(g_works.lock);
+      // The heaviest of those that turn with one input: the turret and not what sits on it.
+      if (t.known && t.mass > g_works.turrets[c].mass) {
+        g_works.turrets[c] = t;
+        REXLOG_INFO("[NativeInput] input {} turns a part of the vehicle at up to {:.0f} degrees a second at 30 steps{}", c,
+                    std::min(t.limit, t.force / 30 / (1 - t.kept)) / t.inertia * 57.2958, t.linear ? "" : ", squared");
+      }
+    }
+  }
+  __imp__sub_82C68F90(ctx, base);
+}
+#endif
 
 // r3: the mapper r27's virtual +0x10 for concept r26 (sub_82CC88C8 -> sub_82C7E818): its entry in the seat's
 // mapping, 16 bytes per concept, a list of the pad inputs that feed it (begin, end, capacity: u32 InputNodeTypes,
@@ -606,6 +893,15 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   }
   const bool recent_aim = now - g.aim_seen < std::chrono::milliseconds(400);
   const Seat seat = ReadSeat(*memory);
+  if (const uint32_t entry = seat.mounted ? seat.entry : 0; g_entry.load(std::memory_order_relaxed) != entry) {
+    std::lock_guard lock(g_works.lock);
+    g_works.entry = entry;
+    g_works.curves_known = false;
+    g_works.curves.clear();
+    g_works.turrets.fill({});
+    g_works.share.fill(1);
+    g_entry.store(entry, std::memory_order_release);
+  }
   bfbc2::g_aim_motion.mounted.store(seat.mounted, std::memory_order_relaxed);
   Role role = RoleOf(recent_aim && !seat.mounted);
   // The soldier's layout in a seat: a mounted gun, or his own weapon.
@@ -832,6 +1128,10 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.seek = -1;
     g.pulse = false;
     g.was_held.fill(false);
+    const Hands hands = ReadHands(*memory, seat.soldier);
+    const uint32_t chosen = hands.known ? ChooseWeapon(*in, hands, buttons(kLauncher), buttons(kGadget1),
+                                                       buttons(kGadget2), now)
+                                        : kConcepts;
     // Let the raw hook have the first tick after a seat. If it hasn't resumed by the next mapping, the mouse is the
     // stick until it does (TakeMotion drains the counts once). Never synthesize fire.
     if (!look()) g.stick_x = g.stick_y = 0;
@@ -850,6 +1150,10 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
         else v = buttons(c);
         if (node.half) v = std::max(0.0, v * node.half);
         analog(c, v);
+      } else if (hands.known && (c == kSwitchWeapon || c == kLauncher || c == kGadget1 || c == kGadget2)) {
+        press(c, c == chosen);
+      } else if (hands.known && c == kStaticGadget && HasButton(c, 1)) {
+        press(c, c == chosen || FootHeld(*in, fSpot));
       } else if (c != kZoom && c != kChangePose) {
         press(c, foot(c));
       }
@@ -901,12 +1205,48 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       g.aim_vehicle = seat.vehicle;
       g.aim_seat = seat.index;
       g.stick_x = g.stick_y = g.quiet_x = g.quiet_y = 0;
+      g.turn_x = g.turn_y = {};
     }
+    // What the mouse's two axes turn in this seat, where the game has said so.
+    std::array<Turret, 8> turrets{};
+    std::array<double, 8> share{};
+    std::vector<Curve> curves;
+    Turret across, along;
+    double across_share = 1, along_share = 1;
     if (turret) {
+      std::lock_guard lock(g_works.lock);
+      if (g_works.entry && g_works.entry == seat.entry && g_works.curves_known) {
+        turrets = g_works.turrets;
+        share = g_works.share;
+        curves = g_works.curves;
+      }
+    }
+    for (uint32_t c : {kYaw, kPitch, kRoll}) {
+      if (!turrets[c].known || g.node[c] == kUndefined) continue;
+      const Family family = NodeOf(g.node[c]).family;
+      if (family == kRightX && turrets[c].mass > across.mass) across = turrets[c], across_share = share[c];
+      if (family == kRightY && turrets[c].mass > along.mass) along = turrets[c], along_share = share[c];
+    }
+    const bool follows = across.known && along.known;
+    if (follows) {
+      // The soldier's own 0.07 degrees for a count and his sensitivity, times the vehicle's. A sight slows it as it
+      // slows the pad.
+      const auto motion = in->TakeMotion();
+      const double angle = 0.07 * 3.14159265358979 / 180 * bfbc2::ReadSetting<double>("hid.mnk_sensitivity", 1.0) *
+                           (role == kGunner ? bfbc2::ReadSetting<double>("bfbc2.bfbc2_gunner_sensitivity", 1.0)
+                                            : bfbc2::ReadSetting<double>("bfbc2.bfbc2_turret_sensitivity", 1.0));
+      // The game's step, not the time between two calls: steps come in pairs when a frame was long.
+      const auto* bridge = bfbc2::GameUiBridge();
+      const uint32_t rate = bridge ? uint32_t(bridge->tick_rate.load(std::memory_order_relaxed)) : 0;
+      const double step = 1.0 / (rate >= 30 && rate <= 120 ? rate : 30);
+      g.stick_x = Turn(across, g.turn_x, motion.dx * angle * across_share, across_share, step) / across_share;
+      g.stick_y = Turn(along, g.turn_y, motion.dy * (invert ? 1.0 : -1.0) * angle * along_share, along_share, step) /
+                  along_share;
+    } else if (turret) {
       const auto motion = in->TakeMotion();
       const double sensitivity = role == kGunner
-          ? bfbc2::ReadSetting<double>("bfbc2.bfbc2_gunner_sensitivity", 1.25)
-          : bfbc2::ReadSetting<double>("bfbc2.bfbc2_turret_sensitivity", 1.5);
+          ? bfbc2::ReadSetting<double>("bfbc2.bfbc2_gunner_sensitivity", 1.0)
+          : bfbc2::ReadSetting<double>("bfbc2.bfbc2_turret_sensitivity", 1.0);
       // Average counts per second over a short window, independent of render FPS.
       // Reverse immediately and discard excess travel at the vehicle's turn limit.
       const double elapsed = std::max(0.001, dt);
@@ -931,6 +1271,8 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     // A helicopter's pilot: the pad rolls it with the left stick (yaw and pitch on the right, climb and descend on
     // the triggers). On the PC the mouse is its cyclic, pitch and roll; W and S climb and descend, A and D yaw. What
     // else the pilot's layout reads from one of these axes (it strafes with the pitch's) goes with that axis.
+    std::array<double, 8> values{};
+    std::array<bool, 8> written{}, aims{};
     for (uint32_t c = 0; c < 8; ++c) {
       if (g.node[c] == kUndefined) continue;
       const Node node = NodeOf(g.node[c]);
@@ -957,7 +1299,26 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
           break;
       }
       if (node.half) v = std::max(0.0, v * node.half);
-      analog(c, v);
+      values[c] = v;
+      written[c] = true;
+      aims[c] = follows && c >= kYaw && c <= kRoll && (node.family == kRightX || node.family == kRightY);
+    }
+    // The game puts the pad's curves on what it reads here, one after the other: back through them for the mouse.
+    for (size_t i = follows ? curves.size() : 0; i-- > 0;) {
+      const Curve& curve = curves[i];
+      double size = 0;
+      for (uint32_t c : curve.inputs) {
+        const double v = c < 8 ? std::abs(values[c]) : 0;
+        size = curve.square ? std::hypot(size, v) : std::max(size, v);
+      }
+      if (size < 1e-6 || size >= 1) continue;
+      const double part = curve.Before(size) / size;
+      for (uint32_t c : curve.inputs) {
+        if (c < 8 && aims[c]) values[c] *= part;
+      }
+    }
+    for (uint32_t c = 0; c < 8; ++c) {
+      if (written[c]) analog(c, values[c]);
     }
   }
   // A seat where the soldier aims his own weapon: his keys are the on-foot ones (the keyboard pad is off here, so
