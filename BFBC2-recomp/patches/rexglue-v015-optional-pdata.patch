@@ -1,0 +1,15 @@
+--- a/src/codegen/phase_register.cpp
++++ b/src/codegen/phase_register.cpp
+@@ -733,7 +733,11 @@
+   u32 pdata_size = binary.GetExceptionDirectorySize();
+ 
+   if (pdata_size == 0) {
+-    return Err(ErrorCategory::kFormat, "Exception DataDirectory not found (size=0)");
++    // A module built without exception data, such as a plugin DLL, has no function table: its
++    // functions come from the entry point, the exports, the config and the calls between them.
++    REXCG_WARN("Analyze: no exception data (PDATA); finding functions from the entry point, the "
++               "config and calls");
++    return Ok();
+   }
+ 
+   auto* pdata_section = binary.FindSection(pdata_addr);

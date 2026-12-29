@@ -1,0 +1,197 @@
+diff --git a/src/ui/overlay/achievement_toast.cpp b/src/ui/overlay/achievement_toast.cpp
+index f2923be2..52f8d4f3 100644
+--- a/src/ui/overlay/achievement_toast.cpp
++++ b/src/ui/overlay/achievement_toast.cpp
+@@ -2,13 +2,59 @@
+ #include <imgui.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <rex/setting.h>
++#include <rex/settings_registry.h>
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <mmsystem.h>
++#pragma comment(lib, "winmm.lib")
++#endif
+ 
+ #include <rex/ui/style.h>
+ 
+ namespace rex::ui {
+ 
++// A short bell strike with a soft attack and independently decaying partials.
++// Keep the PCM buffer alive through asynchronous playback.
++static void UnlockBell(ISettingsRegistry& settings) {
++#ifdef _WIN32
++  const auto flag = settings.Find("apu.mute");
++  const auto mute = flag ? (*flag)->GetText() : std::string{};
++  if (mute == "true" || mute == "1") return;
++  static const auto wave = [] {
++    constexpr int rate = 24000, samples = 18000;
++    std::array<char, 44 + samples * 2> bytes{};
++    const auto put = [&](int offset, int value, int count) {
++      for (int i = 0; i < count; ++i) bytes[offset + i] = char((unsigned(value) >> (8 * i)) & 255);
++    };
++    std::memcpy(bytes.data(), "RIFF", 4);
++    put(4, 36 + samples * 2, 4);
++    std::memcpy(bytes.data() + 8, "WAVEfmt ", 8);
++    put(16, 16, 4); put(20, 1, 2); put(22, 1, 2); put(24, rate, 4);
++    put(28, rate * 2, 4); put(32, 2, 2); put(34, 16, 2);
++    std::memcpy(bytes.data() + 36, "data", 4);
++    put(40, samples * 2, 4);
++    for (int i = 0; i < samples; ++i) {
++      const double t = double(i) / rate, phase = t * 6.283185307 * 1040;
++      const double tone = std::sin(phase) * std::exp(-6 * t) +
++          0.36 * std::sin(phase * 2.012) * std::exp(-10 * t) +
++          0.15 * std::sin(phase * 3.09) * std::exp(-19 * t);
++      put(44 + i * 2, int(7600 * tone * (1 - std::exp(-400 * t)) * std::min(1., (0.75 - t) * 12)), 2);
++    }
++    return bytes;
++  }();
++  PlaySoundA(wave.data(), nullptr, SND_ASYNC | SND_MEMORY | SND_NODEFAULT | SND_NOSTOP);
++#endif
++}
++
+ AchievementToastDialog::AchievementToastDialog(const ModuleOverlayContext& context)
+-    : AchievementNotificationDialog(context), icon_cache_(context.achievements) {}
++    : AchievementNotificationDialog(context), settings_(context.base.settings), icon_cache_(context.achievements) {}
+ 
+ AchievementToastDialog::~AchievementToastDialog() {}
+ 
+@@ -26,6 +72,7 @@ bool AchievementToastDialog::Draw(ImGuiIO& io) {
+   auto now = std::chrono::steady_clock::now();
+ 
+   PendingToast toast;
++  bool first = false;
+   f32 age = 0.0f;
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -33,6 +80,7 @@ bool AchievementToastDialog::Draw(ImGuiIO& io) {
+       auto& visible_since = queue_.front().visible_since;
+       if (!visible_since) {
+         visible_since = now;
++        first = true;
+       }
+       age = std::chrono::duration<f32>(now - *visible_since).count();
+       if (age >= kDisplaySeconds) {
+@@ -47,50 +95,42 @@ bool AchievementToastDialog::Draw(ImGuiIO& io) {
+     toast = queue_.front();
+   }
+ 
+-  f32 alpha = 1.0f;
+-  if (age < 0.3f)
+-    alpha = age / 0.3f;
+-  else if (age > kDisplaySeconds - 0.5f)
+-    alpha = (kDisplaySeconds - age) / 0.5f;
+-  alpha = std::max(0.0f, std::min(1.0f, alpha));
+-
+-  const Style& style = ui_.GetStyle();
+-  const Metrics& metrics = style.metrics;
+-  const ToastStyle& s = style.toast;
+-  const f32 pad = metrics.toast_padding;
+-  const f32 w = metrics.toast_width;
+-  ImGui::SetNextWindowPos(
+-      ImVec2(io.DisplaySize.x - w - pad, io.DisplaySize.y - metrics.toast_stack_height - pad),
+-      ImGuiCond_Always);
+-  ImGui::SetNextWindowSize(ImVec2(w, metrics.toast_height), ImGuiCond_Always);
+-  ImGui::SetNextWindowBgAlpha(metrics.window_alpha.toast * alpha);
+-
+-  ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoNav |
+-                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+-                           ImGuiWindowFlags_NoInputs;
+-  auto faded = [alpha](Color c) { return ToImVec4(c.WithAlpha(c.a * alpha)); };
+-
+-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, metrics.toast_rounding);
+-  ImGui::PushStyleColor(ImGuiCol_Text, faded(s.text));
+-  if (ImGui::Begin("##ach_toast", nullptr, flags)) {
+-    ImTextureData* icon = icon_cache_.GetIcon(toast.achievement);
+-    if (icon) {
+-      ImGui::Image(icon->GetTexRef(), ImVec2(metrics.icon_size, metrics.icon_size));
+-      ImGui::SameLine();
++  if (first) UnlockBell(settings_);
++  const float enter = std::clamp(age / 0.24f, 0.f, 1.f);
++  const float alpha = std::min(enter, std::clamp((kDisplaySeconds - age) / 0.42f, 0.f, 1.f));
++  const float scale = std::min(io.DisplaySize.x / 1280.f, io.DisplaySize.y / 720.f);
++  if (scale <= 0) return true;
++  const float x = io.DisplaySize.x - (396.f - 44.f * (1 - enter) * (1 - enter)) * scale;
++  const float y = 54 * scale;
++  const auto pos = [&](float dx, float dy) { return ImVec2(x + dx * scale, y + dy * scale); };
++  auto* draw = ImGui::GetForegroundDrawList();
++  const auto white = IM_COL32(247, 248, 244, int(255 * alpha));
++  const auto gold = IM_COL32(255, 166, 40, int(255 * alpha));
++  const auto& item = toast.achievement;
++  draw->AddRectFilled(pos(0, 0), pos(378, 96), IM_COL32(12, 15, 18, int(238 * alpha)));
++  draw->AddRectFilled(pos(0, 0), pos(4, 96), gold);
++  if (auto* icon = icon_cache_.GetIcon(item)) {
++    draw->AddImage(icon->GetTexRef(), pos(16, 16), pos(80, 80), ImVec2(0, 0), ImVec2(1, 1), white);
++  } else {
++    draw->AddCircle(pos(48, 48), 28 * scale, gold, 32, 2 * scale);
++    for (int i = 0; i < 5; ++i) {
++      const float a = 1.256637f * i - 1.570796f;
++      draw->AddTriangleFilled(pos(48 + 20 * std::cos(a), 48 + 20 * std::sin(a)),
++          pos(48 + 8 * std::cos(a + 1.26f), 48 + 8 * std::sin(a + 1.26f)),
++          pos(48 + 8 * std::cos(a - 1.26f), 48 + 8 * std::sin(a - 1.26f)), gold);
+     }
+-
+-    ImGui::BeginGroup();
+-    ImGui::PushStyleColor(ImGuiCol_Text, faded(s.title));
+-    ImGui::TextUnformatted("Achievement Unlocked");
+-    ImGui::PopStyleColor();
+-    ImGui::TextUnformatted(toast.achievement.label.c_str());
+-    ImGui::SameLine();
+-    ImGui::TextDisabled(" (%dG)", static_cast<int>(toast.achievement.gamerscore));
+-    ImGui::EndGroup();
+   }
+-  ImGui::End();
+-  ImGui::PopStyleColor();
+-  ImGui::PopStyleVar();
++  const auto line = [&](float top, float size, ImU32 color, const std::string& text) {
++    auto* font = ImGui::GetFont();
++    const float width = font->CalcTextSizeA(size, 10000.f, 0, text.c_str()).x;
++    draw->AddText(font, size * scale * std::min(1.f, 270.f / std::max(1.f, width)),
++                  pos(94, top), color, text.c_str());
++  };
++  line(12, 15, gold, "ACHIEVEMENT UNLOCKED");
++  line(35, 22, white, item.label.empty() ? "Achievement " + std::to_string(item.id) : item.label);
++  const std::string points = std::to_string(item.gamerscore) + " G";
++  line(66, 15, white, item.description.empty() || item.description.size() > 40
++                          ? points : points + "   " + item.description);
+   return true;
+ }
+ 
+diff --git a/src/ui/overlay/achievement_toast.h b/src/ui/overlay/achievement_toast.h
+index b2a5b71f..d93fcf25 100644
+--- a/src/ui/overlay/achievement_toast.h
++++ b/src/ui/overlay/achievement_toast.h
+@@ -45,6 +45,7 @@ class AchievementToastDialog : public AchievementNotificationDialog {
+ 
+   mutable std::mutex mutex_;
+   std::deque<PendingToast> queue_;
++  ISettingsRegistry& settings_;
+   AchievementIconCache icon_cache_;
+ };
+ 
+diff --git a/src/ui/ui_system.cpp b/src/ui/ui_system.cpp
+index 0664bbdd..18282eb2 100644
+--- a/src/ui/ui_system.cpp
++++ b/src/ui/ui_system.cpp
+@@ -36,10 +36,10 @@ namespace rex::ui {
+ namespace {
+ 
+ constexpr rex::ui::OverlayConfig kStandardOverlayEntries[] = {
+-    {"debug", {VirtualKey::kF3}, nullptr},
+-    {"console", {VirtualKey::kOem3}, nullptr},
+-    {"settings", {VirtualKey::kF4}, nullptr},
+-    {"achievements", {VirtualKey::kF7}, nullptr},
++    {"debug", {VirtualKey::kNone}, nullptr},
++    {"console", {VirtualKey::kNone}, nullptr},
++    {"settings", {VirtualKey::kNone}, nullptr},
++    {"achievements", {VirtualKey::kNone}, nullptr},
+ };
+ 
+ void LogMessage(MessageType type, std::string_view title, std::string_view body) {

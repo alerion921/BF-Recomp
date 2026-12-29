@@ -1,0 +1,54 @@
+--- a/include/rex/hid/input_system.h
++++ b/include/rex/hid/input_system.h
+@@ -142,6 +142,11 @@
+   virtual bool IsKeyDown(VirtualKey key) const = 0;
+ 
+   virtual bool IsAnyKeyDown() const = 0;
++  /**
++   * Whether the keyboard and mouse feed the pad (true by default). A title that reads the keys itself while the
++   * player is in the world turns it off; a controller's pad is not affected, nor are the key and mouse queries.
++   */
++  virtual void SetKeyboardPadFeed(bool on) = 0;
+ 
+   virtual KeyModifiers GetModifiers() const = 0;
+ 
+--- a/src/hid/input_system.h
++++ b/src/hid/input_system.h
+@@ -45,6 +45,7 @@
+   void ReleaseUIBlock() override;
+   bool IsKeyDown(VirtualKey key) const override;
+   bool IsAnyKeyDown() const override;
++  void SetKeyboardPadFeed(bool on) override;
+   KeyModifiers GetModifiers() const override;
+   PointerState GetPointer() const override;
+   bool IsButtonDown(MouseButton button) const override;
+--- a/src/hid/input_system.cpp
++++ b/src/hid/input_system.cpp
+@@ -81,6 +81,7 @@
+   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
+   std::array<u64, detail::kMaxUsers> last_signature{};
+   std::atomic<i32> ui_blocks{0};
++  std::atomic<bool> keyboard_pad_feed{true};  // SetKeyboardPadFeed
+ 
+   std::atomic<bool> focused{true};
+   std::atomic<bool> captured{true};
+@@ -234,7 +235,7 @@
+       continue;
+     }
+     const bool neutral = key.source == keyboard_mouse_source
+-                             ? !IsActive()
++                             ? !IsActive() || !keyboard_pad_feed.load(std::memory_order_relaxed)
+                              : !focused.load(std::memory_order_relaxed) &&
+                                    !owner.GetSettings().background_input.Get();
+     if (neutral) {
+@@ -774,6 +775,10 @@
+           .dy = state_->motion_dy.load(std::memory_order_relaxed)};
+ }
+ 
++void InputSystem::SetKeyboardPadFeed(bool on) {
++  state_->keyboard_pad_feed.store(on, std::memory_order_relaxed);
++}
++
+ i32 InputSystem::TakeWheel() {
+   const i32 detents = state_->wheel_accum.exchange(0, std::memory_order_relaxed);
+   state_->wheel_taken.store(detents, std::memory_order_relaxed);

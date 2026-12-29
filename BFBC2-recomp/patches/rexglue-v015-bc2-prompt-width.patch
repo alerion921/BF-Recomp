@@ -1,0 +1,22 @@
+diff --git a/src/ui/prompt.cpp b/src/ui/prompt.cpp
+--- a/src/ui/prompt.cpp
++++ b/src/ui/prompt.cpp
+@@ -85,12 +85,17 @@
+ }
+ 
+ bool PromptDialog::Draw(ImGuiIO& io) {
+-  (void)io;
+   bool first_draw = false;
+   if (!opened_) {
+     ImGui::OpenPopup(label_.c_str());
+     opened_ = true;
+     first_draw = true;
++  }
++  // Wrapped text cannot determine an auto-sized modal's initial width.
++  if (!config_.body.empty() && io.DisplaySize.x > 0.0f) {
++    const float width = ImGui::GetFontSize() * 38.0f;
++    const float available = io.DisplaySize.x * 0.9f;
++    ImGui::SetNextWindowSize(ImVec2(width < available ? width : available, 0.0f));
+   }
+   if (!ImGui::BeginPopupModal(label_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+     Complete({});

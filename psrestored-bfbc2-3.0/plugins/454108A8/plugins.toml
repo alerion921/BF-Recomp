@@ -1,0 +1,13 @@
+# PS Restored plugin for Battlefield: Bad Company 2: the game's online services are sent to the PS Restored
+# server 31.58.58.141. Read by Xenia's plugin loader (allow_plugins = true). To turn it off, set
+# is_enabled to false, or delete this folder.
+title_name = "Battlefield: Bad Company 2"
+title_id = "454108A8"
+
+[[plugin]]
+name = "PS Restored"
+file = "psrestored-bfbc2.xex"
+desc = "Plays online on PS Restored (31.58.58.141)"
+# The executable's module hash, as the emulator's log names it ('Module Hash:'): the executable with Title Update 6 applied.
+hash = ["A57FDCCE39229845"]
+is_enabled = true

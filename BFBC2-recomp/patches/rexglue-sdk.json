@@ -1,0 +1,32 @@
+{
+  "repo": "https://github.com/rexglue/rexglue-sdk.git",
+  "commit": "0a5135fadf3befbf7782a7417cef68c730c5b443",
+  "patches": [
+    "rexglue-v015-bc2-audio-recovery.patch",
+    "rexglue-v015-bc2-notifications.patch",
+    "rexglue-v015-bc2-dlc-variant.patch",
+    "rexglue-v015-bc2-local-profile.patch",
+    "rexglue-v015-bc2-menu-timing.patch",
+    "rexglue-v015-bc2-package-links.patch",
+    "rexglue-v015-bc2-prompt-width.patch",
+    "rexglue-v015-bc2-dx12-temporal.patch",
+    "rexglue-v015-bc2-vulkan-temporal.patch",
+    "rexglue-v015-bc2-dx12-map-warmup.patch",
+    "rexglue-v015-bc2-vulkan-vertices.patch",
+    "rexglue-v015-bc2-vulkan-readback.patch",
+    "rexglue-v015-native-x-renderer-sdk.patch",
+    "rexglue-v015-optional-pdata.patch",
+    "rexglue-v015-wsa-event-select.patch",
+    "rexglue-v015-keyboard-pad-feed.patch",
+    "rexglue-v015-quad-predication.patch",
+    "rexglue-v015-bc2-native-color-range.patch",
+    "rexglue-v015-input-pump-no-wait.patch"
+  ],
+  "imgui": {
+    "repo": "https://github.com/ocornut/imgui.git",
+    "branch": "docking",
+    "commit": "93bd4f0adb7bb9c18c397cdc3e7abbf5c4744dc1",
+    "patch": "rexglue-imgui-rasterizer-gamma.patch"
+  },
+  "sdlPatch": "rexglue-sdl-miniz-apis.patch"
+}

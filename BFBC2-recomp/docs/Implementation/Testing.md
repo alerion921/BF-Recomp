@@ -6,19 +6,21 @@ results, see [Known issues](./KnownIssues.md).
 
 ## Direct Game startup
 
-For Game bring-up testing, bypass the title screen and make `Default.xex` load
-`Game.xex` immediately:
+Enable **Skip intro** in the launcher's **Advanced → Startup** section or
+request it on the command line for the supported XEX revision.
 
 ```powershell
 .\out\build\win-amd64-debug\bfbc2_recomp.exe `
-  --game_data_root="$PWD\game" `
-  --skip_splash
+  --title.game_root="$PWD\game" `
+  --bfbc2.skip_splash=true
 ```
 
-`--skip_splash` is a test option for the supported XEX revision. It retains the
-original launcher and changes only its initial module path from Splash to Game.
-See [Architecture](../Architecture.md#test-only-direct-game-path) for the
-startup sequence.
+With the setting off, check that `splash.xex` registers normally. With it
+on, look for `[SkipIntro]` and the subsequent game module registration.
+For a DLC installation, confirm the selected `game.xex#…` variant matches
+the package reported at startup and open a DLC map. The mount number can
+vary. A fallback warning indicates the game retained the normal intro.
+See [Architecture](../Architecture.md#optional-intro-skip) for the startup sequence.
 
 ## Persistent normal campaign flow
 

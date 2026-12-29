@@ -1,0 +1,289 @@
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.h b/src/gpu/xenos/host/d3d12/d3d12_presenter.h
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.h
+@@ -60,9 +60,16 @@
+   /** Format used internally by Windows composition. */
+   static constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+ 
++  struct TemporalOutput {
++    Microsoft::WRL::ComPtr<ID3D12Resource> real, generated;
++    bool active = false;
++    float interval_ms = 0;
++  };
++
+   /** Refresh context whose callback must use the main direct queue of the provider. */
+   class D3D12GuestOutputRefreshContext final : public GuestOutputRefreshContext {
+    public:
++    TemporalOutput* temporal = nullptr;
+     D3D12GuestOutputRefreshContext(bool& is_8bpc_out_ref, ID3D12Resource* resource)
+         : GuestOutputRefreshContext(is_8bpc_out_ref), resource_(resource) {}
+ 
+@@ -105,6 +112,10 @@
+       bool& is_vsync_implicit_out) override;
+   void DriverDisconnectPaintingFromSurface() override;
+ 
++  std::array<TemporalOutput, kGuestOutputMailboxSize> temporal_outputs_;
++  PaintResult PaintImage(bool execute_ui_drawers, const GuestOutputProperties& properties,
++                         const GuestOutputPaintConfig& config,
++                         Microsoft::WRL::ComPtr<ID3D12Resource> resource);
+   bool DriverRefreshGuestOutput(
+       u32 mailbox_index, u32 frontbuffer_width, u32 frontbuffer_height,
+       rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher,
+@@ -170,7 +181,7 @@
+     enum ViewIndex : u8 {
+       kViewIndexGuestOutput0SRV,
+ 
+-      kViewCount = kViewIndexGuestOutput0SRV + kGuestOutputMailboxSize,
++      kViewCount = kViewIndexGuestOutput0SRV + 3 * kGuestOutputMailboxSize,
+     };
+ 
+     void AwaitSwapChainUsageCompletion() {
+@@ -199,7 +210,7 @@
+      * Indices are not mailbox indices. A reference missing from the array replaces the most
+      * outdated one after awaiting its last paint usage.
+      */
+-    std::array<std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>, kGuestOutputMailboxSize>
++    std::array<std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>, 3 * kGuestOutputMailboxSize>
+         guest_output_resource_paint_refs;
+ 
+     u32 swap_chain_width = 0;
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -19,6 +19,9 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+ #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
++#if BC2_DX_NGX
++#include "bc2_video.h"
++#endif
+ #include "gpu/xenos/host/d3d12/d3d12_provider.h"
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+ #include <rex/utility.h>
+@@ -245,6 +248,10 @@
+     }
+   }
+   D3D12GuestOutputRefreshContext context(is_8bpc_out_ref, guest_output_resource_ref.second.Get());
++  auto& slot = temporal_outputs_[mailbox_index];
++  slot.active = false;
++  slot.interval_ms = 0;
++  context.temporal = &slot;
+   bool refresher_succeeded = refresher(context);
+   // The refresher may submit commands referencing the resource even when it returns false.
+   guest_output_resource_ref.first =
+@@ -268,6 +275,55 @@
+ }
+ 
+ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_drawers) {
++  TemporalOutput frame;
++  GuestOutputProperties guest_output_properties;
++  GuestOutputPaintConfig guest_output_paint_config;
++  Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
++  {
++    u32 guest_output_mailbox_index;
++    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
++        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
++    if (guest_output_mailbox_index != UINT32_MAX) {
++      guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
++      auto& slot = temporal_outputs_[guest_output_mailbox_index];
++      if (slot.active && slot.real) {
++        frame = slot;
++        slot.interval_ms = 0;
++        guest_output_resource = frame.real;
++        const auto desc = frame.real->GetDesc();
++        guest_output_properties.frontbuffer_width = static_cast<u32>(desc.Width);
++        guest_output_properties.frontbuffer_height = desc.Height;
++      }
++    }
++  }
++
++  auto paint = [&](ID3D12Resource* resource) {
++    return PaintImage(execute_ui_drawers, guest_output_properties, guest_output_paint_config, resource);
++  };
++#if BC2_DX_NGX
++  // Both images reuse the same ImDrawData. EndPresent clears it after the pair.
++  if (frame.interval_ms > 0 && frame.generated) {
++    const auto start = std::chrono::steady_clock::now();
++    auto result = paint(frame.generated.Get());
++    if (result != PaintResult::kPresented) return result;
++    bc2::Presented(1, 1);
++    if (!GetPaintConnectionVsync()) {
++      std::this_thread::sleep_until(start + std::chrono::microseconds(
++          static_cast<int64_t>(frame.interval_ms * 1000)));
++    }
++  }
++#endif
++  auto result = paint(guest_output_resource.Get());
++#if BC2_DX_NGX
++  if (result == PaintResult::kPresented) bc2::Presented(frame.active ? 1 : 0, 0);
++#endif
++  return result;
++}
++
++Presenter::PaintResult D3D12Presenter::PaintImage(
++    bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
++    const GuestOutputPaintConfig& guest_output_paint_config,
++    Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource) {
+   UINT64 current_paint_submission = paint_context_.paint_submission_tracker.GetCurrentSubmission();
+   UINT64 command_allocator_count = static_cast<UINT64>(paint_context_.command_allocators.size());
+   if (current_paint_submission >= command_allocator_count) {
+@@ -292,18 +348,6 @@
+   bool back_buffer_bound = false;
+   bool back_buffer_clear_needed = true;
+   constexpr f32 kBackBufferClearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
+-
+-  GuestOutputProperties guest_output_properties;
+-  GuestOutputPaintConfig guest_output_paint_config;
+-  Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
+-  {
+-    u32 guest_output_mailbox_index;
+-    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+-        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
+-    if (guest_output_mailbox_index != UINT32_MAX) {
+-      guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
+-    }
+-  }
+ 
+   if (guest_output_resource) {
+     GuestOutputPaintFlow guest_output_flow = GetGuestOutputPaintFlow(
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -59,6 +59,14 @@
+   void BeginSubmission();
+ 
+   Path GetPath() const override { return path_; }
++#if BC2_DX_NGX
++  ID3D12Resource* SceneDepth() const {
++    if (GetPath() != Path::kHostRenderTargets || !are_current_command_list_render_targets_valid_)
++      return nullptr;
++    auto* depth = static_cast<const D3D12RenderTarget*>(GetLastUpdateAccumulatedRenderTargets()[0]);
++    return depth ? depth->GetResource() : nullptr;
++  }
++#endif
+ 
+   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+               u32 normalized_color_mask, const Shader& vertex_shader) override;
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -35,6 +35,9 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/memory/endian.h>
+ #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
++#if BC2_DX_NGX
++#include "bc2_temporal.h"
++#endif
+ #include "gpu/xenos/host/present_policy.h"
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+ #include "gpu/xenos/host/renderdoc_api.h"
+@@ -1526,6 +1529,9 @@
+   InitializeGPUTiming();
+ #endif
+ 
++#if BC2_DX_NGX
++  temporal::Warmup(GetD3D12Provider().GetDevice());
++#endif
+   std::memset(&system_constants_, 0, sizeof(system_constants_));
+ 
+   return true;
+@@ -1535,6 +1541,9 @@
+   window_title_state_.store(0, std::memory_order_release);
+   AwaitAllQueueOperationsCompletion();
+   InvalidateAllVertexBufferResidency();
++#if BC2_DX_NGX
++  temporal::Shutdown();
++#endif
+   ShutdownOcclusionQueryResources();
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+   ShutdownGPUTiming();
+@@ -1892,7 +1901,11 @@
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
+-       guest_output_height](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
++       guest_output_height
++#if BC2_DX_NGX
++       , display_width, display_height
++#endif
++      ](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
+         const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
+         ID3D12Device* device = provider.GetDevice();
+ 
+@@ -2133,12 +2146,21 @@
+ 
+         // Submit all commands before returning the image, as the presenter submits its own after.
+         SubmitBarriers();
++#if BC2_DX_NGX
++        temporal::Prepare(static_cast<D3D12Presenter::D3D12GuestOutputRefreshContext&>(context),
++                          frame_current_, display_width, display_height,
++                          texture_cache_->GetDrawResolutionScaleX(), texture_cache_->GetDrawResolutionScaleY());
++#endif
+         EndSubmission(true);
+         return true;
+       });
+ 
+   // End the frame even without presenting, to prevent leaking per frame resources.
+   EndSubmission(true);
++#if BC2_DX_NGX
++  temporal::EndFrame();
++  if (temporal::PendingChange() && AwaitAllQueueOperationsCompletion()) temporal::Configure();
++#endif
+ }
+ 
+ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+@@ -2246,6 +2268,10 @@
+   u32 normalized_color_mask =
+       pixel_shader ? draw_state::GetNormalizedColorMask(regs, pixel_shader->GetWritesColorTargets())
+                    : 0;
++#if BC2_DX_NGX
++  if (!normalized_depth_control.z_enable)
++    temporal::Capture(*this, render_target_cache_->SceneDepth());
++#endif
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+     return false;
+@@ -2311,6 +2337,12 @@
+     REX_PERF_INC("host_viewport_recomputed");
+   }
+ 
++#if BC2_DX_NGX
++  if (host_render_targets_used && is_rasterization_done && normalized_depth_control.z_enable &&
++      !viewport_info.xy_offset[0] && !viewport_info.xy_offset[1])
++    temporal::Observe(frame_current_, viewport_info.xy_extent[0], viewport_info.xy_extent[1],
++        &regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) + 8 * 4]);
++#endif
+   draw_state::Scissor scissor;
+   draw_state::GetScissor(regs, scissor);
+   scissor.offset[0] *= draw_resolution_scale_x;
+@@ -2699,6 +2731,9 @@
+   if (!BeginSubmission(true)) {
+     return false;
+   }
++#if BC2_DX_NGX
++  temporal::Capture(*this, render_target_cache_->SceneDepth());
++#endif
+   ReadbackResolveMode readback_mode =
+       GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+@@ -3246,6 +3281,10 @@
+     }
+ #endif
+     deferred_command_list_.Execute(command_list_, command_list_1_);
++#if BC2_DX_NGX
++    if (is_closing_frame && temporal::PendingDispatch())
++      temporal::Execute(command_list_, static_cast<UINT>(frame_current_ % kQueueFrames));
++#endif
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+     if (timestamp_slot != GPUTimestampRing::kNoSlot) {
+       command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+@@ -3357,6 +3396,9 @@
+   viewport.Height = static_cast<f32>(viewport_info.xy_extent[1]);
+   viewport.MinDepth = viewport_info.z_min;
+   viewport.MaxDepth = viewport_info.z_max;
++#if BC2_DX_NGX
++  if (normalized_depth_control.z_enable) temporal::Jitter(viewport);
++#endif
+   SetViewport(viewport);
+ 
+   D3D12_RECT scissor_rect;

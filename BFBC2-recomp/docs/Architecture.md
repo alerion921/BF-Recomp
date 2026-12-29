@@ -180,16 +180,23 @@ explicitly so ReXGlue can lower them to host nonlocal-jump support. Game also
 seeds indirect-only adapter and callback entries that have no discoverable
 direct call path.
 
-## Test-only direct Game path
+## Optional intro skip
 
-`--skip_splash` does not replace the entrypoint with `Game.xex`. The host still
-loads and runs Default, then applies a revision-checked data patch that changes
-Default's first module path from `GAME:\splash` to `GAME:\game`.
+**BC2 → Settings → Advanced → Startup → Skip intro** defaults to Off.
+The launcher saves `bfbc2.skip_splash`. Keep all three disc XEX files in
+the build so normal startup and fallback remain available.
 
-This preserves the launcher ABI and module-loading path while avoiding the
-interactive title screen during Game bring-up. If the expected launcher bytes
-do not match, the runtime fails explicitly rather than applying an unsafe
-patch.
+With the option enabled, `Default.xex` still runs. The hook on its launcher
+constructor (`sub_82010940`) checks the caller and initial launcher state.
+For an installed DLC update it sets local slot 0 and runs Default's package
+scan (`sub_820115C0`) synchronously before the first module lookup.
+The scan supplies the mounted executable path. The hook then selects stage 1
+through `sub_820103B0`. Default's normal resolver (`sub_82010428`) selects
+the mounted update or the disc game for a base installation.
+
+An unrecognized startup layout or a missing expected DLC path leaves the
+splash stage selected. A failed scan releases its manifest state first.
+The launcher still requires a build containing the installed DLC module.
 
 `--auto_start_campaign` adds a second explicit test step after Game initializes:
 

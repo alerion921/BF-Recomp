@@ -26,7 +26,7 @@ let tab = 'setup';
 const picked = {};         // game id -> {file, kind, game, error, warning}
 const jobs = {};           // game id | 'tools' -> {steps, sub, progress, detail, log, result}
 const settingsCache = {};
-let showAdvanced = false;
+let bc2Section = 'Graphics';
 let settingsShown = null;  // the game whose settings are on screen (re-rendered only on change)
 
 const game = (id = sel) => S.games.find((g) => g.id === id);
@@ -132,7 +132,7 @@ function renderGame() {
       uncapped.disabled = !!otherBusy;
       uncapped.onclick = () => tryDo(async () => {
         await window.bfr.bc2Uncapped();
-        toast('DX12 with 1× rendering and unlimited gameplay FPS. DLSS and frame generation are off for this run.', 'ok');
+        toast('V-Sync off and no FPS cap in a match.', 'ok');
         refresh();
       });
     }
@@ -272,12 +272,14 @@ function renderDlc(g) {
   for (const p of packs) {
     const sub = [p.update != null ? `Update ${p.update}` : null, p.size ? fmtBytes(p.size) : null,
       p.installed ? `added ${new Date(p.installed).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}` : null].filter(Boolean).join(' · ');
+    const badge = p.update != null ? `#${p.update}`
+      : p.id.startsWith('tu:') ? 'TU6' : p.id === 'psr:plugin' ? 'PSR' : /^vip\b/i.test(p.name) ? 'VIP' : 'DLC';
     const canToggle = !busy && !g.running && (p.enabled || p.canEnable);
     list.append(h('div', { class: 'li' },
-      h('div', { class: 'dlc-badge' }, p.update != null ? `#${p.update}` : 'DLC'),
+      h('div', { class: 'dlc-badge' }, badge),
       h('div', { class: 'li-main' },
         h('div', { class: 'li-title' }, p.name),
-        p.about ? h('div', { class: 'li-sub' }, p.about) : null,
+        p.about ? h('div', { class: 'li-sub dlc-about' }, p.about) : null,
         h('div', { class: 'li-sub' }, sub),
         p.maps.length ? h('div', { class: 'dlc-maps' }, p.maps.map((m) => h('span', { class: 'chip' }, m))) : null),
       h('span', { class: `dlc-state ${p.enabled ? 'ok' : ''}` }, p.enabled ? 'On' : 'Off'),
@@ -321,8 +323,12 @@ async function installDlc(id, sources) {
   const j = jobFor(`dlc:${id}`);
   j.steps = {}; j.sub = {}; j.progress = null; j.detail = ''; j.log = []; j.result = null;
   if (await tryDo(() => window.bfr.dlcInstall(id, sources))) {
-    S.busy = `dlc:${id}`;
-    toast(`Looking for downloadable content in ${sources.length === 1 ? sources[0].split(/[\\/]/).pop() : `${sources.length} items`}…`);
+    // A small install (one file, such as PS Restored's plugin) can finish before this call returns:
+    // then its result is here already and the launcher is no longer busy with it.
+    if (!j.result) {
+      S.busy = `dlc:${id}`;
+      toast(`Looking for downloadable content in ${sources.length === 1 ? sources[0].split(/[\\/]/).pop() : `${sources.length} items`}…`);
+    }
     render();
   }
 }
@@ -409,9 +415,16 @@ async function renderSettings(g, reload = false) {
     settingsCache[g.id] = data;
   }
   if (g.id !== sel || tab !== 'settings') return;
+  // Rebuilding dependent rows should keep keyboard focus on the same control.
+  const focused = body.contains(document.activeElement)
+    ? document.activeElement.closest('[data-bc2-control]')?.dataset.bc2Control : null;
   body.textContent = '';
   if (data.kind === 'bf') renderBfSettings(g, data, body);
   else renderManifestSettings(g, data, body);
+  if (focused) {
+    const row = body.querySelector('[data-bc2-control="' + CSS.escape(focused) + '"]');
+    row?.querySelector('button[aria-pressed=true], select, input')?.focus({ preventScroll: true });
+  }
 }
 
 async function saveSettings(g, patch) {
@@ -465,67 +478,207 @@ function manifestScalar(raw) {
   return Number.isFinite(Number(token)) ? Number(token) : token;
 }
 
-// Bad Company 2: the game's recomplauncher.json describes its settings (TOML values).
-function renderManifestSettings(g, data, body) {
-  // A visibility condition can depend on another setting whose default
-  // has not been written to the user's TOML yet.
-  const vals = Object.assign({}, ...data.schema.map((s) => s.defaults), data.values);
-  const matches = (fields) => Object.entries(fields).every(([k, x]) =>
-    manifestScalar(vals[k]) === manifestScalar(x));
-  if (!data.installed) {
-    body.append(h('div', { class: 'alert warn', style: 'margin:0 0 14px' },
-      'These are saved next to the game once it is built. Build it first, then change them here.'));
-  }
-  const groups = [];
-  for (const s of data.schema) {
-    if (!groups.includes(s.group || 'General')) groups.push(s.group || 'General');
-  }
-  for (const grp of groups) {
-    if (grp === 'Advanced' && !showAdvanced) continue;
-    const card = h('div', { class: 'card set-group' }, h('div', { class: 'set-group-head' }, h('h4', {}, grp)));
-    if (grp === 'Upscaling' && data.schema.some((s) => s.id === 'bfbc2_vk_upscaler') &&
-        manifestScalar(vals.gpu_backend) === 'auto') {
-      card.append(h('div', { class: 'alert warn' },
-        'Select Direct3D 12 or Vulkan under Display → Graphics API for DLSS and frame generation. FSR 3 requires Vulkan.'));
-    }
-    let n = 0;
-    for (const s of data.schema.filter((x) => (x.group || 'General') === grp)) {
-      if (s.advanced && !showAdvanced) continue;
-      if (s.when && !matches(s.when)) continue;
-      let control;
-      if (s.slider) {
-        const sl = s.slider;
-        const value = Number(manifestScalar(vals[sl.key]));
-        const num = Number.isFinite(value) ? value : sl.min;
-        const digits = (/%\.(\d)f/.exec(sl.format || '') || [0, 2])[1];
-        const out = h('output', {}, num.toFixed(digits));
-        const input = h('input', { type: 'range', min: sl.min, max: sl.max, step: sl.step, value: num });
-        input.addEventListener('input', () => { out.textContent = Number(input.value).toFixed(digits); });
-        input.addEventListener('change', () => saveSettings(g, { [sl.key]: Number(input.value).toFixed(digits) }));
-        input.disabled = !data.installed;
-        control = h('div', { class: 'slider' }, input, out);
-      } else {
-        const selected = s.choices.find((c) => matches(c.set));
-        control = h('div', { class: 'seg', role: 'group', 'aria-label': s.label }, s.choices.map((c) => h('button', {
-          class: c === selected ? 'on accent' : '', 'aria-pressed': String(c === selected),
-          disabled: !data.installed, onclick: () => saveSettings(g, c.set),
-        }, c.label)));
-        if (!selected) {
-          // A hand-edited value or a combination outside the presets is valid.
-          const keys = [...new Set(s.choices.flatMap((c) => Object.keys(c.set)))];
-          const current = keys.map((k) => manifestScalar(vals[k]));
-          const label = keys.length === 1 && current[0] != null ? 'Custom (' + current[0] + ')' : 'Custom';
-          control.append(h('span', { class: 'custom-value',
-            title: keys.map((k, i) => k + ' = ' + (current[i] ?? 'unset')).join('\n') }, label));
+// The manifest owns labels, defaults and TOML patches. Keep renderer-specific
+// controls next to their prerequisites, including across manifest versions.
+const BC2_SECTIONS = {
+  Graphics: {
+    'Rendering & upscaling': [
+      'native_x_renderer_resolution_scale',
+      'native_x_renderer_antialiasing', 'native_x_renderer_dlss_model', 'native_x_renderer_scene_scale',
+      'native_x_renderer_frame_generation',
+    ],
+    'Image quality': ['native_x_renderer_scaling', 'native_x_renderer_sharpness', 'filtering'],
+  },
+  Picture: {
+    View: ['bfbc2_fov', 'bfbc2_motion_blur', 'bfbc2_foreground_blur'],
+    Shadows: ['bfbc2_shadows', 'bfbc2_nice_shadows', 'bfbc2_shadow_distance'],
+    'Color & tone': ['native_x_renderer_look', 'native_x_renderer_picture_brightness',
+      'native_x_renderer_picture_gamma', 'native_x_renderer_film_grain', 'bfbc2_brightness',
+      'native_x_renderer_shadow_lift'],
+    'Texture detail': ['native_x_renderer_texture_lod_bias', 'native_x_renderer_upscaler_lod_bias'],
+  },
+  Effects: {
+    Camera: ['bfbc2_camera_shake'],
+    'Ambient occlusion': [
+      'native_x_renderer_ao', 'native_x_renderer_ao_radius', 'native_x_renderer_ao_strength',
+      'native_x_renderer_ao_bright', 'native_x_renderer_ao_resolution', 'native_x_renderer_ao_denoise',
+      'native_x_renderer_ao_denoise_blur', 'native_x_renderer_ao_noise_moves',
+      'native_x_renderer_ao_spare_translucent',
+    ],
+    Shadows: ['native_x_renderer_shadow_scale'],
+    Vegetation: ['bfbc2_plant_wind'],
+    Weather: ['bfbc2_fog', 'bfbc2_clouds', 'bfbc2_sky', 'bfbc2_sun', 'bfbc2_precipitation'],
+  },
+  Display: {
+    'Window & monitor': ['window', 'monitor', 'resolution'],
+    Presentation: ['vsync', 'native_x_renderer_present_mode', 'native_x_renderer_window_present_mode'],
+  },
+  'Frame rate': {
+    'Frame pacing': ['realtime_frames', 'frame_limit', 'menu_fps'],
+    Monitoring: ['fps'],
+  },
+  Advanced: {
+    Startup: ['skip_splash'],
+  },
+  Controls: {
+    'Mouse & keyboard': ['mouse', 'raw_aim', 'sensitivity', 'ads_sensitivity', 'invert_y'],
+  },
+};
+
+function bc2Slider(s, raw, disabled, save) {
+  const sl = s.slider;
+  const digits = Number(/%\.(\d)f/.exec(sl.format || '')?.[1] ?? 2);
+  const scene = s.id === 'native_x_renderer_scene_scale';
+  const scale = s.id === 'native_x_renderer_resolution_scale';
+  const sharp = s.id === 'native_x_renderer_sharpness';
+  const shadow = s.id === 'native_x_renderer_shadow_scale';
+  const shadowDistance = s.id === 'bfbc2_shadow_distance';
+  const fov = s.id === 'bfbc2_fov';
+  // Reserve a single stop below the usable range for each automatic value.
+  const min = scale ? 0.20 : sharp ? -sl.step : scene ? 0.125 : sl.min;
+  let value = raw;
+  if (scene) value = raw === 0 ? 1 : Math.max(min, raw);
+  if (sharp && raw < 0) value = min;
+  if (scale && raw > 0) value = Math.max(0.25, raw);
+  const input = h('input', { type: 'range', min, max: sl.max, step: sl.step,
+    value: Number.isFinite(value) ? value : min, disabled, 'aria-label': s.label });
+  const out = h('output');
+  const number = () => {
+    const n = Number(input.value);
+    if (scale && n < 0.25) return 0;
+    if (sharp && n < 0) return -1;
+    return n;
+  };
+  const update = (n) => {
+    let text = n.toFixed(digits);
+    if (scene) text = Number((n * 100).toFixed(1)) + '%';
+    if (scale || shadow) text = n === 0 ? 'Auto' : n + '×';
+    if (shadowDistance) text = n === 0 ? 'Game' : n.toFixed(0);
+    if (sharp && n < 0) text = 'Auto';
+    if (fov) text = n === 0 ? 'Game' : '+' + n + '\u00b0';
+    out.textContent = text;
+    input.setAttribute('aria-valuetext', text);
+  };
+  update(Number.isFinite(value) ? value : number());
+  input.oninput = () => update(number());
+  input.onchange = () => save({ [sl.key]: number().toFixed(digits) });
+  return h('div', { class: 'slider' }, input, out);
+}
+
+function bc2Choices(s, values, matches, disabled, save) {
+  const selected = s.choices.find((c) => matches(c.set));
+  const keys = [...new Set(s.choices.flatMap((c) => Object.keys(c.set)))];
+  const current = keys.map((k) => values[k]);
+  const custom = keys.length === 1 && current[0] != null ? 'Custom (' + current[0] + ')' : 'Custom';
+  const details = keys.map((k, i) => k + ' = ' + (current[i] ?? 'unset')).join('\n');
+  if (s.choices.length > 4 || s.choices.map((c) => c.label).join('').length > 32) {
+    const select = h('select', { disabled, 'aria-label': s.label, title: selected ? null : details,
+      onchange: (e) => save(s.choices[Number(e.target.value)].set) });
+    if (!selected) select.append(h('option', { disabled: true, selected: true }, custom));
+    const groups = new Map();
+    s.choices.forEach((c, i) => {
+      let parent = select;
+      if (s.id === 'native_x_renderer_antialiasing') {
+        const mode = manifestScalar(c.set.native_x_renderer_antialiasing);
+        const family = mode.startsWith('dl') ? 'NVIDIA' : mode.startsWith('fsr') ? 'AMD' : 'Standard';
+        if (!groups.has(family)) {
+          groups.set(family, h('optgroup', { label: family }));
+          select.append(groups.get(family));
         }
+        parent = groups.get(family);
       }
-      card.append(settingRow(s.label, s.help, control));
-      n++;
-    }
-    if (n) body.append(card);
+      parent.append(h('option', { value: i, selected: c === selected }, c.label));
+    });
+    return select;
   }
-  body.append(h('button', { class: 'btn small adv-toggle', onclick: () => { showAdvanced = !showAdvanced; renderSettings(g); } },
-    showAdvanced ? 'Hide advanced settings' : 'Show advanced settings'));
+  const control = h('div', { class: 'seg', role: 'group',
+    'aria-label': s.label }, s.choices.map((c) => h('button', {
+      class: c === selected ? 'on accent' : '', 'aria-pressed': String(c === selected),
+      disabled, onclick: () => save(c.set),
+    }, c.label)));
+  if (!selected) control.append(h('span', { class: 'custom-value', title: details }, custom));
+  return control;
+}
+
+function renderManifestSettings(g, data, body) {
+  const root = h('div', { class: 'bc2-settings' });
+  body.append(root);
+  const rows = new Map(data.schema.map((s) => [s.id, s]));
+  if (!rows.size) {
+    root.append(h('div', { class: 'alert warn' }, 'BC2 settings are unavailable. Check recomplauncher.json.'));
+    return;
+  }
+  const raw = Object.assign({}, ...data.schema.map((s) => s.defaults),
+    data.installed ? {} : data.fresh, data.values);
+  const v = Object.fromEntries(Object.entries(raw).map(([k, x]) => [k, manifestScalar(x)]));
+  // NativeXRenderer is the only renderer, whatever an older settings file names.
+  const native = true, driver = 'native';
+  const matches = (fields) => Object.entries(fields).every(([k, x]) => v[k] === manifestScalar(x));
+  const method = String(v.native_x_renderer_antialiasing ?? '');
+  const nvidia = method === 'dlaa' || method.startsWith('dlss_');
+  const temporal = nvidia || method.startsWith('fsr_');
+  const nativeFG = native && temporal && v.native_x_renderer_frame_generation;
+  const cap = v.d3d12_present_frame_limiter && v.d3d12_present_frame_limiter_fps;
+  const visible = (s) => {
+    if (s.when && !Object.entries(s.when).every(([k, x]) =>
+      (k === 'gpu_backend' ? driver : v[k]) === manifestScalar(x))) return false;
+    switch (s.id) {
+      case 'vsync': return false;  // NativeXRenderer's own is the presentation mode
+      case 'native_x_renderer_dlss_model': return nvidia;
+      case 'native_x_renderer_frame_generation': return temporal;
+      case 'native_x_renderer_scene_scale':
+        return !temporal && (!v.native_x_renderer_resolution_scale || v.native_x_renderer_resolution_scale >= 1);
+      case 'native_x_renderer_ao_radius': case 'native_x_renderer_ao_strength':
+      case 'native_x_renderer_ao_bright': case 'native_x_renderer_ao_resolution':
+      case 'native_x_renderer_ao_denoise': case 'native_x_renderer_ao_denoise_blur':
+      case 'native_x_renderer_ao_noise_moves': case 'native_x_renderer_ao_spare_translucent':
+        return String(v.native_x_renderer_ao ?? 'off') !== 'off';
+      case 'native_x_renderer_window_present_mode': return !nativeFG;
+      default: return true;
+    }
+  };
+  const save = (patch) => saveSettings(g, patch);
+  const choices = (s) => bc2Choices(s, v, matches, !data.installed, save);
+  if (!data.installed) root.append(h('div', { class: 'alert warn' }, 'Build BC2 to edit these settings.'));
+  root.append(h('div', { class: 'bc2-heading' }, h('strong', {}, 'Settings'),
+    h('span', {}, 'Launcher changes apply on the next game launch.')));
+
+  const sections = Object.entries(BC2_SECTIONS);
+  root.append(h('nav', { class: 'bc2-sections', 'aria-label': 'BC2 settings', 'data-bc2-control': 'section' },
+    sections.map(([name]) => h('button', { 'aria-pressed': String(name === bc2Section),
+      onclick: () => { bc2Section = name; renderSettings(g); } }, name))));
+  const groups = { ...BC2_SECTIONS[bc2Section] };
+  // Keep new manifest options accessible even before they have a dedicated section.
+  if (bc2Section === 'Advanced') {
+    const known = new Set(Object.values(BC2_SECTIONS).flatMap((page) => Object.values(page).flat()));
+    groups.Other = [...rows.keys()].filter((id) => !known.has(id));
+  }
+  for (const [name, ids] of Object.entries(groups)) {
+    const settings = ids.map((id) => rows.get(id)).filter((s) => s && visible(s));
+    if (!settings.length) continue;
+    const card = h('div', { class: 'card set-group' }, h('h4', {}, name));
+    for (const s of settings) {
+      if (nativeFG && s.id === 'native_x_renderer_present_mode') {
+        card.append(settingRow(s.label, 'FSR 3.1 frame generation forces V-Sync while active. Your previous mode is preserved.',
+          h('span', { class: 'bc2-forced' }, 'V-Sync')));
+        continue;
+      }
+      let label = s.label, help = s.help;
+      if (s.id === 'frame_limit' && native) {
+        label = 'SDK frame limit';
+        help = 'Limits the SDK overlay and can lower the menu cap. NativeXRenderer presents gameplay separately. Choose its sync mode under Display.';
+      }
+      if (s.id === 'menu_fps' && native)
+        help = 'Limits the game menu. Follow gameplay removes the separate menu cap.';
+      if (s.id === 'menu_fps' && cap && v.bfbc2_menu_fps > cap)
+        help = 'The lower gameplay limit also caps the menu at ' + cap + ' FPS.';
+      const control = s.slider ? bc2Slider(s, v[s.slider.key], !data.installed, save) : choices(s);
+      const row = settingRow(label, help, control);
+      row.dataset.bc2Control = s.id;
+      card.append(row);
+    }
+    root.append(card);
+  }
 }
 
 // ---- Folders ----
@@ -548,6 +701,15 @@ function renderFolders(g) {
       h('button', { class: 'btn small', onclick: () => tryDo(() => window.bfr.open(g.id, which)) }, 'Open')));
   }
   if (g.id === 'bfbc2') {
+    const choose = (reset) => tryDo(async () => {
+      const id = await window.bfr.bc2Save(reset);
+      if (id) toast('BC2 profile ' + id + ' selected.', 'ok');
+    });
+    list.append(h('div', { class: 'li' },
+      h('div', { class: 'li-main' }, h('div', { class: 'li-title' }, 'BC2 save profile'),
+        h('div', { class: 'li-sub' }, 'Choose an old userdata folder to copy a save. Default uses your current player name and keeps all files.')),
+      h('button', { class: 'btn small', onclick: () => choose(false) }, 'Choose save'),
+      h('button', { class: 'btn small', onclick: () => choose(true) }, 'Default')));
     list.append(h('div', { class: 'li' },
       h('div', { class: 'li-main' }, h('div', { class: 'li-title' }, 'Shader cache'),
         h('div', { class: 'li-sub' }, 'Clear only if graphics look wrong after an update.')),

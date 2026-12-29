@@ -1,44 +1,19 @@
 {
   "name": "bf-recomp-launcher",
-  "productName": "BF Recomp Launcher",
+  "productName": "BFBC2 Remastered",
   "version": "1.0.0",
-  "description": "Install, build and play the Battlefield 1943, Bad Company and Bad Company 2 recompilations.",
+  "description": "Build and package the native BFBC2 Remastered launcher.",
   "author": "alerion921",
   "main": "main.js",
   "private": true,
   "scripts": {
-    "start": "electron .",
+    "start": "..\\Build-Launcher.bat run",
     "check": "node lib/selftest.js",
-    "dist": "electron-builder --win portable --x64"
+    "dist": "..\\Make-Release.bat nopause"
   },
   "devDependencies": {
     "electron": "^38.0.0",
     "electron-builder": "^26.0.0"
-  },
-  "build": {
-    "appId": "com.bfrecomp.launcher",
-    "productName": "BF Recomp Launcher",
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "main.js",
-      "preload.js",
-      "toolchain.json",
-      "lib/**/*",
-      "!lib/selftest.js",
-      "ui/**/*",
-      "icon.ico",
-      "package.json"
-    ],
-    "win": {
-      "target": "portable",
-      "icon": "icon.ico"
-    },
-    "portable": {
-      "artifactName": "BF Recomp Launcher.exe"
-    },
-    "asar": true
   },
   "allowScripts": {
     "electron@38.8.6": true,

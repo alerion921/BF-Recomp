@@ -24,26 +24,40 @@
 #endif
 
 #include "bfbc2_online.h"
+#include "bfbc2_armory.h"
+#include "bfbc2_host.h"
+#include "bfbc2_map_packs.h"
 #include "bfbc2_package_manifest.h"
+#include "bfbc2_ui_bridge.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
-#include <rex/runtime.h>
-#include <rex/system/function_dispatcher.h>
-#include <rex/system/xmemory.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/title_paths.h>
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/module.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/object/module_object.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/mount.h>
 
 #include "generated/default/bfbc2_recomp_init.h"
 
@@ -72,6 +86,9 @@ REXCVAR_DEFINE_INT32(online_auto_delay_ms, 4000, "BFBC2/Online",
 REXCVAR_DEFINE_BOOL(online_force_listen, true, "BFBC2/Online",
                     "Make the hosted server listen on every network interface, not only "
                     "this PC");
+REXCVAR_DEFINE_BOOL(psrestored, true, "BFBC2/Online",
+                    "Load PS Restored's plugin (online play on their servers) when the launcher "
+                    "installed it and Title Update 6 is in use");
 REXCVAR_DEFINE_INT32(online_beacon_port, 19432, "BFBC2/Online",
                      "UDP port answering the launcher's and master server's server queries")
     .range(1, 65535);
@@ -83,40 +100,49 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Game.xex (downloadable content) addresses.
-constexpr uint32_t kMenuVtable = 0x82A14FD4;         // constructor at 82D85E4C
-constexpr uint32_t kMenuHandler = 0x82D91048;        // (this, char* action, char* arg)
-constexpr uint32_t kMenuHandlerVtableSlot = 0x82A14FFC;
-constexpr uint32_t kHostActionName = 0x82A26F20;     // "hostMultiplayerLocal"
-constexpr uint32_t kFrontendPump = 0x82ECD068;       // once a frontend frame
-constexpr uint32_t kServerCreate = 0x82D8B708;       // (this, 39, 16, params)
-constexpr uint32_t kClientListener = 0x82C09600;     // (client, category, type, msg)
-constexpr uint32_t kSocketOpen = 0x82BA6CC0;         // (socket, address, arg): UDP/VDP bind
-constexpr uint32_t kSocketOpenVtableSlot = 0x82A03600;
-constexpr uint32_t kSocketDestroy = 0x82BAFE08;      // (socket, flags): closes, frees
-constexpr uint32_t kSocketSend = 0x82BA6910;         // (socket, buffer, length)
-constexpr uint32_t kSocketReceive = 0x82BAB828;      // (socket, buffer, length, length*)
+// The multiplayer program's addresses: Multiplayer Update 3's game.xex (game.xex#83200e28), or
+// Title Update 6's game_03.xex (game.xex#83201ac8, moved by matching the code around each) when
+// the build translated that one (BFBC2_DLC_ENTRY, from the launcher's DLC support step).
+#ifdef BFBC2_DLC_ENTRY
+constexpr std::string_view kDlcEntry = BFBC2_DLC_ENTRY;
+#else
+constexpr std::string_view kDlcEntry = "";
+#endif
+constexpr bool kTitleUpdate6 = kDlcEntry == "83201ac8" || kDlcEntry == "83201AC8";
+constexpr uint32_t kMenuVtable = kTitleUpdate6 ? 0x82A15058 : 0x82A14FD4;         // constructor at 82D85E4C
+constexpr uint32_t kMenuHandler = kTitleUpdate6 ? 0x82D90D10 : 0x82D91048;        // (this, char* action, char* arg)
+constexpr uint32_t kMenuHandlerVtableSlot = kTitleUpdate6 ? 0x82A15080 : 0x82A14FFC;
+constexpr uint32_t kHostActionName = kTitleUpdate6 ? 0x82A26F50 : 0x82A26F20;     // "hostMultiplayerLocal"
+constexpr uint32_t kFrontendPump = kTitleUpdate6 ? 0x82ECDC40 : 0x82ECD068;       // once a frontend frame
+constexpr uint32_t kServerCreate = kTitleUpdate6 ? 0x82D8B3D0 : 0x82D8B708;       // (this, 39, 16, params)
+constexpr uint32_t kClientListener = kTitleUpdate6 ? 0x82C09340 : 0x82C09600;     // (client, category, type, msg)
+constexpr uint32_t kSocketOpen = kTitleUpdate6 ? 0x82BA7220 : 0x82BA6CC0;         // (socket, address, arg): UDP/VDP bind
+constexpr uint32_t kSocketOpenVtableSlot = kTitleUpdate6 ? 0x82A03640 : 0x82A03600;
+constexpr uint32_t kSocketDestroy = kTitleUpdate6 ? 0x82BB03A0 : 0x82BAFE08;      // (socket, flags): closes, frees
+constexpr uint32_t kSocketSend = kTitleUpdate6 ? 0x82BA6E70 : 0x82BA6910;         // (socket, buffer, length)
+constexpr uint32_t kSocketReceive = kTitleUpdate6 ? 0x82BABDE0 : 0x82BAB828;      // (socket, buffer, length, length*)
 constexpr uint32_t kLoopback = 0x7F000001;           // 127.0.0.1
-constexpr uint32_t kLoadingManager = 0x8379C4A8;
-constexpr uint32_t kOnStartLoading = 0x82A1460C;     // "onStartLoading"
-constexpr uint32_t kNotify = 0x82EA44E0;             // (manager, char* event)
-constexpr uint32_t kAllocate = 0x82B7D7D0;           // (size) -> memory
-constexpr uint32_t kConstructMessage = 0x82BEAE48;   // (memory) -> message
-constexpr uint32_t kAssignString = 0x82B70C98;       // (string*, begin, end)
-constexpr uint32_t kClientInstance = 0x82CED470;     // () -> client network
+constexpr uint32_t kLoadingManager = kTitleUpdate6 ? 0x837AC4A8 : 0x8379C4A8;
+constexpr uint32_t kOnStartLoading = kTitleUpdate6 ? 0x82A1467C : 0x82A1460C;     // "onStartLoading"
+constexpr uint32_t kNotify = kTitleUpdate6 ? 0x82EA5290 : 0x82EA44E0;             // (manager, char* event)
+constexpr uint32_t kAllocate = kTitleUpdate6 ? 0x82B7D8A0 : 0x82B7D7D0;           // (size) -> memory
+constexpr uint32_t kConstructMessage = kTitleUpdate6 ? 0x82BEABB0 : 0x82BEAE48;   // (memory) -> message
+constexpr uint32_t kAssignString = kTitleUpdate6 ? 0x82B70C98 : 0x82B70C98;       // (string*, begin, end)
+constexpr uint32_t kClientInstance = kTitleUpdate6 ? 0x82CED8F0 : 0x82CED470;     // () -> client network
 constexpr uint32_t kConnectSecondaryMessage = 40;
 constexpr uint32_t kMessageSize = 144;
 constexpr std::string_view kHostActionText = "hostMultiplayerLocal";
 
 // Game.xex#83200e28. Same typed settings lookup used at 82C41D74 and
 // 82E20BD4. Resolve on the frontend thread, never from ImGui.
-constexpr uint32_t kSettings = 0x83662F5C;
-constexpr uint32_t kFindSetting = 0x82BAFB98;
-constexpr uint32_t kOnslaughtName = 0x82A09C70;
-constexpr uint32_t kPlayersName = 0x82A1CEF8;
-constexpr uint32_t kServerPortName = 0x82A06E60;
-constexpr uint32_t kBoolType = 0x83D03614;
-constexpr uint32_t kIntType = 0x83D03664;
+constexpr uint32_t kSettings = kTitleUpdate6 ? 0x83672F5C : 0x83662F5C;
+constexpr uint32_t kFindSetting = kTitleUpdate6 ? 0x82BB0130 : 0x82BAFB98;
+constexpr uint32_t kOnslaughtName = kTitleUpdate6 ? 0x82A09D68 : 0x82A09C70;
+constexpr uint32_t kPlayersName = kTitleUpdate6 ? 0x82A1CFD0 : 0x82A1CEF8;
+constexpr uint32_t kServerPortName = kTitleUpdate6 ? 0x82A06F40 : 0x82A06E60;
+constexpr uint32_t kBoolType = kTitleUpdate6 ? 0x83D13614 : 0x83D03614;
+constexpr uint32_t kIntType = kTitleUpdate6 ? 0x83D13664 : 0x83D03664;
+constexpr uint32_t kFloatType = kTitleUpdate6 ? 0x83D136A4 : 0x83D036A4;
 
 struct Hook {
   uint32_t address;
@@ -145,7 +171,7 @@ Hook g_socket_receive{kSocketReceive, &SocketReceiveHook};
 enum class Mode { kNone, kHost, kJoin };
 
 struct PrivateRequest {
-  int level = -2;  // Idle. -1 resumes the original online request.
+  int level = -2;  // Idle. -1 resumes the original online request, -3 joins State::join_address.
   int port = 0;    // Local only unless explicitly selected for this match.
 };
 
@@ -160,6 +186,16 @@ struct State {
   std::atomic<bool> hosting{false};
   std::atomic<bool> in_frontend{false};
   std::atomic<PrivateRequest> private_request{};
+  std::mutex request_lock;      // the two below, written before private_request
+  host::Plan plan;              // of a match hosted from the page; no maps: a plain private one
+  std::string join_address;
+  bool join_onslaught = false;
+  // The rules set for a match in the running game, and what they were.
+  struct Rule {
+    uint32_t address, old;
+    bool byte;
+  };
+  std::vector<Rule> rules;
   std::atomic<int> direct_port{0};
   bool port_changed = false;
   uint32_t previous_port = 0;
@@ -170,6 +206,10 @@ struct State {
   std::atomic<int64_t> menu_seen_ms{0};
   std::atomic<int64_t> first_pump_ms{0};
   std::atomic<OnlineMode*> owner{nullptr};
+  // PS Restored's plugin: to be loaded on the first frontend frame of Title Update 6's program.
+  rex::kernel::TitleRuntime* runtime = nullptr;
+  std::atomic<bool> psrestored_wanted{false};
+  std::atomic<bool> psrestored_tried{false};
 } g;
 
 int64_t NowMs() {
@@ -185,60 +225,53 @@ void Announce(const std::string& line) {
 }
 
 bool Committed(uint32_t address, uint32_t size) {
-  auto* memory = rex::Runtime::instance()->memory();
-  if (address < 0x1000 || !size || size - 1 > UINT32_MAX - address) {
-    return false;
-  }
-  for (uint32_t page = address & ~0xFFFu;; page += 0x1000) {
-    auto* heap = memory->LookupHeap(page);
-    rex::memory::HeapAllocationInfo info{};
-    if (!heap || !heap->QueryRegionInfo(page, &info) ||
-        !(info.state & rex::memory::kMemoryAllocationCommit)) {
-      return false;
-    }
-    if (page == ((address + size - 1) & ~0xFFFu)) return true;
-  }
+  auto* memory = REX_GUEST_MEMORY();
+  return memory && address >= 0x1000 && size &&
+         size - 1 <= UINT32_MAX - address &&
+         memory->GetReadOnlySpan(address, size).has_value();
 }
 
 uint32_t LoadWord(uint32_t address) {
-  if (!Committed(address & ~3u, 4)) {
-    return 0;
-  }
-  return *rex::Runtime::instance()->memory()->TranslateVirtual<rex::be<uint32_t>*>(address &
-                                                                                   ~3u);
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory) return 0;
+  auto word = memory->Load<rex::be_u32>(address & ~3u);
+  return word ? static_cast<uint32_t>(*word) : 0;
 }
 
 std::string LoadString(uint32_t address, size_t max = 96) {
   std::string out;
-  if (!address) {
-    return out;
-  }
-  auto* memory = rex::Runtime::instance()->memory();
-  for (size_t i = 0; i < max; ++i) {
-    const uint32_t at = address + static_cast<uint32_t>(i);
-    if ((i == 0 || (at & 0xFFF) == 0) && !Committed(at, 1)) {
-      break;
-    }
-    const char c = *memory->TranslateVirtual<const char*>(at);
-    if (!c) {
-      break;
-    }
-    out.push_back(std::isprint(static_cast<unsigned char>(c)) ? c : '?');
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !address) return out;
+  for (size_t i = 0; i < max && i <= UINT32_MAX - address; ++i) {
+    auto byte = memory->Load<uint8_t>(address + static_cast<uint32_t>(i));
+    if (!byte || !*byte) break;
+    out.push_back(std::isprint(*byte) ? static_cast<char>(*byte) : '?');
   }
   return out;
 }
 
-// A NUL-terminated copy in guest memory (kept: the game may keep the pointer).
 uint32_t GuestString(std::string_view text) {
-  auto* memory = rex::Runtime::instance()->memory();
-  const uint32_t address = memory->SystemHeapAlloc(static_cast<uint32_t>(text.size() + 1));
-  if (!address) {
-    return 0;
-  }
-  char* host = memory->TranslateVirtual<char*>(address);
-  std::memcpy(host, text.data(), text.size());
-  host[text.size()] = '\0';
-  return address;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || text.size() >= UINT32_MAX) return 0;
+  auto size = static_cast<uint32_t>(text.size() + 1);
+  auto address = memory->Allocate(size, 4096, rex::kernel::GuestProtect::kReadWrite,
+                                  rex::kernel::GuestHeap::kSystem);
+  if (!address) return 0;
+  auto span = memory->GetWritableSpan(*address, size);
+  if (!span) return 0;
+  std::memcpy(span->data(), text.data(), text.size());
+  (*span)[text.size()] = std::byte{0};
+  return *address;
+}
+
+// Keep the module pinned while accessing its dispatcher.
+auto PinGameModule(rex::kernel::TitleRuntime& runtime) {
+  // Title Update 6's program is loaded from game_03.xex (the pack's game.xex leads there) and
+  // names itself game_03, so it is found by that name.
+  auto handle = runtime.GetModuleRegistry().FindUserModule(kTitleUpdate6 ? "game_03.xex" : "Game.xex");
+  if (!handle) handle = runtime.GetModuleRegistry().FindUserModule("Game.xex");
+  return handle ? runtime.GetObjectTable().Get<rex::kernel::ModuleObject>(*handle)
+                : rex::kernel::Pinned<rex::kernel::ModuleObject>{};
 }
 
 // The Game.xex this was written against: the downloadable content's, loaded.
@@ -272,7 +305,12 @@ uint32_t CallGuest(PPCContext& ctx, uint8_t* base, PPCFunc* function, uint32_t r
 }
 
 PPCFunc* Guest(uint32_t address) {
-  return rex::Runtime::instance()->function_dispatcher()->GetFunction(address);
+  auto* runtime = REX_RUNTIME();
+  if (!runtime) return nullptr;
+  auto module = PinGameModule(*runtime);
+  auto* dispatcher = module && module->processor_module
+      ? module->processor_module->GetFunctionDispatcher() : nullptr;
+  return dispatcher ? dispatcher->GetFunction(address) : nullptr;
 }
 
 std::string ModeName(const std::string& map) {
@@ -280,6 +318,11 @@ std::string ModeName(const std::string& map) {
     return map.size() > suffix.size() &&
            map.compare(map.size() - suffix.size(), suffix.size(), suffix) == 0;
   };
+  if (const map_packs::Map* own = map_packs::Find(map)) {
+    std::string mode = own->mode;
+    if (const size_t space = mode.find(' '); space != std::string::npos) mode.replace(space, 1, "%20");
+    return mode;
+  }
   if (map.rfind("ONS_", 0) == 0) return "Onslaught";
   if (ends("SDM")) return "Squad%20Deathmatch";
   if (ends("SR")) return "Squad%20Rush";
@@ -311,7 +354,9 @@ bool Host(PPCContext& ctx, uint8_t* base, const std::string& level, bool local) 
   if (local) return true;  // No LAN beacon or master announcement.
   Announce("hosting " + level);
   if (auto* owner = g.owner.load()) {
-    owner->StartServices();
+    const host::Plan plan = host::PlanFromSettings();
+    host::Publish(plan);
+    owner->StartServices(plan);
   }
   return true;
 }
@@ -383,11 +428,71 @@ bool PrivateSettings(PPCContext& ctx, uint8_t* base, bool restore, bool coop = f
   return true;
 }
 
+// The host page's rules, in the game's own settings; a dedicated server has them in its settings file.
+void SetRules(PPCContext& ctx, uint8_t* base, const host::Plan& plan) {
+  auto* lookup = Guest(kFindSetting);
+  const uint32_t manager = LoadWord(kSettings);
+  if (!lookup || manager < 4 || !Committed(manager - 4, 100)) return;
+  const auto set = [&](const char* name, uint32_t type, uint32_t value) {
+    static std::map<std::string, uint32_t> names;  // the guest's copies stay
+    uint32_t& text = names[name];
+    if (!text) text = GuestString(name);
+    const uint32_t at = text ? CallGuest(ctx, base, lookup, manager, text, type) : 0;
+    const bool byte = type == kBoolType;
+    if (!Committed(at, byte ? 1 : 4) || (!byte && (at & 3)) || (byte && REX_LOAD_U8(at) > 1)) {
+      REXLOG_WARN("[Online] the game does not have the setting {} now", name);
+      return;
+    }
+    g.rules.push_back({at, byte ? uint32_t(REX_LOAD_U8(at)) : uint32_t(REX_LOAD_U32(at)), byte});
+    if (byte) REX_STORE_U8(at, uint8_t(value));
+    else REX_STORE_U32(at, value);
+  };
+  const auto rule = [&](const char* name, host::Rule r) {
+    if (r != host::Rule::kGame) set(name, kBoolType, r == host::Rule::kOn);
+  };
+  // Never Game.MaxPlayerCount: this process's player's side has made its network objects by the one from the start
+  // (bfbc2_host.cpp, Directives).
+  set("Network.MaxClientCount", kIntType, uint32_t(plan.players));
+  set("Server.PlayerCountNeededForMultiplayer", kIntType, uint32_t(plan.start));
+  if (plan.rate) set("Server.OutgoingFrequency", kFloatType, std::bit_cast<uint32_t>(float(plan.rate)));
+  rule("Server.IsDestructionEnabled", plan.destruction);
+  rule("Server.IsSpotWhenZoomedEnabled", plan.spotting);
+  rule("Server.UnrestrictedUnlocks", plan.unlocks);
+  if (plan.kicks) set("Game.TeamKillCountForKick", kIntType, uint32_t(plan.kicks));
+}
+
+void EndHosting(uint8_t* base) {
+  for (size_t i = g.rules.size(); i-- > 0;) {
+    const auto& r = g.rules[i];
+    if (!Committed(r.address, r.byte ? 1 : 4)) continue;
+    if (r.byte) REX_STORE_U8(r.address, uint8_t(r.old));
+    else REX_STORE_U32(r.address, r.old);
+  }
+  g.rules.clear();
+  GetUiBridge().hosting.on = false;
+  if (auto* owner = g.owner.load(); owner && g.mode == Mode::kNone) owner->StopServices();
+}
+
 void RunPrivateRequest(PPCContext& ctx, uint8_t* base) {
   if (g.private_request.load().level == -2) return;
   const auto request = g.private_request.exchange(PrivateRequest{});
   auto* owner = g.owner.load();
   if (request.level == -2 || !owner || !owner->PrivateReady() || !GameDataMatches()) return;
+  if (request.level == -3) {
+    bool onslaught = false;
+    {
+      std::lock_guard lock(g.request_lock);
+      g.address = g.join_address;
+      onslaught = g.join_onslaught;
+    }
+    if (g.private_active || !PrivateSettings(ctx, base, false, onslaught)) {
+      REXLOG_ERROR("[Online] could not set the game up to join {}", g.address);
+      return;
+    }
+    g.in_frontend = false;
+    Join(ctx, base);
+    return;
+  }
   const uint32_t self = g.menu_this.load();
   const uint32_t table = LoadWord(self);
   if (table != kMenuVtable) {
@@ -409,8 +514,19 @@ void RunPrivateRequest(PPCContext& ctx, uint8_t* base) {
     owner->ShowPrivate(PrivatePage::kError);
     return;
   }
+  host::Plan plan;
+  {
+    std::lock_guard lock(g.request_lock);
+    plan = std::exchange(g.plan, {});
+  }
+  if (!plan.maps.empty()) {
+    SetRules(ctx, base, plan);
+    host::Publish(plan);
+    if (plan.where != host::Where::kThisPc) owner->StartServices(plan);
+  }
   g.in_frontend = false;
   if (!Host(ctx, base, level, true)) {
+    EndHosting(base);
     PrivateSettings(ctx, base, true);
     g.in_frontend = true;
     owner->ShowPrivate(PrivatePage::kError);
@@ -423,8 +539,9 @@ bool PrivateMenu(PPCContext& ctx, uint8_t* base, OnlineMode& owner,
   const bool campaign = action == "newSP" || action == "startSingleplayer" ||
                         action == "startSavedSingleplayer" || action == "continueSP";
   const bool main = entering && (arg == "main" || arg == "main_nam" || arg == "river-main");
-  if (g.private_active && (main || campaign) && !PrivateSettings(ctx, base, true)) {
-    REXLOG_ERROR("[Online] could not restore server settings on return to menu");
+  if (g.private_active && (main || campaign)) {
+    EndHosting(base);
+    if (!PrivateSettings(ctx, base, true)) REXLOG_ERROR("[Online] could not restore server settings on return to menu");
   }
   if (main || (entering && (arg == "coop-create" || arg == "mp-teammatch"))) {
     g.in_frontend = !g.private_active;
@@ -433,6 +550,9 @@ bool PrivateMenu(PPCContext& ctx, uint8_t* base, OnlineMode& owner,
     g.private_request = PrivateRequest{};
   }
   if (!owner.PrivateReady()) return false;
+  // With PS Restored's plugin the game's own online menus lead to their servers (Quick Match,
+  // Server Browser): leave them to the game. F9 still opens the local menu.
+  if (g.psrestored_wanted.load()) return false;
   if (action == "onEnterPage" && (arg == "coop-create" || arg == "mp-teammatch")) {
     owner.ShowPrivate(arg == "coop-create" ? PrivatePage::kCoop : PrivatePage::kTeam);
     return false;  // Keep the page transition and Back handling intact.
@@ -457,6 +577,11 @@ void MenuHandlerHook(PPCContext& ctx, uint8_t* base) {
   g.menu_this = ctx.r3.u32;
   int64_t expected = 0;
   g.menu_seen_ms.compare_exchange_strong(expected, NowMs());
+  // Vietnam's menu and music go with the heading of our start menu. The game's own menu asks for one or the other with
+  // every column it passes on its way to an entry, and each change would start the music again.
+  if (const int mod = GetUiBridge().menu_mod.load(); mod && (mod == 2 || GetUiBridge().main_menu.load() == 1)) {
+    if (LoadString(ctx.r4.u32) == "changeMod" && (LoadString(ctx.r5.u32, 96) == "VIETNAM") != (mod == 2)) return;
+  }
   const bool log = g.trace || (g.mode != Mode::kNone && logged.fetch_add(1) < 60);
   if (g.mode == Mode::kNone || log) {
     const auto action = LoadString(ctx.r4.u32);
@@ -475,10 +600,95 @@ void MenuHandlerHook(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+// ---- PS Restored's plugin ----
+
+[[maybe_unused]] constexpr std::string_view kPsRestoredFolder = "plugins/454108A8";      // in the user data
+[[maybe_unused]] constexpr std::string_view kPsRestoredBuilt = "plugins/PsRestored.xex";  // in the game folder
+[[maybe_unused]] constexpr std::string_view kPluginDevice = "\\Device\\Plugins";
+// The name it has in the manifest; it leads to the translated copy, so the code always fits.
+constexpr std::string_view kPluginGuestPath = "game:\\plugins\\psrestored-bfbc2.xex";
+[[maybe_unused]] constexpr std::string_view kPluginBuiltGuestPath = "game:\\plugins\\PsRestored.xex";
+// The import stubs in game_03.xex that the plugin takes over (bfbc2_psrestored_hooks.cpp). Before it
+// patches one it checks that the stub is what Xenia writes there. The SDK leaves the import record
+// in place, and recompiled code never runs the stub, so the same words go there before it loads.
+constexpr std::array<uint32_t, 16> kPsRestoredImportStubs = {
+    0x83554C3C, 0x83554C5C, 0x83554C1C, 0x835555AC, 0x835555BC, 0x8355550C, 0x8355554C, 0x8355555C,
+    0x8355552C, 0x8355553C, 0x835555EC, 0x8355567C, 0x8355570C, 0x83554BEC, 0x83554C9C, 0x835557DC};
+constexpr std::array<uint32_t, 4> kXeniaImportStub = {0x44000042, 0x4E800020, 0x60000000, 0x60000000};
+
+// Every site in the plugin's patch table (Title Update 6), with the words it reads or writes there.
+// The game image is mapped read-only and the SDK's MmSetAddressProtect leaves the image alone, so
+// the plugin could not write its patches; these pages are opened for writing before it loads.
+// Nothing runs from the image (the code is recompiled), so only the plugin's writes change.
+constexpr std::array<std::pair<uint32_t, uint32_t>, 39> kPsRestoredSites = {{
+    {0x8326F708, 1}, {0x832E6E48, 1}, {0x832E7568, 1}, {0x82AC726C, 3}, {0x83341C7C, 4},
+    {0x8326F6E8, 4}, {0x832E756C, 1}, {0x832E74B4, 1}, {0x83554C3C, 4}, {0x83554C5C, 4},
+    {0x83554C1C, 4}, {0x835555AC, 4}, {0x835555BC, 4}, {0x8355550C, 4}, {0x8355554C, 4},
+    {0x8355555C, 4}, {0x8355552C, 4}, {0x8355553C, 4}, {0x835555EC, 4}, {0x8355567C, 4},
+    {0x8355570C, 4}, {0x83554BEC, 4}, {0x83554C9C, 4}, {0x835557DC, 4}, {0x83109D88, 4},
+    {0x83109D98, 1}, {0x830F1928, 4}, {0x830F0440, 1}, {0x82AC8058, 1}, {0x82AC806C, 1},
+    {0x833369E0, 4}, {0x82A0A970, 2}, {0x82A0AF38, 2}, {0x82DE5C74, 4}, {0x82C50028, 4},
+    {0x82D79F90, 4}, {0x82A15394, 1}, {0x8322A9D8, 4}, {0x8322A958, 4}}};
+
+bool OpenPsRestoredSites() {
+  auto module = PinGameModule(*g.runtime);
+  auto* dispatcher = module && module->processor_module
+      ? module->processor_module->GetFunctionDispatcher() : nullptr;
+  auto* space = dispatcher ? dispatcher->GetAddressSpace() : nullptr;
+  if (!space) {
+    REXLOG_ERROR("[PS Restored] cannot reach the game's memory to open the patch sites");
+    return false;
+  }
+  int opened = 0;
+  for (const auto& [address, words] : kPsRestoredSites) {
+    auto* heap = space->LookupHeap(address);
+    uint32_t protect = 0;
+    if (!heap || !heap->QueryProtect(address, &protect)) {
+      REXLOG_ERROR("[PS Restored] the patch site {:08X} is not mapped", address);
+      return false;
+    }
+    if (protect & rex::kernel::kMemoryProtectWrite) continue;
+    if (!heap->Protect(address, words * 4, protect | rex::kernel::kMemoryProtectWrite)) {
+      REXLOG_ERROR("[PS Restored] cannot open the patch site {:08X} for writing", address);
+      return false;
+    }
+    ++opened;
+  }
+  REXLOG_INFO("[PS Restored] opened {} pages of the game for the plugin's patches", opened);
+  return true;
+}
+
+void LoadPsRestored() {
+  if (!g.psrestored_wanted.load() || g.psrestored_tried.exchange(true) || !g.runtime) return;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !OpenPsRestoredSites()) return;
+  for (uint32_t stub : kPsRestoredImportStubs) {
+    auto span = memory->GetWritableSpan(stub, 16);
+    if (!span) {
+      REXLOG_ERROR("[PS Restored] cannot prepare the import stub at {:08X}; not loading the plugin", stub);
+      return;
+    }
+    for (size_t i = 0; i < kXeniaImportStub.size(); ++i) {
+      const uint32_t word = kXeniaImportStub[i];
+      const uint8_t bytes[4] = {uint8_t(word >> 24), uint8_t(word >> 16), uint8_t(word >> 8), uint8_t(word)};
+      std::memcpy(span->data() + i * 4, bytes, 4);
+    }
+  }
+  auto handle = g.runtime->GetModuleRegistry().LoadUserModule(kPluginGuestPath, true);
+  if (!handle) {
+    REXLOG_ERROR("[PS Restored] cannot load the plugin '{}': {}", kPluginGuestPath,
+                 handle.error().GetDescription());
+    Announce("PS Restored: the plugin could not be loaded; see the log");
+    return;
+  }
+  REXLOG_INFO("[PS Restored] plugin loaded; it reports to plugins\\454108A8\\plugin.log");
+}
+
 void FrontendPumpHook(PPCContext& ctx, uint8_t* base) {
   if (PPCFunc* original = g_pump.original.load()) {
     original(ctx, base);
   }
+  LoadPsRestored();
   // The guest can already be pumping menu events while ReGPU compiles.
   // Keep F9 queued and start the automatic delay after preparation.
   if (g.graphics_pending.load()) return;
@@ -636,10 +846,10 @@ void ClientListenerHook(PPCContext& ctx, uint8_t* base) {
 }
 
 // Match the launcher's level IDs, including maps available only on disc.
-std::vector<PrivateLevel> InstalledLevels(rex::Runtime& runtime,
+std::vector<PrivateLevel> InstalledLevels(rex::kernel::TitleRuntime& runtime,
                                           const EffectivePackageView& packages) {
   std::vector<PrivateLevel> levels;
-  const auto disc = runtime.game_data_root() / "dist/xenon/levels";
+  const auto disc = runtime.GetTitlePaths().game_root.Get() / "dist/xenon/levels";
   auto add = [&](std::string id, std::string label) {
     const auto file = "levels/" + id + "/level-00.fbrb";
     std::error_code ec;
@@ -668,6 +878,7 @@ std::vector<PrivateLevel> InstalledLevels(rex::Runtime& runtime,
       add(id, mode + " - " + name);
     }
   }
+  for (const map_packs::Map& map : map_packs::Maps()) levels.push_back({map.id, map.mode + " - " + map.name});
   return levels;
 }
 
@@ -707,18 +918,10 @@ std::string HostMap() {
   return ValidMap(map) ? map : std::string();
 }
 
-std::string CleanName(std::string name) {
-  name.erase(std::remove_if(name.begin(), name.end(),
-                            [](unsigned char c) { return c < 0x20 || c == '|' || c == '"'; }),
-             name.end());
-  if (name.size() > 48) {
-    name.resize(48);
-  }
-  return name.empty() ? std::string("BC2 Server") : name;
-}
+}  // namespace
 
 #ifdef _WIN32
-bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
+static bool Http(const std::string& url, const std::string* json, std::string& body, int timeout_ms, size_t most) {
   body.clear();
   std::wstring wide(url.begin(), url.end());
   URL_COMPONENTS parts{};
@@ -743,14 +946,15 @@ bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
   WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
   HINTERNET connection = WinHttpConnect(session, host, parts.nPort, 0);
   HINTERNET request =
-      connection ? WinHttpOpenRequest(connection, L"GET", target.c_str(), nullptr,
+      connection ? WinHttpOpenRequest(connection, json ? L"POST" : L"GET", target.c_str(), nullptr,
                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                       parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE
                                                                              : 0)
                  : nullptr;
   if (request &&
-      WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0,
-                         0, 0) &&
+      WinHttpSendRequest(request, json ? L"Content-Type: application/json" : WINHTTP_NO_ADDITIONAL_HEADERS, json ? DWORD(-1) : 0,
+                         json ? const_cast<char*>(json->data()) : WINHTTP_NO_REQUEST_DATA, json ? DWORD(json->size()) : 0,
+                         json ? DWORD(json->size()) : 0, 0) &&
       WinHttpReceiveResponse(request, nullptr)) {
     DWORD status = 0, size = sizeof(status);
     WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -762,7 +966,7 @@ bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
         break;
       }
       body.append(chunk.data(), read);
-      if (body.size() > (1u << 16)) {
+      if (body.size() > most) {
         break;
       }
     }
@@ -773,9 +977,14 @@ bool HttpGet(const std::string& url, std::string& body, int timeout_ms = 8000) {
   WinHttpCloseHandle(session);
   return ok;
 }
+bool HttpGet(const std::string& url, std::string& body, int timeout_ms, size_t most) { return Http(url, nullptr, body, timeout_ms, most); }
+bool HttpPost(const std::string& url, const std::string& json, std::string& body, int timeout_ms, size_t most) {
+  return Http(url, &json, body, timeout_ms, most);
+}
+#else
+bool HttpGet(const std::string&, std::string&, int, size_t) { return false; }
+bool HttpPost(const std::string&, const std::string&, std::string&, int, size_t) { return false; }
 #endif
-
-}  // namespace
 
 void SetOnlineGraphicsPending(bool pending) {
   g.graphics_pending.store(pending);
@@ -788,6 +997,12 @@ std::vector<std::string> OnlineSettingsDirectives() {
   std::vector<std::string> out = {"Client.LoadingTimeout 90.0",
                                   "Client.LoadedTimeout 90.0",
                                   "Server.LoadingTimeout 90.0"};
+  if (host::ServerMode()) {
+    // The server steps once a frame; more frames than the rate only cost.
+    for (std::string& line : host::Directives(host::ServerPlan())) out.push_back(std::move(line));
+    out.push_back(host::ServerPlan().rate > 30 ? "Game.MaxFps " + std::to_string(host::ServerPlan().rate) + ".0" : "Game.MaxFps 30.0");
+    return out;
+  }
   const std::string map = HostMap();
   const std::string join = JoinAddress();
   if (map.empty() && join.empty()) {
@@ -807,8 +1022,75 @@ std::vector<std::string> OnlineSettingsDirectives() {
   return out;
 }
 
-void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packages,
+namespace {
+std::filesystem::path g_psrestored_folder;
+
+// Installed, built in, switched on, and its program running.
+bool PsRestoredWanted(const EffectivePackageView& packages) {
+#ifdef BFBC2_HAS_PSRESTORED
+  return REXCVAR_GET(psrestored) && packages.title_update && !g_psrestored_folder.empty();
+#else
+  (void)packages;
+  return false;
+#endif
+}
+}  // namespace
+
+bool RegisterPsRestored(rex::filesystem::IFileSystem& file_system, const std::filesystem::path& game_root,
+                        const std::filesystem::path& user_root, const EffectivePackageView& packages) {
+  g_psrestored_folder.clear();
+  std::error_code error;
+#ifndef BFBC2_HAS_PSRESTORED
+  (void)file_system;
+  (void)game_root;
+  (void)user_root;
+  (void)packages;
+  return false;
+#else
+  if (!std::filesystem::exists(game_root / kPsRestoredBuilt, error)) {
+    REXLOG_WARN("[PS Restored] the plugin's translated copy '{}' is missing", (game_root / kPsRestoredBuilt).string());
+    return false;
+  }
+  if (!REXCVAR_GET(psrestored)) {
+    REXLOG_INFO("[PS Restored] the plugin is switched off (psrestored = false)");
+    return false;
+  }
+  if (!packages.title_update) {
+    REXLOG_WARN("[PS Restored] the plugin needs Title Update 6 and Update 3 switched on");
+    return false;
+  }
+  const std::filesystem::path folder = user_root / kPsRestoredFolder;
+  std::filesystem::create_directories(folder, error);
+  rex::filesystem::MountEntry entry;
+  entry.path = kPluginDevice;
+  entry.source = folder;
+  entry.type = rex::filesystem::ProviderType::kHostDirectory;
+  // The plugin writes plugin.log and creates console.key here.
+  entry.flags = rex::filesystem::MountFlags::kWritable;
+  if (auto result = file_system.Mount(entry); !result) {
+    REXLOG_ERROR("[PS Restored] cannot use '{}': {}", folder.string(), result.error().GetDescription());
+    return false;
+  }
+  if (auto result = file_system.Link(kPluginGuestPath, kPluginBuiltGuestPath); !result) {
+    REXLOG_ERROR("[PS Restored] cannot link {}: {}", kPluginGuestPath, result.error().GetDescription());
+    return false;
+  }
+  g_psrestored_folder = folder;
+  REXLOG_INFO("[PS Restored] plugin folder (console.key, plugin.log) '{}'", folder.string());
+  return true;
+#endif
+}
+
+void OnlineMode::Start(rex::kernel::TitleRuntime* runtime, const EffectivePackageView& packages,
                        std::function<void(PrivatePage)> show_private) {
+  if (host::ServerMode()) {
+    // The game's side is bfbc2_server.cpp; the lists hear of it from here.
+    stop_ = false;
+    host::Publish(host::ServerPlan());
+    host::WatchForStop();
+    if (host::ServerPlan().where != host::Where::kThisPc) StartServices(host::ServerPlan());
+    return;
+  }
   g.trace = REXCVAR_GET(online_trace);
   g.map = HostMap();
   g.address = JoinAddress();
@@ -821,6 +1103,9 @@ void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packag
                  REXCVAR_GET(online_join));
   }
   g.mode = !g.map.empty() ? Mode::kHost : !g.address.empty() ? Mode::kJoin : Mode::kNone;
+  g.runtime = runtime;
+  g.psrestored_tried = false;
+  g.psrestored_wanted = PsRestoredWanted(packages);
   if (packages.dlc_version == 0) {
     if (g.mode == Mode::kNone && !g.trace) return;
     REXLOG_WARN("[Online] online play needs the downloadable content's Game.xex; it is not "
@@ -834,7 +1119,7 @@ void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packag
     levels_ = InstalledLevels(*runtime, packages);
     if (!levels_.empty()) show_private_ = std::move(show_private);
   }
-  if (g.mode == Mode::kNone && !show_private_ && !g.trace) return;
+  if (g.mode == Mode::kNone && !show_private_ && !g.trace && !g.psrestored_wanted) return;
   REXLOG_INFO("[Online] {} (port {})",
               g.mode == Mode::kHost   ? "hosting " + g.map
               : g.mode == Mode::kJoin ? "joining " + g.address
@@ -844,7 +1129,6 @@ void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packag
   g.owner = this;
   stop_ = false;
   install_ = std::thread([this, runtime] {
-    auto* dispatcher = runtime->function_dispatcher();
     std::array<Hook*, 8> hooks = {&g_menu,           &g_pump,        &g_server,
                                   &g_listener,       &g_socket,      &g_socket_destroy,
                                   &g_socket_send,    &g_socket_receive};
@@ -863,6 +1147,10 @@ void OnlineMode::Start(rex::Runtime* runtime, const EffectivePackageView& packag
       if (g.mode != Mode::kNone && NowMs() - ready_since < 3000) {
         continue;
       }
+      auto module = PinGameModule(*runtime);
+      auto* dispatcher = module && module->processor_module
+          ? module->processor_module->GetFunctionDispatcher() : nullptr;
+      if (!dispatcher) continue;
       for (Hook* hook : hooks) {
         if (g.mode == Mode::kNone && !g.trace && hook != &g_menu && hook != &g_pump &&
             hook != &g_socket) {
@@ -896,6 +1184,27 @@ int OnlineMode::DirectPort() const {
              ? REXCVAR_GET(online_port) : 0;
 }
 
+bool OnlineMode::HostMatch(const host::Plan& plan) {
+  if (!PrivateReady() || plan.maps.empty()) return false;
+  const auto level = std::ranges::find(levels_, plan.maps.front(), &PrivateLevel::id);
+  if (level == levels_.end()) return false;
+  const bool direct = plan.where != host::Where::kThisPc;
+  if (direct && !g_socket.original.load()) return false;
+  std::lock_guard lock(g.request_lock);
+  g.plan = plan;
+  PrivateRequest idle;
+  return g.private_request.compare_exchange_strong(idle, PrivateRequest{int(level - levels_.begin()), direct ? plan.port : 0});
+}
+
+bool OnlineMode::JoinServer(const std::string& address, const std::string& map) {
+  if (!PrivateReady() || !ValidAddress(address)) return false;
+  std::lock_guard lock(g.request_lock);
+  g.join_address = address;
+  g.join_onslaught = map.starts_with("ONS_");
+  PrivateRequest idle;
+  return g.private_request.compare_exchange_strong(idle, PrivateRequest{-3, 0});
+}
+
 bool OnlineMode::QueuePrivate(int level, bool direct) {
   if (!PrivateReady() || level < -1 || level >= static_cast<int>(levels_.size())) return false;
   const int port = direct ? DirectPort() : 0;
@@ -916,18 +1225,32 @@ void OnlineMode::Trigger() {
   g.trigger = true;
 }
 
-void OnlineMode::StartServices() {
-#ifdef _WIN32
-  if (services_.exchange(true)) {
-    return;
-  }
-  const std::string name = CleanName(REXCVAR_GET(online_server_name));
-  const std::string map = g.map;
-  const int port = REXCVAR_GET(online_port);
-  const int max = REXCVAR_GET(online_max_players);
-  const int beacon_port = REXCVAR_GET(online_beacon_port);
+// The master server has the match with an address of the internet; one in the own network lists it for that alone.
+static std::atomic<bool> g_on_internet{false};
 
-  beacon_ = std::thread([this, name, map, port, max, beacon_port] {
+void OnlineMode::StartServices(const host::Plan& plan) {
+#ifdef _WIN32
+  // The ones of the match before have ended, or end now.
+  if (services_.exchange(true)) {
+    services_stop_ = true;
+    for (std::thread* thread : {&beacon_, &master_}) {
+      if (thread->joinable()) thread->join();
+    }
+  }
+  services_stop_ = false;
+  g_on_internet = false;
+  const int port = plan.port, max = plan.players;
+  // The map that is played and how many play it, as the server has them now.
+  const auto map_now = [first = plan.maps.empty() ? std::string() : plan.maps.front()] {
+    const auto& hosting = GetUiBridge().hosting;
+    return hosting.on.load() && hosting.map < hosting.map_count ? std::string(hosting.maps[hosting.map]) : first;
+  };
+  // Whoever hosts from the game plays too, and its own traffic counts then.
+  const auto players_now = [max] { return std::clamp(GetUiBridge().players_seen.load(), host::ServerMode() ? 0 : 1, max); };
+
+  beacon_ = std::thread([this, name = host::CleanServerName(plan.name), sky = plan.sky, rate = plan.rate,
+                         weapons = plan.weapons, port, max, beacon_port = plan.beacon,
+                         map_now, players_now] {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
       return;
@@ -948,9 +1271,8 @@ void OnlineMode::StartServices() {
       return;
     }
     REXLOG_INFO("[Online] beacon: answering on UDP port {}", beacon_port);
-    const std::string reply = "BBC2!" + name + "|" + map + "|" + std::to_string(port) + "|1|" +
-                              std::to_string(max);
-    while (!stop_) {
+    const std::string contents = armory::Contents(weapons);  // who joins has to have the same
+    while (!stop_ && !services_stop_) {
       fd_set readable{};
       FD_ZERO(&readable);
       FD_SET(sock, &readable);
@@ -964,6 +1286,13 @@ void OnlineMode::StartServices() {
       const int got = recvfrom(sock, buffer, sizeof(buffer), 0,
                                reinterpret_cast<sockaddr*>(&from), &from_size);
       if (got >= 5 && std::memcmp(buffer, "BBC2?", 5) == 0) {
+        std::string reply = "BBC2!" + name + "|" + map_now() + "|" + std::to_string(port) + "|" +
+                            std::to_string(players_now()) + "|" + std::to_string(max);
+        if (sky != "map") reply += "|sky=" + sky;
+        if (weapons != "maps") reply += "|w=" + weapons;
+        if (!contents.empty()) reply += "|wc=" + contents;
+        if (rate > 30) reply += "|hz=" + std::to_string(rate);
+        if (g_on_internet) reply += "|on=1";
         sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,
                reinterpret_cast<sockaddr*>(&from), from_size);
       }
@@ -972,31 +1301,37 @@ void OnlineMode::StartServices() {
     WSACleanup();
   });
 
-  std::string master = REXCVAR_GET(online_master);
-  while (!master.empty() && std::isspace(static_cast<unsigned char>(master.back()))) {
-    master.pop_back();
-  }
+  const std::string master = plan.where == host::Where::kInternet ? host::MasterUrl() : std::string();
   if (master.empty()) {
     Announce("master server: not published (only this network can see this game)");
     return;
   }
-  master_ = std::thread([this, master, map, port, max] {
-    const std::string game = "?a=announce&game=bfbc2&port=" + std::to_string(port) +
-                             "&max=" + std::to_string(max) + "&mode=" + ModeName(map) + "&v=pc";
+  // Who joins has to run at the same rate, also when the beacon does not reach him.
+  const std::string version = plan.rate > 30 ? "pc-" + std::to_string(plan.rate) + "hz" : "pc";
+  master_ = std::thread([this, master, port, max, map_now, version] {
     bool listed = false, first = true;
     auto next = Clock::now() + std::chrono::seconds(5);
-    while (!stop_) {
+    while (!stop_ && !services_stop_) {
       if (Clock::now() >= next) {
         next = Clock::now() + std::chrono::seconds(30);
         std::string body;
-        const bool ok = HttpGet(master + game, body);
+        const bool ok = HttpGet(master + "?a=announce&game=bfbc2&port=" + std::to_string(port) + "&max=" + std::to_string(max) +
+                                    "&mode=" + ModeName(map_now()) + "&v=" + version, body);
         const bool now_listed = ok && body.find("\"listed\":true") != std::string::npos;
-        if (first || now_listed != listed || !ok) {
+        // "local" is left out when it was asked a moment ago.
+        const bool outside = now_listed && (body.find("\"local\":false") != std::string::npos ||
+                                            (g_on_internet && body.find("\"local\":true") == std::string::npos));
+        const bool moved = g_on_internet.exchange(outside) != outside;
+        if (first || moved || now_listed != listed || !ok) {
           const std::string reply =
               body.empty() ? "no answer from " + master : master + " answered " + body;
           REXLOG_INFO("[Online] master server: {}", reply);
+          std::string why = "it does not answer";
+          if (const size_t at = body.find("\"error\":\""); at != std::string::npos) why = body.substr(at + 9, body.find('"', at + 9) - at - 9);
+          else if (!body.empty()) why = "it answers, but not as a master server";
+          host::SetListing(outside ? "listed" : now_listed ? "listed in the network" : why);
           Announce("master server: " +
-                   (now_listed ? std::string("this game is listed on the internet") : reply));
+                   (outside ? std::string("this game is listed on the internet") : now_listed ? std::string("this game is listed in this network") : reply));
         }
         listed = now_listed;
         first = false;
@@ -1007,6 +1342,8 @@ void OnlineMode::StartServices() {
     HttpGet(master + "?a=remove&game=bfbc2&port=" + std::to_string(port), body, 3000);
     Announce("master server: this game is off the list");
   });
+#else
+  (void)plan;
 #endif
 }
 

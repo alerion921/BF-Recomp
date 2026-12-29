@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -23,11 +24,10 @@
 #include <vector>
 
 #include <rex/cvar.h>
-#include <rex/filesystem/devices/host_path_device.h>
-#include <rex/filesystem/vfs.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/mount.h>
 #include <rex/logging.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
+
 
 #include "bfbc2_fbrb.h"
 #include "bfbc2_gzip.h"
@@ -49,6 +49,14 @@ constexpr size_t kMaximumMetadataSize = 64 * 1024 * 1024;
 constexpr std::string_view kPackageCacheDirectory = "bfbc2_package_overlays_v1";
 constexpr std::string_view kPackageCacheDevice = "\\Device\\Bfbc2PackageCache";
 constexpr std::string_view kDlcDevice = "\\Device\\Bfbc2Dlc";
+// Title Update 6, where Xenia and the launcher keep title updates (content type 000B0000).
+constexpr std::string_view kTitleUpdateContentPath = "0000000000000000/454108A8/000B0000";
+constexpr std::string_view kTitleUpdateDevice = "\\Device\\Bfbc2TitleUpdate";
+// Its multiplayer program: version 0.0.6.7, entry point 0x83201AC8. The updated Default.xex runs
+// it in place of Multiplayer Update 3's game.xex, and PS Restored's plugin is made for it.
+constexpr std::string_view kTitleUpdateProgram = "game_03.xex";
+constexpr uint32_t kTitleUpdateEntryPoint = 0x83201AC8;
+constexpr uint32_t kTitleUpdateDlcVersion = 3;
 // Marketplace content: <user_data_root>/<xuid>/<title id>/<content type>/<package>/.
 constexpr std::string_view kDlcContentPath = "0000000000000000/454108A8/00000002";
 
@@ -94,6 +102,7 @@ struct PackageAlias {
 struct PackageOverlay {
   std::vector<uint8_t> compressed_metadata;
   std::vector<FbrbArchive> archives;
+  std::vector<uint32_t> padding_before;
   std::string cache_filename;
 };
 
@@ -451,13 +460,35 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
   overlay = {};
   std::vector<FbrbEntry> merged_entries;
   std::unordered_map<std::string, size_t> merged_entry_indices;
-  uint64_t payload_base = 0;
+  // The kit portraits in ondemand_awards are read directly from the file.
+  // Preserve the retail layout (raw data, 4 KiB-aligned header and entries).
+  // The last portrait/resource can end partway through a page, so each DLC
+  // needs its own padding. Keep the streamed audio and level layouts separate.
+  constexpr uint32_t page = 4096;
+  bool direct = true;
+  overlay.archives.reserve(group.targets.size());
   for (auto target = group.targets.rbegin(); target != group.targets.rend(); ++target) {
-    FbrbArchive archive;
+    auto& archive = overlay.archives.emplace_back();
     if (!ReadFbrbArchiveIndex(HostPackagePath(roots, *target), archive, error)) {
       return false;
     }
-    if (payload_base + archive.uncompressed_payload_size > std::numeric_limits<uint32_t>::max()) {
+    direct = direct && !archive.payload_compressed && archive.stored_payload_offset % page == 0 &&
+             !archive.entries.empty() &&
+             std::all_of(archive.entries.begin(), archive.entries.end(), [](const FbrbEntry& entry) {
+               return !entry.active || (entry.resource_type == "XenonTexture" && entry.payload_offset % page == 0);
+             });
+  }
+  uint64_t payload_base = 0;
+  for (const auto& archive : overlay.archives) {
+    if (direct && archive.stored_payload_size < archive.uncompressed_payload_size) {
+      error = "truncated on-demand texture payload: " + archive.path.string();
+      return false;
+    }
+    const uint32_t padding = direct ? uint32_t((page - payload_base % page) % page) : 0;
+    overlay.padding_before.push_back(padding);
+    payload_base += padding;
+    const uint64_t span = direct ? archive.stored_payload_size : archive.uncompressed_payload_size;
+    if (span > std::numeric_limits<uint32_t>::max() || payload_base + span > std::numeric_limits<uint32_t>::max()) {
       error = "package overlay payload exceeds 4 GiB: " + group.source.manifest_path;
       return false;
     }
@@ -481,8 +512,7 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
       }
     }
 
-    payload_base += archive.uncompressed_payload_size;
-    overlay.archives.push_back(std::move(archive));
+    payload_base += span;
   }
 
   std::vector<uint8_t> string_table;
@@ -559,7 +589,7 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
     AppendU32BigEndian(metadata, entry.alternate_size);
     AppendU32BigEndian(metadata, entry.resource_type_offset);
   }
-  metadata.push_back(1);
+  metadata.push_back(direct ? 0 : 1);
   AppendU32BigEndian(metadata, static_cast<uint32_t>(payload_base));
 
   std::string gzip_error;
@@ -569,6 +599,12 @@ bool BuildOverlayPlan(const PackageRoots& roots, const BundleGroup& group,
     return false;
   }
 
+  if (direct) {
+    auto& header = overlay.compressed_metadata;
+    header.resize(header.size() + (page - (8 + header.size()) % page) % page, 0);
+    REXLOG_INFO("[BC2 packages] {}: {} raw texture entries, aligned payload at {:#x}",
+                group.source.relative_path, encoded_entries.size(), 8 + header.size());
+  }
   uint64_t fingerprint = 14695981039346656037ULL;
   HashString(fingerprint, "bfbc2-package-overlay-v1");
   HashString(fingerprint, FoldAsciiCase(group.source.relative_path));
@@ -594,6 +630,7 @@ bool CacheMatches(const std::filesystem::path& path, const PackageOverlay& overl
   }
 
   uint64_t expected_size = 8 + overlay.compressed_metadata.size();
+  for (uint32_t padding : overlay.padding_before) expected_size += padding;
   for (const FbrbArchive& archive : overlay.archives) {
     if (archive.stored_payload_size > std::numeric_limits<uint64_t>::max() - expected_size) {
       error = "package overlay cache size overflows";
@@ -708,8 +745,10 @@ bool MaterializeOverlay(const std::filesystem::path& cache_directory, const Pack
   if (!output) {
     error = "cannot write package overlay metadata";
   }
-  for (const FbrbArchive& archive : overlay.archives) {
-    if (!error.empty() || !CopyStoredPayload(output, archive, error)) {
+  static constexpr std::array<char, 4096> zeros{};
+  for (size_t i = 0; i < overlay.archives.size(); ++i) {
+    if (overlay.padding_before[i]) output.write(zeros.data(), overlay.padding_before[i]);
+    if (!error.empty() || !CopyStoredPayload(output, overlay.archives[i], error)) {
       break;
     }
   }
@@ -921,6 +960,38 @@ bool ReadDlcManifestVersion(const std::filesystem::path& manifest_path, uint32_t
   return executable && version != 0;
 }
 
+// The entry point in an XEX2 file's headers, 0 for none.
+uint32_t ReadXexEntryPoint(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  unsigned char header[0x400] = {};
+  if (!input.read(reinterpret_cast<char*>(header), sizeof(header))) return 0;
+  auto word = [&header](size_t at) {
+    return uint32_t(header[at]) << 24 | uint32_t(header[at + 1]) << 16 | uint32_t(header[at + 2]) << 8 |
+           header[at + 3];
+  };
+  if (std::memcmp(header, "XEX2", 4) != 0) return 0;
+  const uint32_t count = word(0x14);
+  for (uint32_t i = 0; i < count && 0x18 + i * 8 + 8 <= sizeof(header); ++i) {
+    if (word(0x18 + i * 8) == 0x00010100) return word(0x18 + i * 8 + 4);
+  }
+  return 0;
+}
+
+// The folder of an installed Title Update 6 that holds its multiplayer program.
+bool FindTitleUpdateProgram(const std::filesystem::path& user_data_root, std::filesystem::path& folder) {
+  std::error_code filesystem_error;
+  std::filesystem::directory_iterator entries(user_data_root / kTitleUpdateContentPath, filesystem_error);
+  if (filesystem_error) return false;
+  for (const auto& entry : entries) {
+    if (!entry.is_directory(filesystem_error)) continue;
+    if (ReadXexEntryPoint(entry.path() / kTitleUpdateProgram) == kTitleUpdateEntryPoint) {
+      folder = entry.path();
+      return true;
+    }
+  }
+  return false;
+}
+
 // Default.xex mounts every installed package and runs the executable of the one whose manifest has
 // the highest version; that manifest then describes all game data.
 bool FindNewestDlcPackage(const std::filesystem::path& user_data_root,
@@ -958,14 +1029,20 @@ EffectivePackageView::Find(std::string_view logical_path) const {
   return source == sources.end() ? nullptr : &*source;
 }
 
-bool RegisterPackageManifestAliases(rex::Runtime& runtime,
+bool RegisterPackageManifestAliases(rex::filesystem::IFileSystem& file_system,
+                                    const std::filesystem::path& game_root,
+                                    const std::filesystem::path& user_root,
+                                    const std::filesystem::path& cache_root,
+                                    const std::function<bool(std::string_view)>& has_module,
                                     EffectivePackageView *effective_view) {
-  PackageRoots roots{runtime.game_data_root(), {}};
+  PackageRoots roots{game_root, {}};
   std::filesystem::path manifest_path = roots.game_data_root / "package.mft";
   bool dlc = false;
   uint32_t dlc_version = 0;
+  bool title_update = false;
+  std::filesystem::path title_update_root;
   // Default.xex runs the executable of any installed package, so its data must be used too.
-  if (FindNewestDlcPackage(runtime.user_data_root(), roots.dlc_root, dlc_version)) {
+  if (FindNewestDlcPackage(user_root, roots.dlc_root, dlc_version)) {
     dlc = true;
     manifest_path = roots.dlc_root / "package.mft";
     const auto known = std::find_if(
@@ -978,8 +1055,21 @@ bool RegisterPackageManifestAliases(rex::Runtime& runtime,
     }
     char variant[32];
     std::snprintf(variant, sizeof(variant), "game.xex#%08x", known->entry_point);
-    auto* kernel_state = runtime.kernel_state();
-    if (!kernel_state || !kernel_state->FindRecompiledModule(variant)) {
+    // With Title Update 6 the game runs its program instead, if this build translated it.
+    if (dlc_version == kTitleUpdateDlcVersion &&
+        FindTitleUpdateProgram(user_root, title_update_root)) {
+      char updated[32];
+      std::snprintf(updated, sizeof(updated), "game.xex#%08x", kTitleUpdateEntryPoint);
+      if (has_module && has_module(updated)) {
+        std::memcpy(variant, updated, sizeof(variant));
+        title_update = true;
+      } else {
+        REXLOG_WARN("Title Update 6 is installed at '{}', but this build translated Update "
+                    "3's own game.xex: running that one. Build DLC support again to use the update.",
+                    title_update_root.string());
+      }
+    }
+    if (!has_module || !has_module(variant)) {
       REXLOG_ERROR(
           "Downloadable content package version {} at '{}' runs its own game.xex, but this "
           "build has no recompiled '{}'. Build DLC support in the launcher, or disable the "
@@ -1004,37 +1094,45 @@ bool RegisterPackageManifestAliases(rex::Runtime& runtime,
   size_t physical_source_count = 0;
   size_t overlay_count = 0;
   size_t partial_source_count = 0;
-  const std::filesystem::path cache_directory = runtime.cache_root() / kPackageCacheDirectory;
+  const std::filesystem::path cache_directory = cache_root / kPackageCacheDirectory;
   if (!PlanAliases(roots, groups, dlc, aliases, effective_sources, cache_directory,
                    physical_source_count, overlay_count, partial_source_count, error)) {
     REXLOG_ERROR("Cannot use BFBC2 package manifest '{}': {}", manifest_path.string(), error);
     return false;
   }
 
-  auto* file_system = runtime.file_system();
-  if (!file_system) {
-    REXLOG_ERROR("Cannot register BFBC2 package aliases without a VFS");
-    return false;
-  }
-  if (overlay_count != 0) {
-    auto cache_device = std::make_unique<rex::filesystem::HostPathDevice>(kPackageCacheDevice,
-                                                                          cache_directory, true);
-    if (!cache_device->Initialize() || !file_system->RegisterDevice(std::move(cache_device))) {
-      REXLOG_ERROR("Cannot mount BFBC2 package overlay cache '{}'", cache_directory.string());
-      return false;
+  auto mount_host = [&](std::string_view path, const std::filesystem::path& source) {
+    rex::filesystem::MountEntry entry;
+    entry.path = path;
+    entry.source = source;
+    entry.type = rex::filesystem::ProviderType::kHostDirectory;
+    auto result = file_system.Mount(entry);
+    if (!result) REXLOG_ERROR("Cannot mount '{}': {}", source.string(), result.error().GetDescription());
+    return result.has_value();
+  };
+  if (overlay_count != 0 && !mount_host(kPackageCacheDevice, cache_directory)) return false;
+  if (dlc && !mount_host(kDlcDevice, roots.dlc_root)) return false;
+  if (title_update) {
+    if (!mount_host(kTitleUpdateDevice, title_update_root)) return false;
+    // Default.xex loads the package's program from its content drive, DLC%08X:. Links win over the
+    // drive, longest first, so only that one file comes from the update.
+    const std::string program = std::string(kTitleUpdateDevice) + "\\" + std::string(kTitleUpdateProgram);
+    for (uint32_t drive = 0; drive < 16; ++drive) {
+      char link[32];
+      std::snprintf(link, sizeof(link), "DLC%08X:\\game.xex", drive);
+      auto result = file_system.Link(link, program);
+      if (!result) {
+        REXLOG_ERROR("Cannot send '{}' to Title Update 6: {}", link, result.error().GetDescription());
+        return false;
+      }
     }
-  }
-  if (dlc) {
-    auto dlc_device =
-        std::make_unique<rex::filesystem::HostPathDevice>(kDlcDevice, roots.dlc_root, true);
-    if (!dlc_device->Initialize() || !file_system->RegisterDevice(std::move(dlc_device))) {
-      REXLOG_ERROR("Cannot mount BFBC2 downloadable content '{}'", roots.dlc_root.string());
-      return false;
-    }
+    REXLOG_INFO("Title Update 6: the multiplayer program is '{}' (game_03.xex, version 0.0.6.7)",
+                (title_update_root / kTitleUpdateProgram).string());
   }
   for (const PackageAlias& alias : aliases) {
-    if (!file_system->RegisterSymbolicLink(alias.source, alias.target)) {
-      REXLOG_ERROR("Cannot register BFBC2 package alias '{}' -> '{}'", alias.source, alias.target);
+    auto result = file_system.Link(alias.source, alias.target);
+    if (!result) {
+      REXLOG_ERROR("Cannot register BFBC2 package alias '{}' -> '{}': {}", alias.source, alias.target, result.error().GetDescription());
       return false;
     }
   }
@@ -1052,9 +1150,18 @@ bool RegisterPackageManifestAliases(rex::Runtime& runtime,
     HashU64(effective_revision, source.revision);
   }
   if (effective_view) {
+    for (size_t i = 0; i < groups.size(); ++i) {
+      if (!FoldAsciiCase(groups[i].source.relative_path).ends_with("/level-00.fbrb")) continue;
+      for (const PackagePath& target : groups[i].targets) {
+        effective_sources[i].level_targets.push_back(HostPackagePath(roots, target));
+      }
+    }
     effective_view->revision = effective_revision;
     effective_view->sources = std::move(effective_sources);
     effective_view->dlc_version = dlc_version;
+    effective_view->title_update = title_update;
+    effective_view->manifest_path = manifest_path;
+    effective_view->manifest_dlc = dlc;
   }
 
   REXLOG_INFO(

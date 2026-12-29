@@ -1,9 +1,15 @@
 # bfbc2_recomp - ReXGlue Recompiled Project
 #
-# SDK boilerplate lives in generated/rexglue.cmake.
+# ReXGlue 0.15 loads the generated module registry through rexglue_project.
 
 cmake_minimum_required(VERSION 3.25)
 project(bfbc2_recomp LANGUAGES CXX)
+
+# The linker map of every module (the functions' addresses): bfbc2_profile names samples as module+offset, the
+# maps give their functions (no PDBs are written).
+if(WIN32)
+    add_link_options("LINKER:/MAP")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,82 +19,111 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
     add_compile_options(-msse4.1)
 endif()
 
-# ReXGlue ships compiled CAS and FSR 1 shaders. Its public presenter types
-# depend on this define, so set it for the SDK and all its consumers.
-if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_easu_ps.h")
-    add_compile_definitions(REX_HAS_FIDELITYFX_SDK=1)
-endif()
-if(WIN32 AND REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/graphics/vulkan/scene_fx.cpp")
-    set(BC2_REFERENCE "${CMAKE_CURRENT_SOURCE_DIR}/../bf1943-recomp")
-    set(BC2_FFX "${BC2_REFERENCE}/thirdparty/fidelityfx")
-    set(BC2_NGX "${BC2_REFERENCE}/thirdparty/dlss")
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    set(BC2_FFX_FG "${BC2_REFERENCE}/thirdparty/fidelityfx_fg")
-    execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${BC2_REFERENCE}/tools/fetch_fsr3fg.py"
-        --to "${BC2_FFX_FG}" RESULT_VARIABLE bc2_fsr_fg_result)
-    if(NOT bc2_fsr_fg_result EQUAL 0)
-        message(WARNING "FSR 3 frame generation SDK unavailable. Continuing with ordinary presentation.")
-        set(BC2_FFX_FG "")
-    endif()
-    if(NOT BC2_VK_HEADERS)
-        # Standalone builds use the same offline compiler as Install & Build.
-        set(BC2_VK_HEADERS "${CMAKE_CURRENT_BINARY_DIR}/bc2_vk_shaders")
-        execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${BC2_REFERENCE}/tools/build_xenia_shaders.py"
-            "${REXSDK_DIR}/src/graphics/vulkan/bc2" "${BC2_VK_HEADERS}" COMMAND_ERROR_IS_FATAL ANY)
-    endif()
-    if(NOT EXISTS "${BC2_NGX}/lib/nvsdk_ngx_d.lib" OR NOT EXISTS "${BC2_NGX}/bin/nvngx_dlss.dll"
-       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_vk.h"
-       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_vk.h"
-       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_d3d.h"
-       OR NOT EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_d3d.h")
-        execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${BC2_REFERENCE}/tools/fetch_dlss.py"
-            RESULT_VARIABLE bc2_ngx_result)
-        if(NOT bc2_ngx_result EQUAL 0)
-            message(WARNING "NVIDIA SDK download failed. Continuing without DLSS.")
-            set(BC2_NGX "")
-        endif()
-    endif()
-    if(BC2_NGX)
-        # Use the pinned Streamline archive only for the NGX DLSS-G
-        # feature DLL for both APIs. ReXGlue owns presentation and needs no interposer.
-        set(BC2_FG_DIR "${CMAKE_CURRENT_BINARY_DIR}/bc2_ngx")
-        execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fetch_bc2_dlssg.py"
-            --to "${BC2_FG_DIR}" RESULT_VARIABLE bc2_fg_result)
-        if(NOT bc2_fg_result EQUAL 0)
-            message(WARNING "DLSS Frame Generation runtime unavailable. Real frames remain available.")
-            set(BC2_FG_DIR "")
-        endif()
+# ReXGlue 0.15 SDK integration
+set(REXSDK_VERSION "" CACHE STRING "Override SDK version")
+set(REXSDK_DIR "" CACHE PATH "Path to rexglue-sdk source tree")
+
+if(REXSDK_DIR)
+    add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
+else()
+    if(REXSDK_VERSION)
+        find_package(rexglue ${REXSDK_VERSION} EXACT REQUIRED CONFIG)
+    else()
+        find_package(rexglue 0.15.0 REQUIRED CONFIG)
     endif()
 endif()
-include(generated/rexglue.cmake)
-if(WIN32 AND TARGET rexgraphics AND BC2_FFX AND BC2_VK_HEADERS)
-    # FidelityFX's loader checks _WINDOWS, which clang++ doesn't define
-    # automatically. Without it ffxLoadFunctions compiles to an empty body.
-    set_property(SOURCE "${REXSDK_DIR}/src/graphics/vulkan/bf_fsr3.cpp"
-        TARGET_DIRECTORY rexgraphics APPEND PROPERTY COMPILE_DEFINITIONS _WINDOWS=1)
+
+rexglue_project(bfbc2_recomp OUTPUT_DIR generated/default)
+if(WIN32)
+    add_subdirectory(third_party/native_x_renderer)
+endif()
+# Which multiplayer program the launcher's DLC support step translated (game.xex#<entry point>):
+# Multiplayer Update 3's game.xex (83200e28) or Title Update 6's game_03.xex (83201ac8).
+set(BC2_DLC_ENTRY "")
+if(TARGET bfbc2_recomp_GameDlc)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/module_registry.cpp"
+         BC2_DLC_LINES REGEX "game[.]xex#[a-fA-F0-9]+")
+    string(REGEX MATCH "game[.]xex#[a-fA-F0-9]+" BC2_DLC_VARIANT "${BC2_DLC_LINES}")
+    string(REPLACE "game.xex#" "" BC2_DLC_ENTRY "${BC2_DLC_VARIANT}")
+    string(TOLOWER "${BC2_DLC_ENTRY}" BC2_DLC_ENTRY)
+endif()
+# The DLC program's functions that the C++ names, per program.
+if(BC2_DLC_ENTRY STREQUAL "83201ac8")
+    set(BC2_DLC_SET_EFFECT_TRANSFORM 82C720A0)
+    set(BC2_DLC_DRAW_SUBMIT 82F125C8)
+else()
+    set(BC2_DLC_SET_EFFECT_TRANSFORM 82C71B28)
+    set(BC2_DLC_DRAW_SUBMIT 82F118B8)
 endif()
 
 if(TARGET bfbc2_recomp_GameDlc)
     target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_connect_name.cpp)
 endif()
+# PS Restored's plugin: its patches of Title Update 6's game_03.xex (config/dlc/83201ac8.toml), and
+# the plugin itself when the launcher's DLC support step added it (game/plugins/PsRestored.xex).
+if(TARGET bfbc2_recomp_GameDlc AND BC2_DLC_ENTRY STREQUAL "83201ac8")
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_psrestored_hooks.cpp)
+    # Particles stepped with the ticks (BF1943 Reborn's bf_effects_tick): Title Update 6's addresses.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effects_tick.cpp)
+    # Blood on hits: the game's own effects, redder and larger or none.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_blood.cpp)
+    # The search for the next job, which the game asks for all the time.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_job_scan.cpp)
+    # Room for maps with more objects than BFBC2's own (Battlefield 3's).
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_big_maps.cpp)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_occlusion.cpp)
+    # The search for the visible objects, which the game's main thread waits for.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_cull.cpp)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_effect_pool.cpp)
+    # What the game takes for granted of its own levels and a converted map can lack.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_map_guards.cpp)
+    # Sounds that ask XAudio2 for what is no number.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_sound_guards.cpp)
+    # Room in the console's 512 MB for textures and shadow maps when a level fills them.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_graphics_memory.cpp)
+    target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_TU6_EFFECTS=1)
+    # The game's menus with the keyboard and mouse, and what the PC menus read of them.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_game_ui.cpp src/bfbc2_game_pages.cpp src/bfbc2_game_hud.cpp)
+    # The game's own server for hosted matches, and as a program of its own (--bfbc2.server=true).
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_server.cpp)
+    # Computer players in those matches; how they find their way is Project Phoenix' (third_party/phoenix).
+    enable_language(C)
+    add_library(bfbc2_walking STATIC third_party/phoenix/nav.c)
+    set_target_properties(bfbc2_walking PROPERTIES C_STANDARD 11)
+    target_compile_options(bfbc2_walking PRIVATE -w)
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_bots.cpp)
+    target_link_libraries(bfbc2_recomp_GameDlc PRIVATE bfbc2_walking)
+    # A player's own server at 60 steps a second.
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_tick_rate.cpp)
+    # Ranks and unlocks from the points of hosted matches (host only).
+    target_sources(bfbc2_recomp_GameDlc PRIVATE src/bfbc2_progression.cpp)
+endif()
 
 # Only the gameplay modules contain the frame timing and soldier aim hooks.
 foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
     if(TARGET ${module})
-        if(WIN32 AND BC2_FFX AND BC2_VK_HEADERS AND REXGLUE_USE_VULKAN
-           AND EXISTS "${REXSDK_DIR}/include/rex/ui/bc2_video.h")
-            target_compile_definitions(${module} PRIVATE BFBC2_VULKAN_PACING=1)
-            if(REXGLUE_USE_D3D12 AND BC2_NGX AND EXISTS "${BC2_NGX}/include/nvsdk_ngx_helpers_dlssg_d3d.h"
-               AND EXISTS "${REXSDK_DIR}/src/graphics/d3d12/bc2_temporal.cpp")
-                target_compile_definitions(${module} PRIVATE BFBC2_DX_PACING=1)
-            endif()
-        endif()
         target_sources(${module} PRIVATE
             src/bfbc2_frame_timing.cpp
             src/bfbc2_mouse_look.cpp
+            src/bfbc2_smooth_view.cpp
+            src/bfbc2_smooth_objects.cpp
+            src/bfbc2_ui_clock.cpp
+            src/bfbc2_effect_frames.cpp
+            src/bfbc2_fov.cpp
+            src/bfbc2_camera_shake.cpp
+            src/bfbc2_vehicle_input.cpp
+            src/bfbc2_weather.cpp
+            src/bfbc2_precipitation.cpp
         )
     endif()
 endforeach()
+# The function that places an effect (bfbc2_smooth_objects.cpp), in each module.
+if(TARGET bfbc2_recomp_Game)
+    target_compile_definitions(bfbc2_recomp_Game PRIVATE BFBC2_SET_EFFECT_TRANSFORM=82CCF4F0)
+endif()
+if(TARGET bfbc2_recomp_GameDlc)
+    target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_SET_EFFECT_TRANSFORM=${BC2_DLC_SET_EFFECT_TRANSFORM})
+endif()
 
 # Older launcher builds and their CMake caches explicitly select ReGPU.
 # Keep its sources available, but exclude it from BC2's ReXGlue build.
@@ -115,25 +150,47 @@ else()
 endif()
 set_source_files_properties(src/bfbc2_gzip.cpp PROPERTIES INCLUDE_DIRECTORIES "${BFBC2_MINIZ_DIR}")
 
+# ReXGlue 0.15 owns the guest GPU. The 0.8-only native renderer,
+# survey/capture observers and synthetic gameplay-test hooks require a
+# separate port. None are used by the normal guest renderer.
 set(BFBC2_RECOMP_SOURCES
-    src/bfbc2_draw_coverage.cpp
-    src/bfbc2_frame_capture.cpp
+    src/bfbc2_bink.cpp
+    src/bfbc2_crosshair.cpp
+    src/bfbc2_form.cpp
+    src/bfbc2_fps_view.cpp
     src/bfbc2_frontend_settings.cpp
-    src/bfbc2_gameplay_test.cpp
+    src/bfbc2_game_font.cpp
+    src/bfbc2_game_images.cpp
+    src/bfbc2_level_movie.cpp
+    src/bfbc2_game_text.cpp
+    src/bfbc2_host.cpp
+    src/bfbc2_armory.cpp
+    src/bfbc2_hud_view.cpp
+    src/bfbc2_icon_atlas.cpp
+    src/bfbc2_compass.cpp
+    src/bfbc2_icons.cpp
+    src/bfbc2_install.cpp
+    src/bfbc2_standard_settings.cpp
+    src/bfbc2_keybinds.cpp
     src/bfbc2_live_settings.cpp
-    src/bfbc2_measurement_digest.cpp
-    src/bfbc2_measurement_report.cpp
-    src/bfbc2_native_content.cpp
-    src/bfbc2_native_renderer.cpp
+    src/bfbc2_net_list.cpp
+    src/bfbc2_news.cpp
     src/bfbc2_online.cpp
+    src/bfbc2_map_packs.cpp
+    src/bfbc2_menu_stage.cpp
+    src/bfbc2_options_screen.cpp
+    src/bfbc2_page_view.cpp
     src/bfbc2_package_manifest.cpp
-    src/bfbc2_pass_census.cpp
+    src/bfbc2_pc_pages.cpp
+    src/bfbc2_pc_text.cpp
+    src/bfbc2_pc_ui.cpp
     src/bfbc2_regpu_settings.cpp
-    src/bfbc2_scene_snapshot.cpp
+    src/bfbc2_sharp_text.cpp
+    src/bfbc2_sight_atlas.cpp
+    src/bfbc2_profiler.cpp
     src/bfbc2_settings_dialog.cpp
-    src/bfbc2_static_scene.cpp
-    src/bfbc2_survey.cpp
-    src/bfbc2_xenos_camera.cpp
+    src/bfbc2_shader_archives.cpp
+    src/bfbc2_start_menu.cpp
     src/main.cpp
 )
 if(WIN32)
@@ -148,12 +205,86 @@ endif()
 
 rexglue_setup_target(bfbc2_recomp)
 target_link_libraries(bfbc2_recomp PRIVATE bfbc2_formats)
+if(WIN32)
+    # The icon (made from BFBC2.png). SDL gives the window the program's first icon.
+    configure_file(src/bfbc2.rc.in "${CMAKE_CURRENT_BINARY_DIR}/bfbc2.rc" @ONLY)
+    target_sources(bfbc2_recomp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/bfbc2.rc")
+    target_link_libraries(bfbc2_recomp PRIVATE windowscodecs ole32)
+endif()
+
+# The game's files' page (bfbc2_install.cpp) tells by these whether a player's programs are the ones that this build was
+# made from: the section digests that the translated code has with it.
+foreach(_bc2_program IN ITEMS default game splash gamedlc psrestored)
+    set(_bc2_init "${CMAKE_CURRENT_SOURCE_DIR}/generated/${_bc2_program}/bfbc2_recomp_init.cpp")
+    if(NOT EXISTS "${_bc2_init}")
+        continue()
+    endif()
+    file(STRINGS "${_bc2_init}" _bc2_digest REGEX "section_digest = " LIMIT_COUNT 1)
+    string(REGEX MATCHALL "0x[0-9A-Fa-f][0-9A-Fa-f]" _bc2_digest "${_bc2_digest}")
+    list(JOIN _bc2_digest "" _bc2_digest)
+    string(REPLACE "0x" "" _bc2_digest "${_bc2_digest}")
+    string(TOUPPER "${_bc2_digest}" _bc2_digest)
+    string(TOUPPER "${_bc2_program}" _bc2_name)
+    if(_bc2_name STREQUAL "GAMEDLC")
+        set(_bc2_name "DLC")
+    elseif(_bc2_name STREQUAL "PSRESTORED")
+        set(_bc2_name "PLUGIN")
+    endif()
+    set_property(SOURCE src/bfbc2_install.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        "BFBC2_DIGEST_${_bc2_name}=\"${_bc2_digest}\"")
+endforeach()
+if(TARGET native_x_renderer)
+    target_sources(bfbc2_recomp PRIVATE src/native_x_renderer_bfbc2.cpp)
+    set_source_files_properties(src/native_x_renderer_bfbc2.cpp PROPERTIES OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/454108A8.pipelines.list")
+    target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_HAS_NATIVE_X_RENDERER=1)
+    target_link_libraries(bfbc2_recomp PRIVATE native_x_renderer)
+    if(TARGET bfbc2_recomp_Game)
+        target_sources(bfbc2_recomp_Game PRIVATE
+            src/native_x_renderer_bfbc2_hooks.cpp
+            src/native_x_renderer_bfbc2_engine.cpp
+        )
+        target_include_directories(bfbc2_recomp_Game PRIVATE src)
+        target_compile_definitions(bfbc2_recomp_Game PRIVATE BFBC2_HAS_NATIVE_X_RENDERER=1)
+    endif()
+    foreach(_bc2_module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc bfbc2_recomp_Splash)
+        if(TARGET ${_bc2_module})
+            target_link_libraries(${_bc2_module} PRIVATE native_x_renderer)
+        endif()
+    endforeach()
+    if(TARGET bfbc2_recomp_GameDlc)
+        target_sources(bfbc2_recomp_GameDlc PRIVATE
+            src/native_x_renderer_bfbc2_dlc_hooks.cpp
+            src/native_x_renderer_bfbc2_dlc_engine.cpp
+        )
+        target_compile_definitions(bfbc2_recomp_GameDlc PRIVATE BFBC2_DLC_DRAW_SUBMIT=${BC2_DLC_DRAW_SUBMIT})
+    endif()
+    if(TARGET bfbc2_recomp_Splash)
+        target_sources(bfbc2_recomp_Splash PRIVATE src/native_x_renderer_bfbc2_splash_hooks.cpp)
+    endif()
+    native_x_renderer_copy_runtime(bfbc2_recomp)
+    add_custom_command(TARGET bfbc2_recomp POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:native_x_renderer>" "$<TARGET_FILE_DIR:bfbc2_recomp>"
+        COMMENT "Copying native_x_renderer.dll beside bfbc2_recomp"
+        VERBATIM
+    )
+endif()
+if(TARGET bfbc2_recomp_GameDlc)
+    target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_DLC_ENTRY="${BC2_DLC_ENTRY}")
+endif()
+# The main program loads PS Restored's plugin only when this build translated it.
+if(TARGET bfbc2_recomp_PsRestored)
+    target_compile_definitions(bfbc2_recomp PRIVATE BFBC2_HAS_PSRESTORED=1)
+    # The plugin's own hooks: instructions the runtime does not implement (config/plugins/psrestored.toml).
+    target_sources(bfbc2_recomp_PsRestored PRIVATE src/bfbc2_psrestored_plugin.cpp)
+endif()
 
 # The launcher links "game" to the selected disc and keeps extracted DLC
 # alongside userdata. Index those packages at install time, never on Play.
 set(BFBC2_INSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Games/bfbc2" CACHE PATH
     "BC2 installation containing dlc and userdata")
-if(WIN32 AND IS_DIRECTORY "${BFBC2_INSTALL_DIR}" AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/game/dist/xenon")
+if(WIN32 AND TARGET rexgpu-xenos-d3d12 AND IS_DIRECTORY "${BFBC2_INSTALL_DIR}" AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/game/dist/xenon")
     add_executable(bfbc2_dx_index tools/bfbc2_dx_index.cpp)
     set_target_properties(bfbc2_dx_index PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tools")
     target_link_libraries(bfbc2_dx_index PRIVATE bfbc2_formats)
@@ -169,28 +300,7 @@ if(WIN32 AND IS_DIRECTORY "${BFBC2_INSTALL_DIR}" AND IS_DIRECTORY "${CMAKE_CURRE
         VERBATIM)
 endif()
 
-if(TARGET rexgraphics AND BC2_VK_HEADERS AND BC2_FFX)
-    if(BC2_NGX)
-        target_link_libraries(rexruntime PRIVATE "${BC2_NGX}/lib/nvsdk_ngx_d.lib")
-    endif()
-    set(bc2_temporal_dlls "")
-    foreach(runtime IN ITEMS "${BC2_NGX}/bin/nvngx_dlss.dll"
-            "${BC2_FG_DIR}/bin/nvngx_dlssg.dll"
-            "${BC2_FFX_FG}/bin/amd_fidelityfx_framegeneration_vk.dll"
-            "${BC2_FFX}/bin/amd_fidelityfx_loader_vk.dll" "${BC2_FFX}/bin/amd_fidelityfx_upscaler_vk.dll")
-        if(NOT runtime MATCHES "^/bin/" AND EXISTS "${runtime}")
-            list(APPEND bc2_temporal_dlls "${runtime}")
-        endif()
-    endforeach()
-    # Retry missing runtime copies even when the executable is up to date.
-    if(bc2_temporal_dlls)
-        add_custom_target(bfbc2_temporal_runtime
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:bfbc2_recomp>"
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${bc2_temporal_dlls} "$<TARGET_FILE_DIR:bfbc2_recomp>"
-            VERBATIM)
-        add_dependencies(bfbc2_recomp bfbc2_temporal_runtime)
-    endif()
-endif()
+include(cmake/bc2_graphics.cmake)
 
 # RecompLauncher reads recomplauncher.json from beside the executable, so every
 # build folder (and any release packaged from it) carries the current copy.
@@ -202,7 +312,7 @@ add_custom_target(bfbc2_recomplauncher_manifest ALL
     VERBATIM
 )
 if(WIN32)
-    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp)
+    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt dbghelp gdi32 user32 winmm ole32 shell32 uuid)
 endif()
 
 if(BFBC2_ENABLE_REGPU)
@@ -274,7 +384,7 @@ add_executable(bfbc2_measurement_digest_test EXCLUDE_FROM_ALL
     src/bfbc2_measurement_report.cpp
 )
 target_include_directories(bfbc2_measurement_digest_test PRIVATE src)
-target_link_libraries(bfbc2_measurement_digest_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_measurement_digest_test PRIVATE rex::sdk)
 if(WIN32)
     target_sources(bfbc2_measurement_digest_test PRIVATE src/bfbc2_host_diagnostics.cpp)
     target_link_libraries(bfbc2_measurement_digest_test PRIVATE dxgi)
@@ -298,7 +408,7 @@ add_executable(bfbc2_frontend_settings_test EXCLUDE_FROM_ALL
     src/bfbc2_frontend_settings.cpp
 )
 target_include_directories(bfbc2_frontend_settings_test PRIVATE src)
-target_link_libraries(bfbc2_frontend_settings_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_frontend_settings_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_native_renderer_test EXCLUDE_FROM_ALL tests/bfbc2_native_renderer_test.cpp)
 target_include_directories(bfbc2_native_renderer_test PRIVATE src)
@@ -362,11 +472,11 @@ add_executable(bfbc2_guest_memory_test EXCLUDE_FROM_ALL tests/bfbc2_guest_memory
 target_include_directories(bfbc2_guest_memory_test PRIVATE src)
 
 add_executable(bfbc2_synthetic_input_test EXCLUDE_FROM_ALL tests/bfbc2_synthetic_input_test.cpp)
-target_link_libraries(bfbc2_synthetic_input_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_synthetic_input_test PRIVATE rex::sdk)
 target_include_directories(bfbc2_synthetic_input_test PRIVATE src)
 
 add_executable(bfbc2_mnk_input_test EXCLUDE_FROM_ALL tests/bfbc2_mnk_input_test.cpp)
-target_link_libraries(bfbc2_mnk_input_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_mnk_input_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_launcher_config_test EXCLUDE_FROM_ALL
     tests/bfbc2_launcher_config_test.cpp
@@ -380,7 +490,7 @@ add_executable(bfbc2_live_settings_test EXCLUDE_FROM_ALL
     src/bfbc2_live_settings.cpp
 )
 target_include_directories(bfbc2_live_settings_test PRIVATE src)
-target_link_libraries(bfbc2_live_settings_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_live_settings_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_storage_result_lookup_test EXCLUDE_FROM_ALL
     tests/bfbc2_storage_result_lookup_test.cpp
@@ -388,48 +498,42 @@ add_executable(bfbc2_storage_result_lookup_test EXCLUDE_FROM_ALL
 target_include_directories(bfbc2_storage_result_lookup_test PRIVATE src)
 
 add_executable(bfbc2_ppc_fpscr_test EXCLUDE_FROM_ALL tests/bfbc2_ppc_fpscr_test.cpp)
-target_link_libraries(bfbc2_ppc_fpscr_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_ppc_fpscr_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_thread_fpscr_test EXCLUDE_FROM_ALL tests/bfbc2_thread_fpscr_test.cpp)
-target_link_libraries(bfbc2_thread_fpscr_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_thread_fpscr_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_shared_memory_test EXCLUDE_FROM_ALL tests/bfbc2_shared_memory_test.cpp)
-target_link_libraries(bfbc2_shared_memory_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_shared_memory_test PRIVATE rex::sdk)
 if(WIN32)
-    set_property(TARGET bfbc2_shared_memory_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_shared_memory_test POST_BUILD
+
+add_custom_command(TARGET bfbc2_shared_memory_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_shared_memory_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_shared_memory_test>;$<TARGET_FILE_DIR:bfbc2_shared_memory_test>>"
         COMMAND_EXPAND_LISTS
     )
 endif()
 
 add_executable(bfbc2_readback_policy_test EXCLUDE_FROM_ALL tests/bfbc2_readback_policy_test.cpp)
-target_link_libraries(bfbc2_readback_policy_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_readback_policy_test PRIVATE rex::sdk)
 
 add_executable(bfbc2_texture_override_test EXCLUDE_FROM_ALL tests/bfbc2_texture_override_test.cpp)
-target_link_libraries(bfbc2_texture_override_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_texture_override_test PRIVATE rex::sdk)
 if(WIN32)
-    set_property(TARGET bfbc2_texture_override_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_texture_override_test POST_BUILD
+
+add_custom_command(TARGET bfbc2_texture_override_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_texture_override_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_texture_override_test>;$<TARGET_FILE_DIR:bfbc2_texture_override_test>>"
         COMMAND_EXPAND_LISTS
     )
 endif()
 
 add_executable(bfbc2_texture_invalidation_test EXCLUDE_FROM_ALL tests/bfbc2_texture_invalidation_test.cpp)
-target_link_libraries(bfbc2_texture_invalidation_test PRIVATE rex::runtime)
+target_link_libraries(bfbc2_texture_invalidation_test PRIVATE rex::sdk)
 if(TARGET xxHash::xxhash)
     target_link_libraries(bfbc2_texture_invalidation_test PRIVATE xxHash::xxhash)
 endif()
 if(WIN32)
-    set_property(TARGET bfbc2_texture_invalidation_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_texture_invalidation_test POST_BUILD
+
+add_custom_command(TARGET bfbc2_texture_invalidation_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_texture_invalidation_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_texture_invalidation_test>;$<TARGET_FILE_DIR:bfbc2_texture_invalidation_test>>"
         COMMAND_EXPAND_LISTS
     )
@@ -437,15 +541,15 @@ endif()
 
 if(WIN32)
     add_executable(bfbc2_d3d12_fence_test EXCLUDE_FROM_ALL tests/bfbc2_d3d12_fence_test.cpp)
-    target_link_libraries(bfbc2_d3d12_fence_test PRIVATE rex::runtime d3d12 dxgi)
+    target_link_libraries(bfbc2_d3d12_fence_test PRIVATE rex::sdk d3d12 dxgi)
 
     add_executable(bfbc2_d3d12_texture_override_test EXCLUDE_FROM_ALL tests/bfbc2_d3d12_texture_override_test.cpp)
-    target_link_libraries(bfbc2_d3d12_texture_override_test PRIVATE rex::runtime d3d12 dxgi d3dcompiler)
-    set_property(TARGET bfbc2_d3d12_texture_override_test APPEND PROPERTY
-        LINK_DEPENDS "$<TARGET_FILE:rex::runtime>"
-    )
-    add_custom_command(TARGET bfbc2_d3d12_texture_override_test POST_BUILD
+    target_link_libraries(bfbc2_d3d12_texture_override_test PRIVATE rex::sdk d3d12 dxgi d3dcompiler)
+
+add_custom_command(TARGET bfbc2_d3d12_texture_override_test POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:bfbc2_d3d12_texture_override_test>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:bfbc2_d3d12_texture_override_test>;$<TARGET_FILE_DIR:bfbc2_d3d12_texture_override_test>>"
         COMMAND_EXPAND_LISTS
     )
 endif()
+
+

@@ -7,7 +7,7 @@ namespace bfbc2 {
 
 struct LauncherSettings {
   std::filesystem::path game_data_root;
-  std::string gpu_backend = "vulkan";
+  std::string gpu_backend = "auto";
   std::string resolution = "720p";
   int resolution_scale = 2;
   int anisotropic_override = -1;

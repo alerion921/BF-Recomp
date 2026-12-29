@@ -1,0 +1,27 @@
+diff --git a/src/filesystem/file_system.cpp b/src/filesystem/file_system.cpp
+--- a/src/filesystem/file_system.cpp
++++ b/src/filesystem/file_system.cpp
+@@ -191,7 +191,12 @@
+   } else {
+     const auto target = ResolveMount(path, false);
+     const bool mount_root = target && string::utf8_split_path(target->relative).empty();
+-    if (!base.empty() && !mount_root) {
++    // BC2 aliases individual .fbrb files to another mount. Check the
++    // backing in the resolved node's own provider, never the disc folder.
++    if (auto resolved = ResolveNode(path)) {
++      node = *resolved;
++      parent = node->GetParent();
++    } else if (!base.empty() && !mount_root) {
+       auto resolved_parent = ResolveNode(base);
+       if (!resolved_parent) {
+         const bool missing = CodeOf(resolved_parent.error()) == FileSystemError::kNotFound;
+@@ -201,9 +206,6 @@
+       if (!parent->IsDirectory()) {
+         return path_not_found();
+       }
+-    }
+-    if (auto resolved = ResolveNode(path)) {
+-      node = *resolved;
+     }
+   }
+ 

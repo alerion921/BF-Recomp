@@ -1,0 +1,125 @@
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.h b/src/gpu/xenos/d3d12/pipeline_cache.h
+--- a/src/gpu/xenos/d3d12/pipeline_cache.h
++++ b/src/gpu/xenos/d3d12/pipeline_cache.h
+@@ -249,6 +249,10 @@
+     PipelineDescription description;
+   });
+ 
++  void AppendMapPipelines(const std::filesystem::path&, std::vector<PipelineStoredDescription>&, size_t);
++  void RecordBc2Pipeline(u64, const PipelineDescription&);
++  size_t map_hits_ = 0;
++
+   struct PipelineRuntimeDescription {
+     ID3D12RootSignature* root_signature;
+     D3D12Shader::D3D12Translation* vertex_shader;
+@@ -375,6 +379,7 @@
+   std::vector<u8> depth_only_pixel_shader_;
+ 
+   struct Pipeline {
++    bool predicted = false;
+     /** Null if creation failed. */
+     std::atomic<ID3D12PipelineState*> state{nullptr};
+     std::atomic<ID3D12RootSignature*> root_signature{nullptr};
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+--- a/src/gpu/xenos/d3d12/pipeline_cache.cpp
++++ b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+@@ -22,6 +22,9 @@
+ #include <cmath>
+ #include <cstring>
+ #include <deque>
++#include <fstream>
++#include <map>
++#include "bfbc2_settings_access.h"
+ #include <mutex>
+ #include <set>
+ #include <system_error>
+@@ -216,6 +219,8 @@
+   gpu::d3d12::objects::ReleaseAndNull(dxc_utils_);
+   gpu::d3d12::objects::ReleaseAndNull(dxbc_converter_);
+ }
++
++#include "bc2_map_warmup.inc"
+ 
+ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_root, u32 title_id,
+                                             bool blocking) {
+@@ -496,6 +501,16 @@
+                                 sizeof(shader_storage_file_header));
+   }
+ 
++  const size_t recorded_count = pipeline_stored_descriptions.size();
++  map_hits_ = 0;
++  if (title_id == 0x454108A8 && recorded_count && !edram_rov_used &&
++      !creation_threads_.empty() && !command_processor_.GetXenosSettings().async_shader_compilation.Get()) {
++    const auto budget = bfbc2::ReadSetting<int32_t>("bfbc2.bfbc2_dx_map_warmup", 0);
++    if (budget > 0)
++      AppendMapPipelines(shader_storage_root / "bc2-pairs.bin", pipeline_stored_descriptions,
++                         size_t(std::min<int32_t>(budget, 1024)));
++  }
++  const bool warming = pipeline_stored_descriptions.size() > recorded_count;
+   if (!pipeline_stored_descriptions.empty()) {
+     u64 pipeline_creation_start = rex::Clock::GetHostTickCount();
+ 
+@@ -597,6 +612,8 @@
+ 
+       auto new_pipeline_owner = std::make_unique<Pipeline>();
+       Pipeline* new_pipeline = new_pipeline_owner.get();
++      new_pipeline->predicted = &pipeline_stored_description >=
++          pipeline_stored_descriptions.data() + recorded_count;
+       std::memcpy(&new_pipeline->description, &pipeline_runtime_description,
+                   sizeof(pipeline_runtime_description));
+       new_pipeline->root_signature.store(pipeline_runtime_description.root_signature,
+@@ -662,6 +679,12 @@
+       }
+     }
+ 
++    if (warming) {
++      EndSubmission();
++      std::erase_if(pipelines_, [](const auto& entry) {
++        return entry.second->predicted && !entry.second->state.load(std::memory_order_acquire);
++      });
++    }
+     REXGPU_INFO(
+         "Created {} graphics pipelines (not including reading the "
+         "descriptions) from the storage in {} milliseconds",
+@@ -671,7 +694,7 @@
+     platform::ResetStorageFile(
+         storage_.pipeline_file, storage_.pipeline_file_path,
+         static_cast<u64>(sizeof(pipeline_storage_file_header) +
+-                         sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));
++                         sizeof(PipelineStoredDescription) * recorded_count));
+   } else {
+     platform::ResetStorageFile(storage_.pipeline_file, storage_.pipeline_file_path, 0);
+     pipeline_storage_file_header.magic = pipeline_storage_magic;
+@@ -964,6 +987,12 @@
+     Pipeline* found_pipeline = it->second.get();
+     if (found_pipeline->description.description == description) {
+       REX_PERF_INC("pipeline_cache_hits");
++      if (found_pipeline->predicted) {
++        found_pipeline->predicted = false;
++        RecordBc2Pipeline(hash, description);
++        if (++map_hits_ == 1 || map_hits_ % 32 == 0)
++          REXGPU_INFO("BC2 DX12 map warmup: {} exact first-use hits", map_hits_);
++      }
+       current_pipeline_ = found_pipeline;
+       *pipeline_handle_out = found_pipeline;
+       *root_signature_out = found_pipeline->root_signature.load(std::memory_order_acquire);
+@@ -1002,18 +1031,7 @@
+     new_pipeline->state.store(state, std::memory_order_release);
+   }
+ 
+-  if (storage_.pipeline_file.is_open()) {
+-    REX_ASSERT(storage_.write_thread != nullptr);
+-    storage_.pipeline_file_flush_needed = true;
+-    {
+-      std::lock_guard<std::mutex> lock(storage_.write_request_lock);
+-      storage_.write_pipeline_queue.emplace_back();
+-      PipelineStoredDescription& stored_description = storage_.write_pipeline_queue.back();
+-      stored_description.description_hash = hash;
+-      std::memcpy(&stored_description.description, &description, sizeof(description));
+-    }
+-    storage_.write_request_cond.notify_all();
+-  }
++  RecordBc2Pipeline(hash, description);
+ 
+   current_pipeline_ = new_pipeline;
+   *pipeline_handle_out = new_pipeline;

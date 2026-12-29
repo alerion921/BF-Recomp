@@ -1,4 +1,4 @@
-// bfbc2_recomp - ReXGlue Recompiled Project
+﻿// bfbc2_recomp - ReXGlue Recompiled Project
 
 #include "bfbc2_frame_capture.h"
 
@@ -13,7 +13,7 @@
 #include <string_view>
 #include <utility>
 
-#include <fmt/format.h>
+#include <format>
 
 #include <rex/crypto/sha256.h>
 #include <rex/cvar.h>
@@ -77,7 +77,7 @@ PassKey TargetOf(const PassKey &key) {
 }
 
 std::string FormatPassGroup(const PassGroupStats &group) {
-  std::string text = fmt::format(
+  std::string text = std::format(
       "draws {}-{} n={} ps={} idx={} pitch={} msaa={} color0={:08X} "
       "depth={:08X} mask={:X} zctl={:08X} vp=({:.1f},{:.1f}) "
       "vs={:016X} other_vs={} cam={:016X}",
@@ -93,7 +93,7 @@ std::string FormatPassGroup(const PassGroupStats &group) {
   if (group.camera) {
     const auto &p = group.camera->camera.projection;
     const auto &c = group.camera->camera_to_world;
-    text += fmt::format(
+    text += std::format(
         " pos=({:.2f},{:.2f},{:.2f}) proj=[{:.4f} {:.4f} {:.4f} {:.4f} "
         "{:.4f}]",
         c[12], c[13], c[14], p[0], p[5], p[10], p[11], p[14]);
@@ -635,7 +635,7 @@ void FrameCapture::OnCommandSwap(
         coverage->clip_checked_draws, coverage->max_clip_error);
     std::string passes;
     for (const StaticPassCoverage &pass : coverage->passes) {
-      fmt::format_to(std::back_inserter(passes), " {}:{}/{}",
+      std::format_to(std::back_inserter(passes), " {}:{}/{}",
                      pass.pass_group, pass.placed_draws, pass.matched_draws);
     }
     if (!passes.empty()) {
@@ -688,3 +688,4 @@ void FrameCapture::OnCommandSwap(
 }
 
 } // namespace bfbc2
+

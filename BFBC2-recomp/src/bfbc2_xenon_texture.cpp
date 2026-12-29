@@ -298,6 +298,48 @@ bool ParseXenonTextureHeader(std::span<const uint8_t> input,
   return true;
 }
 
+bool TrimXenonTextureMips(std::vector<uint8_t> &bytes, uint32_t max_dimension) {
+  XenonTextureHeader header;
+  std::string error;
+  if (!ParseXenonTextureHeader(bytes, header, error) || header.type != kTextureType2D ||
+      (header.width & (header.width - 1)) || (header.height & (header.height - 1)) ||
+      std::any_of(bytes.begin() + 36, bytes.begin() + kXenonTextureHeaderSize,
+                  [](uint8_t value) { return value != 0; })) return false;
+
+  XenonTextureHeader smaller = header;
+  while (std::max(smaller.width, smaller.height) > max_dimension &&
+         std::min(smaller.width, smaller.height) >= 64 && smaller.mip_count > 1) {
+    smaller.width >>= 1;
+    smaller.height >>= 1;
+    --smaller.mip_count;
+  }
+  const uint32_t skip = header.mip_count - smaller.mip_count;
+  if (!skip) return false;
+
+  const auto format = GetFormatLayout(header.source_format);
+  TextureStorageLayout original, retained;
+  if (!CalculateStorageLayout(header, *format, original, error) || original.size != header.payload_size ||
+      !CalculateStorageLayout(smaller, *format, retained, error)) return false;
+  const size_t removed = original.locations[skip].offset;
+  if (removed + retained.size != original.size) return false;
+  // The Xbox packs small mips into shared tiles. Only remove a prefix if every remaining tile still matches.
+  for (uint32_t mip = 0; mip < smaller.mip_count; ++mip) {
+    const auto &old = original.locations[skip + mip];
+    const auto &next = retained.locations[mip];
+    if (old.offset != removed + next.offset || old.pitch_blocks != next.pitch_blocks ||
+        old.x_blocks != next.x_blocks || old.y_blocks != next.y_blocks) return false;
+  }
+  bytes.erase(bytes.begin() + kXenonTextureHeaderSize, bytes.begin() + kXenonTextureHeaderSize + removed);
+  const auto store = [&](size_t offset, uint32_t value) {
+    for (size_t i = 0; i < 4; ++i) bytes[offset + i] = static_cast<uint8_t>(value >> (24 - 8 * i));
+  };
+  store(16, smaller.width);
+  store(20, smaller.height);
+  store(28, smaller.mip_count);
+  store(32, static_cast<uint32_t>(retained.size));
+  return true;
+}
+
 bool DecodeXenonTexture(std::span<const uint8_t> input,
                         const XenonTextureHeader &header,
                         DecodedTexture &texture, std::string &error,

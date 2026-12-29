@@ -1,0 +1,590 @@
+diff --git a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+--- a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
++++ b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+@@ -22,6 +22,7 @@
+ REX_VK_FUNCTION(vkCmdClearAttachments)
+ REX_VK_FUNCTION(vkCmdClearColorImage)
+ REX_VK_FUNCTION(vkCmdCopyBuffer)
++REX_VK_FUNCTION(vkCmdCopyImage)
+ REX_VK_FUNCTION(vkCmdCopyBufferToImage)
+ REX_VK_FUNCTION(vkCmdCopyImageToBuffer)
+ REX_VK_FUNCTION(vkCmdCopyQueryPoolResults)
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.h b/src/gpu/xenos/vulkan/render_target_cache.h
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -113,6 +113,16 @@
+               u32 normalized_color_mask, const Shader& vertex_shader) override;
+   RenderPassKey GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
+   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
++  struct SceneAttachment {
++    VkImage image;
++    VkImageView view;
++    VkImageLayout layout;
++    VkPipelineStageFlags stages;
++    VkAccessFlags access;
++    uint32_t width, height;
++    bool multisampled;
++  };
++  bool GetSceneAttachment(bool depth, SceneAttachment& out) const;
+   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
+   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,
+                                          u32* color_attachment_count_out,
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1431,6 +1431,24 @@
+   }
+ 
+   return true;
++}
++
++bool VulkanRenderTargetCache::GetSceneAttachment(bool depth, SceneAttachment& out) const {
++  if (GetPath() != Path::kHostRenderTargets || !last_update_framebuffer_) return false;
++  const auto* base = reinterpret_cast<const RenderTarget*>(
++      last_update_framebuffer_attachments_[depth ? 0 : 1]);
++  if (!base || bool(base->GetKey().is_depth) != depth) return false;
++  const auto* rt = static_cast<const VulkanRenderTarget*>(base);
++  const auto key = rt->GetKey();
++  if (rt->GetCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED) return false;
++  if (!depth && key.GetColorFormat() != xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++      key.GetColorFormat() != xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
++      key.GetColorFormat() != xenos::ColorRenderTargetFormat::k_2_10_10_10) return false;
++  out = {rt->GetImage(), rt->GetViewDepthColor(), rt->GetCurrentLayout(), rt->GetCurrentStageMask(),
++         rt->GetCurrentAccessMask(), key.GetWidth() * GetDrawResolutionScaleX(),
++         GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * GetDrawResolutionScaleY(),
++         key.msaa_samples != xenos::MSAASamples::k1X};
++  return out.image && out.view;
+ }
+ 
+ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.h b/src/gpu/xenos/vulkan/deferred_command_buffer.h
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.h
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.h
+@@ -228,6 +228,17 @@
+     args.flags = flags;
+   }
+ 
++  // Executed at the recorded point, outside a render pass. The payload
++  // belongs to the command stream, including when submission is delayed.
++  using ComputeFn = void (*)(VkCommandBuffer, const void*);
++  template <typename T>
++  void CmdExternalCompute(ComputeFn fn, const T& payload) {
++    static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= alignof(uintmax_t));
++    auto* out = WriteCommand(Command::kExternalCompute, sizeof(ComputeFn) + sizeof(T));
++    std::memcpy(out, &fn, sizeof(fn));
++    std::memcpy(reinterpret_cast<uint8_t*>(out) + sizeof(fn), &payload, sizeof(T));
++  }
++
+   void CmdVkDispatch(u32 group_count_x, u32 group_count_y, u32 group_count_z) {
+     auto& args = *reinterpret_cast<ArgsVkDispatch*>(
+         WriteCommand(Command::kVkDispatch, sizeof(ArgsVkDispatch)));
+@@ -366,6 +377,7 @@
+     kVkCopyBuffer,
+     kVkCopyBufferToImage,
+     kVkCopyQueryPoolResults,
++    kExternalCompute,
+     kVkDispatch,
+     kVkDraw,
+     kVkDrawIndexed,
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+@@ -160,6 +160,12 @@
+                                       args.stride, args.flags);
+       } break;
+ 
++      case Command::kExternalCompute: {
++        ComputeFn fn;
++        std::memcpy(&fn, stream, sizeof(fn));
++        fn(command_buffer, reinterpret_cast<const uint8_t*>(stream) + sizeof(fn));
++        break;
++      }
+       case Command::kVkDispatch: {
+         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
+         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -147,6 +147,7 @@
+                           std::vector<u32>& spirv_out, std::string& error_out) const;
+ 
+   /** Returns the deferred drawing command list for the open submission. */
++  void InvalidateExternalCompute() { current_external_compute_pipeline_ = VK_NULL_HANDLE; }
+   DeferredCommandBuffer& GetDeferredCommandBuffer() {
+     REX_ASSERT(submission_open_);
+     return deferred_command_buffer_;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include "scene_fx.h"
+ #include <algorithm>
+ #include <array>
+ #include <bit>
+@@ -1752,6 +1753,7 @@
+   InitializeGPUTiming();
+ #endif
+ 
++  scene_fx::Start(GetVulkanDevice());
+   // Not to expose uninitialized memory.
+   std::memset(&system_constants_, 0, sizeof(system_constants_));
+ 
+@@ -1760,6 +1762,7 @@
+ 
+ void VulkanCommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
++  scene_fx::Shutdown();
+   InvalidateAllVertexBufferResidency();
+   ShutdownOcclusionQueryResources();
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+@@ -2280,6 +2283,11 @@
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+   TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
+ 
++  if (auto temporal_view = scene_fx::Record(*this,swap_texture_view,guest_output_width,
++        guest_output_height,display_width,display_height,texture_cache_->GetDrawResolutionScaleX(),
++        texture_cache_->GetDrawResolutionScaleY())) {
++    swap_texture_view = temporal_view;
++  }
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
+@@ -2761,12 +2769,19 @@
+         }
+ 
+         // Everything submits before the image returns to the presenter, release barrier included.
+-        EndSubmission(true);
+-        return true;
++        scene_fx::Generate(*this, vulkan_context);
++        const bool submitted = EndSubmission(true);
++        if (submitted) scene_fx::Finish(vulkan_context);
++        return submitted;
+       });
+ 
+   // The frame ends even without presenting, otherwise per frame resources leak.
+   EndSubmission(true);
++  if (scene_fx::PendingChange() && AwaitAllQueueOperationsCompletion()) {
++    scene_fx::Shutdown();
++    scene_fx::Start(GetVulkanDevice());
++  }
++  bc2::producer.Wait(bc2::pair_submitted && !bc2::Frontend() ? bc2::OutputLimit() * .5 : 0);
+ }
+ 
+ bool VulkanCommandProcessor::PushBufferMemoryBarrier(
+@@ -3643,6 +3658,7 @@
+   texture_cache_->RequestTextures(used_texture_mask);
+ 
+   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
++  if (!normalized_depth_control.z_enable) scene_fx::EndDepth(*this, *render_target_cache_);
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+     return draw_fail("render_target_update");
+@@ -3720,6 +3736,26 @@
+     REX_PERF_INC("host_viewport_recomputed");
+   }
+ 
++  if (host_render_targets_used && is_rasterization_done && !memexport_writes_possible &&
++      !viewport_info.xy_offset[0] && !viewport_info.xy_offset[1]) {
++    bool opaque_screen = pixel_shader && !normalized_depth_control.z_enable &&
++        (normalized_color_mask & 7) == 7 && index_count <= 6 &&
++        (regs[std::to_underlying(xenos::Register::RB_BLENDCONTROL0)] & 0x1FFFu) == 1u;
++    uint32_t width = viewport_info.xy_extent[0], height = viewport_info.xy_extent[1];
++    // With clipping disabled Xenia uses a very large host viewport. The
++    // scissor is the actual destination rectangle of these fullscreen draws.
++    if (opaque_screen && regs.Get<xenos::reg::PA_CL_CLIP_CNTL>().clip_disable) {
++      draw_state::Scissor scissor;
++      draw_state::GetScissor(regs,scissor);
++      if (!scissor.offset[0] && !scissor.offset[1]) {
++        width = scissor.extent[0] * draw_resolution_scale_x;
++        height = scissor.extent[1] * draw_resolution_scale_y;
++      }
++    }
++    scene_fx::Observe(*this,*render_target_cache_,width,height,normalized_depth_control.z_enable,
++                      opaque_screen,pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
++                      &regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) + 8*4]);
++  }
+   UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control);
+ 
+   auto vgt_draw_initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+@@ -4137,6 +4173,7 @@
+     return false;
+   }
+ 
++  scene_fx::EndDepth(*this, *render_target_cache_);
+   ReadbackResolveMode readback_mode =
+       GetReadbackResolveMode(GetVulkanSettings().readback_resolve.Get());
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+@@ -5510,6 +5547,7 @@
+   }
+   viewport.minDepth = viewport_info.z_min;
+   viewport.maxDepth = viewport_info.z_max;
++  scene_fx::Jitter(viewport);
+   SetViewport(viewport);
+ 
+   draw_state::Scissor scissor;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.cpp b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+@@ -9,6 +9,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include "bf_fsr3fg.h"
++#include "bf_dlss.h"
+ #include <algorithm>
+ #include <cstring>
+ #include <string>
+@@ -217,6 +219,16 @@
+ #undef REX_VK_STRUCT_PROMOTED_EXTENSION
+ #undef REX_VK_LOCAL_PROMOTED_EXTENSION
+ 
++  // Append only extensions that the adapter advertises. Preserve any
++  // existing ReXGlue feature flags when an extension is already requested.
++  bool ngx_extension = false;
++  // Device extensions and queues cannot be added after creation. Reserve
++  // supported features now, then switch the effects at frame boundaries.
++  if (with_gpu_emulation && properties.vendorID == 0x10DE) {
++    for (const auto& name : rex::gpu::bfdlss::Prepare(vulkan_instance->GetInstance(), physical_device)) {
++      requested_extensions.try_emplace(name, &ngx_extension);
++    }
++  }
+   std::vector<const char*> enabled_extensions;
+   {
+     u32 supported_extension_count = 0;
+@@ -245,6 +257,10 @@
+           continue;
+         }
+         REX_ASSERT(requested_extension_it->second != nullptr);
++        if (requested_extension_it->second == &ngx_extension) {
++          enabled_extensions.emplace_back(requested_extension_it->first.c_str());
++          continue;
++        }
+         if (!*requested_extension_it->second) {
+           enabled_extensions.emplace_back(requested_extension_it->first.c_str());
+           *requested_extension_it->second = true;
+@@ -453,6 +469,25 @@
+                  device->queue_families_[device->queue_family_sparse_binding_].queues.size()));
+   }
+ 
++  if (with_swapchain && with_gpu_emulation) {
++    bffg::requested = false;
++    bffg::capable = false;
++    {
++      const uint32_t family = device->queue_family_graphics_compute_;
++      constexpr uint32_t count = 1 + bffg::kExtraQueues;
++      if (get_physical_device_properties2_supported && properties.apiVersion >= VK_API_VERSION_1_2 &&
++          features_1_2.supported.timelineSemaphore && queue_families[family].queueCount >= count) {
++        if (bffg::Available()) {
++          device->queue_families_[family].queues.resize(count);
++          features_1_2.enabled.timelineSemaphore = VK_TRUE;
++          bffg::capable = true;
++          REXUI_INFO("BC2 FSR 3 FG: reserved four graphics queues and timeline semaphores");
++        }
++      } else {
++        REXUI_WARN("BC2 FSR 3 FG unavailable: needs timeline semaphores and four graphics queues");
++      }
++    }
++  }
+   size_t max_enabled_queues_per_family = 0;
+   for (const QueueFamily& queue_family : device->queue_families_) {
+     max_enabled_queues_per_family =
+@@ -509,6 +544,7 @@
+   REXUI_DEBUG("Vulkan device properties and enabled features:");
+ 
+   VkPhysicalDeviceFeatures enabled_features = {};
++  enabled_features.shaderStorageImageExtendedFormats = supported_features.shaderStorageImageExtendedFormats;
+   device_create_info.pEnabledFeatures = &enabled_features;
+ 
+ #define REX_VK_LIMIT(name)                           \
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.h b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include "bf_fsr3fg.h"
+ #include <algorithm>
+ #include <array>
+ #include <cstddef>
+@@ -79,8 +80,9 @@
+     REX_ASSERT(ui_samplers != nullptr);
+   }
+ 
++  inline static std::atomic<bool> request_interpolation{false};
+   /** Maximum number of guest output image versions alive at once. */
+-  static constexpr size_t kMaxActiveGuestOutputImageVersions = kGuestOutputMailboxSize;
++  static constexpr size_t kMaxActiveGuestOutputImageVersions = 2 * kGuestOutputMailboxSize;
+ 
+   static constexpr VkFormat kGuestOutputFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+   /** Stage, access and layout in which the refresher acquires and releases the guest output. */
+@@ -93,6 +95,11 @@
+   /** The refresher callback must use the graphics and compute queue 0 of the device. */
+   class VulkanGuestOutputRefreshContext final : public GuestOutputRefreshContext {
+    public:
++    bffg::Snapshot* fsr_frame = nullptr;
++    bc2::Upscaler upscaler = bc2::Upscaler::Off;
++    VkImage interpolated = VK_NULL_HANDLE;
++    VkImageView interpolated_view = VK_NULL_HANDLE;
++    float interpolated_interval_ms = 0.f;
+     VulkanGuestOutputRefreshContext(bool& is_8bpc_out, VkImage image, VkImageView image_view,
+                                     u64 image_version, bool image_ever_written_previously)
+         : GuestOutputRefreshContext(is_8bpc_out),
+@@ -191,6 +198,8 @@
+       return image;
+     }
+ 
++    bffg::Snapshot fsr_frame;
++    bc2::Upscaler upscaler = bc2::Upscaler::Off;
+     ~GuestOutputImage();
+ 
+     const VkExtent2D& GetExtent() const { return extent_; }
+@@ -210,7 +219,13 @@
+     VkImageView view_ = VK_NULL_HANDLE;
+   };
+ 
++  PaintResult PaintImage(bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
++                         const GuestOutputPaintConfig& guest_output_paint_config,
++                         const std::shared_ptr<GuestOutputImage>& guest_output_image, bool generated);
+   struct GuestOutputImageInstance {
++    unsigned video_generation = 0;
++    std::shared_ptr<GuestOutputImage> interpolated;
++    float interpolated_interval_ms = 0.f;
+     /** Refresher side reference. Painting holds its own so destruction waits for the GPU. */
+     std::shared_ptr<GuestOutputImage> image;
+     u64 version = UINT64_MAX;
+@@ -304,7 +319,7 @@
+       kGuestOutputDescriptorSetGuestOutput0Sampled,
+ 
+       kGuestOutputDescriptorSetCount =
+-          kGuestOutputDescriptorSetGuestOutput0Sampled + kGuestOutputMailboxSize,
++          kGuestOutputDescriptorSetGuestOutput0Sampled + kMaxActiveGuestOutputImageVersions,
+     };
+ 
+     struct UISetupCommandBuffer {
+@@ -385,7 +400,7 @@
+      * Pairs of the paint submission index that last used the image and the image reference,
+      * which may be null. The indices are not mailbox indices.
+      */
+-    std::array<std::pair<u64, std::shared_ptr<GuestOutputImage>>, kGuestOutputMailboxSize>
++    std::array<std::pair<u64, std::shared_ptr<GuestOutputImage>>, kMaxActiveGuestOutputImageVersions>
+         guest_output_image_paint_refs;
+     u64 guest_output_image_paint_last_submission = 0;
+ 
+@@ -402,6 +417,7 @@
+     u32 present_queue_family = UINT32_MAX;
+     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+     VkExtent2D swapchain_extent = {};
++    bool requested_fsr_fg = false;
+     bool swapchain_is_fifo = false;
+     std::vector<VkImage> swapchain_images;
+     std::vector<VkSemaphore> swapchain_present_semaphores;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -106,6 +106,7 @@
+ 
+ VulkanPresenter::~VulkanPresenter() {
+   paint_context_.DestroySwapchainAndVulkanSurface();
++  bffg::Shutdown();
+ 
+   ui_submission_tracker_.Shutdown();
+   guest_output_image_refresher_submission_tracker_.Shutdown();
+@@ -271,7 +272,7 @@
+         paint_context_.present_queue_family, new_swapchain_format, paint_context_.swapchain_extent,
+         paint_context_.swapchain_is_fifo, surface_unusable);
+     if (old_swapchain != VK_NULL_HANDLE) {
+-      dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
++      bffg::DestroySwapchain(vulkan_device_, old_swapchain);
+     }
+     if (paint_context_.swapchain == VK_NULL_HANDLE) {
+       paint_context_.DestroySwapchainAndVulkanSurface();
+@@ -439,8 +440,8 @@
+   for (;;) {
+     u32 swapchain_image_count = static_cast<u32>(paint_context_.swapchain_images.size());
+     bool swapchain_images_were_empty = !swapchain_image_count;
+-    swapchain_images_get_result = dfn.vkGetSwapchainImagesKHR(
+-        device, paint_context_.swapchain, &swapchain_image_count,
++    swapchain_images_get_result = bffg::GetSwapchainImages(
++        vulkan_device_, paint_context_.swapchain, &swapchain_image_count,
+         swapchain_images_were_empty ? nullptr : paint_context_.swapchain_images.data());
+     // The first call with a count of 0 returns SUCCESS, not INCOMPLETE.
+     if (swapchain_images_get_result == VK_SUCCESS || swapchain_images_get_result == VK_INCOMPLETE) {
+@@ -522,6 +523,7 @@
+     paint_context_.swapchain_framebuffers.emplace_back(image_view, framebuffer);
+   }
+ 
++  paint_context_.requested_fsr_fg = bffg::requested.load();
+   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
+   return SurfacePaintConnectResult::kSuccess;
+ }
+@@ -543,14 +545,18 @@
+     return false;
+   }
+ 
++  const auto generation = bc2::video_generation.load();
+   GuestOutputImageInstance& image_instance = guest_output_images_[mailbox_index];
+-  if (image_instance.image && (image_instance.image->GetExtent().width != frontbuffer_width ||
++  if (image_instance.image && (generation != image_instance.video_generation ||
++                               image_instance.image->GetExtent().width != frontbuffer_width ||
+                                image_instance.image->GetExtent().height != frontbuffer_height)) {
+     guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
+         image_instance.last_refresher_submission);
++    image_instance.interpolated.reset();
+     image_instance.image.reset();
+   }
+   if (!image_instance.image) {
++    image_instance.video_generation = generation;
+     std::unique_ptr<GuestOutputImage> new_image =
+         GuestOutputImage::Create(vulkan_device_, frontbuffer_width, frontbuffer_height);
+     if (!new_image) {
+@@ -562,7 +568,21 @@
+   VulkanGuestOutputRefreshContext context(is_8bpc_out, image_instance.image->GetImage(),
+                                           image_instance.image->GetView(), image_instance.version,
+                                           image_instance.ever_successfully_refreshed);
++  if (request_interpolation.load()) {
++    if (!image_instance.interpolated) {
++      image_instance.interpolated = GuestOutputImage::Create(vulkan_device_,frontbuffer_width,frontbuffer_height);
++    }
++    if (image_instance.interpolated) {
++      context.interpolated = image_instance.interpolated->GetImage();
++      context.interpolated_view = image_instance.interpolated->GetView();
++    }
++  }
++  context.fsr_frame = &image_instance.image->fsr_frame;
++  context.fsr_frame->seq = 0;
+   bool refresher_succeeded = refresher(context);
++  image_instance.image->upscaler = context.upscaler;
++  if (image_instance.interpolated) image_instance.interpolated->upscaler = context.upscaler;
++  image_instance.interpolated_interval_ms = refresher_succeeded ? context.interpolated_interval_ms : 0.f;
+   if (refresher_succeeded) {
+     image_instance.ever_successfully_refreshed = true;
+   }
+@@ -594,9 +614,6 @@
+ 
+   const VulkanInstance::Functions& ifn = vulkan_device->GetVulkanInstance()->GetFunctions();
+   const VkPhysicalDevice physical_device = vulkan_device->GetPhysicalDevice();
+-  const VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+-  const VkDevice device = vulkan_device->GetDevice();
+-
+   VkSurfaceCapabilitiesKHR surface_capabilities;
+   if (ifn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface,
+                                                     &surface_capabilities) != VK_SUCCESS) {
+@@ -830,7 +847,7 @@
+   swapchain_create_info.clipped = VK_TRUE;
+   swapchain_create_info.oldSwapchain = old_swapchain;
+   VkSwapchainKHR swapchain;
+-  if (dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain) != VK_SUCCESS) {
++  if (bffg::CreateSwapchain(vulkan_device, swapchain_create_info, old_swapchain, &swapchain) != VK_SUCCESS) {
+     REXUI_FAIL(VK_NULL_HANDLE, "VulkanPresenter: Failed to create a swapchain");
+   }
+   REXUI_INFO(
+@@ -896,8 +913,7 @@
+ void VulkanPresenter::PaintContext::DestroySwapchainAndVulkanSurface() {
+   VkSwapchainKHR old_swapchain = PrepareForSwapchainRetirement();
+   if (old_swapchain != VK_NULL_HANDLE) {
+-    vulkan_device->GetFunctions().vkDestroySwapchainKHR(vulkan_device->GetDevice(), old_swapchain,
+-                                                        nullptr);
++    bffg::DestroySwapchain(vulkan_device, old_swapchain);
+   }
+   present_queue_family = UINT32_MAX;
+   if (vulkan_surface != VK_NULL_HANDLE) {
+@@ -975,6 +991,46 @@
+ }
+ 
+ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers) {
++  if (paint_context_.requested_fsr_fg != bffg::requested.load())
++    return PaintResult::kNotPresentedConnectionOutdated;
++
++  GuestOutputProperties guest_output_properties;
++  GuestOutputPaintConfig guest_output_paint_config;
++  std::shared_ptr<GuestOutputImage> guest_output_image;
++  std::shared_ptr<GuestOutputImage> interpolated;
++  float interval_ms = 0;
++  {
++    u32 guest_output_mailbox_index;
++    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
++        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
++    if (guest_output_mailbox_index != UINT32_MAX) {
++      REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
++      auto& pair = guest_output_images_[guest_output_mailbox_index];
++      guest_output_image = pair.image;
++      if (pair.interpolated_interval_ms > 0) {
++        interpolated = pair.interpolated;
++        interval_ms = pair.interpolated_interval_ms;
++        pair.interpolated_interval_ms = 0;
++      }
++    }
++    // Holding the reference makes leaving the consumer critical section safe.
++  }
++  if (interpolated) {
++    auto start = std::chrono::steady_clock::now();
++    auto result = PaintImage(execute_ui_drawers, guest_output_properties,
++                             guest_output_paint_config, interpolated, true);
++    if (result != PaintResult::kPresented) return result;
++    if (!paint_context_.swapchain_is_fifo)
++      std::this_thread::sleep_until(start + std::chrono::microseconds(int64_t(interval_ms * 1000)));
++  }
++  return PaintImage(execute_ui_drawers, guest_output_properties,
++                    guest_output_paint_config, guest_output_image, false);
++}
++
++Presenter::PaintResult VulkanPresenter::PaintImage(
++    bool execute_ui_drawers, const GuestOutputProperties& guest_output_properties,
++    const GuestOutputPaintConfig& guest_output_paint_config,
++    const std::shared_ptr<GuestOutputImage>& guest_output_image, bool generated) {
+   u64 current_paint_submission_index = paint_context_.submission_tracker.GetCurrentSubmission();
+   u64 paint_submission_count = static_cast<u64>(paint_context_.submissions.size());
+   if (current_paint_submission_index >= paint_submission_count) {
+@@ -1010,8 +1066,8 @@
+   VkSemaphore acquire_semaphore = paint_submission.GetAcquireSemaphore();
+   u32 swapchain_image_index;
+   VkResult acquire_result =
+-      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+-                                VK_NULL_HANDLE, &swapchain_image_index);
++      bffg::AcquireNextImage(vulkan_device_, paint_context_.swapchain, UINT64_MAX,
++                             acquire_semaphore, &swapchain_image_index);
+   switch (acquire_result) {
+     case VK_SUCCESS:
+     case VK_SUBOPTIMAL_KHR:
+@@ -1063,21 +1119,13 @@
+     swapchain_image_clear_needed = false;
+   }
+ 
++  if (bffg::active) {
++    static const bffg::Snapshot empty;
++    bffg::BeginPresent(vulkan_device_, paint_context_.swapchain, draw_command_buffer,
++                       paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height,
++                       guest_output_image ? guest_output_image->fsr_frame : empty);
++  }
+   bool swapchain_image_pass_begun = false;
+-
+-  GuestOutputProperties guest_output_properties;
+-  GuestOutputPaintConfig guest_output_paint_config;
+-  std::shared_ptr<GuestOutputImage> guest_output_image;
+-  {
+-    u32 guest_output_mailbox_index;
+-    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+-        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
+-    if (guest_output_mailbox_index != UINT32_MAX) {
+-      REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+-      guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+-    }
+-    // Holding the reference makes leaving the consumer critical section safe.
+-  }
+ 
+   if (guest_output_image) {
+     VkExtent2D max_framebuffer_extent =
+@@ -1406,7 +1454,8 @@
+   {
+     const VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+-    present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
++    present_result = bffg::QueuePresent(vulkan_device_, queue_acquisition.GetQueue(), present_info,
++        guest_output_image ? guest_output_image->upscaler : bc2::Upscaler::Off, generated);
+   }
+   switch (present_result) {
+     case VK_SUCCESS:

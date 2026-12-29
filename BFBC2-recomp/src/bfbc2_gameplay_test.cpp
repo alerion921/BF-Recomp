@@ -28,7 +28,8 @@
 #include <vector>
 
 #include <rex/cvar.h>
-#include <rex/graphics/command_processor.h>
+//#include <rex/graphics/command_processor.h>
+#include <rex/system/gpu_plugin.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/shared_memory.h>
@@ -43,7 +44,7 @@
 #include <rex/system/xthread.h>
 
 #ifdef _WIN32
-#include <rex/graphics/d3d12/command_processor.h>
+//#include <rex/graphics/d3d12/command_processor.h>
 #endif
 
 #include "generated/default/bfbc2_recomp_init.h"

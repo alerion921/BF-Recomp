@@ -1,4 +1,4 @@
-// bfbc2_recomp - ReXGlue Recompiled Project
+﻿// bfbc2_recomp - ReXGlue Recompiled Project
 
 #include "bfbc2_native_renderer.h"
 
@@ -17,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-#include <fmt/format.h>
+#include <format>
 
 #include <rex/cvar.h>
 #include <rex/graphics/native_guest_renderer.h>
@@ -512,7 +512,7 @@ void NativeRenderSystem::Impl::RecordStaticDecision(
   std::string yields;
   for (size_t reason = 1; reason < static_decisions.size(); ++reason) {
     if (static_decisions[reason] != 0) {
-      fmt::format_to(std::back_inserter(yields), " {}={}",
+      std::format_to(std::back_inserter(yields), " {}={}",
                      StaticFrameDecisionName(StaticFrameDecision(reason)),
                      static_decisions[reason]);
     }
@@ -1437,7 +1437,7 @@ void NativeRenderSystem::Impl::DrawStaticScene(
         textured_draw_count, fallback_draw_count,
         depth_only_subset_count, gpu_static_meshes.size(), width, height,
         snapshot.frame_token,
-        filter ? fmt::format(" (coverage filter, {} placed)",
+        filter ? std::format(" (coverage filter, {} placed)",
                              snapshot.static_instances->size())
                : std::string());
     logged = true;
@@ -1928,3 +1928,4 @@ bool NativeRenderSystem::RequestConstantDump(std::string path) {
 }
 
 } // namespace bfbc2
+

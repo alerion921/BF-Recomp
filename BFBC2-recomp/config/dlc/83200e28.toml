@@ -1,6 +1,35 @@
 longjmp_address = 0x83207D90
 setjmp_address = 0x83207AC0
 
+# The client's player movement (sub_82DDD3A8) takes time slices off a list until they add up to this frame's time. A
+# slice that is used only partly ends that; its rest is worked out in single precision, and the sum could stay one
+# rounding step short for ever: black picture, the main thread at 100 % (campaign, 23 Dec 2026, bfbc2_hang_report.txt).
+[[midasm_hook]]
+address = 0x82DDD4D4
+name = "Bfbc2MoveTimeUsed"
+registers = ["f0", "f1"]
+after_instruction = false
+
+# The campaign in whole steps of 1/30 s, as a match (src/bfbc2_frame_timing.cpp): r27 the steps, r28 the game, f31
+# the frame's time; then what chooses the path on the client's side (r26) and the server's (r29).
+[[midasm_hook]]
+address = 0x82C0A3BC
+name = "Bfbc2CampaignSteps"
+registers = ["r27", "r28", "f31"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C0973C
+name = "Bfbc2StepPath"
+registers = ["r26"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D705E8
+name = "Bfbc2StepPath"
+registers = ["r29"]
+after_instruction = false
+
 # Soldier aim after the stick curve, before the game's yaw wrap and pitch limits.
 [[midasm_hook]]
 address = 0x82C70A08
@@ -20,13 +49,410 @@ after_instruction = false
 [[midasm_hook]]
 address = 0x82BF3DD4
 name = "Bfbc2ConnectName"
-registers = ["r4", "r1"]
+registers = ["r4", "ctx"]
 after_instruction = false
 
 [[midasm_hook]]
 address = 0x82BF3DE0
 name = "Bfbc2ConnectProfile"
-registers = ["r3", "r1"]
+registers = ["r3", "ctx"]
+after_instruction = false
+
+# The world camera on its way to the renderer, once per frame. The hook may
+# replace r4 (the transform) with one it wrote below r3.
+[[midasm_hook]]
+address = 0x82DE4C88
+name = "Bfbc2SmoothView"
+registers = ["r3", "r4", "r29"]
+after_instruction = false
+
+# The first-person weapon is drawn through a copy of the world view, at r3,
+# with a field of view of its own.
+[[midasm_hook]]
+address = 0x82C400AC
+name = "Bfbc2WeaponView"
+registers = ["r3", "f1"]
+after_instruction = false
+
+# The camera's field of view in degrees (f0), right after its offset is added and before the sum is
+# handed to the view as radians: the field-of-view setting adds to it (src/bfbc2_fov.cpp).
+[[midasm_hook]]
+address = 0x82DE4CFC
+name = "Bfbc2CameraFov"
+registers = ["f0"]
+after_instruction = true
+
+# A scope's field of view in degrees (f0), before it becomes radians (src/bfbc2_fov.cpp).
+[[midasm_hook]]
+address = 0x82DE4D54
+name = "Bfbc2ZoomFov"
+registers = ["f0"]
+after_instruction = false
+
+# The three shake curve values (f28 yaw, f29 roll, f0 pitch), loaded from
+# curve+8 in the camera shake function, before they become a rotation:
+# the camera-shake setting scales them (src/bfbc2_camera_shake.cpp).
+[[midasm_hook]]
+address = 0x82DD5AA0
+name = "Bfbc2CameraShake"
+registers = ["f28", "f29", "f0"]
+after_instruction = false
+
+# The seat's input mapping (sub_82CCBBE0(mapper, state), once a tick): the pad input each concept reads
+# (r3, concept r26), in its analog and digital paths, then the end of the mapping (mapper r27, state
+# r28), where the keyboard and mouse are written in vehicles (src/bfbc2_vehicle_input.cpp).
+[[midasm_hook]]
+address = 0x82CCBD24
+name = "Bfbc2InputNode"
+registers = ["r3", "r26", "r27"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82CCBDFC
+name = "Bfbc2InputNode"
+registers = ["r3", "r26", "r27"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82CCBE78
+name = "Bfbc2VehicleInput"
+registers = ["r27", "r28"]
+after_instruction = false
+
+# Milliseconds (r4) by which an interface update advances the Flash movies.
+[[midasm_hook]]
+address = 0x8310DCB0
+name = "Bfbc2MovieTime"
+registers = ["r4"]
+after_instruction = false
+
+# Emitters that end after a number of updates: the count (r11), its limit (r10)
+# and the emitter's age (f13), just before they are compared.
+[[midasm_hook]]
+address = 0x82F6FE68
+name = "Bfbc2EmitterFrames"
+registers = ["r11", "r10", "f13"]
+after_instruction = false
+
+# Weather (src/bfbc2_weather.cpp): fog density just loaded from DynamicFogData,
+# before it is stored in the weather render params.
+[[midasm_hook]]
+address = 0x833C0520
+name = "Bfbc2WeatherFogDensity"
+registers = ["f9"]
+after_instruction = false
+
+# WeatherState.ApplyFog just loaded, before the weather draw's fog check.
+[[midasm_hook]]
+address = 0x833C18A0
+name = "Bfbc2WeatherFogApply"
+registers = ["r11"]
+after_instruction = true
+
+# WeatherSystem+0x2e (cloud path gate) just loaded.
+[[midasm_hook]]
+address = 0x833C0BD8
+name = "Bfbc2WeatherClouds"
+registers = ["r17"]
+after_instruction = true
+
+# WeatherSystem+0x2d (weather draw entry gate) just loaded.
+[[midasm_hook]]
+address = 0x833C21B0
+name = "Bfbc2WeatherSky"
+registers = ["r9"]
+after_instruction = true
+
+# DynamicSunData.Gain splatted into v10, before Color * Gain in weather update.
+[[midasm_hook]]
+address = 0x833C04DC
+name = "Bfbc2WeatherSunUpdate"
+registers = ["v10"]
+after_instruction = true
+
+# Weather draw sun constant v1 [r, g, b, gain] merged, before it is uploaded.
+[[midasm_hook]]
+address = 0x833C160C
+name = "Bfbc2WeatherSunDraw"
+registers = ["v1"]
+after_instruction = true
+
+# Ambient precipitation emitters (src/bfbc2_precipitation.cpp): wrapper and its
+# definition at the cached and new wrapper paths; both tag rain/snow wrappers.
+[[midasm_hook]]
+address = 0x82F6F9BC
+name = "Bfbc2EmitterLookup"
+registers = ["r3", "r29"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82F6F9E0
+name = "Bfbc2EmitterLookup"
+registers = ["r3", "r29"]
+after_instruction = true
+
+# New emitter (r3) and its wrapper (r29), after the emitter factory returns.
+[[midasm_hook]]
+address = 0x82F6FBE8
+name = "Bfbc2EmitterCreated"
+registers = ["r3", "r29"]
+after_instruction = true
+
+# Emitter (r3) and its wrapper (r9) just loaded from emitter+0x150.
+[[midasm_hook]]
+address = 0x82F6FE1C
+name = "Bfbc2EmitterUpdate"
+registers = ["r3", "r9"]
+after_instruction = true
+
+# Emitter+0xd0 flags (r6) just loaded in render/simulation, emitter in r24.
+[[midasm_hook]]
+address = 0x82F70148
+name = "Bfbc2EmitterRender"
+registers = ["r6", "r24"]
+after_instruction = true
+
+# Interface updates (r11) since the Onslaught clock was last sent to the HUD.
+[[midasm_hook]]
+address = 0x82D9CC70
+name = "Bfbc2LevelTimerSync"
+registers = ["r11"]
+after_instruction = false
+
+# Smooth matches: see src/bfbc2_smooth_view.cpp and src/bfbc2_smooth_objects.cpp.
+# Right after the simulation of a frame. r26: one step per frame (campaign),
+# r27: the ticks of a match.
+[[midasm_hook]]
+address = 0x82C09B78
+name = "Bfbc2ClientStep"
+registers = ["r26", "r27"]
+after_instruction = false
+
+# Draw data that has just been given an object's place in the world: r3 the
+# object, r4 the draw data + 64.
+[[midasm_hook]]
+address = 0x82C3D710
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C494BC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C495B4
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C49740
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C49940
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F0F8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F3C4
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F5C8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F7F0
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F9CC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C52D14
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C56458
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C58468
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C5865C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C587C8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D33624
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D37270
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D373BC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C0DC
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C2C8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B38F8
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B3C5C
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B4188
+name = "Bfbc2SmoothObject"
+registers = ["r3", "r4"]
+after_instruction = false
+
+# The one that is given its place after that call: r30 the object, r31 the data.
+[[midasm_hook]]
+address = 0x82D3C414
+name = "Bfbc2SmoothItem"
+registers = ["r30", "r31"]
+after_instruction = false
+
+# Draw data (r31) of an animated model (r28): soldiers and weapons.
+[[midasm_hook]]
+address = 0x82C55DBC
+name = "Bfbc2SmoothSkinned"
+registers = ["r31", "r28"]
+after_instruction = false
+
+# The bones of an assembled object's parts: r29, r30 of them, r28 the object.
+[[midasm_hook]]
+address = 0x82C3D168
+name = "Bfbc2SmoothParts"
+registers = ["r29", "r30", "r28", "r5", "r7"]
+after_instruction = false
+
+# A tank's track: r30 the draw data, r31 the track.
+[[midasm_hook]]
+address = 0x82C4F24C
+name = "Bfbc2SmoothTracks"
+registers = ["r30", "r31"]
+after_instruction = false
+
+# Bending parts: draw data and r21, the entry of the part.
+[[midasm_hook]]
+address = 0x82C4F440
+name = "Bfbc2SmoothPartBones"
+registers = ["r30", "r21"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C4F660
+name = "Bfbc2SmoothPartBones"
+registers = ["r31", "r21"]
+after_instruction = false
+
+# Other animated objects: draw data, then the object or its entry.
+[[midasm_hook]]
+address = 0x82C4969C
+name = "Bfbc2SmoothBones160"
+registers = ["r31", "r19"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82C5871C
+name = "Bfbc2SmoothBones208"
+registers = ["r31", "r30"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82D3C33C
+name = "Bfbc2SmoothBones208"
+registers = ["r31", "r30"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x833B396C
+name = "Bfbc2SmoothBones152"
+registers = ["r31", "r30"]
+after_instruction = false
+
+# Each frame, an effect that follows an object: r5 its transform, r30 what holds it.
+[[midasm_hook]]
+address = 0x82CDA700
+name = "Bfbc2AttachedEffect"
+registers = ["r5", "r30"]
+after_instruction = false
+
+# An effect is placed: r30 the effects, r4 its number, r5 its transform.
+[[midasm_hook]]
+address = 0x82C71B44
+name = "Bfbc2PlaceEffect"
+registers = ["r30", "r4", "r5"]
+after_instruction = false
+
+# Once a frame, before the effects move on. r31: the world.
+[[midasm_hook]]
+address = 0x82CE8C78
+name = "Bfbc2MoveEffects"
+registers = ["r31", "ctx"]
 after_instruction = false
 
 [functions]

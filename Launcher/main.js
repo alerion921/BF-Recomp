@@ -257,6 +257,35 @@ const handle = (ch, fn) => ipcMain.handle(ch, async (_e, ...a) => {
 });
 
 handle('state', () => state());
+handle('bc2Save', async (reset) => {
+  const game = games.byId.bfbc2;
+  const name = prefs().name;
+  const check = () => {
+    if (job || running.has('bfbc2')) throw new Error('Close BC2 and finish the build first.');
+    if (prefs().name !== name) throw new Error('The player name changed. Select the save again.');
+  };
+  check();
+  if (reset) return game.chooseSave(ROOT, name, null);
+  const picked = await dialog.showOpenDialog(win, {
+    title: 'Select the old Games / bfbc2 / userdata folder or one profile inside it',
+    properties: ['openDirectory'],
+  });
+  if (picked.canceled) return null;
+  const saves = game.listSaves(picked.filePaths[0]);
+  if (!saves.length) throw new Error('No BC2 PROF_SAVE found. Choose the userdata folder or a profile inside it.');
+  const choice = await dialog.showMessageBox(win, {
+    type: 'question', title: 'Bad Company 2 saves',
+    message: 'Choose the save profile for ' + (name || 'Player'),
+    detail: 'BC2 will use this profile ID for local play and multiplayer. External saves are copied into this installation. Existing saves are never replaced.',
+    buttons: ['Cancel', ...saves.map(s => s.date.toLocaleString() + '  (' + s.xuid + ')')],
+    defaultId: 0, cancelId: 0, noLink: true,
+  });
+  const save = saves[choice.response - 1];
+  if (!save) return null;
+  check();
+  return game.chooseSave(ROOT, name, save.dir);
+});
+
 handle('pick', async (id, kind) => {
   const g = games.byId[id];
   const r = await dialog.showOpenDialog(win, kind === 'folder'
@@ -272,12 +301,8 @@ handle('cancel', () => { if (job) job.cancel(); return true; });
 handle('play', (id) => play(id));
 // A single launch with fixed overrides. Leave the regular Play profile alone.
 handle('bc2Uncapped', () => play('bfbc2', [
-  '--gpu_backend=d3d12', '--bfbc2_realtime_frames', '--bfbc2_menu_fps=30',
-  '--no-vsync', '--no-d3d12_strict_vsync_present', '--no-d3d12_present_frame_limiter',
-  '--no-bfbc2_dx_dlss', '--no-bfbc2_dx_dlssg', '--no-d3d12_gpu_timestamp_buckets',
-  '--resolution_scale=1', '--draw_resolution_scale_x=1', '--draw_resolution_scale_y=1',
-  '--present_effect=bilinear', '--swap_post_effect=none', '--no-async_shader_compilation',
-  '--show_fps_counter', '--presenter_present_cadence_log',
+  '--bfbc2.bfbc2_realtime_frames=true', '--bfbc2.bfbc2_menu_fps=30',
+  '--gpu.vsync=false', '--gpu.frame_limit=0', '--bfbc2.show_fps_counter=true',
 ]));
 handle('servers', (id) => servers.browse(id, master()));
 handle('join', (id, server) => play(id, servers.joinArgs(id, server || {})));

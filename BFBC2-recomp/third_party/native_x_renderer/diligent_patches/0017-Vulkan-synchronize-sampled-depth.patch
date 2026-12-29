@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude (for TekRantGaming)" <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 01:30:00 +0000
+Subject: [PATCH] Vulkan: RESOURCE_STATE_DEPTH_READ's barriers cover the shader
+ stages and shader reads
+
+A sampled depth-stencil texture requires RESOURCE_STATE_DEPTH_READ
+(ShaderResourceCacheVk, for the DEPTH_STENCIL_READ_ONLY_OPTIMAL layout), but the
+state's stages were the depth tests alone and its access the attachment read.
+The transition into it therefore did not make the layout change (a depth
+decompression on AMD) available to a fragment or compute shader that samples
+the texture, and a transition out of it (back to a depth write) did not wait
+for those shader reads. Khronos synchronization validation reports it as
+SYNC-HAZARD-READ-AFTER-WRITE on every sampled depth texture (NativeXRenderer's
+depth resolve blit, run sync_wake2, 16 Dec 2026).
+
+The state's stages now include the shader stages, and the access of its
+layout (DEPTH_STENCIL_READ_ONLY_OPTIMAL, from which image barriers take their
+access masks) and of the state the shader read; barriers are already limited to
+the queue's supported stages and accesses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
+@@ -1229,7 +1229,11 @@
+         case RESOURCE_STATE_RENDER_TARGET:     return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+         case RESOURCE_STATE_UNORDERED_ACCESS:  return VulkanUtilities::VK_PIPELINE_STAGE_ALL_SHADERS;
+         case RESOURCE_STATE_DEPTH_WRITE:       return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+-        case RESOURCE_STATE_DEPTH_READ:        return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
++        // A depth texture read in a shader is in this state too (ShaderResourceCacheVk: a sampled depth-stencil texture
++        // requires RESOURCE_STATE_DEPTH_READ, for the DEPTH_STENCIL_READ_ONLY_OPTIMAL layout), so its barriers must cover
++        // the shader stages: with the depth tests alone, a shader sampled the texture while its layout transition (a
++        // depth decompression on AMD) could still run, and a later depth write did not wait for the shader's reads.
++        case RESOURCE_STATE_DEPTH_READ:        return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VulkanUtilities::VK_PIPELINE_STAGE_ALL_SHADERS;
+         case RESOURCE_STATE_SHADER_RESOURCE:   return VulkanUtilities::VK_PIPELINE_STAGE_ALL_SHADERS;
+         case RESOURCE_STATE_STREAM_OUT:        return 0;
+         case RESOURCE_STATE_INDIRECT_ARGUMENT: return VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+@@ -1293,7 +1297,7 @@
+         case RESOURCE_STATE_RENDER_TARGET:     return VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+         case RESOURCE_STATE_UNORDERED_ACCESS:  return VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+         case RESOURCE_STATE_DEPTH_WRITE:       return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+-        case RESOURCE_STATE_DEPTH_READ:        return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
++        case RESOURCE_STATE_DEPTH_READ:        return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT; // (see the stages)
+         case RESOURCE_STATE_SHADER_RESOURCE:   return VK_ACCESS_SHADER_READ_BIT;
+         case RESOURCE_STATE_STREAM_OUT:        return VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+         case RESOURCE_STATE_INDIRECT_ARGUMENT: return VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+--- a/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/CommandBuffer.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/CommandBuffer.cpp
+@@ -73,7 +73,9 @@
+ 
+         // must only be used as a read-only depth/stencil attachment in a VkFramebuffer and/or as a read-only image in a shader
+         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+-            AccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
++            // A sampled depth texture is in this layout too: its shader reads are made available and visible (and
++            // waited for when it leaves it), not the attachment's reads alone.
++            AccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+             break;
+ 
+         // must only be used as a read-only image in a shader (which can be read as a sampled image,
+-- 
+2.47.0

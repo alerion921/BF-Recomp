@@ -7,47 +7,72 @@
 #include <cmath>
 #include <numbers>
 
-#include <rex/cvar.h>
-#ifdef BFBC2_VULKAN_PACING
-#include <rex/ui/bc2_video.h>
-#endif
-#include <rex/input/input_system.h>
-#include <rex/memory.h>
-#include <rex/runtime.h>
-#include <rex/system/xmemory.h>
+#include "bfbc2_aim_motion.h"
+#include "bfbc2_settings_access.h"
+#include "graphics/bc2_video.h"
+#include <rex/hid/input_system.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
+
+bfbc2::AimMotion bfbc2::g_aim_motion;
+
+namespace {
+// How much of the plain turn a movement of the mouse makes while aiming: as in the later Battlefields ("uniform soldier
+// aiming", coefficient 133 %), so that it feels the same at every zoom. It goes by the game's own fields of view (55
+// degrees, 15 in a sniper's scope: 0.29), not by the setting's: a wide view made every scope slow (0.09), and the
+// sensitivity that was chosen could hardly be felt in it. Without any of this a scope was far too fast.
+double ZoomShare(const bfbc2::AimMotion& aim, bool zoomed) {
+  constexpr double kPlain = 55.0, kCoefficient = 4.0 / 3.0, kHalf = std::numbers::pi / 360.0;
+  const double view = aim.game_fov.load(std::memory_order_relaxed);
+  if (!zoomed || !(view > 1.0 && view < kPlain)) return 1.0;
+  const auto across = [](double degrees) { return std::atan(kCoefficient * std::tan(degrees * kHalf)); };
+  return across(view) / across(kPlain);
+}
+}  // namespace
 
 void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
                     PPCRegister& input) {
-  auto* runtime = rex::Runtime::instance();
-  if (!runtime || !runtime->memory() || !input.u32) return;
-  // The soldier update copies the current zoom level to input+0xb0.
-  // Use the same selector as the game, including toggle zoom and rebinds.
-  const uint32_t zoom = *runtime->memory()->TranslateVirtual<rex::be<uint32_t>*>(
-      input.u32 + 0xb0);
-#ifdef BFBC2_VULKAN_PACING
-  // A stationary mouse can still trigger a change in projection.
-  rex::ui::bc2::ReportZoom(zoom != 0);
-#endif
-  auto* controls = dynamic_cast<rex::input::InputSystem*>(runtime->input_system());
-  double dx = 0.0, dy = 0.0;
-  if (!controls || !controls->TakeRawMouseDelta(dx, dy) ||
-      (dx == 0.0 && dy == 0.0)) {
-    return;
-  }
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !input.u32) return;
+  auto& aim = bfbc2::g_aim_motion;
+  // Counted when this update is done, whichever way it returns.
+  struct Count {
+    bfbc2::AimMotion& aim;
+    ~Count() { aim.updates.fetch_add(1, std::memory_order_release); }
+  } count{aim};
+  aim.yaw_scale.store(0, std::memory_order_relaxed);
+  aim.pitch_scale.store(0, std::memory_order_relaxed);
+  const auto zoom_value = memory->Load<rex::be_u32>(input.u32 + 0xb0);
+  if (!zoom_value) return;
+  const uint32_t zoom = *zoom_value;
+  bc2::Publish("bfbc2.zoomed", zoom != 0);
+  auto* controls = REX_INPUT();
+  // At a vehicle's gun or wheel the mouse is that one's (bfbc2_vehicle_input.cpp).
+  if (aim.mounted.load(std::memory_order_relaxed)) return;
+  if (!controls || !controls->GetSettings().mnk_mode.Get() ||
+      !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true)) return;
+  const auto motion = controls->TakeMotion();
 
   constexpr double kRadiansPerCount = 0.07 * std::numbers::pi / 180.0;
-  double scale = kRadiansPerCount * rex::cvar::Query<double>("mnk_sensitivity");
-  if (zoom != 0) {
-    scale *= rex::cvar::Query<double>("mnk_ads_sensitivity");
-  }
-  if (!rex::cvar::Query<bool>("mnk_invert_y")) dy = -dy;
+  // While aiming: the same, or a sensitivity of its own on the same scale. Both go by the zoom.
+  const double scale = kRadiansPerCount * ZoomShare(aim, zoom != 0) * (zoom != 0 && !bfbc2::ReadSetting<bool>("bfbc2.mnk_ads_linked", true)
+                                               ? bfbc2::ReadSetting<double>("bfbc2.mnk_ads_sensitivity", 1.0)
+                                               : bfbc2::ReadSetting<double>("hid.mnk_sensitivity", 1.0));
+  const double pitch_scale = bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false) ? scale : -scale;
+  // For the view between ticks (bfbc2_smooth_view.cpp).
+  aim.yaw_scale.store(scale, std::memory_order_relaxed);
+  aim.pitch_scale.store(pitch_scale, std::memory_order_relaxed);
+  if (motion.dx == 0.0 && motion.dy == 0.0) return;
 
   // Mouse counts are distances, independent of frame duration. Preserve
   // controller input and reduce even a multi-turn flick to one revolution.
-  const double yaw = yaw_step.f64 + dx * scale;
-  const double pitch = pitch_step.f64 + dy * scale;
+  const double yaw = yaw_step.f64 + motion.dx * scale;
+  const double pitch = pitch_step.f64 + motion.dy * pitch_scale;
   if (std::isfinite(yaw) && std::isfinite(pitch)) {
     yaw_step.f64 = std::fmod(yaw, 2.0 * std::numbers::pi);
     pitch_step.f64 = pitch;
+    aim.yaw_total.store(aim.yaw_total.load(std::memory_order_relaxed) + motion.dx * scale, std::memory_order_relaxed);
+    aim.pitch_total.store(aim.pitch_total.load(std::memory_order_relaxed) + motion.dy * pitch_scale,
+                          std::memory_order_relaxed);
   }
 }

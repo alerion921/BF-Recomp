@@ -101,6 +101,26 @@ bool Run() {
   CHECK(texture.subresources[1].blocks.size() == 512);
   CHECK(texture.subresources[6].blocks.size() == 8);
 
+  auto large = MakeTexture(1024, 512, 11, 368640);
+  for (size_t i = bfbc2::kXenonTextureHeaderSize; i < large.size(); ++i) {
+    large[i] = static_cast<uint8_t>((i >> 12) ^ i);
+  }
+  bfbc2::DecodedTexture full;
+  CHECK(bfbc2::ParseXenonTextureHeader(large, header, error));
+  CHECK(bfbc2::DecodeXenonTexture(large, header, full, error));
+  CHECK(bfbc2::TrimXenonTextureMips(large, 256));
+  CHECK(bfbc2::ParseXenonTextureHeader(large, header, error));
+  CHECK(header.width == 256 && header.height == 128 && header.mip_count == 9);
+  CHECK(bfbc2::DecodeXenonTexture(large, header, texture, error));
+  for (size_t i = 0; i < texture.subresources.size(); ++i) {
+    CHECK(texture.subresources[i].blocks == full.subresources[i + 2].blocks);
+  }
+  CHECK(!bfbc2::TrimXenonTextureMips(large, 256));
+  auto unknown_layout = MakeTexture(512, 512, 10, 393216);
+  const auto original = unknown_layout;
+  CHECK(!bfbc2::TrimXenonTextureMips(unknown_layout, 256));
+  CHECK(unknown_layout == original);
+
   auto bad_size = input;
   StoreU32(bad_size, 32, 8191);
   CHECK(!bfbc2::ParseXenonTextureHeader(bad_size, header, error, &status));

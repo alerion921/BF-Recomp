@@ -1,4 +1,4 @@
-// bfbc2_recomp - ReXGlue Recompiled Project
+﻿// bfbc2_recomp - ReXGlue Recompiled Project
 
 #include "bfbc2_measurement_digest.h"
 
@@ -7,7 +7,7 @@
 #include <cstring>
 #include <limits>
 
-#include <fmt/format.h>
+#include <format>
 
 #include <rex/crypto/sha256.h>
 #include <rex/cvar.h>
@@ -67,7 +67,7 @@ bool CopyVirtualRange(rex::memory::Memory& memory, uint32_t address,
                       std::string_view name, std::string& error) {
   if (address > std::numeric_limits<uint32_t>::max() - uint32_t(Size - 1)) {
     error = std::string(name) + " is not readable at " +
-            fmt::format("0x{:08X}", address);
+            std::format("0x{:08X}", address);
     return false;
   }
 
@@ -77,7 +77,7 @@ bool CopyVirtualRange(rex::memory::Memory& memory, uint32_t address,
       heap->QueryRangeAccess(address, high_address) ==
           rex::memory::PageAccess::kNoAccess) {
     error = std::string(name) + " is not readable at " +
-            fmt::format("0x{:08X}", address);
+            std::format("0x{:08X}", address);
     return false;
   }
 
@@ -457,3 +457,4 @@ void MeasurementDigest::ResetForcedReadback() {
 }
 
 }  // namespace bfbc2
+
