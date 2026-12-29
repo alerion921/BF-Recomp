@@ -9,6 +9,8 @@ set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/bfbc2_starter.rc" PROPERTY OBJE
 configure_file("${src}/bfbc2_starter.rc.in" "${CMAKE_CURRENT_BINARY_DIR}/bfbc2_starter.rc" @ONLY)
 add_executable(bfbc2_starter WIN32
     "${src}/bfbc2_starter.cpp"
+    "${src}/bfbc2_fbrb.cpp"
+    "${src}/bfbc2_gzip.cpp"
     "${src}/bfbc2_form.cpp"
     "${src}/bfbc2_menu_stage.cpp"
     "${_bc2_imgui}/imgui.cpp"
@@ -20,6 +22,8 @@ add_executable(bfbc2_starter WIN32
     "${CMAKE_CURRENT_BINARY_DIR}/bfbc2_starter.rc"
 )
 target_include_directories(bfbc2_starter PRIVATE "${src}" "${_bc2_imgui}" "${_bc2_imgui}/backends")
+# Keep the standalone build independent of the game's SDK checkout.
+target_include_directories(bfbc2_starter PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(bfbc2_starter PRIVATE UNICODE _UNICODE NDEBUG)
 target_link_libraries(bfbc2_starter PRIVATE d3d11 d3dcompiler dxgi dwmapi gdi32 ole32 shell32 user32 uuid)
 set_target_properties(bfbc2_starter PROPERTIES

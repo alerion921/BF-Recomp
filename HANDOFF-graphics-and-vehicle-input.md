@@ -1085,3 +1085,39 @@ BFBC2 is the one game; Bad Company 1, Battlefield 1943 and Battlefield 3 are DLC
   that is sent changes, nothing in the vehicle. Defaults of the two sliders are 1.0 now.
 - Helicopters and UAVs keep the spring stick. A seat whose turret the game does not describe that way keeps the old path.
 - Log: `[NativeInput] seat curve: ...` and `[NativeInput] input N turns a part of the vehicle at up to ...`.
+
+## 29 Dec, 11:42: sound gone, stairs (not built, not tested)
+
+- The BF3 pack in the test install was converted 28 Dec 18:44-19:24 UTC, before the converter's fixes of 20:59
+  (`_ONLY_LIGHT`, `one_ambience`): it still has `334_lightcone_on_mesh` and 15 sound areas. It has to be converted again.
+- Sound (`bfbc2_sound_guards.cpp`): the mix gets no numbers inside `rw::audio::core`, before XAudio2 (none of the guards
+  there ever fired). Every plug-in of that library (records from 0x8363D808: process, name, size, create) is now looked at:
+  its float settings before (`+16`: kind 0x7FF7FFF1, value), its samples after (mixer `+28`); what is no sound is emptied
+  and the plug-in's memory cleared. Log: `[Audio] <plug-in> makes samples that are no sound` / `is given no number`.
+  The first such line names where it comes from. Affects every map, campaign not (GameDlc only).
+- Bots (`bfbc2_bots.cpp`, `Approach`): 21 m around each Rush station are surveyed from the station outwards in 60 cm
+  places with the game's rays (stairs, doors, headroom); every place knows the next one. Coarse map only as far as the edge.
+  Log: `[Bots] the way to the station at ...: N places from .. to .. m, K of them to the outside`. K = 0: no way on foot.
+- Confirmed by the user: AKS-74U, Wake Island water, Valparaiso Onslaught.
+
+## 29 Dec, 12:03: flamethrower, falling houses, glass, terrain wall, LMG sights (not built, not converted, not tested)
+
+- Sound confirmed fixed (log 167: `Pan2D1`). Orange cones: gone in the level converted 10:55 UTC, but the installed pack
+  came from `output/packages/bf3-dlc` of the evening before. `gui/main.js` now rebuilds built packs after converting.
+- Flamethrower damage (`bfbc2_armory.cpp`): Vietnam's levels know five materials that no other map's `Materials_Xenon`
+  has (FireBullets, Small_explosion_fire, Bullet_Vietnam_Sniper, SoldierBody/Head_Vietnam). Unknown = Default. The "all"
+  and "vietnam" overlays now give them names of the map (MedKit, Bullet, SoldierBody/Head). Vietnam's maps are untouched.
+  Overlay versions 23 / 22. Log: `[Armory] <level>: N of Vietnam's own materials ...`.
+- Flame at the muzzle (`bfbc2_fov.cpp`, TU6 only): sub_82DEDC28 has the ratio of the picture's and the weapon's field of
+  view for first-person effects, from the game's own 55 degrees; now times how much wider the picture is
+  (`g_aim_motion.wider`). sub_82D00248 (client bullet: real start, shown start) moves the own bullets' shown start likewise.
+- Falling houses (converter `bf3/breakup.py`, `bc2_mesh._blast_node`): the small blasts had 15 damage as
+  `Rocket_explosion`, which does nothing to walls, wood and metal below 80-100 (`DamageProtectionThreshold`), so only
+  glass went. Now `MissileHeavy` (threshold 2): 6 from a wall, 50 from a house; decor has 5 health, large pieces 45.
+  Crates, tarps, lamps etc. in a house that can fall become `_in` copies with that health. Sharqi: 622 left in the air -> 13.
+- Glass (`bf3/bc2_materials.py`): a pane covers 2 x dirt.r^2 (linear) + mask.g + (1-N.V)^3.5; stock dirt gave 0.08. Own
+  texture `Textures/BF3/Dt_WindowDirt` (stock dirt x 1.37) gives 0.35.
+- Terrain (`bf3/terrain.py`): a tile and its quarter can have the same height range, chunks went to the wrong one. Now
+  compared with the coarsest tile. Was wrong on XP1_003, XP1_002, MP_007, MP_017, MP_018, MP_003, XP5_003.
+- LMG sights (`bf3/weapons.py`): new `tilt`; M249, PKP, M240B, M60E4, Type 88, MG36, L85A2.
+- Open: two trees on Sharqi glow yellow (parktree, all of one kind and size, cause not found).

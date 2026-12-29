@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -42,6 +43,7 @@
 #include <imgui_impl_win32.h>
 
 #include "bfbc2_form.h"
+#include "bfbc2_starter_content.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_text.h"
 #include "bfbc2_menu_stage.h"
@@ -447,7 +449,7 @@ std::string NameOf(const std::string& path) {
 
 struct Installed {
   bool disc = false, update3 = false, title_update = false, plugin = false;
-  int extras = 0, maps = 0;
+  std::vector<starter_content::Entry> extras;
   bool Online() const { return update3 && title_update && plugin; }
 };
 
@@ -474,21 +476,64 @@ Installed LookAt(const Folders& f) {
   error.clear();
   for (fs::directory_iterator it(game / "dlc", error), end; !error && it != end; it.increment(error)) {
     fs::path folder = it->path();
-    if (folder.extension() != ".json") continue;
-    const std::string note = ReadText(folder);
+    if (folder.extension() != ".json" || folder.filename().native().starts_with(L".")) continue;
     if (!Exists(folder.replace_extension())) continue;
-    if (JsonValue(note, "update") == "3") out.update3 = true;
-    else ++out.extras;
+    const auto note = JsonReader{ReadText(it->path())}.Read();
+    if (note["update"].Int() == 3 || note["update"].text == "3") out.update3 = true;
+    else out.extras.push_back(starter_content::DlcEntry(note, Narrow(folder.filename().wstring())));
   }
-  // Map packs (bfbc2_map_packs.h)
-  error.clear();
-  for (fs::directory_iterator it(game / "maps", error), end; !error && it != end; it.increment(error)) {
-    if (it->path().filename().wstring().starts_with(L".") || Exists(it->path() / "off")) continue;
-    std::error_code inside;
-    for (fs::directory_iterator level(it->path() / "levels", inside), last; !inside && level != last; level.increment(inside)) out.maps += Exists(level->path() / "level-00.fbrb") && Exists(level->path() / "loader-00.fbrb");
-  }
+  std::ranges::sort(out.extras, {}, &starter_content::Entry::name);
   return out;
 }
+
+// All coordinates here are in the client area. The content below uses its own 1280x720 stage.
+struct Caption {
+  int height, button;
+  explicit Caption(HWND window) {
+    const auto dpi = GetDpiForWindow(window);
+    height = MulDiv(36, dpi, 96);
+    button = MulDiv(48, dpi, 96);
+  }
+  void Draw(HWND window, const ImGuiIO& io) const {
+    auto* list = ImGui::GetBackgroundDrawList();
+    const float width = io.DisplaySize.x, scale = height / 36.f;
+    const Stage bar{list, 0, 0, scale, 1};
+    const auto white = bar.Color(225, 229, 231);
+    list->AddRectFilled({0, 0}, {width, float(height)}, bar.Color(14, 16, 18));
+    list->AddLine({0, float(height - 1)}, {width, float(height - 1)}, bar.Color(48, 51, 53));
+    // A rounded crown keeps the 2 legible at title-bar size.
+    const ImVec2 shield[] = {bar.At(24, 6), bar.At(35, 9), bar.At(34, 23),
+                             bar.At(24, 30), bar.At(14, 23), bar.At(13, 9)};
+    list->AddConvexPolyFilled(shield, 6, look::InkOf(bar).orange);
+    const auto cut = bar.Color(14, 16, 18);
+    list->PathLineTo(bar.At(20, 14.5f));
+    list->PathBezierCubicCurveTo(bar.At(20, 9.5f), bar.At(28, 9.5f), bar.At(28, 14), 12);
+    list->PathBezierCubicCurveTo(bar.At(28, 17.5f), bar.At(21.5f, 18.5f), bar.At(20.5f, 22), 10);
+    list->PathLineTo(bar.At(29, 22));
+    list->PathStroke(cut, 2.8f * scale);
+    bar.Write(45, 9, "BFBC2 Remastered", 15, white);
+    static int held = -1;
+    for (int i = 0; i < 3; ++i) {
+      const float left = width - (3 - i) * button;
+      const bool over = io.MousePos.x >= left && io.MousePos.x < left + button && io.MousePos.y >= 0 && io.MousePos.y < height;
+      if (over) {
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) held = i;
+        list->AddRectFilled({left, 0}, {left + button, float(height)}, i == 2 ? bar.Color(194, 48, 44) : bar.Color(48, 52, 56));
+        if (held == i && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+          PostMessageW(window, WM_SYSCOMMAND, i == 0 ? SC_MINIMIZE : i == 2 ? SC_CLOSE : IsZoomed(window) ? SC_RESTORE : SC_MAXIMIZE, 0);
+      }
+      const Stage icon{list, left + button * .5f, height * .5f, scale, 1};
+      const auto line = [&](int a, int b, int c, int d) { list->AddLine(icon.At(a, b), icon.At(c, d), white, 1.25f * scale); };
+      if (i == 0) line(-5, 0, 5, 0);
+      else if (i == 1 && IsZoomed(window)) {
+        line(-2, -3, -2, -6); line(-2, -6, 6, -6); line(6, -6, 6, 2); line(6, 2, 3, 2);
+        list->AddRect(icon.At(-5, -3), icon.At(3, 5), white, 0, scale);
+      } else if (i == 1) list->AddRect(icon.At(-5, -5), icon.At(5, 5), white, 0, scale);
+      else { line(-5, -5, 5, 5); line(-5, 5, 5, -5); }
+    }
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) held = -1;
+  }
+};
 
 // ---- The page
 
@@ -511,6 +556,7 @@ class FilesPage {
       }
     }
     Look();
+    RefreshLibrary();
     form_.Reset(ready_ && !Pending() ? "play" : have_.disc || !iso_.empty() ? "go" : "iso");
   }
 
@@ -522,7 +568,9 @@ class FilesPage {
   void Draw(ImGuiIO& io, HWND window) {
     using namespace look;
     const Recipe::View run = recipe_.Get();
-    const Stage s = StageOf(ImGui::GetBackgroundDrawList(), io.DisplaySize, 1);
+    const Caption caption(window);
+    Stage s = StageOf(ImGui::GetBackgroundDrawList(), {io.DisplaySize.x, io.DisplaySize.y - caption.height}, 1);
+    s.top += caption.height;
     const Ink ink = InkOf(s);
     s.list->AddRectFilledMultiColor(ImVec2(0, 0), io.DisplaySize, IM_COL32(30, 32, 33, 255), IM_COL32(20, 21, 22, 255), IM_COL32(8, 8, 8, 255),
                                     IM_COL32(12, 12, 12, 255));
@@ -533,6 +581,7 @@ class FilesPage {
       maps_.clear();
       Remember();
       Look();
+      RefreshLibrary();
       note_ = ready_ ? "Installation complete." : "Setup finished but the game is missing. Check the log.";
       form_.Reset(ready_ ? "play" : "go");
     }
@@ -547,8 +596,55 @@ class FilesPage {
     Fit(s, 780, 73, kRight - 780, run.running ? "SETUP IN PROGRESS" : ready_ && runtime_there_ ? "READY TO PLAY" :
         older_ ? "UPDATE REQUIRED" : "FIRST INSTALL", 17, ready_ && runtime_there_ ? green : ink.orange, 'r');
     s.Box(kLeft, 125, kRight - kLeft, 1, s.Color(255, 255, 255, 46));
-    form_.Begin(s, io, true);
-    if (run.running) {
+    caption.Draw(window, io);
+    const char* nextFocus = nullptr;
+    // Opening a native picker on mouse-down can send the release to the dialog instead.
+    form_.Begin(s, io, true, Form::Buttons::OnRelease);
+    if (view_ != View::Home) {
+      const bool dlc = view_ == View::Dlc, maps = view_ == View::Maps;
+      const auto& rows = dlc ? have_.extras : maps ? library_.maps : library_.weapons;
+      const int count = int(rows.size());
+      s.Write(kLeft, 146, std::string(dlc ? "ADDITIONAL DLC" : maps ? "EXTRA MAPS" : "EXTRA WEAPONS") + "   /   " + std::to_string(count), 21, ink.orange);
+      Fit(s, 400, 150, kRight - 400, dlc ? "Installed size and local install time. Multiplayer Update 3 is listed separately." :
+          maps ? "Modes grouped by map. Size covers the level bundles." :
+          "Weapons and equipment per game, including unlocks. Shared items have no separate file.", 15, muted, 'r');
+      s.Box(kLeft, 190, kRight - kLeft, 36, panel);
+      const auto columns = [&](float x, float y, float width, ImU32 color, const starter_content::Entry* row) {
+        Fit(s, x + 12, y, 88, row ? row->game : "GAME", 15, color);
+        Fit(s, x + 106, y, 268, row ? row->name : dlc ? "DLC" : maps ? "MAP" : "WEAPON / EQUIPMENT", 16, color);
+        Fit(s, x + 386, y, 406, row ? row->detail : dlc ? "CONTENTS" : maps ? "MODES" : "ITEM ID", 15, color);
+        Fit(s, x + 804, y, 190, row ? row->updated : dlc ? "INSTALLED" : "PACK UPDATED", 15, color);
+        Fit(s, x + 996, y, width - 1012, row ? (view_ == View::Weapons && !row->bytes ? "Shared" : starter_content::Size(row->bytes)) : "SIZE", 15, color, 'r');
+      };
+      columns(kLeft, 198, kRight - kLeft, muted, nullptr);
+      if (count) {
+        form_.Table("inventory", kLeft, 230, kRight - kLeft, dlc ? 216 : 360, count, item_, [&](int i, float tx, float ty, float tw, bool, ImU32 color) {
+          columns(tx, ty + 7, tw, color, &rows[i]);
+        }, false, 36);
+        if (dlc) {
+          const auto& row = rows[item_];
+          const float y = 246 + 36 * std::min(count, 6);
+          s.Box(kLeft, y, kRight - kLeft, 124, panel);
+          s.Box(kLeft, y, 4, 124, ink.orange);
+          Fit(s, kLeft + 20, y + 14, kRight - kLeft - 40, Upper(row.name), 17, ink.orange);
+          s.list->PushClipRect(s.At(kLeft, y), s.At(kRight, y + 120), true);
+          s.WriteWrapped(kLeft + 20, y + 44, kRight - kLeft - 40,
+                         row.mapList.empty() ? "No maps listed for this add-on." : row.mapList, 17, ink.white);
+          s.list->PopClipRect();
+        }
+      } else {
+        Words(s, kLeft, 320, kRight - kLeft, 60, dlc ? "No additional DLC installed." :
+              maps ? "No extra maps in enabled packs." : "No extra weapons in enabled packs.", muted);
+      }
+      if (form_.Button("back", kLeft, 616, 190, "Back", false, 'c', 46) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        view_ = View::Home;
+        nextFocus = dlc ? "showDlc" : maps ? "showMaps" : "showWeapons";
+      }
+      if (form_.Button("refresh", kRight - 190, 616, 190, "Refresh", false, 'c', 46)) {
+        if (dlc) Look();
+        else RefreshLibrary();
+      }
+    } else if (run.running) {
       s.Box(kLeft, 204, kRight - kLeft, 258, panel);
       Fit(s, 96, 236, 860, Upper(run.name.empty() ? "Preparing files" : run.name), 26, ink.white);
       if (run.steps) Fit(s, 966, 240, 218, "STEP " + std::to_string(run.step) + " / " + std::to_string(run.steps), 17, ink.orange, 'r');
@@ -575,9 +671,9 @@ class FilesPage {
         const auto files = Choose(window, L"Choose the European Limited Edition ISO or default.xex", false, true);
         if (!files.empty()) { iso_ = files.front(); Changed(); }
       }
-      if (source(288, "02", "Updates & DLC", packages_.empty() ? "Update 3, Title Update 6, DLC or online plugin" :
+      if (source(288, "02", "Updates & DLC", packages_.empty() ? "Update 3, Title Update 6, DLC or psrestored-bfbc2.xex" :
                  std::to_string(packages_.size()) + " files selected", "dlc", "Add files", !packages_.empty())) {
-        Add(packages_, Choose(window, L"Select updates, DLC, archives or the PS Restored plugin", true, false));
+        Add(packages_, Choose(window, L"Select updates, DLC, archives or the PS Restored plugin (psrestored-bfbc2.xex)", true, false));
       }
       if (source(390, "03", "Map packs", maps_.empty() ? "Optional. Requires Multiplayer Update 3." :
                  std::to_string(maps_.size()) + " folders selected", "maps", "Add folders", !maps_.empty())) {
@@ -601,18 +697,48 @@ class FilesPage {
           Changed();
         }
       } else {
-        float y = 202;
+        float y = 193;
         const auto status = [&](const char* label, bool ok, const std::string& value) {
-          Words(s, x + 18, y, 235, 42, label, ink.white, 'l', 17);
-          Words(s, x + 256, y, right - 274, 42, value, ok ? green : muted, 'r', 15);
-          y += 43;
+          Words(s, x + 18, y, 235, 38, label, ink.white, 'l', 17);
+          Words(s, x + 256, y, right - 274, 38, value, ok ? green : muted, 'r', 15);
+          y += 38;
         };
         status("Base game", have_.disc, have_.disc ? "Installed" : "Required");
         status("Multiplayer Update 3", have_.update3, have_.update3 ? "Installed" : "For maps");
         status("Title Update 6", have_.title_update, have_.title_update ? "Installed" : "Multiplayer");
         status("PS Restored", have_.plugin, have_.plugin ? "Installed" : "Online only");
-        status("Additional DLC", have_.extras > 0, std::to_string(have_.extras));
-        status("Extra maps", have_.maps > 0, std::to_string(have_.maps));
+        const auto counter = [&](const char* id, const char* label, size_t count, View target) {
+          const bool clicked = form_.Button(id, x + 10, y, right - 20, "", false, 'l', 38);
+          const auto fg = form_.here(id) ? ink.dark : ink.white;
+          const auto accent = form_.here(id) ? ink.dark : ink.orange;
+          const auto line = [&](float a, float b, float c, float d) {
+            s.list->AddLine(s.At(x + 24 + a, y + 9 + b), s.At(x + 24 + c, y + 9 + d), accent, 1.6f * s.scale);
+          };
+          if (target == View::Dlc) {
+            line(0, 5, 10, 0); line(10, 0, 20, 5);
+            for (float v : {5.f, 10.f, 15.f}) { line(0, v, 10, v + 5); line(10, v + 5, 20, v); }
+          } else if (target == View::Maps) {
+            for (float v : {1.f, 16.f}) {
+              line(0, v + 3, 7, v); line(7, v, 13, v + 3); line(13, v + 3, 20, v);
+            }
+            line(0, 4, 0, 19); line(7, 1, 7, 16); line(13, 4, 13, 19); line(20, 1, 20, 16);
+          } else {
+            s.list->AddCircle(s.At(x + 34, y + 19), 7.5f * s.scale, accent, 24, 1.6f * s.scale);
+            line(0, 10, 6, 10); line(14, 10, 20, 10); line(10, 0, 10, 6); line(10, 14, 10, 20);
+          }
+          Words(s, x + 59, y, right - 154, 38, label, fg, 'l', 17);
+          s.Box(kRight - 80, y + 6, 58, 26, s.Color(0, 0, 0, form_.here(id) ? 34 : 88));
+          Words(s, kRight - 80, y, 58, 38, std::to_string(count), fg, 'c', 17);
+          if (clicked) {
+            view_ = target;
+            item_ = 0;
+            nextFocus = count ? "inventory" : "back";
+          }
+          y += 44;
+        };
+        counter("showDlc", "Additional DLC", have_.extras.size(), View::Dlc);
+        counter("showMaps", "Extra maps", library_.maps.size(), View::Maps);
+        counter("showWeapons", "Extra weapons", library_.weapons.size(), View::Weapons);
       }
       const bool needs_update = !maps_.empty() && !have_.update3 && packages_.empty();
       const std::string hint = !note_.empty() ? note_ : run.failed && !edited_ ? run.error :
@@ -647,6 +773,7 @@ class FilesPage {
       Fit(s, kLeft, 661, kRight - kLeft, Narrow(folders_.data.wstring()), 15, muted);
     }
     form_.End();
+    if (nextFocus) form_.Reset(nextFocus);
     SetThreadExecutionState(ES_CONTINUOUS | (run.running ? ES_SYSTEM_REQUIRED : 0));  // the PC does not go to sleep over it
   }
 
@@ -719,6 +846,13 @@ class FilesPage {
   int selected_ = 0;
   bool edited_ = false;
   Clock::time_point began_ = Clock::now(), looked_ = began_;
+  enum class View { Home, Dlc, Maps, Weapons };
+  View view_ = View::Home;
+  int item_ = 0;
+  starter_content::Library library_;
+  void RefreshLibrary() {
+    library_ = starter_content::Scan(folders_.data / "Games" / "bfbc2" / "maps");
+  }
   Installed have_;
   bool older_ = false, runtime_there_ = true, ready_ = false, was_done_ = false, start_ = false, shortcut_ = false;
 };
@@ -767,8 +901,57 @@ struct Screen {
 FilesPage* g_page = nullptr;
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+  // Button messages carry the click location even if no WM_MOUSEMOVE preceded them.
+  // ReleaseCapture also sends WM_CAPTURECHANGED synchronously during a normal button-up.
+  static bool leftDown = false;
+  if (ImGui::GetCurrentContext()) {
+    auto& io = ImGui::GetIO();
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP) {
+      leftDown = message != WM_LBUTTONUP;
+      io.AddMousePosEvent(float(short(LOWORD(l))), float(short(HIWORD(l))));
+    } else if (leftDown && (message == WM_CAPTURECHANGED || message == WM_CANCELMODE || message == WM_KILLFOCUS)) {
+      // Cancel a lost press outside all controls, so it cannot activate a button or swallow the next click.
+      leftDown = false;
+      io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+      io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    }
+  }
   if (ImGui_ImplWin32_WndProcHandler(window, message, w, l)) return 1;
   switch (message) {
+    // Keep the normal resizable Windows style and shell shortcuts, but paint the entire frame.
+    case WM_NCCALCSIZE:
+      if (w && IsZoomed(window)) {
+        auto* bounds = reinterpret_cast<NCCALCSIZE_PARAMS*>(l);
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (GetMonitorInfoW(MonitorFromRect(&bounds->rgrc[0], MONITOR_DEFAULTTONEAREST), &monitor))
+          bounds->rgrc[0] = monitor.rcWork;
+      }
+      return 0;
+    case WM_NCHITTEST: {
+      POINT p{short(LOWORD(l)), short(HIWORD(l))};
+      ScreenToClient(window, &p);
+      RECT r{};
+      GetClientRect(window, &r);
+      const Caption bar(window);
+      if (!IsZoomed(window)) {
+        const int edge = MulDiv(6, GetDpiForWindow(window), 96);
+        const bool left = p.x < edge, right = p.x >= r.right - edge;
+        if (p.y < edge) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+        if (p.y >= r.bottom - edge) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+        if (left || right) return left ? HTLEFT : HTRIGHT;
+      }
+      return p.y < bar.height && p.x < r.right - 3 * bar.button ? HTCAPTION : HTCLIENT;
+    }
+    case WM_GETMINMAXINFO: {
+      const int dpi = GetDpiForWindow(window);
+      reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize = {MulDiv(800, dpi, 96), MulDiv(486, dpi, 96)};
+      return 0;
+    }
+    case WM_DPICHANGED: {
+      const RECT& r = *reinterpret_cast<RECT*>(l);
+      SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+      return 0;
+    }
     case WM_SIZE:
       if (w != SIZE_MINIMIZED) g_screen.width = LOWORD(l), g_screen.height = HIWORD(l);
       return 0;
@@ -805,21 +988,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   const float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
   WNDCLASSEXW c{};
   c.cbSize = sizeof(c);
+  c.style = CS_DBLCLKS;
   c.lpfnWndProc = WindowProc;
   c.hInstance = instance;
   c.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
   c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   c.lpszClassName = L"BFBC2RemasteredStarter";
   RegisterClassExW(&c);
-  RECT r{0, 0, LONG(1280 * scale), LONG(720 * scale)};
-  AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-  const int w = std::min<int>(r.right - r.left, GetSystemMetrics(SM_CXSCREEN)), h = std::min<int>(r.bottom - r.top, GetSystemMetrics(SM_CYSCREEN));
-  HWND window = CreateWindowW(c.lpszClassName, L"BFBC2 Remastered", WS_OVERLAPPEDWINDOW, (GetSystemMetrics(SM_CXSCREEN) - w) / 2,
-                              (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
+  RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  const int w = std::min<int>(1280 * scale, work.right - work.left), h = std::min<int>(756 * scale, work.bottom - work.top);
+  HWND window = CreateWindowW(c.lpszClassName, L"BFBC2 Remastered", WS_OVERLAPPEDWINDOW, (work.left + work.right - w) / 2,
+                              (work.top + work.bottom - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
   if (!window || !g_screen.Open(window)) {
     MessageBoxW(nullptr, L"The window could not be opened: no Direct3D 11.", L"BFBC2 Remastered", MB_ICONERROR);
     return 1;
   }
+  const BOOL dark = TRUE;
+  DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+  SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
   ShowWindow(window, SW_SHOWDEFAULT);
   ImGui::CreateContext();
   ImGuiIO& io = ImGui::GetIO();

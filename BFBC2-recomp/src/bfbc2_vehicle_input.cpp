@@ -245,6 +245,14 @@ std::atomic<uint32_t> g_entry{0};
 [[maybe_unused]] std::atomic<uint32_t> g_switcher{0}, g_switcher_seen{0};
 std::atomic<bool> g_may_switch{false};
 
+// The steps a second that a match of one's own asks for, 0 the game's 30. Only the multiplayer module has the bridge.
+int StepRate() {
+#ifdef BFBC2_TU6_EFFECTS
+  if (const auto* bridge = bfbc2::GameUiBridge()) return bridge->tick_rate.load(std::memory_order_relaxed);
+#endif
+  return 0;
+}
+
 struct State {
   PersonalControls personal;
   // Each concept's pad inputs in this seat (InputNodeType, kUndefined-free; at most 4 kept) and the one its
@@ -1236,8 +1244,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
                            (role == kGunner ? bfbc2::ReadSetting<double>("bfbc2.bfbc2_gunner_sensitivity", 1.0)
                                             : bfbc2::ReadSetting<double>("bfbc2.bfbc2_turret_sensitivity", 1.0));
       // The game's step, not the time between two calls: steps come in pairs when a frame was long.
-      const auto* bridge = bfbc2::GameUiBridge();
-      const uint32_t rate = bridge ? uint32_t(bridge->tick_rate.load(std::memory_order_relaxed)) : 0;
+      const int rate = StepRate();
       const double step = 1.0 / (rate >= 30 && rate <= 120 ? rate : 30);
       g.stick_x = Turn(across, g.turn_x, motion.dx * angle * across_share, across_share, step) / across_share;
       g.stick_y = Turn(along, g.turn_y, motion.dy * (invert ? 1.0 : -1.0) * angle * along_share, along_share, step) /

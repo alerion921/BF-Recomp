@@ -9,6 +9,13 @@
 // The voices (vtables at 82A6D518, 82A6D6A0 and 82A6D738): sub_8322F8A8 and sub_8323C600 SetVolume, sub_8322F960 and
 // sub_8323B400 SetChannelVolumes, sub_8323BD90 SetOutputMatrix, sub_83230198 SetFrequencyRatio, sub_8323B1A8
 // SetFilterParameters, sub_8323B2B0 SetOutputFilterParameters, sub_8323BBE8 SetEffectParameters.
+//
+// XAudio2 is only the way out, though. A match's sounds are mixed before it, by EA's rw::audio::core, a chain of plug-ins
+// for each voice and each bus (their list from 8363D808: process, name, size, create, ...). In log 166 the mix held no
+// numbers sixteen seconds after the spawn on Sharqi Peninsula while none of the functions above had been given one, and
+// then the match was silent until it was left: one plug-in on the way out kept them. So each plug-in's settings are looked
+// at before it works (+16: pairs of a kind and a value), and its samples after; what holds no numbers is emptied and
+// starts again, instead of taking the sound of the whole match with it.
 #include "bfbc2_recomp_init.h"
 
 #include <algorithm>
@@ -16,6 +23,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/recompiled_code.h>
@@ -130,3 +138,127 @@ REX_HOOK_RAW(sub_8323BBE8) {
   }
   __imp__sub_8323BBE8(ctx, base);
 }
+
+namespace {
+constexpr uint32_t kFloat = 0x7FF7FFF1;  // the kind of a setting that is a float
+
+// What a plug-in keeps from one block of samples to the next, and so has to forget.
+enum class Memory { kNothing, kFilters56, kFilters64, kButterworth, kCompressor, kResample, kReverb };
+
+void Zero(uint8_t* base, uint32_t address, uint32_t bytes) {
+  for (uint32_t at = 0; at + 4 <= bytes; at += 4) REX_STORE_U32(address + at, 0);
+}
+
+void Forget(uint8_t* base, uint32_t plug, uint32_t channels, Memory memory) {
+  switch (memory) {
+    case Memory::kNothing: break;
+    // Four samples for each channel (sub_830128E0), and for a filter that comes out of something that is no number its
+    // factors again: the frequency they were made for is one that nobody asks for.
+    case Memory::kFilters56:
+      Zero(base, plug + 56, 16 * channels);
+      Write(base, plug + 204, -1.0f);
+      break;
+    case Memory::kFilters64:
+      Zero(base, plug + 64, 16 * channels);
+      Write(base, plug + 216, -1.0f);
+      break;
+    // As sub_83018DD8 does.
+    case Memory::kButterworth: {
+      const uint32_t filter = plug + REX_LOAD_U16(plug + 80), number = REX_LOAD_U32(filter + 40);
+      if (number > 64) break;
+      Zero(base, filter + REX_LOAD_U16(filter + 44), 20 * number);
+      Zero(base, filter + REX_LOAD_U16(filter + 46), 20 * number);
+      Write(base, plug + 68, -1.0f);
+      break;
+    }
+    case Memory::kCompressor:
+      Zero(base, plug + 88, 32);  // sub_8301BAE8
+      Write(base, plug + 232, 1e9f);
+      break;
+    case Memory::kResample: Zero(base, plug + REX_LOAD_U16(plug + 76), 24 * channels); break;
+    // sub_8301EE10 empties its buffers where this is 0; the two rooms are made again when their settings are new.
+    case Memory::kReverb:
+      REX_STORE_U8(plug + 244 + 176, 0);
+      Write(base, plug + 56, -1.0f);
+      Write(base, plug + 60, -1.0f);
+      break;
+  }
+}
+
+bool Tell(std::atomic<uint32_t>& told, uint32_t& count) {
+  count = told.fetch_add(1, std::memory_order_relaxed) + 1;
+  return count <= 12 || !(count & (count - 1));
+}
+
+void Settings(uint8_t* base, uint32_t plug, const char* name, uint32_t settings) {
+  const uint32_t list = REX_LOAD_U32(plug + 16);
+  if (!list) return;
+  for (uint32_t i = 0; i < settings; ++i) {
+    const uint32_t at = list + 8 * i;
+    if (REX_LOAD_U32(at) != kFloat || std::isfinite(Read(base, at + 4))) continue;
+    Write(base, at + 4, 0.0f);
+    static std::atomic<uint32_t> told{0};
+    uint32_t count = 0;
+    if (Tell(told, count)) REXLOG_WARN("[Audio] {} is given no number as setting {} (number {}): 0 instead", name, i, count);
+  }
+}
+
+// The samples that the plug-in leaves for the next one: the mixer's (r4) buffer at +28, its samples at +4, as many for
+// each channel as +14 says, the plug-in's channels at +42.
+void Samples(uint8_t* base, uint32_t plug, uint32_t mixer, const char* name, uint32_t settings, Memory memory) {
+  const uint32_t buffer = REX_LOAD_U32(mixer + 28), channels = REX_LOAD_U8(plug + 42);
+  if (!buffer || !channels || channels > 8) return;
+  const uint32_t samples = REX_LOAD_U32(buffer + 4), each = REX_LOAD_U16(buffer + 14);
+  const uint32_t length = std::min<uint32_t>(each, 256);
+  if (!samples || !length) return;
+  // No number, or beyond what sound can be (16 million): the exponent is in the first two bytes of the big-endian float.
+  uint32_t bad = 0;
+  for (uint32_t c = 0; c < channels; ++c) {
+    const auto* row = const_cast<const uint8_t*>(&REX_LOAD_U8(samples + 4 * each * c));
+    for (uint32_t i = 0; i < length; ++i) {
+      uint32_t raw;
+      std::memcpy(&raw, row + 4 * i, 4);
+      const uint32_t exponent = ((raw & 0x7F) << 1) | ((raw >> 15) & 1);
+      bad |= uint32_t(exponent >= 151);
+    }
+  }
+  if (!bad) return;
+  static std::atomic<uint32_t> told{0};
+  uint32_t count = 0;
+  if (Tell(told, count)) {
+    float first[4]{};
+    const uint32_t list = REX_LOAD_U32(plug + 16);
+    for (uint32_t i = 0; list && i < std::min<uint32_t>(settings, 4); ++i) first[i] = Read(base, list + 8 * i + 4);
+    REXLOG_WARN("[Audio] {} makes samples that are no sound (settings {} {} {} {}, number {}): emptied", name, first[0],
+                first[1], first[2], first[3], count);
+  }
+  for (uint32_t c = 0; c < channels; ++c) Zero(base, samples + 4 * each * c, 4 * length);
+  Forget(base, plug, channels, memory);
+}
+}  // namespace
+
+#define BFBC2_SOUND_PLUG(function, name, settings, memory)      \
+  REX_EXTERN(__imp__##function);                                \
+  REX_HOOK_RAW(function) {                                      \
+    const uint32_t plug = ctx.r3.u32, mixer = ctx.r4.u32;       \
+    Settings(base, plug, name, settings);                       \
+    __imp__##function(ctx, base);                               \
+    Samples(base, plug, mixer, name, settings, Memory::memory); \
+  }
+
+BFBC2_SOUND_PLUG(sub_83014828, "SndPlayer1", 0, kNothing)
+BFBC2_SOUND_PLUG(sub_83015D70, "Resample", 1, kResample)
+BFBC2_SOUND_PLUG(sub_8300FE90, "SubMix", 0, kNothing)
+BFBC2_SOUND_PLUG(sub_83010628, "Send", 1, kNothing)
+BFBC2_SOUND_PLUG(sub_830109D8, "MatrixPanner", 8, kNothing)
+BFBC2_SOUND_PLUG(sub_830116F8, "Pan2D1", 11, kNothing)
+BFBC2_SOUND_PLUG(sub_83011DD8, "GainFader", 1, kNothing)
+BFBC2_SOUND_PLUG(sub_83010B60, "LowPassButterworth", 2, kButterworth)
+BFBC2_SOUND_PLUG(sub_830120B8, "LowPassIir2", 1, kFilters56)
+BFBC2_SOUND_PLUG(sub_83012900, "HighPassIir2", 1, kFilters56)
+BFBC2_SOUND_PLUG(sub_83013DF8, "LowShelfIir2", 2, kFilters64)
+BFBC2_SOUND_PLUG(sub_83013F98, "HighShelfIir2", 2, kFilters64)
+BFBC2_SOUND_PLUG(sub_830142D8, "Compressor1", 5, kCompressor)
+BFBC2_SOUND_PLUG(sub_83014498, "DistortionClip", 1, kNothing)
+BFBC2_SOUND_PLUG(sub_83015FD0, "ReverbIR1", 8, kReverb)
+#undef BFBC2_SOUND_PLUG

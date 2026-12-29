@@ -1339,7 +1339,7 @@ bool BuildOverlay(const std::string& id, const std::string& level, const std::ve
     for (const unsigned char c : text) mix(c);
   };
   // Change when the overlay logic changes so old overlays are not reused.
-  mix(id == "all" ? 22 : id == "bf1943" || id == "vietnam" ? 21 : 19);
+  mix(id == "all" ? 23 : id == "vietnam" ? 22 : id == "bf1943" ? 21 : 19);
   if (id == "all") mix(mix_of);
   if (level_lower.starts_with("bf1943_")) mix_text("carrier-awake-4");
   mix(target_slots.size());
@@ -2137,6 +2137,44 @@ bool BuildOverlay(const std::string& id, const std::string& level, const std::ve
       repair("levels/" + level_lower + ".dbx", true);
       repair("objects/vehicles/beach/lcvp-landingcraft/lcvp-landingcraft.dbx", false);
     }
+  }
+
+  // What a level's things are made of is a list in the level itself, and Vietnam's has five names that no other map
+  // knows. A name that is not in the list is "Default": the flamethrower's fire then did its 200 a second and the 100 of
+  // each drop to walls and houses too, and a head was as good as an arm. The medkit's material does to everything what
+  // the fire's does on Vietnam's own maps: whole damage to soldiers, none to walls, trees and vehicles, no marks.
+  if ((id == "all" || id == "vietnam") && !level_lower.starts_with("nam_")) {
+    static constexpr std::pair<std::string_view, std::string_view> kMadeOf[] = {
+        {"firebullets", "MedKit"},          {"small_explosion_fire", "MedKit"},      {"bullet_vietnam_sniper", "Bullet"},
+        {"soldierbody_vietnam", "SoldierBody"}, {"soldierhead_vietnam", "SoldierHead"}};
+    int documents = 0, names = 0;
+    for (auto& [key, data] : overlay_data) {
+      if (!key.ends_with(".dbx")) continue;
+      const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+      if (text.find("_Vietnam") == text.npos && text.find("_vietnam") == text.npos && text.find("ireBullets") == text.npos &&
+          text.find("explosion_fire") == text.npos) continue;
+      DbxDocument doc;
+      std::string why;
+      if (!ParseDbx(std::span<const uint8_t>(data), doc, why)) continue;
+      int changes = 0;
+      for (size_t i = 0; i < doc.nodes.size(); ++i) {
+        if (DbxAttrText(doc, doc.nodes[i], "name") != "Material") continue;
+        const std::string made_of = LowerText(DbxNodeText(doc, doc.nodes[i]));
+        for (const auto& [from, to] : kMadeOf) {
+          if (made_of != from) continue;
+          const uint32_t string = InternDbxString(doc, to);
+          std::get<DbxTextValue>(doc.nodes[i].value).string_index = string;
+          ++changes;
+          break;
+        }
+      }
+      std::vector<uint8_t> bytes;
+      if (!changes || !WriteDbx(doc, bytes, why)) continue;
+      data = std::move(bytes);
+      ++documents;
+      names += changes;
+    }
+    REXLOG_INFO("[Armory] {}: {} of Vietnam's own materials in {} files are this map's now", level, names, documents);
   }
 
   if (overlay.empty()) {

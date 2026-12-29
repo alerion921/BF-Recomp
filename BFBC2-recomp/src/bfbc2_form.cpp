@@ -15,22 +15,27 @@ void Form::Reset(std::string_view first) {
   first_ = first;
   here_ = first;
   fresh_ = true;
+  pressedButton_.clear();
   scrolls_.clear();
   items_.clear();
   typing_ = was_typing_ = false;
   edit_ = {};
 }
 
-void Form::Begin(const Stage& stage, ImGuiIO& io, bool on) {
+void Form::Begin(const Stage& stage, ImGuiIO& io, bool on, Buttons buttons) {
   s_ = stage;
   io_ = &io;
+  buttons_ = buttons;
+  // A new mouse press on the first frame of a launcher page belongs to that page.
+  const bool mouse = on && (!fresh_ || buttons == Buttons::OnRelease);
   // The key that opened the page does nothing on it.
   on_ = on && !fresh_;
   if (on) fresh_ = false;
-  mx_ = on_ ? (io.MousePos.x - stage.left) / stage.scale : -1;
-  my_ = on_ ? (io.MousePos.y - stage.top) / stage.scale : -1;
+  mx_ = mouse ? (io.MousePos.x - stage.left) / stage.scale : -1;
+  my_ = mouse ? (io.MousePos.y - stage.top) / stage.scale : -1;
   moved_ = on_ && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0);
-  click_ = on_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+  click_ = mouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+  if (!mouse || click_) pressedButton_.clear();
   wheel_ = on_ ? io.MouseWheel : 0;
   was_typing_ = typing_;
   typing_ = false;
@@ -62,6 +67,7 @@ bool Form::Add(std::string_view id, float x, float y, float w, float h, bool sid
 }
 
 void Form::End() {
+  if (buttons_ == Buttons::OnRelease && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) pressedButton_.clear();
   if (items_.empty()) return;
   auto it = std::ranges::find(items_, here_, &Item::id);
   if (it == items_.end()) {
@@ -116,7 +122,12 @@ bool Form::Button(std::string_view id, float x, float y, float w, const std::str
     look::Plate(s_, x, y, w, h, here, true, over);
     look::Words(s_, x + 14, y, w - 28, h, Upper(text), look::On(s_, here, true, off), align);
   }
-  if (off || !((here && accept_) || (over && click_))) return false;
+  bool activate = over && click_;
+  if (buttons_ == Buttons::OnRelease) {
+    if (activate) pressedButton_ = id;
+    activate = over && pressedButton_ == id && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+  }
+  if (off || !((here && accept_) || activate)) return false;
   Sound(kSoundSelect);
   return true;
 }

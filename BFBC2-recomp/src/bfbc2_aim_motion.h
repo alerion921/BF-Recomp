@@ -17,6 +17,9 @@ struct AimMotion {
   std::atomic<bool> mounted{false};
   // The camera's field of view in degrees as the game itself has it, without the setting's share (bfbc2_fov.cpp).
   std::atomic<double> game_fov{0};
+  // How much wider the picture is than the game's own, at any distance: the tangents of the halves of the two fields of
+  // view, 1 without the setting and through a scope (bfbc2_fov.cpp).
+  std::atomic<double> wider{1};
 };
 
 extern AimMotion g_aim_motion;

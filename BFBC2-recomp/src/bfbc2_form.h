@@ -14,7 +14,8 @@ namespace bfbc2 {
 class Form {
  public:
   // on: it has the keys and the pointer. Each frame, then the controls, then End.
-  void Begin(const Stage& stage, ImGuiIO& io, bool on);
+  enum class Buttons { OnPress, OnRelease };
+  void Begin(const Stage& stage, ImGuiIO& io, bool on, Buttons buttons = Buttons::OnPress);
   void End();
   // A page of its own starts with this one chosen.
   void Reset(std::string_view first = {});
@@ -64,6 +65,8 @@ class Form {
   ImGuiIO* io_ = nullptr;
   std::vector<Item> items_;
   std::string here_, first_, clicked_, pointed_;
+  Buttons buttons_ = Buttons::OnPress;
+  std::string pressedButton_;
   double clicked_at_ = -1;
   int clicked_row_ = -1;
   struct Scroll {
