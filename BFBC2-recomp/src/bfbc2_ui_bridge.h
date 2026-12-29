@@ -84,7 +84,7 @@ struct UiBridge {
 
   // The game's in-game menu (Escape in a level), for the PC one (PauseMenu in bfbc2_start_menu.cpp).
   struct PauseRow {
-    enum Action : uint8_t { kGame, kResume, kOptions, kBrowser };
+    enum Action : uint8_t { kGame, kResume, kOptions, kBrowser, kAdmin };
     char text[48], hint[48];  // the game's text keys
     uint8_t action;
     uint8_t choose;           // what pause_choose takes for it
@@ -168,6 +168,8 @@ struct UiBridge {
     std::atomic<int> unlock_rule{0};        // host::Rule: 0 the game's own, 1 all unlocked, 2 normal unlocks
     std::atomic<uint32_t> session{0};       // counted each time a hosted match is published
     std::atomic<int> round{0};              // counted at each change of the map
+    std::atomic<int> wanted{-1};            // the map that the host chose to be next, once; -1: the one after this
+    std::atomic<bool> locked{false};        // by the host: nobody new gets in
     std::atomic<bool> only_here{false};     // nobody but this PC gets in
   };
   Hosting hosting;
@@ -380,6 +382,33 @@ struct UiBridge {
   } progression_file;
   std::atomic<bool> request_players{false};
   std::atomic<int> host_destruction{0}, host_spotting{0};
+
+  // What the host of a match tells his own server (bfbc2_bots.cpp does it, on the server's thread). A line for each:
+  // "next", "restart", "map 3", "kick NAME", "keepout NAME", "team NAME", "respawn NAME", "bots 4", "skill 1",
+  // "tickets 100", "lock 1", and "host NAME", who is never sent away.
+  // Only this program and the file of a server that it started put something here; nothing from the network does.
+  struct Orders {
+    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    char line[16][64]{};
+    int count = 0;
+    std::atomic<bool> waiting{false};
+    bool Put(const char* text) {
+      while (busy.test_and_set(std::memory_order_acquire)) {}
+      const bool room = count < 16;
+      if (room) {
+        size_t i = 0;
+        for (; text[i] && i < sizeof(line[0]) - 1; ++i) line[count][i] = text[i];
+        line[count++][i] = 0;
+        waiting = true;
+      }
+      busy.clear(std::memory_order_release);
+      return room;
+    }
+  } orders;
+  std::atomic<bool> is_host{false};      // the match that is played runs on this player's own server
+  // The match that is played is a player's: hosted here, or joined from the list of them. Never on PS Restored.
+  std::atomic<bool> players_match{false};
+  std::atomic<bool> admin_asked{false};  // with players_asked: for the host's page
 };
 
 // A click on a page: a prompt's button (its code), a row (list, row), a value's arrows (left or right, list, row), a

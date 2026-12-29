@@ -201,7 +201,8 @@ void WriteStatus(const char* state) {
   out << state << '\n'
       << (hosting.map < hosting.map_count ? hosting.maps[hosting.map] : "") << '\n'
       << bridge->players_seen.load() << '\n'
-      << hosting.round.load() << '\n';
+      << hosting.round.load() << '\n'
+      << hosting.bots.load() << ' ' << hosting.bot_skill.load() << ' ' << hosting.tickets.load() << ' ' << int(hosting.locked.load()) << '\n';
 }
 
 // The players a server has: the addresses its socket heard in the last seconds.
@@ -484,6 +485,75 @@ REX_HOOK_RAW(sub_82BABDE0) {
   Heard(Word(socket + 84), Word(socket + 80) & 0xFFFF);
 }
 
+// The weapons of the match are put together for each map (bfbc2_armory.cpp, in the program). They have to be ready and in
+// their place before the server begins to load the next one.
+namespace {
+template <class Fn>
+Fn Exported(const char* name) {
+#ifdef _WIN32
+  return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(nullptr), name)));
+#else
+  return nullptr;
+#endif
+}
+bool ArmoryReady(const char* level) {
+  static const auto ready = Exported<int (*)(const char*)>("Bfbc2ArmoryReady");
+  return !ready || ready(level) != 0;
+}
+void ArmoryPut(const char* level) {
+  static const auto put = Exported<void (*)(const char*)>("Bfbc2ArmoryLoadLevel");
+  if (put) put(level);
+}
+std::atomic<bool> g_change_waits{false};
+thread_local bool g_loading_page = false;
+
+int NextMap(const bfbc2::UiBridge::Hosting& hosting) {
+  const int wanted = hosting.wanted.load();
+  return (wanted >= 0 ? wanted : hosting.map + 1) % hosting.map_count;
+}
+}  // namespace
+
+namespace bfbc2 {
+// Once in a while on the server's thread. ahead: a round is on, and the next map's weapons can be made meanwhile.
+// Returns whether a change of the map that waited for them can be made now.
+bool MapChangeReady(bool ahead) {
+  const auto* bridge = GameUiBridge();
+  if (!bridge || !bridge->hosting.on.load() || bridge->hosting.map_count < 1) {
+    g_change_waits = false;
+    return false;
+  }
+  if (!ahead && !g_change_waits.load()) return false;
+  return ArmoryReady(bridge->hosting.maps[NextMap(bridge->hosting)]) && g_change_waits.load();
+}
+// The page of a level that loads is made: around sub_82D85470 (bfbc2_game_ui.cpp).
+void LoadingPage(bool on) { g_loading_page = on; }
+}  // namespace bfbc2
+
+// A document is asked for by its name: (where to, name, ..). The one of the level that loads names the music for its page.
+// BC2's levels have it in their own loader. Converted ones named a track of mp_common's, which is there on the way from the
+// menu and gone from one map to the next: the game read the name of something that was no more, and stopped. No music then.
+REX_EXTERN(__imp__sub_82B8B148);
+REX_HOOK_RAW(sub_82B8B148) {
+  const uint32_t to = ctx.r3.u32;
+  __imp__sub_82B8B148(ctx, base);
+  if (!g_loading_page) return;
+  constexpr uint32_t kMusic = 24 + 272;
+  const uint32_t page = Word(to), music = page ? Word(page + kMusic) : 0;
+  if (!music) return;
+  const uint32_t begin = Word(music + 12), end = Word(music + 16);
+  std::string name;
+  auto* memory = REX_GUEST_MEMORY();
+  if (memory && begin >= 0x10000 && end > begin && end - begin < 256) {
+    if (const auto text = memory->GetReadOnlySpan(begin, end - begin); text.has_value()) {
+      name.assign(reinterpret_cast<const char*>(text->data()), 5 < end - begin ? 5 : end - begin);
+    }
+  }
+  for (char& c : name) c = char(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  if (name == "sound") return;
+  REXLOG_INFO("[Server] the loading page's music is not in memory: it goes without");
+  (void)Store(page + kMusic, 0);
+}
+
 REX_EXTERN(__imp__sub_82C4C3D8);
 REX_HOOK_RAW(sub_82C4C3D8) {
   auto* bridge = bfbc2::GameUiBridge();
@@ -492,14 +562,24 @@ REX_HOOK_RAW(sub_82C4C3D8) {
     // The end of a round; anything else that asks names its level.
     constexpr uint32_t kRoundEnd = 0x82E1A370;
     if (begin == end || uint32_t(ctx.lr) == kRoundEnd) {
+      if (const char* next = bridge->hosting.maps[NextMap(bridge->hosting)]; !ArmoryReady(next)) {
+        // The round's end and the host ask once: the server's step asks again (Orders in bfbc2_bots.cpp).
+        if (!g_change_waits.exchange(true)) REXLOG_INFO("[Server] {} is next as soon as its weapons are ready", next);
+        return;
+      }
+      g_change_waits = false;
       if (bridge->hosting.difficulty.load() < 0) bfbc2::SaveBotNavigation();
       bfbc2::progression::RoundEnd();
       auto& hosting = bridge->hosting;
-      hosting.map = (hosting.map + 1) % hosting.map_count;
+      const int wanted = hosting.wanted.exchange(-1);
+      hosting.map = (wanted >= 0 ? wanted : hosting.map + 1) % hosting.map_count;
       const std::string level = std::string("Levels/") + hosting.maps[hosting.map];
       if (const uint32_t name = LevelName(level)) {
         REXLOG_INFO("[Server] the round is over: {} is next", level);
         hosting.round.fetch_add(1);
+        const PPCContext call = ctx;
+        ArmoryPut(hosting.maps[hosting.map]);
+        ctx = call;
         ctx.r3.u64 = name;
       }
     }
@@ -518,4 +598,63 @@ REX_HOOK_RAW(sub_82E35148) {
   const uint32_t counter = ctx.r3.u32;
   __imp__sub_82E35148(ctx, base);
   SetTickets(counter);
+}
+
+// The player's own name on the screen. The game puts together what it shows of a player's name in one place, for the kill
+// messages, the squad, the scoreboard and the one who killed somebody: sub_82E9E350(where to, .., player), out of the 16
+// letters at +32 of the player and his clan at +2960. The results of a round ask it by the number of his account, and take
+// the letters at +8 of their own row when he is not found (sub_82EA6428(where to, .., row)). His own game takes his name
+// from his account, and leaves it empty without one: nobody else's is. Then he gets the name of his profile, for as long
+// as it is read: nothing is kept or sent, and a name that is there, as with PS Restored, is never touched.
+namespace {
+constexpr uint32_t kGame = 0x8368C070, kGamePlayers = 44, kOwnPlayer = 180;  // the player's side of the game
+constexpr uint32_t kAccount = 24, kLetters = 32, kRowLetters = 8;
+
+uint32_t OwnPlayer() {
+  const uint32_t players = Word(kGame + kGamePlayers);
+  return players ? Word(players + kOwnPlayer) : 0;
+}
+
+class ShownName {
+ public:
+  explicit ShownName(uint32_t at) {
+    auto* memory = REX_GUEST_MEMORY();
+    if (!memory || at < 0x10000) return;
+    const auto letters = memory->GetWritableSpan(at, 16);
+    if (!letters) return;
+    for (size_t i = 0; i < 16 && (*letters)[i] != std::byte{0}; ++i) {
+      if (uint8_t((*letters)[i]) > ' ') return;  // he has a name
+    }
+    const auto name = bfbc2::ReadSetting<std::string>("bfbc2.user_profile_name", "");
+    if (name.empty()) return;
+    letters_ = letters->data();
+    std::memcpy(before_, letters_, 16);
+    std::memset(letters_, 0, 16);
+    std::memcpy(letters_, name.data(), std::min<size_t>(name.size(), 15));
+  }
+  ~ShownName() {
+    if (letters_) std::memcpy(letters_, before_, 16);
+  }
+  ShownName(const ShownName&) = delete;
+  ShownName& operator=(const ShownName&) = delete;
+
+ private:
+  std::byte* letters_ = nullptr;
+  std::byte before_[16]{};
+};
+}  // namespace
+
+REX_EXTERN(__imp__sub_82E9E350);
+REX_HOOK_RAW(sub_82E9E350) {
+  const uint32_t player = ctx.r5.u32;
+  const ShownName name(player && player == OwnPlayer() ? player + kLetters : 0);
+  __imp__sub_82E9E350(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_82EA6428);
+REX_HOOK_RAW(sub_82EA6428) {
+  const uint32_t row = ctx.r5.u32, own = OwnPlayer();
+  const bool his = row && own && Word(row) == Word(own + kAccount) && Word(row + 4) == Word(own + kAccount + 4);
+  const ShownName name(his ? row + kRowLetters : 0);
+  __imp__sub_82EA6428(ctx, base);
 }

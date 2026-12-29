@@ -16,6 +16,13 @@
 // then the match was silent until it was left: one plug-in on the way out kept them. So each plug-in's settings are looked
 // at before it works (+16: pairs of a kind and a value), and its samples after; what holds no numbers is emptied and
 // starts again, instead of taking the sound of the whole match with it.
+//
+// Where most of that came from: a plug-in remembers how loud it was for each speaker, and goes from there to the new
+// loudness within a block of 256 samples. All of them write those down when they are made (Send sub_83007890, MatrixPanner
+// sub_83007B10, GainFader sub_83008248) but Pan2D1, which places a sound around the player (sub_83008040): it starts from
+// whatever lay in that memory, unless it is told that it begins. Two thousand sounds of an hour on Karkand did (log 168,
+// 29 December 2026), each a block of noise: emptied above where it was no sound anymore, and a crackle where it was just
+// too loud. Now it starts from silence.
 #include "bfbc2_recomp_init.h"
 
 #include <algorithm>
@@ -262,3 +269,17 @@ BFBC2_SOUND_PLUG(sub_830142D8, "Compressor1", 5, kCompressor)
 BFBC2_SOUND_PLUG(sub_83014498, "DistortionClip", 1, kNothing)
 BFBC2_SOUND_PLUG(sub_83015FD0, "ReverbIR1", 8, kReverb)
 #undef BFBC2_SOUND_PLUG
+
+REX_EXTERN(__imp__sub_83008040);
+REX_HOOK_RAW(sub_83008040) {
+  // Eight inputs with eight speakers each, then the settings they were made for, and a factor that is only written for
+  // some of its kinds.
+  constexpr uint32_t kLoudness = 452, kMadeFor = 708, kFactor = 752;
+  const uint32_t plug = ctx.r3.u32;
+  if (plug) {
+    Zero(base, plug + kLoudness, kMadeFor - kLoudness);
+    Write(base, plug + kFactor, 1.0f);
+  }
+  __imp__sub_83008040(ctx, base);
+  if (plug) Write(base, plug + kMadeFor, -1e30f);  // no angle: they are made for the first block in any case
+}

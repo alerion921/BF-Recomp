@@ -82,6 +82,10 @@ void WatchForStop();   // a thread that ends the process when the game asks for 
 // ---- The server beside the game
 bool StartServer(const Plan& plan, std::string& error);
 void StopServer();
+// Tells the server that runs the player's own match to do something (UiBridge::Orders): this process, or the one that it
+// started in the background, through a file in that one's folder.
+bool Order(const std::string& line, bool background);
+void ReadOrders();  // there
 // Saved human players for one host. Edits require that host to be stopped.
 struct RankedPlayer {
   std::string name;
@@ -96,6 +100,8 @@ struct ServerState {
   std::string state, map;
   std::string listing;             // the master server's answer: "listed" (for the internet), "listed in the network", or why not
   int players = 0, round = 0;
+  int bots = -1, bot_skill = 1, tickets = 100;  // as they are now; bots -1: it has not said
+  bool locked = false;
   double seconds = 0;              // since this run of the game started it
   Plan plan;
 };

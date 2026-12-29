@@ -311,6 +311,8 @@ void Publish(const Plan& p) {
     std::snprintf(to, sizeof(to), "%s", map.c_str());
   }
   hosting.map = 0;
+  hosting.wanted = -1;
+  hosting.locked = false;
   hosting.round = 0;
   hosting.port = p.port;
   hosting.tickets = p.tickets;
@@ -359,6 +361,12 @@ void WatchForStop() {
   // The game that started it: when that is closed, or falls over, the server ends too.
   const DWORD number = DWORD(std::strtoul(std::string(REXCVAR_GET(server_for)).c_str(), nullptr, 10));
   const HANDLE game = number ? OpenProcess(SYNCHRONIZE, FALSE, number) : nullptr;
+  std::thread([] {
+    while (true) {
+      ReadOrders();
+      std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+  }).detach();
   std::thread([stop, game, gone = number && !game] {
     const HANDLE both[2] = {stop, game};
     const bool closed = gone || WaitForMultipleObjects(game ? 2 : 1, both, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
@@ -528,6 +536,7 @@ bool StartServer(const Plan& plan, std::string& error) {
   std::filesystem::create_directories(user, ec);
   std::filesystem::remove(folder / "status.txt", ec);
   std::filesystem::remove(folder / "master.txt", ec);
+  std::filesystem::remove(folder / "orders.txt", ec);
   if (!Save(folder / "plan.txt", plan) || !install::PrepareServerData(user)) {
     error = "The server's folder could not be written: " + Utf8(folder);
     return false;
@@ -582,6 +591,36 @@ void StopServer() {
 #endif
 }
 
+namespace {
+std::filesystem::path OrdersFile() { return ServerFolder() / "orders.txt"; }
+}  // namespace
+
+bool Order(const std::string& line, bool background) {
+  if (!background) return GetUiBridge().hosting.on.load() && GetUiBridge().orders.Put(line.c_str());
+  if (ServerMode() || !Alive()) return false;
+  std::ofstream out(OrdersFile(), std::ios::app);
+  out << line << '\n';
+  return bool(out);
+}
+
+void ReadOrders() {
+  if (!ServerMode()) return;
+  std::error_code error;
+  const auto file = OrdersFile(), mine = ServerFolder() / "orders.now";
+  if (!std::filesystem::exists(file, error)) return;
+  // Taken away first, so that what is written meanwhile goes into a new one.
+  std::filesystem::rename(file, mine, error);
+  if (error) return;
+  {
+    std::ifstream in(mine);
+    for (std::string line; std::getline(in, line);) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      if (!line.empty()) (void)GetUiBridge().orders.Put(line.c_str());
+    }
+  }
+  std::filesystem::remove(mine, error);
+}
+
 void SetListing(const std::string& text) {
   if (!ServerMode()) return;
   std::ofstream(ServerFolder() / "master.txt", std::ios::trunc) << text << '\n';
@@ -605,6 +644,9 @@ const ServerState& Server() {
     g_state.map = map;
     g_state.players = std::atoi(players.c_str());
     g_state.round = std::atoi(round.c_str());
+    int locked = 0;
+    if (!(in >> g_state.bots >> g_state.bot_skill >> g_state.tickets >> locked)) g_state.bots = -1;
+    g_state.locked = locked != 0;
   } else if (g_state.state.empty()) {
     g_state.state = "starting";
   }

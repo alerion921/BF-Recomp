@@ -30,11 +30,22 @@
 // or that the look is there: with all weapons in one match, a mesh was drawn in a look that it does not have, and the
 // game read address 0 (sub_82EDE040, log 162, 28 December 2026). Such a mesh is now drawn in its first look; one that
 // has none stays out of the picture. The log names it.
+//
+// What an explosion reaches. The server lists the parts of buildings and objects around one before it does its damage
+// (sub_82E1DDC8(explosion, object); the list at +11084, with +11104 how many) and has room for 64 of them: every part
+// after those is spared. A house of Strike at Karkand has up to 315 around it, so what was on its roof and in its rooms
+// stayed in the air when it fell. The list goes on being the game's; what finds no room in it waits here until the
+// explosion's next step (sub_82E22538), when it gets its turn as soon as the list has done its work (sub_82E1E4C8 with
+// a radius, which also empties it). Only for explosions that go through walls (+199 of what the level says of one,
+// DisableStaticEntityOcclusion), as those of falling houses do: all others count as they did in the game.
 #include "bfbc2_recomp_init.h"
 
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/recompiled_code.h>
@@ -196,4 +207,65 @@ REX_HOOK_RAW(sub_82EDE338) {
   if (good < 0) return;
   ctx.r7.u64 = uint32_t(good);
   __imp__sub_82EDE338(ctx, base);
+}
+
+namespace {
+constexpr uint32_t kListed = 11104, kExplosionData = 60, kThroughWalls = 199;
+constexpr uint32_t kEnough = 34;         // of 64: a whole house has room after them
+constexpr uint32_t kExplosionPart = 48;  // the part of an explosion that takes the steps
+struct Spared {
+  uint32_t object, table;  // with the address of its functions: is it still what it was
+};
+std::unordered_map<uint32_t, std::vector<Spared>> g_spared;  // by explosion. Only the server's thread
+
+bool ThroughWalls(uint8_t* base, uint32_t explosion) {
+  const uint32_t data = REX_LOAD_U32(explosion + kExplosionData);
+  return data && REX_LOAD_U8(data + kThroughWalls);
+}
+}  // namespace
+
+REX_EXTERN(__imp__sub_82E23518);
+REX_HOOK_RAW(sub_82E23518) {  // an explosion begins
+  if (!g_spared.empty()) g_spared.erase(ctx.r3.u32);
+  __imp__sub_82E23518(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_82E1DDC8);
+REX_HOOK_RAW(sub_82E1DDC8) {
+  const uint32_t explosion = ctx.r3.u32, object = ctx.r4.u32;
+  if (REX_LOAD_U32(explosion + kListed) >= kEnough && ThroughWalls(base, explosion)) {
+    if (object) g_spared[explosion].push_back({object, REX_LOAD_U32(object)});
+    return;
+  }
+  __imp__sub_82E1DDC8(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_82E1E4C8);
+REX_EXTERN(__imp__sub_82E22538);
+REX_HOOK_RAW(sub_82E22538) {
+  const uint32_t explosion = ctx.r3.u32 - kExplosionPart;
+  if (!g_spared.empty()) {
+    if (const auto found = g_spared.find(explosion); found != g_spared.end()) {
+      // What breaks now can explode as well and add to the list of lists.
+      const std::vector<Spared> spared = std::move(found->second);
+      g_spared.erase(found);
+      const PPCContext before = ctx;
+      const auto work = [&] {
+        ctx.r3.u64 = explosion;
+        ctx.f1.f64 = 1000.0;
+        __imp__sub_82E1E4C8(ctx, base);
+      };
+      work();
+      for (const Spared& one : spared) {
+        if (REX_LOAD_U32(one.object) != one.table) continue;
+        if (REX_LOAD_U32(explosion + kListed) >= kEnough) work();
+        ctx.r3.u64 = explosion;
+        ctx.r4.u64 = one.object;
+        __imp__sub_82E1DDC8(ctx, base);
+      }
+      work();
+      ctx = before;
+    }
+  }
+  __imp__sub_82E22538(ctx, base);
 }

@@ -295,6 +295,11 @@ std::vector<std::string> GameGraphicsSettingsDirectives() {
     std::snprintf(line, sizeof(line), "WorldRender.ShadowmapViewDistance %.1f", shadow_distance);
     lines.emplace_back(line);
   }
+  // What casts a shadow is looked for this far towards the sun from each part of the picture (sub_833A6460), and cut off
+  // there: 150 m. The suns of the game's own weathers stand 7 to 20 degrees high, so a house of 40 m throws a shadow of
+  // 170 m and more. The cut moves with the camera, and in a wall by 1/tan(sun) of it: at 13 degrees the shadows of tall
+  // houses, cranes and hills ran four metres for every metre that the player went, and came and went as he turned.
+  lines.emplace_back("WorldRender.ShadowmapExtrusionLength 500.0");
   // Not WorldRender.ReflectionCubemapSize: twice the size takes four times the memory, and the campaign has none left
   // (sp_01 crashed with 256 after two minutes, 23 Dec 2026).
   choice(REXCVAR_GET(bfbc2_motion_blur), "Render.BlurEnable");

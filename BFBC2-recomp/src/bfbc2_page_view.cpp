@@ -561,17 +561,18 @@ void PageView::DrawCredits(const Canvas& c, const std::vector<const Line*>& cred
   }
 }
 
-void PageView::DrawLoading(const Canvas& c, const Line& wait) {
+void PageView::DrawLoading(const Canvas& c, const Line& wait, bool aside) {
   constexpr float y = 640, w = look::kMenu;
+  const float x = aside ? look::kRight - w : look::kLeft;  // aside: the keys of the page are on the left
   const float part = Real(Field(wait, 1), -1);
-  c.s.Box(look::kLeft, y, w, 5, c.s.Color(255, 255, 255, 50));
+  c.s.Box(x, y, w, 5, c.s.Color(255, 255, 255, 50));
   if (part >= 0) {
-    c.s.Box(look::kLeft, y, w * std::min(part, 1.0f), 5, c.orange);
+    c.s.Box(x, y, w * std::min(part, 1.0f), 5, c.orange);
   } else {
     const float t = float(std::fmod(ImGui::GetTime() * 0.7, 1.0)), from = std::max(0.0f, t * 1.3f - 0.3f), to = std::min(1.0f, t * 1.3f);
-    c.s.Box(look::kLeft + w * from, y, w * (to - from), 5, c.orange);
+    c.s.Box(x + w * from, y, w * (to - from), 5, c.orange);
   }
-  c.Fit(look::kLeft, y + 10, w, Upper(FieldText(Field(wait, 2))), 17, c.white);
+  c.Fit(x, y + 10, w, Upper(FieldText(Field(wait, 2))), 17, c.white);
 }
 
 void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool frontend) {
@@ -739,7 +740,8 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     }
   }
 
-  look::Title(s, FieldText(Field(*title, 1)), FieldText(Field(*title, 2)), social && !half ? right - 254 : right);
+  const bool host = social && GetUiBridge().is_host.load(std::memory_order_relaxed);
+  look::Title(s, FieldText(Field(*title, 1)), FieldText(Field(*title, 2)), social && !half ? right - (host ? 444 : 254) : right);
   if (tickets) {
     const auto colors = icons::Colors();
     // Match the deployment map's 248-unit square on the 1280 x 720 stage.
@@ -764,6 +766,12 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     look::Plate(s, x, 65, 236, 40, over, true, over);
     look::Words(s, x, 65, 236, 40, "PLAYERS & FRIENDS", look::On(s, over, true, false), 'c');
     c.Take(x, 65, 236, 40, MakeAction(UiAction::kPrompt, 0, apt::kPlayers));
+    if (host) {
+      const bool on = c.Over(x - 190, 65, 180, 40);
+      look::Plate(s, x - 190, 65, 180, 40, on, true, on);
+      look::Words(s, x - 190, 65, 180, 40, "SERVER ADMIN", look::On(s, on, true, false), 'c');
+      c.Take(x - 190, 65, 180, 40, MakeAction(UiAction::kPrompt, 0, apt::kAdmin));
+    }
   }
   float top = look::kTop;
   if (!tabs.empty()) {
@@ -944,7 +952,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
     }
   }
   if (hint.empty() && !pointed) hint = MenuHint(about);
-  if (wait) DrawLoading(c, *wait);
+  if (wait) DrawLoading(c, *wait, !prompts.empty());
 
   // What the keys do here; each can be clicked.
   std::vector<look::Prompt> shown;

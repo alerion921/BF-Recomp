@@ -260,6 +260,15 @@ struct Builder {
     if (const auto* pack = pack_weapons::Find(id)) {
       return known.emplace(id, std::pair(std::string(pack->name), pack_weapons::Picture(*pack))).first->second;
     }
+    // Ours (bfbc2_progression.cpp): it has the picture of the one that gives more magazines.
+    if (id == progression::kMagazineUpgrade) {
+      const std::string picture = WeaponLook("sp_ammsupp").second;
+      if (picture.empty()) {
+        static const std::pair<std::string, std::string> kBare{"MAG UPGR", ""};
+        return kBare;
+      }
+      return known.emplace(id, std::pair(std::string("MAG UPGR"), picture)).first->second;
+    }
     if (pack_weapons::FindAlias(id)) {
       return known.emplace(id, std::pair(pack_weapons::Name(id), pack_weapons::PictureFor(id))).first->second;
     }
@@ -276,6 +285,13 @@ struct Builder {
   std::string WeaponName(const std::string& id) { return WeaponLook(id).first; }
   std::string WeaponPicture(const std::string& id) { return WeaponLook(id).second; }
   void Weapon(const std::string& id, bool text = true, float weight = 1, int words = 12) {
+    if (id == progression::kMagazineUpgrade) {
+      const auto& look = WeaponLook(id);
+      out.Panel(look.first, weight);
+      out.Image(look.second, 96);
+      if (text) out.Line({"text", "10 more bullets in every magazine of your main weapon."});
+      return;
+    }
     const auto* pack = pack_weapons::Find(id);
     const bool alias = !pack && pack_weapons::FindAlias(id) != nullptr;
     const uint32_t data = WeaponData(id);

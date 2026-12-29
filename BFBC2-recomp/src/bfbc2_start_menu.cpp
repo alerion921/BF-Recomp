@@ -670,6 +670,15 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
   pause = bridge.pause_info;
   bridge.pause_lock.clear(std::memory_order_release);
   if (pause.count < 1) return Choice::kNone;
+  // The host's own page, before the way out of the match.
+  if (bridge.is_host.load() && !pause.campaign && pause.count < int(std::size(pause.rows))) {
+    UiBridge::PauseRow admin{};
+    std::snprintf(admin.text, sizeof(admin.text), "SERVER ADMIN");
+    admin.action = UiBridge::PauseRow::kAdmin;
+    pause.rows[pause.count] = pause.rows[pause.count - 1];
+    pause.rows[pause.count - 1] = admin;
+    ++pause.count;
+  }
   game_font::Update(*io.Fonts);
   fade_ = std::min(1.0f, fade_ + io.DeltaTime * 8);
   if (!BeginScreen("##bfbc2-pause", io.DisplaySize, !dialog)) {
@@ -754,6 +763,8 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
     bridge.sound = kSoundSelect;
     if (pause.rows[row_].action == UiBridge::PauseRow::kOptions) {
       choice = Choice::kOptions;
+    } else if (pause.rows[row_].action == UiBridge::PauseRow::kAdmin) {
+      choice = Choice::kAdmin;
     } else if (pause.rows[row_].action == UiBridge::PauseRow::kResume) {
       bridge.pause_back = back_ = true;
     } else {

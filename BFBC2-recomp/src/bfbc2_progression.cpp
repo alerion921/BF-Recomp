@@ -37,6 +37,13 @@ REX_EXTERN(sub_82C0C030);  // a rank: (points, rank)
 REX_EXTERN(sub_82C0B8E0);  // OR a bitset into a player's unlocks, signal and refresh
 REX_EXTERN(sub_82C7E808);  // the unlock catalog's context
 REX_EXTERN(__imp__sub_82CC8B00);
+REX_EXTERN(__imp__sub_82CCF668);
+REX_EXTERN(__imp__sub_82C1C678);
+REX_EXTERN(__imp__sub_82C66C78);
+REX_EXTERN(__imp__sub_82EC1548);
+REX_EXTERN(sub_82E9BAF0);  // a row of the menu's lists is copied: (where to, from)
+REX_EXTERN(sub_82EB67A8);  // and put into a list: (list, before which, row)
+REX_EXTERN(sub_82CCF740);
 
 namespace bfbc2::progression {
 namespace {
@@ -213,7 +220,7 @@ int HostedRequirement(std::string_view id) {
       {"sp_vehmosens", 1}, {"sp_harveharm", 3}, {"sp_tnsmk", 5}, {"sp_vreload", 7},
       {"sp_tnzm", 9}, {"sp_coaxmg", 11}, {"sp_vdamage", 13},
       {"bay", 2}, {"c4timed", 5}, {"aui", 6}, {"ld", 8}, {"m1", 10},
-      {"m16k", 14}, {"umpk", 14}, {"mg3k", 14}, {"m95k", 14}, {"sp_alt_a", 14},
+      {"m16k", 14}, {"umpk", 14}, {"mg3k", 14}, {"m95k", 14}, {"sp_alt_a", 14}, {"sp_alt_r", 5}, {"sp_alt_s", 8},
       {"sp_shotgun_f", 15},
   };
   const auto it = ranks.find(id);
@@ -561,6 +568,141 @@ REX_HOOK_RAW(sub_82CC8B00) {
   // server players. The unrestricted rule also covers pre-replication UI.
   if (player && item && bridge && bridge->hosting.on.load(std::memory_order_relaxed) &&
       bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) ctx.r3.u64 = 1;
+}
+
+// What a player's specializations do is asked with two things of his: which he has chosen (+132, a bit for each type), and
+// the specialization of each type that he owns (+136). This refreshes the second after something was unlocked, and clears
+// his choice on the way: more ammunition, body armor and the rest were gone until he chose a kit again. A hosted match
+// unlocks all the time.
+REX_HOOK_RAW(sub_82CCF668) {
+  using bfbc2::progression::Word;
+  const uint32_t player = ctx.r3.u32, chosen = player ? Word(player + 132) : 0;
+  __imp__sub_82CCF668(ctx, base);
+  auto* bridge = bfbc2::GameUiBridge();
+  if (!player || !bridge || !bridge->hosting.on.load(std::memory_order_relaxed)) return;
+  if (chosen) bfbc2::progression::Store(player + 132, chosen);
+  // With everything open the menu offers what no unlock was ever noted for.
+  if (bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) {
+    ctx.r3.u64 = player;
+    sub_82CCF740(ctx, base);
+  }
+}
+
+// More bullets in a magazine. What a player chose is a bit for each type of specialization; the game sends all of them
+// both ways, and has names for three types that nothing of it has or asks for. The first of these is ours. The other
+// program sees it too, and one that does not know it leaves it alone. Only in the matches of players: on PS Restored
+// nothing offers or counts it.
+constexpr uint32_t kMagazineType = 1, kMoreMagazinesType = 13;
+constexpr int kMoreBullets = 10;
+
+bool PlayersMatch() {
+  const auto* bridge = bfbc2::GameUiBridge();
+  return bridge && (bridge->hosting.on.load(std::memory_order_relaxed) || bridge->players_match.load(std::memory_order_relaxed));
+}
+
+// How many times its bullets a magazine holds: (the weapon's data, player), for the server's weapon and the player's own.
+// The kinds 0 to 4 are those that more magazines are for (sub_82C66CA8): rifles, shotguns, SMGs, machine guns, snipers.
+REX_HOOK_RAW(sub_82C66C78) {
+  using bfbc2::progression::Word;
+  const uint32_t weapon = ctx.r3.u32, player = ctx.r4.u32;
+  __imp__sub_82C66C78(ctx, base);
+  if (!weapon || !player || Word(weapon + 132) > 4 || !(Word(player + 132) >> kMagazineType & 1) || !PlayersMatch()) return;
+  const uint32_t fires = Word(weapon + 152), shot = fires ? Word(fires + 64) : 0;
+  const int holds = shot ? int32_t(Word(shot + 368 + 20)) : 0;
+  if (holds < 1 || holds > 240) return;
+  // The game cuts off what is behind the point.
+  ctx.f1.f64 = double(float((float(int(float(holds) * float(ctx.f1.f64))) + float(kMoreBullets) + 0.02f) / float(holds)));
+}
+
+// The menu's lists of what a kit can take: (them, ..), returns a table of lists by place. A list is {begin, end, room},
+// a row of it 20 bytes: a weapon or not, two marks, its name at +4 and the type at +16. Ours stands behind the one with
+// more magazines, wherever that is offered.
+REX_HOOK_RAW(sub_82EC1548) {
+  using bfbc2::progression::Store;
+  using bfbc2::progression::Word;
+  __imp__sub_82EC1548(ctx, base);
+  const uint32_t table = ctx.r3.u32;
+  if (!table || !PlayersMatch()) return;
+  const PPCContext result = ctx;
+  const uint32_t buckets = Word(table + 4), count = Word(table + 8);
+  if (!buckets || count > 4096) return;
+  for (uint32_t b = 0; b < count; ++b) {
+    int most = 64;
+    for (uint32_t node = Word(buckets + 4 * b); node && most-- > 0; node = Word(node + 20)) {
+      const uint32_t list = node + 4, begin = Word(list), end = Word(list + 4);
+      uint32_t after = 0;
+      bool there = false;
+      if (!begin || end < begin || end - begin > 20 * 256) continue;
+      for (uint32_t row = begin; row < end; row += 20) {
+        if (bfbc2::progression::Byte(row)) continue;
+        if (Word(row + 16) == kMoreMagazinesType) after = row + 20;
+        if (Word(row + 16) == kMagazineType) there = true;
+      }
+      if (!after || there) continue;
+      // This is the menu's thread: a place of its own, and its own calls.
+      static uint32_t place = 0;
+      if (!place) {
+        auto* memory = REX_GUEST_MEMORY();
+        if (!memory) return;
+        const auto made = memory->Allocate(4096, 4096, rex::kernel::GuestProtect::kReadWrite, rex::kernel::GuestHeap::kSystem);
+        if (!made) return;
+        place = *made;
+      }
+      const uint32_t row = place, name = place + 0x20;
+      const std::string_view text = bfbc2::progression::kMagazineUpgrade;
+      Store(row, 0x00010000);  // no weapon, to be seen, not locked
+      Store(row + 4, name);
+      Store(row + 8, name + uint32_t(text.size()));
+      Store(row + 12, name + uint32_t(text.size()) + 1);
+      Store(row + 16, kMagazineType);
+      for (uint32_t i = 0; i <= text.size(); i += 4) {
+        uint32_t four = 0;
+        for (uint32_t k = 0; k < 4; ++k) four = four << 8 | (i + k < text.size() ? uint8_t(text[i + k]) : 0);
+        Store(name + i, four);
+      }
+      if (after == end && end < Word(list + 8)) {
+        ctx.r3.u64 = end;
+        ctx.r4.u64 = row;
+        sub_82E9BAF0(ctx, base);
+        Store(list + 4, end + 20);
+      } else {
+        ctx.r3.u64 = list;
+        ctx.r4.u64 = after;
+        ctx.r5.u64 = row;
+        sub_82EB67A8(ctx, base);
+      }
+      ctx = result;
+    }
+  }
+  ctx = result;
+}
+
+// The server takes a player's kit: (player, its number, weapons, chosen specializations).
+REX_HOOK_RAW(sub_82C1C678) {
+  using bfbc2::progression::Word;
+  const uint32_t player = ctx.r3.u32, number = ctx.r4.u32, chosen = ctx.r6.u32;
+  auto* bridge = bfbc2::GameUiBridge();
+  const bool hosted = player && bridge && bridge->hosting.on.load(std::memory_order_relaxed);
+  if (hosted && chosen) {
+    bool missing = false;
+    for (uint32_t type = kMagazineType + 1; type < 26; ++type) missing |= (chosen >> type & 1) && !Word(player + 136 + 4 * type);
+    if (missing) {
+      const PPCContext call = ctx;
+      sub_82CCF740(ctx, base);
+      ctx = call;
+    }
+  }
+  __imp__sub_82C1C678(ctx, base);
+  static int said = 0;
+  if (!hosted || said >= 40 || bfbc2::IsBotPlayer(player) || bfbc2::progression::Byte(player + 0xC5D)) return;
+  ++said;
+  std::string all;
+  for (uint32_t type = 1; type < 26; ++type) {
+    if (!(Word(player + 132) >> type & 1)) continue;
+    const uint32_t one = Word(player + 136 + 4 * type);
+    all += (all.empty() ? "" : ", ") + (type == kMagazineType ? std::string(bfbc2::progression::kMagazineUpgrade) : one ? bfbc2::progression::Text(one + 64) : "none of type " + std::to_string(type));
+  }
+  REXLOG_INFO("[Armory] a player's kit {}: specializations {}", number, all.empty() ? "none" : all);
 }
 
 void Bfbc2HostedScore(PPCRegister& player, PPCRegister& message) {

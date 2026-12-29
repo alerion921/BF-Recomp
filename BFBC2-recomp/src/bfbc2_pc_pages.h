@@ -28,7 +28,7 @@ class OnlineMode;
 
 class PcPages {
  public:
-  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits, kTogether, kCompare, kMasters, kPlayers };
+  enum class Page { kNone, kServers, kHost, kFriends, kProfile, kFiles, kQuit, kCredits, kTogether, kCompare, kMasters, kPlayers, kAdmin };
 
   explicit PcPages(OnlineMode& online) : online_(online) {}
   void Open(Page page);
@@ -74,6 +74,19 @@ class PcPages {
   void DrawPlayers(const Shown& c);
   std::vector<UiBridge::PlayerCard> cards_;
   int card_row_ = 0;
+  // What the host of the match can do with it, while he plays.
+  void DrawAdmin(const Shown& c);
+  void Tell(const std::string& order);
+  bool own_background_ = false;    // he plays on the server that this program runs in the background
+  bool joined_match_ = false;      // he plays on a player's server
+  bool own_entered_ = false;       // and its match was there
+  bool admin_from_players_ = false;
+  int admin_map_ = 0;
+  double cards_at_ = 0, admin_set_at_ = -100;
+  struct AdminNow {
+    int bots = 0, skill = 1, tickets = 100;
+    bool locked = false;
+  } admin_;
   void DrawTogether(const Shown& c);
   // The own record beside the friends'.
   void DrawCompare(const Shown& c);
@@ -101,6 +114,7 @@ class PcPages {
                  const std::string& weapons, const std::string& weapon_contents = {});
   void JoinPsRestored(const std::string& server);
   std::string MapName(const std::string& id) const;
+  std::string RotationName(const std::string& id) const;
   std::string LevelOf(const std::string& map, const std::string& mode) const;
   std::vector<UiBridge::Server> PsServers();
 

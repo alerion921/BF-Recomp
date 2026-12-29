@@ -57,7 +57,10 @@
 #include <windows.h>
 #endif
 
-namespace bfbc2 { void RemoveHostedMate(const std::string& target); }
+namespace bfbc2 {
+void RemoveHostedMate(const std::string& target);
+void LoadingPage(bool on);  // bfbc2_server.cpp
+}
 
 REX_EXTERN(sub_82CED8F0);
 REX_EXTERN(sub_82D70C40);
@@ -1192,7 +1195,12 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
     case UiAction::kPrompt:
       if (bridge.dialog_sheet.version.load()) Answer(apt, ui, uint32_t(b));
       else if (place.in_level && (b == kPlayers || (b <= kRB && SocialKey(apt, place.common, b)))) ShowPlayers(apt, bridge, place.common);
-      else if (b == kRemoveMate && place.in_level) {
+      else if (b == kAdmin && place.in_level) {
+        if (bridge.is_host.load()) {
+          bridge.admin_asked = true;
+          ShowPlayers(apt, bridge, place.common);
+        }
+      } else if (b == kRemoveMate && place.in_level) {
         bfbc2::pages::Nav nav;
         if (!bfbc2::pages::Build(apt, place, nav).empty() && !nav.remove_mate.empty() && nav.remove_mate == g.remove_mate)
           bfbc2::RemoveHostedMate(nav.remove_mate);
@@ -1852,5 +1860,7 @@ REX_HOOK_RAW(sub_82D85470) {
       }
     }
   }
+  bfbc2::LoadingPage(true);
   __imp__sub_82D85470(ctx, base);
+  bfbc2::LoadingPage(false);
 }

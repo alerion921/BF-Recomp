@@ -777,7 +777,7 @@ int nav_cut_towards(NavGrid *g, float x, float y, float z, float tx, float tz)
 
 // ---- Local repair: fine slope check of links near a spot where bots get stuck ----
 #define FINE_STEP        0.5f     // ground sample spacing along a link
-#define MAX_FINE_RISE    0.5f     // per FINE_STEP (45 deg): steeper than this a soldier cannot walk up (stairs and escalators stay under it)
+#define MAX_FINE_RISE    0.48f    // per FINE_STEP (BFBC2's soldiers climb 45 deg at most): steeper than this a soldier cannot walk up (stairs and escalators stay under it)
 static int link_too_steep(const NavGrid *g, NavRayFn ray, int node, int nb)
 {
     float a[3], b[3];
@@ -1136,6 +1136,27 @@ int nav_fix_stairs_step(NavGrid *g, NavRayFn ray, int rayBudget, int *removed)
     if (g_railCursor >= 0) return 0;
     if (removed) *removed = g_stairRemoved;
     return 1;
+}
+
+// The build links neighbours up to 0.9 m apart in height without a look at the ground between them, and a hill's steepest
+// part is where bots stood and pushed. A rise under half a metre is a step to jump on at most.
+int nav_fix_slopes_step(NavGrid *g, NavRayFn ray, int rayBudget, int *cursor, int *removed)
+{
+    int n = g->w * g->h * L, used = 0;
+    for (; *cursor < n && used < rayBudget; (*cursor)++) {
+        int node = *cursor;
+        if (!(g->flags[node] & NAV_WALKABLE) || (g->flags[node] & NAV_WATER)) continue;
+        for (int d = 0; d < 8; d++) {
+            if (!(g->edges[node] & (1 << d)) || (g_stairOkGrid == g && g_stairOk && (g_stairOk[node] & (1 << d)))) continue;
+            int nb = step_node(g, node, d);
+            if (nb < 0 || (g->flags[nb] & NAV_WATER) || g->height[nb] - g->height[node] < 0.5f) continue;
+            used += 6;
+            if (!link_too_steep(g, ray, node, nb)) continue;
+            g->edges[node] &= (unsigned char)~(1 << d);   // one way: down it is still fine
+            (*removed)++;
+        }
+    }
+    return *cursor >= n;
 }
 
 unsigned char *nav_boat_mask(const NavGrid *g, int *count)
@@ -1715,7 +1736,8 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             if (link < 0)
                 for (int j = limit; j > next; j--) {
                     if (j - anchor > (g_pathMask && !g_longLegs ? 32 : g_longLegs ? 250 : 64)) continue;
-                    if (anchor >= 0 && !straight_walkable(g, nodes[anchor], nodes[j])) continue;
+                    // (from where it stands too: rays along a hillside are clear however steep it is)
+                    if ((anchor >= 0 || !g_pathMask) && !straight_walkable(g, nodes[anchor >= 0 ? anchor : 0], nodes[j])) continue;
                     float to[3];
                     node_pos(g, nodes[j], to);
                     if (ray && !nav_segment_clear(ray, from, to)) continue;

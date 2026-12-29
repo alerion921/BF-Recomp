@@ -101,6 +101,8 @@ void nav_node_pos(const NavGrid *g, int node, float *out);   // world position o
 // Re-checks the grid's staircase links (rises of 0.9-1.6 m) with the strict rule - real stairs show intermediate heights,
 // a wall face does not - a few thousand rays per call. Returns 1 when the pass is complete (*removed = links dropped).
 int nav_fix_stairs_step(NavGrid *g, NavRayFn ray, int rayBudget, int *removed);
+// The same for the slope of every other link that climbs, some rays per call. Returns 1 when all are looked at.
+int nav_fix_slopes_step(NavGrid *g, NavRayFn ray, int rayBudget, int *cursor, int *removed);
 void nav_set_path_mask(const unsigned char *mask);
 void nav_mask_free(unsigned char *mask);
 // Phoenix: learned danger per node (0..255; soldiers' path cost x1..x6.3) and permanent link cuts

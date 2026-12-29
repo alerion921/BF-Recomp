@@ -11,6 +11,10 @@ struct PPCContext;
 
 namespace bfbc2::progression {
 
+// A specialization of ours for the matches of players: ten more bullets in each magazine, beside the game's own one with
+// more magazines, and in its place.
+inline constexpr const char* kMagazineUpgrade = "sp_magsupp";
+
 // Once a simulation step of the match (sub_82C33A18).
 void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t stack);
 // A round is over (sub_82C4C3D8): keep what was earned.

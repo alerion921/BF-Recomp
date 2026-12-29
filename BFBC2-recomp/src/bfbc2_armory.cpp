@@ -18,10 +18,21 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <rex/filesystem/file_system.h>
 #include <rex/filesystem/mount.h>
@@ -2496,6 +2507,37 @@ std::string Current() {
 }  // namespace bfbc2::armory
 
 #ifdef _WIN32
+// Whether the weapons of a level can be had at once: 1, or 0 while they are put together on a thread of its own. The first
+// call for a level starts that. Putting them together where a level loads held the whole game for half a minute.
+extern "C" __declspec(dllexport) int Bfbc2ArmoryReady(const char* level) {
+  using namespace bfbc2::armory;
+  static std::mutex lock;
+  static std::string wanted;             // the last one that was asked for, with its set
+  static std::atomic<bool> working{false};
+  const std::string id = Current(), name = level ? std::string(level) : std::string();
+  if (id.empty() || name.empty() || (id == "maps" && bfbc2::kits::SetForLevel("maps", name) != "bf1943")) return 1;
+  {
+    std::lock_guard held(g_mutex);
+    if (id == g_current && LowerText(name) == g_level) return 1;
+  }
+  const std::string key = id + "/" + LowerText(name);
+  std::lock_guard held(lock);
+  if (working.load()) return 0;
+  if (key == wanted) return 1;           // done, or it cannot be done: the level's start says why
+  wanted = key;
+  working = true;
+  std::thread([id, name] {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    try {
+      (void)Prepare(id, name);
+    } catch (const std::exception& e) {
+      REXLOG_ERROR("[Armory] '{}' for '{}' could not be prepared: {}", id, name, e.what());
+    }
+    working = false;
+  }).detach();
+  return 0;
+}
+
 // The game module rebuilds the overlay on its thread when a level starts; the armory state lives here.
 extern "C" __declspec(dllexport) void Bfbc2ArmoryLoadLevel(const char* level) {
   const std::string current = bfbc2::armory::Current();

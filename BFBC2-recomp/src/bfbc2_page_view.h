@@ -77,7 +77,7 @@ class PageView {
   // Battlefield 1943 kits have no soldier art in the installed bundles: draw a 1943 card for them.
   void DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bool page, bool frontend);
   void DrawCredits(const Canvas& c, const std::vector<const Line*>& credits, float dt);
-  void DrawLoading(const Canvas& c, const Line& wait);
+  void DrawLoading(const Canvas& c, const Line& wait, bool aside = false);
   // A form with text to type, or the licence with its long one: it has the keyboard itself.
   void DrawForm(ImGuiIO& io, const Canvas& c);
   void Publish();

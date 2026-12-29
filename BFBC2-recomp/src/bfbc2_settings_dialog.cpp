@@ -236,7 +236,14 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
   if (GetUiBridge().options_asked.exchange(false) && !PageOpen()) screen_.Open(0, false);
   // A page of ours that needs one of the game's.
   if (const std::string entry = pc_.TakeEntry(); !entry.empty() && !dialog) (void)start_.ChooseEntry(entry);
-  if (pause_.Draw(io, !PageOpen(), dialog) == PauseMenu::Choice::kOptions) screen_.Open(0, false);
+  switch (pause_.Draw(io, !PageOpen(), dialog)) {
+    case PauseMenu::Choice::kOptions: screen_.Open(0, false); break;
+    case PauseMenu::Choice::kAdmin:  // with who is there (ShowPlayers in bfbc2_game_ui.cpp)
+      GetUiBridge().admin_asked = true;
+      GetUiBridge().request_players = true;
+      break;
+    default: break;
+  }
   GetUiBridge().covered = (start_.visible() || pause_.visible() || pc_.up()) && !dialog;
   const bool in_level = rex::cvar::Query<int32_t>("client_phase") == 2;
   pages_.DrawPage(io, start_.backdrop(), start_.visible() || pause_.visible() || (pc_.up() && !pc_.question()), !in_level);
