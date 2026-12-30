@@ -349,6 +349,9 @@ struct UiBridge {
 
   // Where the pointer is on the stage while the game's menus have it.
   std::atomic<float> pointer_x{-1}, pointer_y{-1};
+  // The held scoreboard takes the mouse independently of the pause menu.
+  std::atomic<bool> quick_board{false}, score_mouse{false};
+  std::atomic<int> score_wheel{0};
   // Where the program's own menus see it, on the same stage: known before it moves on a page that just opened.
   std::atomic<float> mouse_x{-1}, mouse_y{-1};
   // Counted at each update of the game's interface.

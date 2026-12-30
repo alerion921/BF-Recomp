@@ -286,7 +286,7 @@ input[type=text]:focus { border-color: var(--accent); }
 .sv-top { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
 .sv-top .seg { max-width: none; }
 .sv-table { display: flex; flex-direction: column; margin-top: 4px; }
-.sv-row { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.3fr) 64px 64px 150px minmax(0, 1.4fr) 64px; gap: 12px; align-items: center; padding: 10px 4px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.sv-row { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.3fr) 86px 64px 150px minmax(0, 1.4fr) 64px; gap: 12px; align-items: center; padding: 10px 4px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .sv-row:last-child { border-bottom: 0; }
 .sv-row:not(.sv-head):hover { background: rgba(255,255,255,.02); }
 .sv-head { padding-top: 4px; font-size: 11px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
@@ -325,7 +325,7 @@ input[type=text]:focus { border-color: var(--accent); }
 .sv-cmd input[type=text] { flex: 1; width: auto; font: 12.5px 'Cascadia Mono', Consolas, monospace; }
 .pref-master { display: flex; gap: 8px; flex: none; }
 .pref-master input[type=text] { width: 320px; }
-@media (max-width: 1180px) { .sv-host-grid { grid-template-columns: 1fr; } .sv-row { grid-template-columns: minmax(0, 2fr) minmax(0, 1.2fr) 56px 60px 140px minmax(0, 1fr) 60px; gap: 8px; } }
+@media (max-width: 1180px) { .sv-host-grid { grid-template-columns: 1fr; } .sv-row { grid-template-columns: minmax(0, 2fr) minmax(0, 1.2fr) 82px 60px 140px minmax(0, 1fr) 60px; gap: 8px; } }
 
 /* Downloadable content */
 #tab-dlc > .card + .card { margin-top: 18px; }

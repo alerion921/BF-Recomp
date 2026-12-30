@@ -23,6 +23,12 @@ struct Match {
   bool lan = false, online = false;                 // in the own network; and for everybody on the internet
   bool listed = false;                              // on the master server's list
   std::string added;                                // as the player typed it: "1.2.3.4", "play.example.com:19567"
+  int bots = -1;  // Older hosts only report human connections.
+  std::string Population() const {
+    if (players < 0 || most <= 0) return "?";
+    return std::to_string(players) + "/" + std::to_string(most) +
+           (bots >= 0 ? " (" + std::to_string(bots) + ")" : "");
+  }
 };
 
 // How the master server answered.

@@ -27,6 +27,7 @@ struct SheetSource {
 struct PageView::Canvas : look::Ink {
   Stage s;
   float mx, my;
+  int wheel = 0;
   std::vector<Hit>* hits;
 
   Canvas(const Stage& stage, float x, float y, std::vector<Hit>* out) : Ink(look::InkOf(stage)), s(stage), mx(x), my(y), hits(out) {}
@@ -228,6 +229,8 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
     if (selected > scroll.first + room - 2) scroll.first = selected - room + 2;
   }
   scroll.selected = selected;
+  if (c.wheel && c.Over(x, top, w + 7, bottom - top))
+    scroll.first -= 3 * c.wheel;
   scroll.first = std::clamp(scroll.first, 0, std::max(0, count - room));
   for (int i = scroll.first; i < std::min(count, scroll.first + room); ++i, y += height) {
     const Row& row = list.rows[size_t(i)];
@@ -691,6 +694,13 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   fade_ = std::min(1.0f, fade_ + io.DeltaTime * 7);
   Canvas c(StageOf(list, io.DisplaySize, fade_), bridge.pointer_x.load(), bridge.pointer_y.load(), &hits_);
   const Stage& s = c.s;
+  const bool quick = bridge.quick_board.load() && !dialog_up();
+  const bool browsing = quick && bridge.score_mouse.load();
+  if (browsing) {
+    c.mx = bridge.mouse_x.load();
+    c.my = bridge.mouse_y.load();
+    c.wheel = std::clamp(bridge.score_wheel.exchange(0), -12, 12);
+  }
   if (dialog_up()) c.mx = c.my = -1;
   constexpr float kLeft = look::kLeft;
   const float right = half ? kLeft + look::kMenu : figure ? 996.f : look::kRight;
@@ -956,10 +966,14 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
 
   // What the keys do here; each can be clicked.
   std::vector<look::Prompt> shown;
+  if (quick) {
+    shown.push_back({"RMB", browsing ? "RETURN TO AIM" : "FREE MOUSE"});
+    if (browsing) shown.push_back({"WHEEL", "SCROLL TEAM"});
+  }
   for (const Line* prompt : prompts) shown.push_back({KeyOf(uint32_t(Int(Field(*prompt, 1)))), Upper(FieldText(Field(*prompt, 2)))});
   std::vector<ImVec4> areas;
   look::Prompts(s, half ? look::kRight : right, shown, c.mx, c.my, &areas);
-  for (size_t i = 0; i < areas.size(); ++i) {
+  for (size_t i = 0; !quick && i < areas.size(); ++i) {
     c.Take(areas[i].x, areas[i].y, areas[i].z, areas[i].w, MakeAction(UiAction::kPrompt, 0, uint32_t(Int(Field(*prompts[i], 1)))));
   }
   if (!cover) look::Hint(s, FieldText(about), hint);

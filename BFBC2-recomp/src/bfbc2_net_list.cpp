@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -82,7 +83,15 @@ bool ReadBeacon(std::string_view text, Match& m) {
   m.map = MapOf(f[1]);
   m.port = std::atoi(f[2].c_str());
   if (f.size() >= 5) m.players = std::atoi(f[3].c_str()), m.most = std::atoi(f[4].c_str());
-  for (const std::string& more : f) {
+  for (size_t i = 5; i < f.size(); ++i) {
+    const auto& more = f[i];
+    if (more.starts_with("bots=")) {
+      int count = -1;
+      const char* end = more.data() + more.size();
+      const auto r = std::from_chars(more.data() + 5, end, count);
+      if (r.ec == std::errc{} && r.ptr == end && count >= 0 && count <= host::kMaxSlots && count <= m.most)
+        m.bots = count;
+    }
     if (more.starts_with("sky=")) m.sky = Clean(more.substr(4), 12);
     if (more == "on=1") m.online = true;
     if (more.starts_with("hz=")) m.rate = RateOf(more.substr(3));

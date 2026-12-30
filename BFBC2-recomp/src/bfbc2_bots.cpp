@@ -544,20 +544,20 @@ std::vector<uint32_t> WorldLadders() {
 }
 
 bool ReadLadder(uint32_t thing, Ladder& one, const Vec& where, float far) {
-    if (Word(thing) != kLadderFunctions) return false;
-    const uint32_t at = Matrix(thing);
-    one = {Place(thing), Real(at + 0x20), Real(at + 0x28)};
-    const float length = std::hypot(one.x, one.z);
-    if (!at || !Good(one.at) || Flat(one.at, where) > far || !(length > 0.9f && length < 1.1f) || Real(at + 0x14) < 0.95f) return false;
-    one.entity = thing;
-    one.x /= length, one.z /= length;
-    // sub_82E08648: its box, low and high.
-    const uint32_t box = Calls() + 0x400;
-    Call(&sub_82E08648, {thing, box});
-    const float height = Real(box + 0x14) - Real(box + 4);
-    if (!(height > 1.5f && height < 60)) return false;
-    one.top = one.at.y + height;
-    return true;
+  if (Word(thing) != kLadderFunctions) return false;
+  const uint32_t at = Matrix(thing);
+  one = {Place(thing), Real(at + 0x20), Real(at + 0x28)};
+  const float length = std::hypot(one.x, one.z);
+  if (!at || !Good(one.at) || Flat(one.at, where) > far || !(length > 0.9f && length < 1.1f) || Real(at + 0x14) < 0.95f) return false;
+  one.entity = thing;
+  one.x /= length, one.z /= length;
+  // sub_82E08648: its box, low and high.
+  const uint32_t box = Calls() + 0x400;
+  Call(&sub_82E08648, {thing, box});
+  const float height = Real(box + 0x14) - Real(box + 4);
+  if (!(height > 1.5f && height < 60)) return false;
+  one.top = one.at.y + height;
+  return true;
 }
 
 std::vector<Ladder> LaddersAround(const Vec& where, float far) {
@@ -589,6 +589,9 @@ struct Walking {
   std::vector<Passage> passages;
   std::vector<uint32_t> survey;
   int ladder_logs = 0;
+  int ladder_count = 0;
+  std::array<int, 3> last_survey{-1, -1, -1};
+  bool survey_changed = false;
   double survey_at = 0;
   bool ready = false, failed = false, stairs = false, dirty = false;
   unsigned char* drive = nullptr;
@@ -614,6 +617,8 @@ void KeepLadders() {
   if (w.survey.empty() && g_now >= w.survey_at) {
     w.survey_at = g_now + 6;
     w.survey = WorldLadders();
+    w.ladder_count = int(w.survey.size());
+    w.survey_changed = true;
     std::erase_if(w.passages, [&](const Walking::Passage& p) {
       const auto found = std::ranges::find(w.survey, p.route.ladder.entity);
       if (found == w.survey.end()) {
@@ -638,13 +643,23 @@ void KeepLadders() {
     };
     if (ReadLadder(thing, c.ladder, {}, 30000) && c.Measure(floor)) w.passages.push_back({c});
   }
+  if (!w.survey_changed) return;
   if (w.ready) {
     for (auto& passage : w.passages) {
       if (passage.tried) continue;
       passage.tried = true;
       passage.link = passage.route.Connect(w.grid);
-      break;
+      return;
     }
+  }
+  if (!w.survey.empty()) return;
+  w.survey_changed = !w.ready;
+  const int links = w.ready ? int(std::ranges::count_if(w.passages, [](const auto& p) { return p.link >= 0; })) : -1;
+  const std::array<int, 3> counts{w.ladder_count, int(w.passages.size()), links};
+  if (counts != w.last_survey) {
+    w.last_survey = counts;
+    REXLOG_INFO("[Bots] {} ladders, {} with clear landings, walking map links: {}",
+                w.ladder_count, w.passages.size(), w.ready ? std::to_string(links) : "pending");
   }
 }
 
@@ -3627,6 +3642,7 @@ void Live(Bot& bot, const Someone& self) {
     bot.was_at = 0;
     bot.hands = 0;
   }
+  if (Climb(bot)) return;
   Look(bot);
   const Someone* enemy = PlayerOf(bot.enemy);
   if (enemy && (!enemy->soldier || enemy->team == bot.team)) enemy = nullptr;
@@ -3635,7 +3651,6 @@ void Live(Bot& bot, const Someone& self) {
   if (visible) bot.enemy_at = enemy->at;
   const float enemy_far = enemy ? Far(bot.at, bot.enemy_at) : 1000;
 
-  if (Climb(bot)) return;
   if (BreachStep(bot, visible)) return;
   const bool holding_flag = KeepCapture(bot);
   // The goal that it had may be done.
@@ -3654,7 +3669,8 @@ void Live(Bot& bot, const Someone& self) {
 
   float heading = 0, left = 0;
   bool walks = Walk(bot, heading, left);
-  if ((bot.climb.phase != bot.climb.kIdle || (walks && SeekLadder(bot))) && Climb(bot)) return;
+  const bool needs_height = bot.has_goal && bot.goal.y - bot.at.y > 2.2f;
+  if ((bot.climb.phase != bot.climb.kIdle || ((walks || needs_height) && SeekLadder(bot))) && Climb(bot)) return;
   // While a flag is taken, or a charge is watched, it goes here and there around it.
   if (!walks && bot.has_goal && bot.goal_entity && !bot.work && bot.errand == Bot::kNothing && !enemy && g_now >= bot.step_again) {
     bot.step_again = g_now + Random(2, 5);
@@ -4165,15 +4181,15 @@ void FindGoals() {
 void ExpandTeams(uint32_t players, int teams, int slots) {
   const uint32_t capacity = Word(players + 4);
   const uint32_t begin = Word(kPlaces), end = Word(kPlaces + 4);
-  if (!begin || end <= begin || end - begin < 8u * (teams + 1) || end - begin > 8u * 5) return;
+  const bool valid = begin && end > begin && end - begin >= 8u * (teams + 1) && end - begin <= 8u * 5;
   static uint32_t last_level = 0, last_capacity = 0;
   if (last_level != g_match.level || last_capacity != capacity) {
     last_level = g_match.level;
     last_capacity = capacity;
     REXLOG_INFO("[Bots] {} requested slots, engine has {}, {} teams, map team limit {}",
-                slots, capacity, teams, Word(begin + 8));
+                slots, capacity, teams, valid ? Word(begin + 8) : 0);
   }
-  if (capacity < uint32_t(slots) || capacity > kMost) return;
+  if (!valid || capacity < uint32_t(slots) || capacity > kMost) return;
   const uint32_t per_team = uint32_t((slots + teams - 1) / teams);
   for (int team = 1; team <= teams; ++team) {
     const uint32_t at = begin + 8 * uint32_t(team);
@@ -4366,7 +4382,10 @@ void Step(uint32_t players) {
   const bool wake = !std::strcmp(map, "BF1943_WAKE_ISLAND_S") || !std::strcmp(map, "bf1943_wake_island_s");
   const bool carrier = wake || !std::strcmp(map, "BF1943_IWO_JIMA_S") || !std::strcmp(map, "bf1943_iwo_jima_s");
   const bool expanded = hosted && bridge->hosting.players.load() > bfbc2::host::kStandardSlots;
-  if (!some && !wanted && !g_remove_pending && !expanded) return;
+  if (!some && !wanted && !g_remove_pending && !expanded) {
+    if (hosted) bridge->hosting.roster_bots = 0;
+    return;
+  }
   g_match.carrier = carrier;
   g_match.rack_low = wake ? 224.f : 15.f;
   g_match.rack_high = wake ? 232.f : 23.f;

@@ -367,14 +367,13 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
 bool PcPages::CheckCapacity(int slots) {
   const bool large = slots > host::kStandardSlots;
   if (host::LargeMatches() == large) return true;
-  if (host::Server().running) {
-    Note("Stop your dedicated server before switching match sizes. Restarting would close it.", true);
-    return false;
-  }
   Question(large ? "Experimental large matches" : "Standard matches",
-           large ? "Matches above 24 slots need the same 64-slot network layout on every PC. Restart in experimental mode, then select this match again."
-                 : "This match uses the standard network layout. Restart in standard mode, then select this match again.",
-           {"Restart", "Cancel"}, [large](int button) { if (!button) host::RestartForCapacity(large); });
+           large ? "Restart the game for matches above 24 slots, then select this match again. Your dedicated server stays running."
+                 : "Restart the game for standard matches, then select this match again. Your dedicated server stays running.",
+           {"Restart", "Cancel"}, [this, large](int button) {
+             if (!button && !host::RestartForCapacity(large))
+               Note("Could not restart the game. Your server is still running.", true);
+           });
   return false;
 }
 
@@ -1131,7 +1130,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     const char* name;
     float x, w;
     char align;
-  } columns[] = {{"SERVER", 14, 226, 'l'}, {"MAP", 250, 160, 'l'}, {"MODE", 418, 104, 'l'}, {"WHERE", 532, 112, 'l'}, {"PING", 646, 44, 'r'}, {"PLAYERS", 700, 68, 'r'}};
+  } columns[] = {{"SERVER", 14, 180, 'l'}, {"MAP", 204, 160, 'l'}, {"MODE", 372, 104, 'l'}, {"WHERE", 486, 112, 'l'}, {"PING", 600, 44, 'r'}, {"PLAYERS (BOTS)", 654, 114, 'r'}};
   for (const auto& column : columns) c.Fit(kLeft + column.x, top, column.w, column.name, 14, c.grey, column.align);
   const std::vector<net::Match> list = matches_.Get();
   const auto mode_of = [&](const net::Match& m) {
@@ -1144,13 +1143,13 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   const int chosen = form_.Table("matches", kLeft, rows, w, kBottom - rows - 72, int(list.size()), match_row_,
                                  [&](int i, float x, float y, float, bool here, ImU32 ink) {
     const net::Match& m = list[size_t(i)];
-    look::Words(c.s, x + 14, y, 226, look::kPlate, m.name.empty() ? m.address : m.name, ink);
-    look::Words(c.s, x + 250, y, 160, look::kPlate, MapName(m.map), ink);
-    look::Words(c.s, x + 418, y, 104, look::kPlate, mode_of(m), ink);
-    look::Words(c.s, x + 532, y, 112, look::kPlate, m.lan && m.online ? "LAN + ONLINE" : m.online ? "ONLINE" : m.lan ? "LAN" : "-",
+    look::Words(c.s, x + 14, y, 180, look::kPlate, m.name.empty() ? m.address : m.name, ink);
+    look::Words(c.s, x + 204, y, 160, look::kPlate, MapName(m.map), ink);
+    look::Words(c.s, x + 372, y, 104, look::kPlate, mode_of(m), ink);
+    look::Words(c.s, x + 486, y, 112, look::kPlate, m.lan && m.online ? "LAN + ONLINE" : m.online ? "ONLINE" : m.lan ? "LAN" : "-",
                 here ? ink : m.online ? c.s.Color(130, 210, 100) : m.lan ? c.s.Color(120, 170, 220) : c.grey, 'l', 15);
-    look::Words(c.s, x + 646, y, 44, look::kPlate, m.ping < 0 ? "-" : std::to_string(m.ping), ink, 'r');
-    look::Words(c.s, x + 700, y, 68, look::kPlate, m.players < 0 ? "?" : std::to_string(m.players) + " / " + std::to_string(m.most), ink, 'r');
+    look::Words(c.s, x + 600, y, 44, look::kPlate, m.ping < 0 ? "-" : std::to_string(m.ping), ink, 'r');
+    look::Words(c.s, x + 654, y, 114, look::kPlate, m.Population(), ink, 'r', 17);
   });
   if (list.empty()) {
     c.s.WriteWrapped(kLeft + 14, rows + 14, w - 28,
@@ -1171,6 +1170,8 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     for (const host::WeaponSet& ws : host::WeaponSets()) {
       if (m.weapons == ws.id) lines.push_back(std::string("Weapons: ") + ws.name);
     }
+    if (m.bots >= 0) lines.insert(lines.begin(), std::to_string(m.bots) + (m.bots == 1 ? " bot" : " bots") +
+                                (m.bots ? " (players take priority)" : ""));
     DrawServerPanel(c, top, m.name.empty() ? m.address : m.name, MapName(m.map), Picture(m.map), mode_of(m), m.players, m.most, lines);
   }
   constexpr float kOwn = 330, kAdd = 70;

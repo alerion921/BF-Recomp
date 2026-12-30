@@ -68,7 +68,7 @@ void SaveMasters(const std::vector<std::string>& masters);
 // Onslaught is for four.
 int PlayersOf(const Plan& plan);
 bool LargeMatches();
-void RestartForCapacity(bool large);
+bool RestartForCapacity(bool large);
 bool Onslaught(const Plan& plan);
 
 // The settings file's lines for a plan.

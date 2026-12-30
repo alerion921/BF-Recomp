@@ -1604,6 +1604,12 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       Activate(false);
     }
     bridge->menu = g.active;
+    bridge->quick_board = in_level && g.score && g.level_page == "lightboard" && !g.active &&
+                          !dialog && !screen && !raw && !bridge->covered.load();
+    if (!bridge->quick_board) {
+      bridge->score_mouse = false;
+      bridge->score_wheel = 0;
+    }
     bfbc2::g_game_menu.store(g.active, std::memory_order_release);
     bfbc2::SetMenuKeys(g.active);
     if (!g.active) Hover(*bridge, nullptr);

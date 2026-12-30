@@ -10,6 +10,7 @@
 
 #include "bfbc2_aim_motion.h"
 #include "bfbc2_game_ui.h"
+#include "bfbc2_ui_bridge.h"
 #include "bfbc2_settings_access.h"
 #include <rex/gpu/graphics_system.h>
 #include <rex/hid/input_system.h>
@@ -205,15 +206,24 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
     auto& hid = input->GetSettings();
     const bool keyboard = hid.mnk_mode.Get();
     // The pause, deploy and kit menus have a free pointer, as the main menu has.
-    const bool capture = keyboard && !frontend && !bfbc2::g_game_menu.load(std::memory_order_acquire) &&
+    const bool menu = bfbc2::g_game_menu.load(std::memory_order_acquire);
+    bool board = false;
+#ifdef BFBC2_TU6_EFFECTS
+    if (auto* bridge = bfbc2::GameUiBridge()) {
+      if (frontend || !keyboard || menu) bridge->score_mouse = false;
+      board = bridge->quick_board && bridge->score_mouse;
+    }
+#endif
+    const bool capture = keyboard && !frontend && !menu && !board &&
         bfbc2::ReadSetting<bool>("bfbc2.mnk_capture_mouse", true);
     const bool raw = bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true);
     static thread_local int previous = -1;
-    const int mode_key = (capture ? 2 : 0) | (raw ? 1 : 0);
+    const bool custom = keyboard && (board || menu || frontend);
+    const int mode_key = (custom ? 4 : 0) | (capture ? 2 : 0) | (raw ? 1 : 0);
     if (previous != mode_key) {
       previous = mode_key;
       (void)hid.mnk_mouse.Set(rex::SettingLayer::kRuntime, capture && !raw);
-      input->SetPointerMode(capture ? rex::PointerMode::kLocked : rex::PointerMode::kFree);
+      input->SetPointerMode(capture ? rex::PointerMode::kLocked : custom ? rex::PointerMode::kHidden : rex::PointerMode::kFree);
       (void)input->TakeMotion();
     }
   }

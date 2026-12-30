@@ -178,9 +178,12 @@ function parseBeacon(tag, buf) {
   if (parts.length < 3) return null;
   const rest = parts.slice(3);
   const numbers = rest.length >= 2 && /^\d+$/.test(rest[0]) && /^\d+$/.test(rest[1]);
+  const bots = tag === 'BBC2' && numbers && rest.slice(2).find((field) => /^bots=\d{1,2}$/.test(field));
+  const count = bots ? Number(bots.slice(5)) : -1;
   return {
     name: parts[0], map: parts[1], port: parseInt(parts[2], 10) || 0,
     players: numbers ? +rest[0] : null, max: numbers ? +rest[1] : null,
+    ...(count >= 0 && count <= Math.min(64, +rest[1]) ? { bots: count } : {}),
     locked: rest.slice(numbers ? 2 : 0).includes('lock') || (!numbers && rest[0] === '1'),
     hardcore: rest.includes('hardcore'),
   };
@@ -315,7 +318,10 @@ function joinArgs(id, s) {
     // The master may display ONS_MP_008 as "ONS MP 008". Only forward a
     // recognized map id to the renderer, never arbitrary server text.
     const map = String(s.map || '').trim().toUpperCase().replace(/\s+/g, '_');
+    const slots = Number(s.max);
     return [`--online_join=${address}:${port}`,
+      ...(Number.isInteger(slots) && slots > 24 && slots <= 64 && !/^ONS_/.test(map)
+        ? [`--online_max_players=${slots}`] : []),
       ...(bc2Map(map) ? [`--online_join_map=${map}`] : []),
       ...(/^ONS_/.test(map) ? ['--online_join_onslaught=true'] : [])];
   }
@@ -342,9 +348,9 @@ function cleanForm(id, f = {}) {
   // A listen server plays one map (the game's own menu picks the next); Onslaught is for 4.
   if (G.listen) {
     const n = Math.round(Number(f.maxPlayers));
-    const cap = /^ONS_/.test(maps[0] || '') ? 4 : 32;
+    const cap = /^ONS_/.test(maps[0] || '') ? 4 : 64;
     return { name: clean(f.name, 48) || d.name, maps: maps.slice(0, 1),
-      maxPlayers: Math.min(cap, n >= 2 && n <= 32 ? n : d.maxPlayers), publish: !!f.publish };
+      maxPlayers: Math.min(cap, n >= 2 && n <= 64 ? n : d.maxPlayers), publish: !!f.publish };
   }
   const bots = Math.round(Number(f.bots));
   return {

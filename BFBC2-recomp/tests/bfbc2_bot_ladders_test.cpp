@@ -1,6 +1,7 @@
 // Standalone test. Link third_party/phoenix/nav.c as C. Optionally supply
 // a surveyed BF2_SHARQI_PENINSULA .nav to exercise real pool geometry.
 #include "../src/bfbc2_bot_ladders.h"
+#include "../src/bfbc2_capacity.h"
 #include <cassert>
 #include <cstdio>
 
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
     {{174.48f,126.28f,81.49f},0,-1,129.88f}, {{149.72f,126.26f,68.26f},0,1,129.86f}
   };
   const Vec starts[] = {{49,142.32f,-245.6f},{105,126.1f,29.08f},{162,125.6f,75}};
+  Crossing routes[6];
   for (int i = 0; i < 6; ++i) {
     nav_clear_links();
     Crossing route{ladders[i]};
@@ -52,6 +54,7 @@ int main(int argc, char** argv) {
     assert(route.ReachableFrom(from));
     const int id = route.Connect(grid);
     assert(id >= 0);
+    routes[i] = route;
     float pts[96*3];
     nav_set_path_owner(i);
     int n = 0;
@@ -67,6 +70,37 @@ int main(int argc, char** argv) {
     assert(exit > 0);
     assert(pts[3*exit+1] > pts[3*exit-2] + 2);
   }
+  // Queue one route per slot before processing any of them. Each bot must
+  // get back a crossing for its own pool, even with both exits available.
+  nav_cancel_paths();
+  nav_clear_links();
+  for (int i = 0; i < 6; ++i) assert(routes[i].Connect(grid) == i);
+  constexpr int slots = bfbc2::host::kMaxSlots;
+  bool done[slots]{};
+  int pending = slots;
+  for (int step = 0; step < 500 && pending; ++step) {
+    for (int owner = 0; owner < slots; ++owner) {
+      if (done[owner]) continue;
+      const int i = owner % 6;
+      const Vec from = starts[i/2], to = routes[i].ladder.Point(-2.4f, routes[i].exit.y);
+      float pts[96*3];
+      nav_set_path_owner(owner);
+      const int n = nav_find_path(grid, nullptr, from.x, from.y, from.z, to.x, to.y, to.z, pts, 96);
+      if (nav_last_deferred()) continue;
+      bool crossed = false;
+      for (int j = 1; j < n; ++j) {
+        const int link = nav_path_link(j);
+        if (link >= 0 && link / 2 == i / 2) crossed = true;
+      }
+      assert(crossed);
+      done[owner] = true;
+      --pending;
+    }
+    nav_set_path_owner(-1);
+    nav_process_paths(1.2);
+  }
+  assert(!pending);
+  std::printf("%d queued pool escape routes passed\n", slots);
   nav_cancel_paths();
   nav_clear_links();
   nav_free(grid);

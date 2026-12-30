@@ -89,7 +89,7 @@ std::string CleanPlayerName(std::string_view name);
 // Whether this name has a key of its own here: then PS Restored may know it already.
 bool HasKey(const std::string& name);
 // Ends the game and starts it again, also when something in it does not end.
-void Restart();
+bool Restart(void (*on_started)(uint32_t) = nullptr);
 // At the very start of a program that Restart started: waits until the one before is gone.
 void WaitForThatBefore();
 // The console.key files of other installations on this PC that may be this name's, looked for on a thread of its own.

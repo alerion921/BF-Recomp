@@ -84,7 +84,7 @@ function buildServers(root, g) {
     opts.map(([text, x]) => h('button', { 'data-x': String(x), onclick: () => { f[key] = x; save(); updateServers(g); } }, text)));
   const toggle = (key) => h('button', { class: 'toggle', 'data-key': key, onclick: () => { f[key] = !f[key]; save(); updateServers(g); } });
   const listen = !!MP[g.id].listen;
-  const maxP = h('input', { type: 'range', min: 2, max: 32, step: 1, value: f.maxPlayers || 24, id: 'sv-maxp' });
+  const maxP = h('input', { type: 'range', min: 2, max: 64, step: 1, value: f.maxPlayers || 24, id: 'sv-maxp' });
   const maxPOut = h('output', { id: 'sv-maxp-out' }, String(f.maxPlayers || 24));
   maxP.addEventListener('input', () => { f.maxPlayers = Number(maxP.value); maxPOut.textContent = maxP.value; save(); });
   const maps = h('div', { class: 'sv-maps', id: 'sv-maps' }, v.info.maps.map(([m, label]) => h('button', {
@@ -101,7 +101,7 @@ function buildServers(root, g) {
     field('Server name', null, name),
     h('div', { class: 'setting sv-maps-row' }, h('div', {}, h('div', { class: 's-label' }, listen ? 'Map' : 'Maps'),
       h('div', { class: 's-help' }, listen ? 'The game hosts it from its own window; you play on it. Onslaught is co-op for up to 4.' : 'Played in the order you pick them.')), maps),
-    ...(listen ? [field('Max players', null, h('div', { class: 'slider' }, maxP, maxPOut))] : [
+    ...(listen ? [field('Max players', 'Above 24 is experimental. All players need the updated game.', h('div', { class: 'slider' }, maxP, maxPOut))] : [
       field('Bots', 'Fill the empty slots. 0 for none.', h('div', { class: 'slider' }, bots, botsOut)),
       field('Tick rate', 'Updates a second. 75 is the default; 30 is the original game\'s.', pick('tickrate', [['30', 30], ['60', 60], ['75', 75], ['100', 100]])),
       field('Weather', null, pick('weather', [['Clear', 'clear'], ['Rain', 'rain']])),
@@ -157,7 +157,7 @@ function updateServers(g) {
   for (const t of document.querySelectorAll('#sv-form .toggle[data-key]')) t.classList.toggle('on', !!f[t.dataset.key]);
   const maxP = $('sv-maxp');
   if (maxP) {
-    const cap = /^ONS_/.test(f.maps[0] || '') ? 4 : 32;
+    const cap = /^ONS_/.test(f.maps[0] || '') ? 4 : 64;
     if ((f.maxPlayers || 24) > cap) f.maxPlayers = cap;
     maxP.max = cap;
     maxP.value = f.maxPlayers || 24;
@@ -286,7 +286,8 @@ function drawList(g) {
         h('b', { title: s.name }, s.name || 'Server'),
         s.hardcore ? h('span', { class: 'tag bad sv-badge' }, 'Hardcore') : null),
       h('span', { class: 'sv-cell' }, mapName(g.id, s.map)),
-      h('span', { class: 'r' }, s.players == null ? '—' : `${s.players}/${s.max || 24}`),
+      h('span', { class: 'r', title: s.bots == null ? '' : `${s.players} human players, ${s.bots} bots` },
+        s.players == null ? '—' : `${s.players}/${s.max || 24}${s.bots == null ? '' : ' (' + s.bots + ')'}`),
       ping,
       h('span', { class: 'sv-addr' }, key),
       h('span', { class: 'sv-cell' }, geo),
@@ -304,7 +305,7 @@ function drawList(g) {
 }
 
 async function joinServer(g, s, password) {
-  const ok = await tryDo(() => window.bfr.join(g.id, { address: s.address, port: s.port, map: s.map, password: password || '' }));
+  const ok = await tryDo(() => window.bfr.join(g.id, { address: s.address, port: s.port, map: s.map, max: s.max, password: password || '' }));
   if (!ok) return;
   sv(g.id).join = null;
   toast(`Joining ${s.name}…`, 'ok');

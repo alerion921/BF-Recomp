@@ -1507,9 +1507,9 @@ constexpr const wchar_t* kBefore = L"BFBC2_WAIT_FOR";
 // The game's own threads do not all end when they are told to, and the SDK starts the new run only when everything is
 // gone: that took up to seven seconds, and nothing came when something stood still. So the new run is started at once,
 // waits for this one, and this one has a limit.
-void Restart() {
+bool Restart(void (*on_started)(uint32_t)) {
   static std::atomic<bool> once{false};
-  if (once.exchange(true)) return;
+  if (once.exchange(true)) return false;
 #ifdef _WIN32
   wchar_t program[32768];
   const DWORD length = GetModuleFileNameW(nullptr, program, DWORD(std::size(program)));
@@ -1522,6 +1522,7 @@ void Restart() {
                        CreateProcessW(program, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &start, &made);
   SetEnvironmentVariableW(kBefore, nullptr);
   if (started) {
+    if (on_started) on_started(made.dwProcessId);
     AllowSetForegroundWindow(made.dwProcessId);
     CloseHandle(made.hThread);
     CloseHandle(made.hProcess);
@@ -1531,11 +1532,17 @@ void Restart() {
       TerminateProcess(GetCurrentProcess(), 0);
     }).detach();
     rex::app::RequestShutdown(0);
-    return;
+    return true;
+  }
+  if (on_started) {
+    // A fallback restart cannot transfer the dedicated server to the next game.
+    once = false;
+    return false;
   }
   REXLOG_ERROR("[Restart] Windows could not start the program (error {}); the SDK does it", GetLastError());
 #endif
   rex::app::RequestRestart();
+  return true;
 }
 
 void WaitForThatBefore() {

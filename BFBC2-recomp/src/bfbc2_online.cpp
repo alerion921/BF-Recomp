@@ -1002,7 +1002,6 @@ std::vector<std::string> OnlineSettingsDirectives() {
   // Never change this setting from SetRules after the client has started.
   if (host::LargeMatches()) {
     out.push_back("Game.MaxPlayerCount " + std::to_string(host::kMaxSlots));
-    if (!host::ServerMode()) out.push_back("Network.MaxClientCount " + std::to_string(host::kMaxSlots));
   }
   if (host::ServerMode()) {
     // The server steps once a frame; more frames than the rate only cost.
@@ -1012,6 +1011,11 @@ std::vector<std::string> OnlineSettingsDirectives() {
   }
   const std::string map = HostMap();
   const std::string join = JoinAddress();
+  if (!map.empty()) {
+    out.push_back("Network.MaxClientCount " + std::to_string(host::PlayersOf(host::PlanFromSettings())));
+  } else if (host::LargeMatches()) {
+    out.push_back("Network.MaxClientCount " + std::to_string(host::kMaxSlots));
+  }
   if (map.empty() && join.empty()) {
     return out;
   }
@@ -1247,14 +1251,21 @@ void OnlineMode::StartServices(const host::Plan& plan) {
   }
   services_stop_ = false;
   g_on_internet = false;
-  const int port = plan.port, max = plan.players;
+  const int port = plan.port, max = host::PlayersOf(plan);
   // The map that is played and how many play it, as the server has them now.
   const auto map_now = [first = plan.maps.empty() ? std::string() : plan.maps.front()] {
     const auto& hosting = GetUiBridge().hosting;
     return hosting.on.load() && hosting.map < hosting.map_count ? std::string(hosting.maps[hosting.map]) : first;
   };
-  // Whoever hosts from the game plays too, and its own traffic counts then.
-  const auto players_now = [max] { return std::clamp(GetUiBridge().players_seen.load(), host::ServerMode() ? 0 : 1, max); };
+  // Once bots are active, count both sides from the same roster. A socket
+  // may still have recent traffic from a player who already left.
+  const auto players_now = [max] {
+    const auto& ui = GetUiBridge();
+    const auto& h = ui.hosting;
+    const int people = h.engine_slots > 0 && (h.bots > 0 || h.roster_bots > 0)
+                           ? h.roster_people.load() : ui.players_seen.load();
+    return std::clamp(people, host::ServerMode() ? 0 : 1, max);
+  };
 
   beacon_ = std::thread([this, name = host::CleanServerName(plan.name), sky = plan.sky, rate = plan.rate,
                          weapons = plan.weapons, port, max, beacon_port = plan.beacon,
@@ -1300,8 +1311,11 @@ void OnlineMode::StartServices(const host::Plan& plan) {
         continue;
       }
       if (got >= 5 && std::memcmp(buffer, "BBC2?", 5) == 0) {
+        const auto& hosting = GetUiBridge().hosting;
+        const int humans = players_now();
+        const int bots = std::clamp(hosting.roster_bots.load(), 0, max - humans);
         std::string reply = "BBC2!" + name + "|" + map_now() + "|" + std::to_string(port) + "|" +
-                            std::to_string(players_now()) + "|" + std::to_string(max);
+                            std::to_string(humans) + "|" + std::to_string(max) + "|bots=" + std::to_string(bots);
         if (sky != "map") reply += "|sky=" + sky;
         if (weapons != "maps") reply += "|w=" + weapons;
         if (!contents.empty()) reply += "|wc=" + contents;

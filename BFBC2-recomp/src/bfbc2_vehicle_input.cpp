@@ -381,9 +381,11 @@ bool KeyHeld(rex::hid::IInputSystem& in, uint32_t code) {
   return key.given;
 }
 
+bool score_right = false, score_pointer = false, swallow_right = false;
 bool SourceHeld(rex::hid::IInputSystem& in, const rex::InputSource& s) {
   if (s.type == rex::InputSourceType::kMouseWheel) return s.sign > 0 ? g.wheel_up > 0 : g.wheel_down > 0;
   if (s.type != rex::InputSourceType::kKey) return false;  // pad inputs are the controller's
+  if ((score_pointer && s.code <= 6) || (swallow_right && s.code == 2)) return false;
   if (s.modifiers != rex::KeyModifiers::kNone) {
     const auto held = static_cast<uint8_t>(in.GetModifiers()), want = static_cast<uint8_t>(s.modifiers);
     if ((held & want) != want) return false;
@@ -1047,7 +1049,23 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   // Leave a release tick between notches even when both wheel directions
   // share the switch button. Bound the backlog after a fast scroll.
   const int wheel = std::clamp(int(in->TakeWheel()), -4, 4);
-  g.pending_wheel = std::clamp(g.pending_wheel + wheel, -4, 4);
+#ifdef BFBC2_TU6_EFFECTS
+  // Keep the scoreboard key and movement keys live. Never translate its
+  // right-click into zoom or its wheel into a weapon switch.
+  const bool right = KeyHeld(*in, 2);
+  if (!right) swallow_right = false;
+  score_pointer = false;
+  if (auto* bridge = bfbc2::GameUiBridge(); bridge && bridge->quick_board) {
+    if (right && !score_right) {
+      bridge->score_mouse = !bridge->score_mouse.load();
+      swallow_right = true;
+    }
+    score_pointer = bridge->score_mouse.load();
+    if (score_pointer && wheel) bridge->score_wheel.fetch_add(wheel);
+  }
+  score_right = right;
+#endif
+  g.pending_wheel = score_pointer ? 0 : std::clamp(g.pending_wheel + wheel, -4, 4);
   const bool release = g.wheel_up || g.wheel_down;
   g.wheel_up = !release && g.pending_wheel > 0;
   g.wheel_down = !release && g.pending_wheel < 0;

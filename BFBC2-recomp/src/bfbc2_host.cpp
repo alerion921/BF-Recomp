@@ -48,6 +48,24 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr wchar_t kStopName[] = L"Local\\bfbc2-recomp-server-stop";
+#ifdef _WIN32
+// Only the Host Game window and its child share this owner. Standalone
+// servers follow their manager independently, even on the same desktop.
+struct ServerOwner {
+  HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LONG),
+                                      L"Local\\bfbc2-recomp-server-owner");
+  LONG* pid = mapping ? static_cast<LONG*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(LONG))) : nullptr;
+  ~ServerOwner() {
+    if (pid) UnmapViewOfFile(pid);
+    if (mapping) CloseHandle(mapping);
+  }
+  DWORD Get() const { return pid ? DWORD(InterlockedCompareExchange(pid, 0, 0)) : 0; }
+};
+ServerOwner& Owner() {
+  static ServerOwner owner;
+  return owner;
+}
+#endif
 
 const char* RuleText(Rule rule) { return rule == Rule::kOn ? "on" : rule == Rule::kOff ? "off" : "game"; }
 Rule RuleOf(std::string_view text) { return text == "on" ? Rule::kOn : text == "off" ? Rule::kOff : Rule::kGame; }
@@ -204,18 +222,28 @@ bool LargeMatches() {
     if (GetEnvironmentVariableW(L"BFBC2_MATCH_SLOTS", slots, 8) == 2)
       return std::wstring_view(slots) == L"64";
 #endif
-    return rex::cvar::Query<int32_t>("online_max_players") > kStandardSlots &&
-           (!rex::cvar::GetFlagByName("online_host_map").empty() ||
-            !rex::cvar::GetFlagByName("online_join").empty());
+    if (rex::cvar::Query<int32_t>("online_max_players") <= kStandardSlots) return false;
+    if (!rex::cvar::GetFlagByName("online_host_map").empty())
+      return PlayersOf(PlanFromSettings()) > kStandardSlots;
+    std::string map = rex::cvar::GetFlagByName("online_join_map");
+    for (char& c : map) c = char(std::toupper(static_cast<unsigned char>(c)));
+    return !rex::cvar::GetFlagByName("online_join").empty() &&
+           !rex::cvar::Query<bool>("online_join_onslaught") && !map.starts_with("ONS_");
   }();
   return large;
 }
 
-void RestartForCapacity(bool large) {
+bool RestartForCapacity(bool large) {
 #ifdef _WIN32
-  SetEnvironmentVariableW(L"BFBC2_MATCH_SLOTS", large ? L"64" : L"24");
+  if (!SetEnvironmentVariableW(L"BFBC2_MATCH_SLOTS", large ? L"64" : L"24")) return false;
+  const bool started = install::Restart([](uint32_t next) {
+    if (auto* pid = Owner().pid) InterlockedCompareExchange(pid, LONG(next), LONG(GetCurrentProcessId()));
+  });
+  SetEnvironmentVariableW(L"BFBC2_MATCH_SLOTS", nullptr);
+  return started;
+#else
+  return install::Restart();
 #endif
-  install::Restart();
 }
 
 Plan Load(const std::filesystem::path& file) {
@@ -302,8 +330,8 @@ std::vector<std::string> Directives(const Plan& p) {
   std::vector<std::string> out;
   if (!p.maps.empty()) out.push_back("Server.Level Levels/" + p.maps.front());
   out.push_back("Network.ServerPort " + std::to_string(p.port));
-  // Not Game.MaxPlayerCount: both sides make their network objects by it, the player's when the program starts. With
-  // another number on the server every object after them is taken for a different one, and the player's side crashes.
+  // Only adjust admission here. Both peers set Game.MaxPlayerCount at startup
+  // in OnlineSettingsDirectives so their replicated object IDs stay aligned.
   out.push_back("Network.MaxClientCount " + std::to_string(PlayersOf(p)));
   out.push_back("Server.PlayerCountNeededForMultiplayer " + std::to_string(p.start));
   if (!p.maps.empty() && p.maps.front().starts_with("ONS_")) out.push_back("Server.IsOnslaught true");
@@ -381,20 +409,33 @@ void WatchForStop() {
 #ifdef _WIN32
   static std::atomic<bool> once{false};
   if (once.exchange(true)) return;
-  HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, kStopName);
+  const std::string parent = REXCVAR_GET(server_for);
+  const bool local = parent.starts_with("game:");
+  HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, local ? kStopName : nullptr);
   if (!stop) return;
-  // The game that started it: when that is closed, or falls over, the server ends too.
-  const DWORD number = DWORD(std::strtoul(std::string(REXCVAR_GET(server_for)).c_str(), nullptr, 10));
-  const HANDLE game = number ? OpenProcess(SYNCHRONIZE, FALSE, number) : nullptr;
+  const DWORD number = DWORD(std::strtoul(parent.c_str() + (local ? 5 : 0), nullptr, 10));
   std::thread([] {
     while (true) {
       ReadOrders();
       std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
   }).detach();
-  std::thread([stop, game, gone = number && !game] {
-    const HANDLE both[2] = {stop, game};
-    const bool closed = gone || WaitForMultipleObjects(game ? 2 : 1, both, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+  std::thread([stop, local, number] {
+    // A capacity restart starts the replacement before the old game exits.
+    // Keep watching the new client, while normal exit still ends the match.
+    DWORD current = local ? Owner().Get() : number;
+    if (!current) current = number;
+    bool closed = false;
+    for (;;) {
+      const HANDLE game = current ? OpenProcess(SYNCHRONIZE, FALSE, current) : nullptr;
+      const HANDLE both[2] = {stop, game};
+      closed = (current && !game) || WaitForMultipleObjects(game ? 2 : 1, both, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+      if (game) CloseHandle(game);
+      if (!closed || !local) break;
+      const DWORD next = Owner().Get();
+      if (!next || next == current) break;
+      current = next;
+    }
     SetEvent(stop);
     REXLOG_INFO("[Server] stops: {}", closed ? "the game was closed" : "the game asked for it");
     rex::app::RequestShutdown(0);
@@ -425,7 +466,7 @@ bool Alive() {
   }
   if (HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, kStopName)) {
     CloseHandle(stop);
-    return true;
+    return Owner().Get() == GetCurrentProcessId();
   }
 #endif
   return false;
@@ -548,6 +589,11 @@ bool ResetProgression(bool dedicated, std::string& message) {
 
 bool StartServer(const Plan& plan, std::string& error) {
 #ifdef _WIN32
+  if (HANDLE existing = OpenEventW(SYNCHRONIZE, FALSE, kStopName)) {
+    CloseHandle(existing);
+    error = "A game window already hosts a background server.";
+    return false;
+  }
   if (Alive()) {
     error = "A server of yours is still running. Stop it first.";
     return false;
@@ -577,7 +623,12 @@ bool StartServer(const Plan& plan, std::string& error) {
   };
   command += L" --bfbc2.server=true --bfbc2.normal_frontend_settings=true --bfbc2.skip_splash=true --bfbc2.psrestored=false"
              L" --bfbc2.user_profile_name=Server --ui.driver=none --gpu.driver=null --apu.mute=true --hid.mnk_mode=false";
-  command += L" --bfbc2.server_for=" + std::to_wstring(GetCurrentProcessId());
+  if (!Owner().pid) {
+    error = "Windows could not track the game's server process.";
+    return false;
+  }
+  InterlockedExchange(Owner().pid, LONG(GetCurrentProcessId()));
+  command += L" --bfbc2.server_for=game:" + std::to_wstring(GetCurrentProcessId());
   add(L"--bfbc2.server_folder", folder);
   add(L"--app.user_root", user);
   add(L"--title.game_root", files);
@@ -605,6 +656,7 @@ bool StartServer(const Plan& plan, std::string& error) {
 
 void StopServer() {
 #ifdef _WIN32
+  if (Owner().Get() != GetCurrentProcessId()) return;
   HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, kStopName);
   if (stop) {
     SetEvent(stop);
