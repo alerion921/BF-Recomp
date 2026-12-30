@@ -862,7 +862,7 @@ void LearnPassages() {
   w.learn_at = g_now + 0.35;
   for (const auto& one : g_match.all) {
     const bool driver = one.vehicle != 0;
-    if (!one.body || (!one.person && !one.ours) || (driver && one.seat != 0)) {
+    if (!one.soldier || (!one.person && !one.ours) || (driver && one.seat != 0)) {
       w.tracks.erase(one.player);
       continue;
     }
@@ -872,8 +872,8 @@ void LearnPassages() {
     }
     auto& track = w.tracks[one.player];
     const auto prev = track;
-    track = {one.at, one.body, one.vehicle, g_now};
-    if (prev.body != one.body || prev.vehicle != one.vehicle || g_now - prev.time > 0.75) continue;
+    track = {one.at, one.soldier, one.vehicle, g_now};
+    if (prev.body != one.soldier || prev.vehicle != one.vehicle || g_now - prev.time > 0.75) continue;
     const float distance = Flat(prev.at, one.at);
     if (distance < (driver ? 2.f : 1.f) || distance > (driver ? 14.f : 4.f) ||
         std::abs(prev.at.y - one.at.y) > (driver ? 2.5f : 1.25f)) continue;
@@ -1579,7 +1579,7 @@ bool ChooseKit(Bot& bot) {
 
 // Somebody of another side is at this flag.
 bool Threatened(const Goal& goal, int team) {
-  return std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.body && one.team && one.team != team && Flat(one.at, goal.at) < 40; });
+  return std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.soldier && one.team && one.team != team && Flat(one.at, goal.at) < 40; });
 }
 
 // A flag that its side has is no goal, unless somebody comes for it. 0: there is nothing to take.
@@ -1696,7 +1696,7 @@ bool FriendBetween(const Bot& bot, const Vec& from, const Vec& to) {
   if (far < 1) return false;
   const float x = (to.x - from.x) / far, z = (to.z - from.z) / far;
   for (const Someone& one : g_match.all) {
-    if (!one.body || one.team != bot.team || one.player == bot.player) continue;
+    if (!one.soldier || one.team != bot.team || one.player == bot.player) continue;
     const float dx = one.at.x - from.x, dz = one.at.z - from.z, along = dx * x + dz * z;
     if (along < 0.5f || along > far - 1) continue;
     const float height = from.y + (to.y - from.y) * along / far - one.at.y;
@@ -1907,7 +1907,7 @@ bool FindRide(Bot& bot, float left) {
       } else if (left < 70 || drivers >= (g_walk.drive ? 5 : 2)) {
         continue;
       }
-      if (std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < (g_match.carrier ? 6 : 12); })) continue;
+      if (std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.soldier && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < (g_match.carrier ? 6 : 12); })) continue;
       free = 0;
     } else {
       // With one of its own who is about to go, or waits.
@@ -2078,7 +2078,7 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
       return Ray(from, end, 0x18, nullptr, nullptr, bot.soldier) && !Ray(from, end, 0x1A, nullptr, nullptr, bot.soldier);
     };
     if ((thin(1.05f) || thin(1.5f)) && std::ranges::none_of(g_match.all, [&](const Someone& one) {
-          return one.body && one.player != bot.player && one.team == bot.team && Far(bot.at, one.at) < 2.5f;
+          return one.soldier && one.player != bot.player && one.team == bot.team && Far(bot.at, one.at) < 2.5f;
         })) {
       if (g_now - bot.cut_since > 6) {
         bot.cut_since = g_now;
@@ -2264,7 +2264,7 @@ bool Help(Bot& bot, bool danger, float left) {
 
   if (bot.second == Tool::kDefibrillator) {
     for (const Someone& one : g_match.all) {
-      if (one.body || !one.body || one.team != bot.team || one.player == bot.player || Far(bot.at, one.at) > 32) continue;
+      if (one.soldier || !one.body || one.team != bot.team || one.player == bot.player || Far(bot.at, one.at) > 32) continue;
       if (std::ranges::any_of(g_bots, [&](const Bot& other) { return other.errand == Bot::kRevive && other.errand_for == one.player; })) continue;
       SetErrand(bot, Bot::kRevive, one.player, one.at, 12);
       return false;
@@ -2279,7 +2279,7 @@ bool Help(Bot& bot, bool danger, float left) {
   }
   if (g_now >= bot.fifth_again && (bot.fifth == Tool::kMedkit || bot.fifth == Tool::kAmmo)) {
     for (const Someone& one : g_match.all) {
-      if (!one.body || one.team != bot.team || one.vehicle || Far(bot.at, one.at) > 7) continue;
+      if (!one.soldier || one.team != bot.team || one.vehicle || Far(bot.at, one.at) > 7) continue;
       const bool me = one.player == bot.player;
       // How many rounds somebody has left is not looked at: a box now and then where some of them are.
       if (bot.fifth == Tool::kMedkit ? one.health > (me ? 55.f : 70.f) : me) continue;
@@ -2304,7 +2304,7 @@ void CallShells(Bot& bot) {
   const Vec eye{bot.at.x, bot.at.y + 1.6f, bot.at.z};
   std::vector<std::pair<float, const Someone*>> near;
   for (const Someone& one : g_match.all) {
-    if (!one.body || !one.team || one.team == bot.team) continue;
+    if (!one.soldier || !one.team || one.team == bot.team) continue;
     const Ride* ride = RideOf(one.vehicle);
     if (ride && (ride->speed > 3 || ride->kind == Ride::kHeli)) continue;
     const float far = Far(bot.at, one.at);
@@ -2314,7 +2314,7 @@ void CallShells(Bot& bot) {
   if (near.size() > 4) near.resize(4);
   for (const auto& [cost, whom] : near) {
     const Vec at = whom->at;
-    if (std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.body && one.team == bot.team && Flat(one.at, at) < 14; })) continue;
+    if (std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.soldier && one.team == bot.team && Flat(one.at, at) < 14; })) continue;
     const Vec over{at.x, at.y + 1.2f, at.z};
     if (Ray(eye, over, 0x1A, nullptr, nullptr, bot.soldier, whom->vehicle) || Ray({at.x, at.y + 2.5f, at.z}, {at.x, at.y + 60, at.z}, 0x1A, nullptr, nullptr, whom->vehicle)) continue;
     // Its key is held for 2.6 s (mortarstrike_firing), then it is called.
@@ -2425,8 +2425,8 @@ void Spot(Bot& bot, const Ride& ride, const Vec& eye, bool big) {
   std::vector<Target> near;
   const float reach = big ? 260.f : 170.f;
   for (const Someone& one : g_match.all) {
-    if (!one.body || one.vehicle || !one.team || one.team == bot.team) continue;
-    if (const float far = Far(eye, one.at); far < reach * 0.8f) near.push_back({far, one.player, one.body, {one.at.x, one.at.y + 1.1f, one.at.z}});
+    if (!one.soldier || one.vehicle || !one.team || one.team == bot.team) continue;
+    if (const float far = Far(eye, one.at); far < reach * 0.8f) near.push_back({far, one.player, one.soldier, {one.at.x, one.at.y + 1.1f, one.at.z}});
   }
   for (const Ride& one : g_match.rides) {
     if (!one.team || one.team == bot.team || one.health <= 0) continue;
@@ -2578,7 +2578,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
   }
   // People who run to it are taken along.
   if (g_now - bot.in_since < 6 && std::ranges::any_of(g_match.all, [&](const Someone& one) {
-        return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
+        return one.person && one.soldier && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
       }) && std::ranges::any_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return !who; })) {
     return stop();
   }
@@ -2657,7 +2657,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     }
     // Its own people are not run over.
     for (const Someone& one : g_match.all) {
-      if (!one.body || one.vehicle || one.team != bot.team) continue;
+      if (!one.soldier || one.vehicle || one.team != bot.team) continue;
       const float dx = one.at.x - ride.at.x, dz = one.at.z - ride.at.z, along = dx * x + dz * z;
       if (along > 0 && along < 5 + std::abs(bot.speed) * 0.8f && std::abs(dx * z - dz * x) < half + 0.8f && std::abs(one.at.y - ride.at.y) < 3) bot.ahead = true;
     }
@@ -2701,7 +2701,7 @@ void Steer(Bot& bot, const Ride& ride, Input& input) {
   }
   if (left < bot.closest - 6) bot.closest = left, bot.closer_at = g_now;
   if (g_now - bot.in_since < 6 && std::ranges::any_of(g_match.all, [&](const Someone& one) {
-        return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
+        return one.person && one.soldier && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
       }) && std::ranges::any_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return !who; })) {
     bot.closer_at = bot.aground = g_now;
     return;
@@ -2818,7 +2818,7 @@ void Fly(Bot& bot, const Ride& ride, Input& input) {
   if (high < 3 && in < 14 && bot.air == Bot::kUp) {
     const bool comes = std::ranges::any_of(g_bots, [&](const Bot& other) { return other.state == Bot::kAlive && other.errand == Bot::kBoard && other.errand_for == ride.entity; }) ||
                        (in < 9 && std::ranges::any_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return !who; }) &&
-                        std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, at) < 20; }));
+                        std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.soldier && one.team == bot.team && !one.vehicle && Flat(one.at, at) < 20; }));
     if (comes || in < 3) {
       bot.air_at = bot.closer_at = g_now;
       return;
@@ -3068,7 +3068,7 @@ void Sit(Bot& bot, const Someone& self) {
   const bool stands = ride.kind == Ride::kGun || ride.kind == Ride::kRocketGun;
   // A person who stands at it and finds every seat taken gets one.
   if (can_leave && std::abs(bot.speed) < 4 && std::ranges::all_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return who != 0; }) &&
-      std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.body && !one.vehicle && one.team == bot.team && Far(one.at, ride.at) < Reach(ride) + 1; })) {
+      std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.soldier && !one.vehicle && one.team == bot.team && Far(one.at, ride.at) < Reach(ride) + 1; })) {
     bot.wait_until = g_now + 1;
     GetOut(bot, "somebody wants the seat");
     Push(bot, input);
@@ -3078,7 +3078,7 @@ void Sit(Bot& bot, const Someone& self) {
     Shoot(bot, ride, seat, input);
     if (bot.target) bot.idle_since = g_now;
     else if (!bot.idle_since) bot.idle_since = g_now;
-    const bool close = std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.body && one.team && one.team != bot.team && Far(one.at, ride.at) < 9; });
+    const bool close = std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.soldier && one.team && one.team != bot.team && Far(one.at, ride.at) < 9; });
     if (can_leave && (g_now - bot.idle_since > 14 || g_now - bot.in_since > 80 || close)) GetOut(bot, "nothing to do at the gun");
     Push(bot, input);
     return;
@@ -3171,7 +3171,7 @@ void Sit(Bot& bot, const Someone& self) {
 
 bool ClearOfTeam(const Bot& bot, const Vec& wall, float radius) {
   return std::ranges::none_of(g_match.all, [&](const Someone& one) {
-    return one.body && one.player != bot.player && one.team == bot.team && Far(one.at, wall) < radius;
+    return one.soldier && one.player != bot.player && one.team == bot.team && Far(one.at, wall) < radius;
   });
 }
 
@@ -3873,7 +3873,7 @@ bool See(uint32_t players) {
           one.at = Place(one.body);
         }
         if (!Good(one.at)) one.body = 0;
-        else if (one.health > 0) one.body = one.body;
+        else if (one.health > 0) one.soldier = one.body;
       }
       m.all.push_back(one);
     }
@@ -4018,7 +4018,7 @@ Bot* WhoGoes(int team, bool dead) {
     float far = bot.state == Bot::kWaiting ? 10000.f : bot.vehicle ? 0.f : 1000.f;
     if (bot.state == Bot::kAlive && !bot.vehicle) {
       for (const Someone& one : g_match.all) {
-        if (one.person && one.body) far = std::min(far, Far(bot.at, one.at));
+        if (one.person && one.soldier) far = std::min(far, Far(bot.at, one.at));
       }
     }
     if (far > most) most = far, best = &bot;
@@ -4122,13 +4122,13 @@ void SquadOrders() {
     if (order.leader != one.player) order = {one.player};
     if (one.ours) {
       for (const auto& bot : g_bots) {
-        if (bot.player != one.player || !one.body || !bot.goal_entity) continue;
+        if (bot.player != one.player || !one.soldier || !bot.goal_entity) continue;
         order.goal = bot.goal_entity;
         order.until = g_now + 4;
       }
       continue;
     }
-    if (!one.person || !one.body) continue;
+    if (!one.person || !one.soldier) continue;
     // Current EntryInputState (82CCF1F8). EiaOrder immediately follows
     // ThrowGrenade. Only accept a mark aimed at an active objective.
     const auto input = Word(one.player + kInput);
