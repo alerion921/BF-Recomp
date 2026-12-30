@@ -26,6 +26,7 @@
 
 #include "bfbc2_ui_bridge.h"
 #include "bfbc2_host_kits.h"
+#include "bfbc2_settings_access.h"
 
 namespace bfbc2 {
 UiBridge* GameUiBridge();  // bfbc2_server.cpp
@@ -67,6 +68,7 @@ struct Record {
 struct CatalogItem {
   int bit = 0;
   int need = 0;
+  std::string id;
 };
 
 std::mutex g_mutex;
@@ -245,8 +247,9 @@ void RefreshCatalog() {
     if (!item || !Word(item + 60)) continue;
     const int bit = int(Word(item + 76));
     if (bit < 0 || uint32_t(bit) >= (end - array) / 4) continue;
-    const int need = HostedRequirement(KeyOf(Text(item + 64)));
-    if (need >= 0) g_catalog.push_back({bit, need});
+    const auto id = Text(item + 64);
+    const int need = HostedRequirement(KeyOf(id));
+    if (need >= 0) g_catalog.push_back({bit, need, id});
   }
   if (first || previous != g_catalog.size()) {
     REXLOG_INFO("[Progression] {} hosted unlocks mapped from {} catalog entries", g_catalog.size(), (end - array) / 4);
@@ -412,6 +415,8 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
     prior = g_shown;
   }
   std::unordered_map<std::string, int> shown;
+  decltype(bridge->humans) humans{};
+  size_t human_count = 0;
   const uint32_t slots = (end - begin) / 4;
   for (uint32_t at = pb; at < pe; at += 4) {
     const uint32_t player = Word(at);
@@ -419,6 +424,8 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
     const bool bot = IsBotPlayer(player) || Byte(player + 0xC5D);
     const std::string name = Text(player + 0xB2C);
     if (name.empty()) continue;
+    if (!bot && name.size() <= 15 && human_count < humans.size())
+      std::memcpy(humans[human_count++].data(), name.data(), name.size());
     const std::string key = KeyOf(name);
     if (key.empty()) continue;
     const uint32_t number = Word(player + 0x64);
@@ -443,7 +450,7 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
 
     long long xp = 0;
     bool rank_changed = false;
-    int rank = 0, real_rank = 0;
+    int rank = 0, real_rank = 0, earned_from = -1;
     {
       std::lock_guard lock(g_mutex);
       auto& table = bot ? g_bot_records : g_records;
@@ -462,6 +469,7 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
       } else if (score > rec.last_score) {
         const int32_t delta = score - rec.last_score;
         rec.last_score = score;
+        earned_from = RankFor(rec.xp);
         rec.xp += static_cast<long long>(delta) * xp_percent;
         if (!bot) g_dirty = true;
       }
@@ -469,6 +477,16 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
       real_rank = RankFor(rec.xp);
       rank = DisplayRank(real_rank);
       rank_changed = rec.rank_applied != rank;
+    }
+    if (!bot && earned_from >= 0 && real_rank > earned_from &&
+        key == KeyOf(ReadSetting<std::string>("bfbc2.user_profile_name", ""))) {
+      char icon[64];
+      std::snprintf(icon, sizeof(icon), "awards/images/ranks/r%03d", rank);
+      bridge->rewards.Push(UiBridge::Reward::Promotion, ("Rank " + std::to_string(rank)).c_str(), icon);
+      if (rule != 1) for (const auto& item : g_catalog) {
+        if (item.need <= earned_from || item.need > real_rank) continue;
+        bridge->earned_items.Push(UiBridge::Reward::Unlock, item.id.c_str());
+      }
     }
     if (int(Word(points + 0x48)) != rank || rank_changed) {
       Call(&sub_82C0C030, {points, uint32_t(rank)});
@@ -484,6 +502,12 @@ void Frame(uint32_t players, float dt, PPCContext* ctx, uint8_t* base, uint32_t 
     }
     if (!bot) ApplyUnlocks(player, rule, real_rank, scratch);
     shown[key] = DisplayRank(rank);
+  }
+  {
+    std::lock_guard lock(bridge->humans_lock);
+    bridge->humans = humans;
+    bridge->humans_session = session;
+    bridge->humans_at = std::chrono::steady_clock::now();
   }
   {
     std::lock_guard lock(g_mutex);

@@ -91,7 +91,7 @@ constexpr float kWhitePart = 0.08f;
 // The game's own options as it comes (Settings/GameSettings.dbx on the disc), in the order of kGameOptions.
 constexpr std::array<double, kGameOptionCount> kGameDefaults = {1, 0.7, 0.7, 1, 0, 1,  // sound
                                                                 0.5, 0.5,              // picture
-                                                                1, 1, 1, 1,            // game
+                                                                1, 1, 0, 1,            // game
                                                                 0.2, 0, 0, 0, 0, 2};   // controller
 
 // The same value, though a number can be written in more than one way.

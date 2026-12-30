@@ -1,4 +1,5 @@
 #include "bfbc2_pc_pages.h"
+#include "bfbc2_admin.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -363,6 +364,20 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
   return out;
 }
 
+bool PcPages::CheckCapacity(int slots) {
+  const bool large = slots > host::kStandardSlots;
+  if (host::LargeMatches() == large) return true;
+  if (host::Server().running) {
+    Note("Stop your dedicated server before switching match sizes. Restarting would close it.", true);
+    return false;
+  }
+  Question(large ? "Experimental large matches" : "Standard matches",
+           large ? "Matches above 24 slots need the same 64-slot network layout on every PC. Restart in experimental mode, then select this match again."
+                 : "This match uses the standard network layout. Restart in standard mode, then select this match again.",
+           {"Restart", "Cancel"}, [large](int button) { if (!button) host::RestartForCapacity(large); });
+  return false;
+}
+
 void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate, const std::string& weapons,
                         const std::string& weapon_contents) {
   // A map of a pack that is not installed here: the game would wait for files that do not come.
@@ -378,6 +393,7 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
       return;
     }
   }
+  admin::Leave();
   join_server_.clear();
   join_rate_ = rate;
   join_address_ = address + ":" + std::to_string(port);
@@ -395,6 +411,8 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
 }
 
 void PcPages::JoinPsRestored(const std::string& server) {
+  if (!CheckCapacity(host::kStandardSlots)) return;
+  admin::Leave();
   join_address_.clear();
   own_background_ = joined_match_ = false;
   host::WantRate(0);  // theirs is the game's own
@@ -454,7 +472,13 @@ void PcPages::Update(bool in_menu, bool dialog) {
   }
   if (own_background_ && !host::Server().running) own_background_ = false;
   bridge.players_match = bridge.hosting.on.load() || joined_match_;
-  bridge.is_host = bridge.hosting.on.load() || own_background_;
+  const bool owner = bridge.hosting.on.load() || own_background_;
+  if (!joined_match_ || owner) admin::Leave();
+  else if (phase == 2 && bridge.level_there.load()) {
+    admin::Tick();
+    if (auto note = admin::Notice(); !note.empty()) Note(note);
+  }
+  bridge.is_host = owner || (joined_match_ && phase == 2 && admin::Remote().allowed);
   if (page_ == Page::kAdmin && !bridge.is_host.load()) Close();
   if ((page_ == Page::kPlayers || page_ == Page::kAdmin) && (phase != 2 || !bridge.level_there.load())) Close();
   if (bridge.compare_asked.exchange(false) && page_ == Page::kNone) Open(Page::kCompare);
@@ -578,6 +602,11 @@ void PcPages::Update(bool in_menu, bool dialog) {
     } else if (in_menu) {
       host::WantWeapons(join_weapons_, join_map_, join_contents_);
       if (!online_.JoinServer(join_address_, join_map_)) return;
+      if (!own_background_) {
+        const auto colon = join_address_.rfind(':');
+        admin::Join(join_address_.substr(0, colon), rex::cvar::Query<int32_t>("online_beacon_port"),
+                    std::atoi(join_address_.c_str() + colon + 1), rex::cvar::GetFlagByName("user_profile_name"));
+      }
       host::WantSky(join_sky_);
       host::WantRate(join_rate_);
       playing_on_.clear();
@@ -1180,7 +1209,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   if ((chosen >= 0 || key == 0) && !list.empty() && join_address_.empty()) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
     if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
-    else JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
+    else if (CheckCapacity(m.most)) JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -1274,12 +1303,14 @@ void PcPages::DrawHost(const Shown& c) {
     }
     if (host::Onslaught(p)) {
       if (const int by = value("players", "Player limit", std::to_string(host::PlayersOf(p)) + " (Onslaught)")) p.players = StepOf({1, 2, 3, 4}, host::PlayersOf(p), by);
-    } else if (const int by = value("players", p.bots ? "Slots incl. bots" : "Player limit", std::to_string(p.players))) {
-      p.players = StepOf({2, 4, 8, 12, 16, 20, 24}, p.players, by);
+    } else if (const int by = value("players", p.bots ? "Slots incl. bots" : "Player limit",
+                                    std::to_string(p.players) + (p.players > host::kStandardSlots ? " (experimental)" : ""))) {
+      p.players = StepOf({2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64}, p.players, by);
     }
     heading(host::Onslaught(p) ? "CO-OP" : "MATCH");
     if (!host::Onslaught(p)) {
-      if (const int by = value("bots", "Bot fill per team", p.bots ? std::to_string(p.bots) : "No bots")) p.bots = StepOf({0, 2, 4, 6, 8, 10}, p.bots, by);
+      if (const int by = value("bots", "Bot fill per team", p.bots == host::kMaxFill ? "Fill all slots" : p.bots ? std::to_string(p.bots) : "No bots"))
+        p.bots = StepOf({0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32}, p.bots, by);
       constexpr const char* kSkills[] = {"Easy", "Normal", "Hard", "Expert"};
       if (const int by = value("bot_skill", "Bot skill", kSkills[std::clamp(p.bot_skill, 0, 3)])) p.bot_skill = (p.bot_skill + by + 4) % 4;
     }
@@ -1443,8 +1474,13 @@ void PcPages::DrawHost(const Shown& c) {
     c.s.Box(mx, y, 4, 102, c.orange);
     c.Fit(mx + 18, y + 8, mw - 36, Upper(server.plan.name) + (server.state == "playing" ? "  IS RUNNING" : server.seconds > 90 ? "  DOES NOT GET READY: STOP IT" : "  IS STARTING"), 20,
           server.state != "playing" && server.seconds > 90 ? c.red : c.orange);
-    c.Fit(mx + 18, y + 36, mw - 36, "Map: " + (server.map.empty() ? "-" : RotationName(server.map)) + "     Players: " + std::to_string(server.players) + " of " +
-                                        std::to_string(server.plan.players) + "     Port: " + std::to_string(server.plan.port), 17, c.white);
+    const bool limited = server.engine_slots > 0 && server.engine_slots < server.plan.players;
+    const auto roster = server.engine_slots > 0 && server.bots > 0
+        ? std::to_string(server.roster_people) + " human + " + std::to_string(server.roster_bots) + " bots"
+        : std::to_string(server.players) + " players";
+    c.Fit(mx + 18, y + 36, mw - 36, (server.map.empty() ? "-" : RotationName(server.map)) + "     " + roster +
+          " / " + std::to_string(server.plan.players) + (limited ? " (engine limit " + std::to_string(server.engine_slots) + ")" : "") +
+          "     Port " + std::to_string(server.plan.port), 17, limited ? c.note : c.white);
     const bool wanted = server.plan.where == host::Where::kInternet, there = server.listing.starts_with("listed");
     c.Fit(mx + 18, y + 60, mw - 36, !wanted ? "Not on a master server's list" : there ? server.listing == "listed" ? "Online: on the master server's list" : "LAN only: the master server has your network's address" :
           server.listing.empty() ? "Asking the master server ..." : "Not listed: " + server.listing, 16, there ? c.s.Color(130, 210, 100) : wanted && !server.listing.empty() ? c.red : c.grey);
@@ -1457,7 +1493,7 @@ void PcPages::DrawHost(const Shown& c) {
   constexpr float half = (mw - 8) * 0.5f;
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
-      JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
+      if (CheckCapacity(host::PlayersOf(server.plan))) JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
     }
     if (form_.Button("stop", mx + half + 8, y, half, "Stop your server", false, 'c', 40)) {
       host::StopServer();
@@ -1466,7 +1502,11 @@ void PcPages::DrawHost(const Shown& c) {
     y += 48;
   }
   if (form_.Button("start", mx, y, mw, p.dedicated ? running ? "The server is running" : "Start the server" : "Start the match", !can, 'c', 40)) {
-    host::Save(host::PlanFile(), p);
+    if (!host::Save(host::PlanFile(), p)) {
+      Note("Could not save the host settings.", true);
+      return;
+    }
+    if (!CheckCapacity(host::PlayersOf(p))) return;
     if (p.where == host::Where::kThisPc) {
       StartHosting(false);
     } else {
@@ -1683,7 +1723,9 @@ void PcPages::DrawPlayers(const Shown& c) {
 // ---- The host's own match
 
 void PcPages::Tell(const std::string& order) {
-  if (!host::Order(order, own_background_ && !GetUiBridge().hosting.on.load())) Note("Your server did not take it. Try it again.", true);
+  const bool here = GetUiBridge().hosting.on.load();
+  const bool accepted = here || own_background_ ? host::Order(order, !here) : admin::Send(order);
+  if (!accepted) Note("Command unavailable. Check your server access.", true);
 }
 
 void PcPages::DrawAdmin(const Shown& c) {
@@ -1693,6 +1735,8 @@ void PcPages::DrawAdmin(const Shown& c) {
   const auto& hosting = bridge.hosting;
   const double now = ImGui::GetTime();
   const bool here = hosting.on.load();
+  const bool delegated = !here && !own_background_;
+  const auto& remote = admin::Remote();
   const host::ServerState& server = host::Server();
   const std::string me = rex::cvar::GetFlagByName("user_profile_name");
 
@@ -1704,10 +1748,17 @@ void PcPages::DrawAdmin(const Shown& c) {
   // As the server says it is; what was just changed here is shown until it does.
   if (now - admin_set_at_ > 5) {
     if (here) admin_ = {hosting.bots.load(), hosting.bot_skill.load(), hosting.tickets.load(), hosting.locked.load()};
+    else if (delegated) admin_ = {remote.bots, remote.skill, remote.tickets, bool(remote.locked)};
     else if (server.bots >= 0) admin_ = {server.bots, server.bot_skill, server.tickets, server.locked};
   }
 
-  c.Fit(kLeft, 126, w, "PLAYERS", 14, c.grey);
+  const int slots = here ? hosting.players.load() : server.plan.players;
+  const int capacity = here ? hosting.engine_slots.load() : server.engine_slots;
+  const int bots = here ? hosting.roster_bots.load() : server.roster_bots;
+  const int humans = here ? hosting.roster_people.load() : server.roster_people;
+  c.Fit(kLeft, 126, w, !delegated && capacity > 0 && admin_.bots > 0
+        ? std::to_string(humans) + " HUMAN  +  " + std::to_string(bots) + " BOTS   /   " + std::to_string(std::min(slots, capacity)) + " SLOTS"
+        : "PLAYERS", 14, c.grey);
   const int asked = form_.Table("roster", kLeft, 150, w, kBottom - 150, int(cards_.size()), card_row_,
                                 [&](int i, float x, float y, float rw, bool, ImU32 ink) {
     const auto& p = cards_[size_t(i)];
@@ -1737,7 +1788,34 @@ void PcPages::DrawAdmin(const Shown& c) {
     });
   };
   c.Fit(sx, 126, sw, "CHOSEN PLAYER", 14, c.grey);
-  c.Fit(sx, 146, sw, nobody ? "-" : name, 22, c.orange);
+  c.Fit(sx, 146, half, nobody ? "-" : name, 22, c.orange);
+  if (!delegated && !mine && !nobody) {
+    // The background server and its owner share the same server folder.
+    // Read it at most twice a second, never once per rendered frame.
+    static admin::Grant grant;
+    static double refresh = 0;
+    static std::string chosen;
+    if (chosen != name || now >= refresh) {
+      chosen = name;
+      grant = admin::Lookup(name);
+      refresh = now + .5;
+    }
+    if (form_.Button("grant", sx + half + 10, 134, half, grant.approved ? "Revoke admin" : "Grant admin",
+                     grant.id.empty())) {
+      const bool revoke = grant.approved;
+      const auto code = grant.id.substr(0, 16);
+      Question(revoke ? "Revoke server admin" : "Grant server admin",
+               revoke ? "Take server admin away from " + name + "?" :
+               name + " can then change maps, bots and rules, and kick or ban players. It is saved on this PC with the ID of his (" +
+               code + "), so he has it again the next time, and nobody else gets it by taking his name.",
+               {revoke ? "Revoke" : "Grant access", "Cancel"}, [this, selected = grant](int button) {
+        if (button != 0 || (!GetUiBridge().hosting.on.load() && !own_background_)) return;
+        if (admin::Change(selected)) Note(selected.name + (selected.approved ? " no longer has admin access." : " is now a server admin."));
+        else Note("Request changed or could not be saved. Check the player's ID again.", true);
+        refresh = 0;
+      });
+    }
+  }
   if (form_.Button("kick", sx, 178, half, "Kick", nobody || mine, 'c', look::kPlate, true) || (asked >= 0 && !nobody && !mine)) send_away(false);
   if (form_.Button("ban", sx + half + 10, 178, half, "Kick and ban", nobody || mine, 'c', look::kPlate, true)) send_away(true);
   if (form_.Button("team", sx, 218, half, "Move to other team", nobody)) {
@@ -1755,6 +1833,9 @@ void PcPages::DrawAdmin(const Shown& c) {
   if (here) {
     for (int i = 0; i < hosting.map_count && i < int(std::size(hosting.maps)); ++i) maps.emplace_back(hosting.maps[i]);
     at = hosting.map;
+  } else if (delegated) {
+    maps = remote.maps;
+    at = remote.map;
   } else {
     maps = server.plan.maps;
     for (size_t i = 0; i < maps.size(); ++i) {
@@ -1789,10 +1870,10 @@ void PcPages::DrawAdmin(const Shown& c) {
     if (by) admin_set_at_ = now;
     return by;
   };
-  const bool coop = here ? hosting.difficulty.load() >= 0 : host::Onslaught(server.plan);
+  const bool coop = here ? hosting.difficulty.load() >= 0 : delegated ? remote.coop : host::Onslaught(server.plan);
   if (!coop) {
-    if (const int by = value("bots", "Bot fill per team", admin_.bots ? std::to_string(admin_.bots) : "No bots", admin_.bots > 0, admin_.bots < 10)) {
-      admin_.bots = StepOf({0, 2, 4, 6, 8, 10}, admin_.bots, by);
+    if (const int by = value("bots", "Bot fill per team", admin_.bots == host::kMaxFill ? "Fill all slots" : admin_.bots ? std::to_string(admin_.bots) : "No bots", admin_.bots > 0, admin_.bots < host::kMaxFill)) {
+      admin_.bots = StepOf({0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32}, admin_.bots, by);
       Tell("bots " + std::to_string(admin_.bots));
     }
     constexpr const char* kSkills[] = {"Easy", "Normal", "Hard", "Expert"};

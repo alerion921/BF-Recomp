@@ -30,6 +30,25 @@ double ZoomShare(const bfbc2::AimMotion& aim, bool zoomed) {
 }
 }  // namespace
 
+// Where the game works out the turn of a soldier's view: r30 what it goes by, r29 whether the console's aim assist is on.
+// Bytes +0x84 to +0x86 say that somebody is near the sight, in it, and that the view may go to him. Without them it does
+// not turn slower over a soldier, does not follow him and does not jump to him when the sight comes up, for a controller
+// as well and whatever the profile has saved.
+void Bfbc2NoAimAssist(PPCRegister& input, PPCRegister& assist) {
+  assist.u64 = 0;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !input.u32) return;
+  for (uint32_t at = 0x84; at <= 0x86; ++at) (void)memory->Store<uint8_t>(input.u32 + at, 0);
+}
+
+// The other half of it: a weapon with UseAutoAiming turned its bullet towards whoever was near its way, on the server and
+// in what the player sees of it. (bullet, how it starts, the frame's time); all it does is turn the second.
+#if defined(BFBC2_TU6_EFFECTS)
+REX_HOOK_RAW(sub_82CC6120) {}
+#elif defined(BFBC2_SET_EFFECT_TRANSFORM)
+REX_HOOK_RAW(sub_82D22B80) {}
+#endif
+
 void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
                     PPCRegister& input) {
   auto* memory = REX_GUEST_MEMORY();

@@ -1,0 +1,73 @@
+// Standalone test. Link third_party/phoenix/nav.c as C. Optionally supply
+// a surveyed BF2_SHARQI_PENINSULA .nav to exercise real pool geometry.
+#include "../src/bfbc2_bot_ladders.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace bfbc2::bot_navigation;
+
+int main(int argc, char** argv) {
+  Crossing c{{{0, 0, 0}, 0, 1, 3.6f}};
+  assert(!c.Measure([](Vec&, float, float) { return false; }));
+  assert(c.Measure([](Vec& p, float, float) {
+    p.y = p.z > 0 ? -0.15f : 2.85f;
+    return true;
+  }));
+  assert(c.ReachableFrom({4, 0, 6}));
+  assert(!c.ReachableFrom({4, 3, 6}));
+  assert(!c.ReachableFrom({0, 0, -3}));
+  Climb climb;
+  climb.Begin(c, 0, false);
+  for (int i = 0; i < 8; ++i) assert(climb.Step({0, 0, 16.f - i * 2}, i) == Climb::kApproach);
+  assert(climb.Step(c.foot, 8) == Climb::kMount);
+  assert(climb.Step({0, 1, 0.4f}, 9) == Climb::kUp);
+  assert(climb.Step({0, 2.82f, -0.2f}, 10) == Climb::kOff);
+  assert(climb.Step(c.exit, 11) == Climb::kDone);
+  climb.Begin(c, 12, false);
+  assert(climb.Step(c.foot, 12) == Climb::kMount);
+  assert(climb.Step(c.foot, 16) == Climb::kFailed);
+  climb.Begin(c, 17, true);
+  assert(climb.Step({1, 0, 1}, 17) == Climb::kApproach);
+  assert(climb.Step({1, 0, 1}, 20) == Climb::kFailed);
+  if (argc == 1) return 0;
+  NavGrid* grid = nav_load(argv[1]);
+  assert(grid);
+  // Actual ladder placements, in pairs at opposite ends. Probe heights
+  // from the user's survey instead of assuming that both ends are level.
+  const Ladder ladders[] = {
+    {{42.85f,142.46f,-249.23f},0,1,146.06f}, {{55.13f,142.46f,-241.94f},0,-1,146.06f},
+    {{108.62f,126.24f,22.93f},-1,0,129.84f}, {{101.34f,126.24f,35.21f},1,0,129.84f},
+    {{174.48f,126.28f,81.49f},0,-1,129.88f}, {{149.72f,126.26f,68.26f},0,1,129.86f}
+  };
+  const Vec starts[] = {{49,142.32f,-245.6f},{105,126.1f,29.08f},{162,125.6f,75}};
+  for (int i = 0; i < 6; ++i) {
+    nav_clear_links();
+    Crossing route{ladders[i]};
+    route.foot = route.ladder.Point(0.9f, starts[i/2].y + (i == 4 ? 0.45f : i == 5 ? -0.45f : 0.f));
+    route.exit = route.ladder.Point(-1.25f, route.ladder.top - 0.75f);
+    float point[3];
+    assert(route.Endpoint(grid, route.foot, 1, point, route.foot.y));
+    assert(route.Endpoint(grid, route.exit, -1, point, route.exit.y));
+    const Vec from = starts[i/2], to = route.ladder.Point(-2.4f, route.exit.y);
+    assert(route.ReachableFrom(from));
+    const int id = route.Connect(grid);
+    assert(id >= 0);
+    float pts[96*3];
+    nav_set_path_owner(i);
+    int n = 0;
+    for (int step = 0; step < 100 && !n; ++step) {
+      n = nav_find_path(grid, nullptr, from.x, from.y, from.z, to.x, to.y, to.z, pts, 96);
+      if (!nav_last_deferred()) break;
+      nav_process_paths(2);
+    }
+    int exit = -1;
+    for (int j = 0; j < n; ++j) if (nav_path_link(j) == id) exit = j;
+    std::printf("pool %d ladder %d, %.2f -> %.2f, waypoints %d, exit %d\n",
+                i/2, i%2, route.foot.y, route.exit.y, n, exit);
+    assert(exit > 0);
+    assert(pts[3*exit+1] > pts[3*exit-2] + 2);
+  }
+  nav_cancel_paths();
+  nav_clear_links();
+  nav_free(grid);
+}

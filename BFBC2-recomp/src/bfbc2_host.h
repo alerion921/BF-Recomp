@@ -1,4 +1,5 @@
 #pragma once
+#include "bfbc2_capacity.h"
 
 // A match of one's own: what the host page (bfbc2_pc_pages.cpp) sets, and the dedicated server that runs beside the
 // game. That server is this same program without a picture, sound and player (--bfbc2.server=true; the game's side of
@@ -66,6 +67,8 @@ std::vector<std::string> Masters();
 void SaveMasters(const std::vector<std::string>& masters);
 // Onslaught is for four.
 int PlayersOf(const Plan& plan);
+bool LargeMatches();
+void RestartForCapacity(bool large);
 bool Onslaught(const Plan& plan);
 
 // The settings file's lines for a plan.
@@ -100,6 +103,7 @@ struct ServerState {
   std::string state, map;
   std::string listing;             // the master server's answer: "listed" (for the internet), "listed in the network", or why not
   int players = 0, round = 0;
+  int roster_people = 0, roster_bots = 0, engine_slots = 0;
   int bots = -1, bot_skill = 1, tickets = 100;  // as they are now; bots -1: it has not said
   bool locked = false;
   double seconds = 0;              // since this run of the game started it

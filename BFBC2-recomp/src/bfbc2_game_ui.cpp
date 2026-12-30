@@ -489,7 +489,7 @@ void WriteOptions(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge) {
     if (!option.changed.exchange(false)) continue;
     const bfbc2::GameOption& id = bfbc2::kGameOptions[o];
     char value[32];
-    const double v = option.value.load();
+    const double v = o == bfbc2::kOptAimAssist ? 0.0 : option.value.load();
     if (v == std::floor(v)) std::snprintf(value, sizeof(value), "%d", int(v));
     else std::snprintf(value, sizeof(value), "%.4f", v);
     apt.Invoke(ui, "_root.fscommandProxy", {"setSetting", std::string(id.category) + "," + id.name + "," + value});

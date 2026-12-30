@@ -611,16 +611,6 @@ void Messages(const Pen& p, const Hud& hud, float size) {
     s.Write(640 - s.Width(title, 46, true) * 0.5f, 106, title, 46, i.white, true);
     s.Write(640 - s.Width(text, 20) * 0.5f, 157, text, 20, i.orange);
   }
-  if (hud.award[0] && hud.award_fade > 0.02f) {
-    const look::Ink i = ink(hud.award_fade);
-    const std::string name = Upper(FieldText(hud.award)), rank = hud.award_rank;
-    const float w = std::max(s.Width(name, 19), 120.f) + 44;
-    s.Box(640 - w * 0.5f, 92, w, 104, s.Color(10, 10, 10, 190));
-    s.Box(640 - w * 0.5f, 92, w, 2, i.orange);
-    Picture(s, hud.award_picture, 640 - 70, 98, 140, 66);
-    if (!rank.empty()) s.Write(640 + 46, 140, rank, 19, i.orange);
-    look::Fit(s, 640 - w * 0.5f + 10, 168, w - 20, name, 19, i.white, 'c');
-  }
   float y = 206;
   if (hud.notice[0] && hud.notice_fade > 0.02f) {
     const look::Ink i = ink(hud.notice_fade);
@@ -836,9 +826,64 @@ bool Same(const char (&a)[N], const char (&b)[N]) {
   return std::strncmp(a, b, N) == 0;
 }
 
+void RewardCard(Stage s, UiBridge::Rewards& pending, float dt) {
+  using Reward = UiBridge::Reward;
+  static Reward card;
+  static float age = 0;
+  static unsigned epoch = 0;
+  static std::string last_badge;
+  const auto current = pending.epoch.load();
+  if (epoch != current) { card = {}; epoch = current; last_badge.clear(); }
+  while (!card.title[0]) {
+    if (!pending.Pop(card)) return;
+    // A native award and replicated score change can describe the same
+    // promotion, sometimes seconds apart. Compare the badge filenames.
+    if (card.kind == Reward::Promotion && card.image[0]) {
+      const std::string_view path(card.image);
+      const auto badge = path.substr(path.find_last_of('/') + 1);
+      if (last_badge == badge) { card = {}; continue; }
+      last_badge = badge;
+    }
+    age = 0;
+  }
+  age += std::clamp(dt, 0.f, .1f);
+  if (age >= 3.f) { card = {}; return; }
+  s.fade = std::min({1.f, age / .16f, (3.f - age) / .3f});
+  const auto ink = look::InkOf(s);
+  constexpr const char* labels[] = {"AWARD EARNED", "UNLOCKED", "PROMOTED", "DOG TAGS TAKEN"};
+  const float x = 880 + 24 * (1 - s.fade), y = 132;
+  s.Box(x, y, 334, 74, s.Color(10, 14, 16, 226));
+  s.Box(x, y, 334, 2, ink.orange);
+  s.Box(x + 8, y + 9, 76, 56, s.Color(255, 255, 255, 14));
+  if (card.kind == Reward::Dogtags) {
+    for (int i = 0; i < 2; ++i) {
+      const float left = x + 19 + i * 10, top = y + 20 + i * 10;
+      s.list->AddRectFilled(s.At(left, top), s.At(left + 43, top + 23), i ? ink.white : ink.orange, 6 * s.scale);
+      s.list->AddCircleFilled(s.At(left + 6, top + 11), 2 * s.scale, s.Color(20, 23, 25));
+      for (int j = 0; j < 3; ++j) s.Box(left + 13, top + 6 + j * 5, j == 2 ? 14 : 23, 2, s.Color(40, 45, 47));
+    }
+  } else if (!Picture(s, card.image, x + 10, y + 10, 72, 54)) {
+    // The console font doesn't include general-purpose symbol glyphs.
+    if (card.kind == Reward::Unlock) {
+      s.Box(x + 32, y + 33, 28, 20, ink.orange);
+      s.list->AddCircle(s.At(x + 46, y + 31), 9 * s.scale, ink.orange, 24, 4 * s.scale);
+      s.Box(x + 50, y + 27, 8, 6, s.Color(30, 32, 34));
+      s.Box(x + 44, y + 39, 4, 8, s.Color(30, 32, 34));
+    } else {
+      for (float top : {y + 20, y + 30, y + 40}) {
+        s.list->AddLine(s.At(x + 30, top + 8), s.At(x + 46, top), ink.orange, 4 * s.scale);
+        s.list->AddLine(s.At(x + 46, top), s.At(x + 62, top + 8), ink.orange, 4 * s.scale);
+      }
+    }
+  }
+  look::Fit(s, x + 96, y + 13, 225, std::string(labels[card.kind]) +
+            (card.detail[0] ? "   " + std::string(card.detail) : ""), 14, ink.orange);
+  look::Fit(s, x + 96, y + 34, 225, card.title, 21, ink.white);
+}
+
 void SmoothFades(Hud& hud, float dt) {
   static Hud last;
-  static Smooth award, notice, revived, order, mission, score;
+  static Smooth notice, revived, order, mission, score;
   const auto fade = [dt](Smooth& smooth, bool there, bool other, float& value, const auto& keep) {
     // Something new begins its own fade; what has left the game's movie fades on with its last words.
     if (there && other) smooth.shown = std::min(smooth.shown, 0.25f);
@@ -846,23 +891,6 @@ void SmoothFades(Hud& hud, float dt) {
     if (!there && visible) keep();
     value = visible ? smooth.shown : 0;
   };
-  static double hold_until = 0, last_draw = 0;
-  const double now = ImGui::GetTime();
-  if (now - last_draw > 0.5) {
-    hold_until = 0;
-    award.shown = 0;
-    last.award[0] = 0;
-  }
-  last_draw = now;
-  const bool fresh = hud.award[0] && hud.award_fade > 0;
-  if (fresh && !Same(hud.award, last.award)) hold_until = now + 2.0;
-  if (fresh || now < hold_until) hud.award_fade = 1;
-  if (!fresh && (now < hold_until || award.shown > 0.02f)) {
-    std::memcpy(hud.award, last.award, sizeof(hud.award));
-    std::memcpy(hud.award_picture, last.award_picture, sizeof(hud.award_picture));
-    std::memcpy(hud.award_rank, last.award_rank, sizeof(hud.award_rank));
-  }
-  fade(award, fresh || now < hold_until, !Same(hud.award, last.award), hud.award_fade, [] {});
   fade(notice, hud.notice[0] && hud.notice_fade > 0.02f, !Same(hud.notice, last.notice), hud.notice_fade,
        [&] { std::memcpy(hud.notice, last.notice, sizeof(hud.notice)); });
   fade(revived, hud.revived[0] && hud.revived_fade > 0.02f, !Same(hud.revived, last.revived), hud.revived_fade,
@@ -901,6 +929,7 @@ void DrawHud(ImGuiIO& io, bool menus) {
   if (!menus) crosshair::Draw(pen.s, sight, bridge.sight_hits, bridge.sight_kills, bridge.campaign);
   if (match) {
     SmoothFades(hud, io.DeltaTime);
+    RewardCard(pen.s, bridge.rewards, io.DeltaTime);
     if ((hud.map || (hud.hardcore && (hud.conquest || hud.rush)))) Map(pen, hud);
     if (hud.deathmatch) Deathmatch(pen, hud);
     if (hud.timer[0]) Timer(pen, hud);

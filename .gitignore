@@ -63,6 +63,9 @@ Launcher/node_modules/
 Launcher/logs/
 node_modules/
 
+# --- Dedicated server runtime data (configs, per-server plans/logs, linked game data) ---
+/BF-Remastered-Dedicated-Server/data/
+
 # --- Logs, caches, OS and editor junk ---
 logs/
 *.log

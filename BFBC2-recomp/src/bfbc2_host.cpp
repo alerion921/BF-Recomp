@@ -67,7 +67,7 @@ void Limit(Plan& p) {
   p.name = CleanServerName(p.name);
   p.port = std::clamp(p.port, 1024, 65535);
   p.beacon = std::clamp(p.beacon, 1024, 65535);
-  p.players = std::clamp(p.players, 2, 24);
+  p.players = std::clamp(p.players, 2, kMaxSlots);
   p.start = std::clamp(p.start, 1, p.players);
   p.tickets = std::clamp(p.tickets, 10, 1000);
   p.rate = p.rate > 30 ? 60 : std::max(p.rate, 0);
@@ -76,7 +76,7 @@ void Limit(Plan& p) {
   p.kicks = std::clamp(p.kicks, 0, 50);
   p.difficulty = std::clamp(p.difficulty, 0, 3);
   p.enemy_health = std::clamp(p.enemy_health, 25, 500);
-  p.bots = std::clamp(p.bots, 0, 10);
+  p.bots = std::clamp(p.bots, 0, kMaxFill);
   p.bot_skill = std::clamp(p.bot_skill, 0, 3);
   if (std::ranges::find(WeaponSets(), p.weapons, [](const WeaponSet& s) { return std::string_view(s.id); }) == WeaponSets().end()) p.weapons = "maps";
   std::erase_if(p.maps, [](const std::string& m) { return !GoodMap(m); });
@@ -194,6 +194,30 @@ void SaveMasters(const std::vector<std::string>& masters) {
 bool Onslaught(const Plan& p) { return !p.maps.empty() && p.maps.front().starts_with("ONS_"); }
 int PlayersOf(const Plan& p) { return Onslaught(p) ? std::min(p.players, 4) : p.players; }
 
+// Replicated object numbering is fixed at boot. Select the larger layout for
+// this run only. Launching normally again always restores stock compatibility.
+bool LargeMatches() {
+  static const bool large = [] {
+    if (ServerMode()) return PlayersOf(ServerPlan()) > kStandardSlots;
+#ifdef _WIN32
+    wchar_t slots[8]{};
+    if (GetEnvironmentVariableW(L"BFBC2_MATCH_SLOTS", slots, 8) == 2)
+      return std::wstring_view(slots) == L"64";
+#endif
+    return rex::cvar::Query<int32_t>("online_max_players") > kStandardSlots &&
+           (!rex::cvar::GetFlagByName("online_host_map").empty() ||
+            !rex::cvar::GetFlagByName("online_join").empty());
+  }();
+  return large;
+}
+
+void RestartForCapacity(bool large) {
+#ifdef _WIN32
+  SetEnvironmentVariableW(L"BFBC2_MATCH_SLOTS", large ? L"64" : L"24");
+#endif
+  install::Restart();
+}
+
 Plan Load(const std::filesystem::path& file) {
   Plan p;
   std::ifstream in(file);
@@ -280,7 +304,7 @@ std::vector<std::string> Directives(const Plan& p) {
   out.push_back("Network.ServerPort " + std::to_string(p.port));
   // Not Game.MaxPlayerCount: both sides make their network objects by it, the player's when the program starts. With
   // another number on the server every object after them is taken for a different one, and the player's side crashes.
-  out.push_back("Network.MaxClientCount " + std::to_string(p.players));
+  out.push_back("Network.MaxClientCount " + std::to_string(PlayersOf(p)));
   out.push_back("Server.PlayerCountNeededForMultiplayer " + std::to_string(p.start));
   if (!p.maps.empty() && p.maps.front().starts_with("ONS_")) out.push_back("Server.IsOnslaught true");
   if (p.rate) out.push_back("Server.OutgoingFrequency " + std::to_string(p.rate) + ".0");
@@ -319,6 +343,7 @@ void Publish(const Plan& p) {
   hosting.difficulty = Onslaught(p) ? 3 + std::clamp(p.difficulty, 0, 3) : -1;
   hosting.enemy_health = Onslaught(p) ? p.enemy_health : 100;
   hosting.players = PlayersOf(p);
+  hosting.roster_bots = hosting.roster_people = hosting.engine_slots = 0;
   hosting.bots = Onslaught(p) ? 0 : p.bots;
   hosting.bot_skill = p.bot_skill;
   std::snprintf(hosting.folder, sizeof(hosting.folder), "%s", Utf8(install::GetLayout().root).c_str());
@@ -647,6 +672,8 @@ const ServerState& Server() {
     int locked = 0;
     if (!(in >> g_state.bots >> g_state.bot_skill >> g_state.tickets >> locked)) g_state.bots = -1;
     g_state.locked = locked != 0;
+    if (!(in >> g_state.roster_people >> g_state.roster_bots >> g_state.engine_slots))
+      g_state.roster_people = g_state.roster_bots = g_state.engine_slots = 0;
   } else if (g_state.state.empty()) {
     g_state.state = "starting";
   }

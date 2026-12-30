@@ -57,6 +57,7 @@
 
 namespace bfbc2 {
 void SaveBotNavigation();  // bfbc2_bots.cpp, server thread
+void MakeRoomForPlayer(PPCContext& ctx, uint8_t* base);
 // The program's one (bfbc2_ui_bridge.h).
 UiBridge* GameUiBridge() {
 #ifdef _WIN32
@@ -202,7 +203,8 @@ void WriteStatus(const char* state) {
       << (hosting.map < hosting.map_count ? hosting.maps[hosting.map] : "") << '\n'
       << bridge->players_seen.load() << '\n'
       << hosting.round.load() << '\n'
-      << hosting.bots.load() << ' ' << hosting.bot_skill.load() << ' ' << hosting.tickets.load() << ' ' << int(hosting.locked.load()) << '\n';
+      << hosting.bots.load() << ' ' << hosting.bot_skill.load() << ' ' << hosting.tickets.load() << ' ' << int(hosting.locked.load()) << '\n'
+      << hosting.roster_people.load() << ' ' << hosting.roster_bots.load() << ' ' << hosting.engine_slots.load() << '\n';
 }
 
 // The players a server has: the addresses its socket heard in the last seconds.
@@ -405,6 +407,8 @@ REX_HOOK_RAW(sub_82BF7690) {
 // leave the connection's name empty, so the name that came with the wish to join is given to the player here.
 REX_HOOK_RAW(sub_82C2FA88) {
   const auto* bridge = bfbc2::GameUiBridge();
+  if (bridge && bridge->hosting.on.load() && bridge->hosting.difficulty.load() < 0)
+    bfbc2::MakeRoomForPlayer(ctx, base);
   if (bridge && bridge->hosting.on.load() && g_joining_conn && !g_joining_name.empty() && ctx.r5.u32) {
     if (EngineName(ctx.r5.u32).empty()) {
       if (const uint32_t string = MakeNameString(g_joining_name)) {

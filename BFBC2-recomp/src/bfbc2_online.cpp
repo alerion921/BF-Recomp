@@ -24,6 +24,7 @@
 #endif
 
 #include "bfbc2_online.h"
+#include "bfbc2_admin.h"
 #include "bfbc2_armory.h"
 #include "bfbc2_host.h"
 #include "bfbc2_map_packs.h"
@@ -77,7 +78,7 @@ REXCVAR_DEFINE_STRING(online_server_name, "BC2 Server", "BFBC2/Online",
                       "The hosted server's name in the server lists");
 REXCVAR_DEFINE_INT32(online_max_players, 24, "BFBC2/Online",
                      "The hosted server's player limit shown in the server lists")
-    .range(2, 32);
+    .range(2, bfbc2::host::kMaxSlots);
 REXCVAR_DEFINE_STRING(online_master, "", "BFBC2/Online",
                       "Announce the hosted server to this master server (its api.php URL)");
 REXCVAR_DEFINE_INT32(online_auto_delay_ms, 4000, "BFBC2/Online",
@@ -452,7 +453,7 @@ void SetRules(PPCContext& ctx, uint8_t* base, const host::Plan& plan) {
   };
   // Never Game.MaxPlayerCount: this process's player's side has made its network objects by the one from the start
   // (bfbc2_host.cpp, Directives).
-  set("Network.MaxClientCount", kIntType, uint32_t(plan.players));
+  set("Network.MaxClientCount", kIntType, uint32_t(host::PlayersOf(plan)));
   set("Server.PlayerCountNeededForMultiplayer", kIntType, uint32_t(plan.start));
   if (plan.rate) set("Server.OutgoingFrequency", kFloatType, std::bit_cast<uint32_t>(float(plan.rate)));
   rule("Server.IsDestructionEnabled", plan.destruction);
@@ -997,6 +998,12 @@ std::vector<std::string> OnlineSettingsDirectives() {
   std::vector<std::string> out = {"Client.LoadingTimeout 90.0",
                                   "Client.LoadedTimeout 90.0",
                                   "Server.LoadingTimeout 90.0"};
+  // Both ends must create the same number of replicated player objects.
+  // Never change this setting from SetRules after the client has started.
+  if (host::LargeMatches()) {
+    out.push_back("Game.MaxPlayerCount " + std::to_string(host::kMaxSlots));
+    if (!host::ServerMode()) out.push_back("Network.MaxClientCount " + std::to_string(host::kMaxSlots));
+  }
   if (host::ServerMode()) {
     // The server steps once a frame; more frames than the rate only cost.
     for (std::string& line : host::Directives(host::ServerPlan())) out.push_back(std::move(line));
@@ -1186,6 +1193,7 @@ int OnlineMode::DirectPort() const {
 
 bool OnlineMode::HostMatch(const host::Plan& plan) {
   if (!PrivateReady() || plan.maps.empty()) return false;
+  if ((host::PlayersOf(plan) > host::kStandardSlots) != host::LargeMatches()) return false;
   const auto level = std::ranges::find(levels_, plan.maps.front(), &PrivateLevel::id);
   if (level == levels_.end()) return false;
   const bool direct = plan.where != host::Where::kThisPc;
@@ -1280,11 +1288,17 @@ void OnlineMode::StartServices(const host::Plan& plan) {
       if (select(0, &readable, nullptr, nullptr, &timeout) <= 0) {
         continue;
       }
-      char buffer[64];
+      char buffer[512];
       sockaddr_in from{};
       int from_size = sizeof(from);
       const int got = recvfrom(sock, buffer, sizeof(buffer), 0,
                                reinterpret_cast<sockaddr*>(&from), &from_size);
+      if (got >= 6 && std::memcmp(buffer, "BC2", 3) == 0) {
+        const uint64_t peer = (uint64_t(from.sin_addr.s_addr) << 16) | from.sin_port;
+        const auto reply = admin::Answer(std::string_view(buffer, got), peer, port);
+        if (!reply.empty()) sendto(sock, reply.data(), int(reply.size()), 0, reinterpret_cast<sockaddr*>(&from), from_size);
+        continue;
+      }
       if (got >= 5 && std::memcmp(buffer, "BBC2?", 5) == 0) {
         std::string reply = "BBC2!" + name + "|" + map_now() + "|" + std::to_string(port) + "|" +
                             std::to_string(players_now()) + "|" + std::to_string(max);

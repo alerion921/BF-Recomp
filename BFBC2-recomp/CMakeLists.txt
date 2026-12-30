@@ -176,6 +176,7 @@ set(BFBC2_RECOMP_SOURCES
     src/bfbc2_net_list.cpp
     src/bfbc2_news.cpp
     src/bfbc2_online.cpp
+    src/bfbc2_admin.cpp
     src/bfbc2_map_packs.cpp
     src/bfbc2_menu_stage.cpp
     src/bfbc2_options_screen.cpp
@@ -312,7 +313,7 @@ add_custom_target(bfbc2_recomplauncher_manifest ALL
     VERBATIM
 )
 if(WIN32)
-    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt dbghelp gdi32 user32 winmm ole32 shell32 uuid)
+    target_link_libraries(bfbc2_recomp PRIVATE dxgi ws2_32 winhttp bcrypt ncrypt dbghelp gdi32 user32 winmm ole32 shell32 uuid)
 endif()
 
 if(BFBC2_ENABLE_REGPU)

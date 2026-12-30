@@ -68,6 +68,7 @@ uint32_t MainMenuType(apt::Apt& apt);
 void TeamKeys(apt::Apt& apt, bool loading, std::string& team, std::string& objective);
 // The level that loads, or that loaded last, as its folder is called ("mp_006cq"). Any thread.
 std::string LoadingLevel();
+std::string UnlockIcon(const std::string& id);
 void SetLoadingLevel(std::string_view path);
 // The dialog on top; empty: none. raw: one that is shown as the game has it.
 std::string Dialog(apt::Apt& apt, bool& raw);

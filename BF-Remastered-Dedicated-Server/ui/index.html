@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>BF Remastered Dedicated Server</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="titlebar">
+    <div class="brand"><img src="art/icon.png" alt=""><span>BF REMASTERED <b>DEDICATED SERVER</b></span></div>
+    <div class="titlebar-fill"></div>
+    <div class="winbtns">
+      <button data-win="min" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button>
+      <button data-win="max" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7"/></svg></button>
+      <button data-win="close" class="close" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidebar">
+      <div class="nav-label-row">
+        <span class="nav-label">Servers</span>
+        <button class="nav-add" data-server-new title="Add a server">+ New</button>
+      </div>
+      <div id="server-list" class="server-list"></div>
+      <div class="server-bulk">
+        <button class="btn small" data-start-all title="Start every stopped server">Start all</button>
+        <button class="btn small" data-stop-all title="Stop every running server">Stop all</button>
+      </div>
+      <div class="nav-label">Current server</div>
+      <button class="nav-item on" data-page="host">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
+        <span>Host &amp; settings</span><i id="nav-host-dot" class="dot"></i>
+      </button>
+      <button class="nav-item" data-page="admin">
+        <svg viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+        <span>Admin &amp; players</span><i id="nav-admin-dot" class="dot warn hidden"></i>
+      </button>
+      <button class="nav-item" data-page="masters">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.7 2.7 4 5.7 4 9s-1.3 6.3-4 9c-2.7-2.7-4-5.7-4-9s1.3-6.3 4-9z"/></svg>
+        <span>Master servers</span>
+      </button>
+      <button class="nav-item" data-page="game">
+        <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M12 11v5M9.5 13.5h5"/></svg>
+        <span>Game &amp; files</span><i id="nav-game-dot" class="dot hidden"></i>
+      </button>
+      <div class="nav-spacer"></div>
+      <div class="side-status" id="side-status"></div>
+      <div class="side-actions">
+        <button class="btn small" data-open="server">Server folder</button>
+        <button class="btn small" data-open="log">Open log</button>
+        <button class="btn small" data-open="data">Data folder</button>
+      </div>
+      <div class="side-path" id="side-data-path" title="Portable data folder"></div>
+    </nav>
+    <main id="main">
+      <section id="page-host" class="page"></section>
+      <section id="page-admin" class="page hidden"></section>
+      <section id="page-masters" class="page hidden"></section>
+      <section id="page-game" class="page hidden"></section>
+    </main>
+  </div>
+  <div id="toasts"></div>
+  <div id="modal-root"></div>
+  <script src="app.js"></script>
+</body>
+</html>

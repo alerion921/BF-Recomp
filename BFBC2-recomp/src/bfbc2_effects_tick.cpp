@@ -13,6 +13,7 @@
 // smoothing resumes and doesn't count multiple ticks in a catch-up frame.
 #include "bfbc2_recomp_init.h"
 
+#include <bit>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -188,6 +189,42 @@ bool Bfbc2SkipMissingHostSound(PPCContext& ctx) {
   const auto wave = AudioWord(desc + 52);
   if (wave) return false;
   ReportMissingAudio("unresolved hosted sound descriptor", desc);
+  return true;
+}
+
+// A drop of the flamethrower hits a soldier. The game knows fire by the name of the bullet's material, "FireBullets": only
+// then does a hit do its damage at once and set him on fire (+328, bit 7), and only a burning soldier can die of what the
+// fire does afterwards (sub_82CBC148). Vietnam's maps alone have that material, so the armory gives the M1 another one
+// everywhere else (bfbc2_armory.cpp), and all of this was lost: 20 damage spread over 7 seconds instead of 20 at once, and
+// a soldier whose health ran out that way stood there without health and without having died. His player got a new one,
+// and what was left of the old one in the world's collision ended the match (logs 165, 167 and 174, 29 December 2026).
+// Fire is therefore also known by what it does: damage, more of it to spread, and the time for that. Nothing else has it.
+void Bfbc2FireHitsSoldier(PPCRegister& fire, PPCRegister& bullet) {
+  if (fire.u32 & 0xFF) return;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !bullet.u32) return;
+  const auto positive = [&](uint32_t at) {
+    const auto word = memory->Load<rex::be_u32>(bullet.u32 + at);
+    return word && std::bit_cast<float>(uint32_t(*word)) > 0.0f;
+  };
+  // StartDamage, DamageToDistribute, DistributeDamageOverTime.
+  if (positive(0xDC) && positive(0x114) && positive(0x11C)) fire.u64 = 1;
+}
+
+// A job can still visit a recycled broadphase entry. Check the actual
+// register used by the guest, without rereading the object or taking a
+// memory lock for every valid candidate. TU6 class tables live in the XEX.
+bool Bfbc2StaleCollisionTarget(PPCRegister& table) {
+  const uint32_t p = table.u32;
+  if (!(p & 3) && p >= REX_IMAGE_BASE && p <= REX_IMAGE_BASE + REX_IMAGE_SIZE - 188) return false;
+  // Accommodate aligned runtime tables if their virtual slot points to code.
+  if (!(p & 3) && p >= 0x10000 && p <= 0xFFFFFF44) {
+    const auto method = AudioWord(p + 184);
+    if (!(method & 3) && method >= REX_CODE_BASE && method < REX_CODE_BASE + REX_CODE_SIZE) return false;
+  }
+  static std::atomic<unsigned> skipped{0};
+  if (skipped.fetch_add(1, std::memory_order_relaxed) < 4)
+    REXLOG_WARN("[Collision] skipped stale target table 0x{:08X}", p);
   return true;
 }
 
