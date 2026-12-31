@@ -5,8 +5,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $destination = 'G:\Recomps\BFBC2-Remastered'
 $stage = $null
 $ship = Join-Path $root 'Ship'
-$out = Join-Path $ship 'Release'
-if ($UpdateTest) { $out = Join-Path $ship ('Test-' + [guid]::NewGuid().ToString('N')) }
+$prefix = if ($UpdateTest) { 'Test-' } else { 'Pack-' }
+$out = Join-Path $ship ($prefix + [guid]::NewGuid().ToString('N'))
 $data = Join-Path $out 'data'
 $starter = 'out/launcher/starter/BFBC2Remastered.exe'
 $zip = Join-Path $ship 'BFBC2-Remastered.zip'
@@ -161,18 +161,10 @@ try {
             throw "Unexpected menu artwork: $asset. Check the file before releasing."
         }
     }
-    if (Test-Path -LiteralPath $ship) { Assert-OrdinaryPath $ship }
-    if ($UpdateTest) {
-        $stage = New-Item -ItemType Directory -Path $out
-    } else {
-        if (Test-Path -LiteralPath $out) { Assert-OrdinaryPath $out }
-        foreach ($made in 'Games', 'Tools', 'SDK') {
-            if (Test-Path -LiteralPath (Join-Path $data $made)) { throw "Ship\Release\data\$made is there: the game was made in that folder. Move or delete Ship\Release yourself first." }
-        }
-        if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
-        [void][IO.Directory]::CreateDirectory($out)
-
-    }
+    [void][IO.Directory]::CreateDirectory($ship)
+    Assert-OrdinaryPath $ship
+    # Only clean up a staging directory created by this run.
+    $stage = New-Item -ItemType Directory -Path $out
 
     Write-Host '  [1/4] Copying the source...'
     $left = @()
@@ -188,7 +180,17 @@ try {
     Copy-Item -LiteralPath (Join-Path $node 'node.exe') -Destination (Join-Path $data 'Setup/node.exe')
     Copy-Item -LiteralPath (Join-Path $node 'LICENSE') -Destination (Join-Path $data 'Setup/node-LICENSE.txt')
 
+    # All SDK patches are needed on a fresh machine, including ones that
+    # can be skipped when the developer already has a patched SDK.
+    $patches = Join-Path $data 'BFBC2-recomp/patches'
+    $spec = Get-Content -LiteralPath (Join-Path $patches 'rexglue-sdk.json') -Raw | ConvertFrom-Json
+    foreach ($name in (@($spec.patches) + @($spec.imgui.patch, $spec.sdlPatch))) {
+        if ($name -notmatch '^rexglue-[\w.-]+\.patch$' -or ![IO.File]::Exists((Join-Path $patches $name))) {
+            throw "Release is missing an SDK patch: $name"
+        }
+    }
     Write-Host '  [2/4] Writing the instructions...'
+
     # The recipe adds these parts again for the updates and the plugin that the player installs.
     $manifest = Join-Path $data 'BFBC2-recomp/bfbc2_recomp_manifest.toml'
     [IO.File]::WriteAllText($manifest, (Get-SourceManifest $manifest), $utf8)
@@ -203,7 +205,7 @@ try {
         '  - for the online servers: the plugin from PS Restored, from their own site',
         '',
         'Start BFBC2Remastered.exe (64-bit Windows 10 or 11, about 30 GB free):',
-        '  1. Unpack everything first, best to a short path such as C:\BFBC2. Keep the folder "data" beside the program.',
+        '  1. Extract the entire ZIP to its own folder. Keep the folder "data" beside the program.',
         '  2. Choose the ISO. Use Add files for updates and DLC, then Add folders for optional map packs.',
         '     Select pack_loose or pack_dlc. Maps need Multiplayer Update 3, which can be in the same queue.',
         '  3. Review the queue and press Install game. Allow 1 to 2 hours or more for the first build.',
@@ -212,12 +214,16 @@ try {
         'BFBC2Remastered.exe always opens on this page, which shows what is installed. The desktop shortcut goes straight',
         'into the game. For a newer version unpack it over this one and start it: only what changed is built again.',
         '',
-        'Windows may warn about an unknown program the first time: More info, Run anyway.',
-        'With a long path, or in OneDrive, the game is made in \BFBC2-Remastered on the same drive instead of "data".',
+        'Only install a release from a source you trust. Setup needs internet access.',
+        'Setup shows the working folder on the Game files page. Keep it for updates and saves.',
+        'If the tools need a shorter or writable path, setup uses \BFR\<id> on the drive or your local AppData folder.',
         '',
-        'If something fails: data\Games\bfbc2\logs\build.log, or the newest file in data\Games\bfbc2\app\logs.',
-        'Never send anyone console.key (under data\Games\bfbc2\userdata): it is your identity on PS Restored.',
-        'Do not pass on the folder data\Games: it is your copy of the game and what was made from it.',
+        'Older versions may have saved your installation in BFBC2-Remastered at the root of the drive.',
+        'If setup shows a different folder, keep the old one and back up your saves and console.key before continuing.',
+        '',
+        'In that working folder, see Games\bfbc2\logs\build.log or the newest file in Games\bfbc2\app\logs.',
+        'Never send anyone console.key (under Games\bfbc2\userdata): it is your identity on PS Restored.',
+        'Do not pass on the folder Games: it is your copy of the game and what was made from it.',
         '',
         "Made on $([DateTime]::Now.ToString('yyyy-MM-dd HH:mm'))"
     )
@@ -226,7 +232,7 @@ try {
     # What the starter and the recipe compare: which files are new, and which version the game was made from.
     $lines = foreach ($file in Get-ChildItem -LiteralPath $data -Recurse -File -Force) {
         $short = $file.FullName.Substring($data.Length + 1).Replace('\', '/')
-        if ($short -notlike 'Setup/node*') { (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $short }
+        (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $short
     }
     $list = Join-Path $data 'Setup/files.txt'
     [IO.File]::WriteAllText($list, (($lines | Sort-Object { $_.Substring(66) }) -join "`n") + "`n", $utf8)
@@ -260,7 +266,7 @@ try {
         if ($head -cmatch '^(XEX[0-9]|LIVE|PIRS|CON |FbRB|MZ|RIFF|OggS|BIK|DDS |\x89PNG|\xFF\xD8\xFF)') { $bad += "$short (a game file, program or picture by its contents)" }
         if ($env:USERNAME -and ([Text.Encoding]::UTF8.GetString($bytes) -match ('[\\/]Users[\\/]+' + [regex]::Escape($env:USERNAME) + '\b'))) { $bad += "$short (a path of this PC)" }
     }
-    if ($bad.Count) { throw ("These must not go along:`n    " + ($bad -join "`n    ") + "`n  Nothing was packed. Do not send Ship\Release.") }
+    if ($bad.Count) { throw ("These must not go along:`n    " + ($bad -join "`n    ") + "`n  Nothing was packed. Any existing ZIP is from a previous run.") }
     if ($left.Count) { Write-Host ("       Left out, of a kind this script does not know:`n         " + ($left -join "`n         ")) -ForegroundColor Yellow }
     Write-Host ('       {0} files, {1:N1} MB.' -f $count, ($size / 1MB))
 
@@ -269,9 +275,36 @@ try {
         Update-TestInstall
     } else {
         Write-Host '  [4/4] Packing the zip...'
-        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::CreateFromDirectory($out, $zip)
+        $tempZip = Join-Path $ship ([IO.Path]::GetRandomFileName() + '.zip')
+        try {
+            [IO.Compression.ZipFile]::CreateFromDirectory($out, $tempZip)
+            $archive = [IO.Compression.ZipFile]::OpenRead($tempZip)
+            try {
+                $expected = @{}
+                foreach ($file in Get-ChildItem -LiteralPath $out -Recurse -File -Force) {
+                    $expected[$file.FullName.Substring($out.Length + 1).Replace('\','/')] = $file.FullName
+                }
+                foreach ($entry in $archive.Entries) {
+                    $name = $entry.FullName.Replace('\','/')
+                    if (!$expected.ContainsKey($name)) { throw "Unexpected ZIP entry: $name" }
+                    $stream = $entry.Open()
+                    try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+                    finally { $stream.Dispose() }
+                    if ($hash -ne (Get-FileHash -LiteralPath $expected[$name] -Algorithm SHA256).Hash) {
+                        throw "ZIP verification failed: $name"
+                    }
+                    $expected.Remove($name)
+                }
+                if ($expected.Count) { throw "Incomplete ZIP: $($expected.Keys -join ', ')" }
+            } finally { $archive.Dispose() }
+            if ([IO.File]::Exists($zip)) {
+                Assert-OrdinaryPath $zip
+                [IO.File]::Replace($tempZip, $zip, [System.Management.Automation.Language.NullString]::Value)
+            } else { [IO.File]::Move($tempZip, $zip) }
+        } finally {
+            if ([IO.File]::Exists($tempZip)) { [IO.File]::Delete($tempZip) }
+        }
         Write-Host "`n  Done. Send this file:`n  $zip" -ForegroundColor Green
     }
     exit 0
@@ -279,7 +312,7 @@ try {
     Write-Host "`n  $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 } finally {
-    if ($stage -and $stage.Parent.FullName -eq $ship -and $stage.Name -match '^Test-[0-9a-f]{32}$' -and
+    if ($stage -and $stage.Parent.FullName -eq $ship -and $stage.Name -match '^(Test|Pack)-[0-9a-f]{32}$' -and
         $stage.FullName -eq $out -and [IO.Directory]::Exists($out)) {
         Assert-OrdinaryPath $out
         Remove-Item -LiteralPath $out -Recurse -Force

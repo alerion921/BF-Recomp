@@ -4,6 +4,7 @@
 // With --pipe it reports in lines for that page (listed there), otherwise in words.
 'use strict';
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const { Job, readJson, writeJson } = require('./lib/util');
 const toolchain = require('./lib/toolchain');
@@ -94,32 +95,83 @@ function dropLocks() {
 // Files unpacked from a zip have the times of another PC. Ninja builds by the times, so what is new or changed since the
 // last run gets the present one; what is no longer in the list goes.
 function takeSource() {
-  const listed = path.join(__dirname, 'files.txt'), seen = path.join(root, 'Games', id, 'files.txt');
-  if (!fs.existsSync(listed)) return;  // the project itself
-  const read = (file) => {
-    const all = new Map();
-    let text = '';
-    try { text = fs.readFileSync(file, 'utf8'); } catch { /* the first time */ }
+  const shipped = path.dirname(__dirname);
+  const listed = path.join(__dirname, 'files.txt'), seen = path.join(L.dir, 'files.txt');
+  const problem = file => new Error('Missing or damaged release file: ' + file + '. Extract the whole ZIP again.');
+  const digest = data => crypto.createHash('sha256').update(data).digest('hex');
+  const parse = text => {
+    const entries = new Map();
     for (const line of text.split(/\r?\n/)) {
-      const m = /^([0-9a-f]{64})  (\S.*)$/.exec(line);
-      if (m && !m[2].split('/').includes('..')) all.set(m[2], m[1]);
+      if (!line) continue;
+      const m = /^([0-9a-f]{64})  ((?:Setup|BFBC2-recomp)\/[^\\:\0]+)$/.exec(line);
+      if (!m || m[2].split('/').some(p => !p || p === '.' || p === '..' || /[. ]$/.test(p)) ||
+          entries.has(m[2]) || /^BFBC2-recomp\/(?:game|generated|out)\//i.test(m[2])) throw problem('files.txt');
+      entries.set(m[2], m[1]);
     }
-    return all;
+    return entries;
   };
-  const now = read(listed), before = read(seen), time = new Date();
-  const missing = [...now.keys()].filter((f) => !fs.existsSync(path.join(root, f)));
-  if (missing.length) throw new Error(`Files are missing, such as ${missing[0]}. Unpack the whole zip again and start the program from there.`);
+  if (!fs.existsSync(listed) || !fs.existsSync(version)) throw problem('Setup/files.txt or version.txt');
+  const list = fs.readFileSync(listed);
+  if (digest(list) !== fs.readFileSync(version, 'utf8').trim()) throw problem('Setup/files.txt');
+  const now = parse(list.toString('utf8'));
+  for (const required of ['Setup/setup.js', 'Setup/toolchain.json', 'BFBC2-recomp/CMakeLists.txt',
+                          'BFBC2-recomp/bfbc2_recomp_manifest.toml']) {
+    if (!now.has(required)) throw problem(required);
+  }
+  let before = new Map();
+  try { before = parse(fs.readFileSync(seen, 'utf8')); } catch { /* first install or incomplete record */ }
+  const manifest = 'BFBC2-recomp/bfbc2_recomp_manifest.toml';
+  function matches(file, name, sha) {
+    if (!fs.existsSync(file)) return false;
+    const bytes = fs.readFileSync(file);
+    if (digest(bytes) === sha) return true;
+    // prepareDlc writes the user's module blocks into this one source.
+    if (name !== manifest) return false;
+    const base = bytes.toString('utf8').replace(/\r\n/g, '\n')
+      .replace(/\n?# BEGIN launcher [\s\S]*?# END launcher [^\n]*\n?/g, '\n').trimEnd() + '\n';
+    return digest(base) === sha;
+  }
+  const checked = new Set();
+  function sourcePath(base, file) {
+    let current = base;
+    for (const part of file.split('/')) {
+      current = path.join(current, part);
+      if (checked.has(current)) continue;
+      if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error('Cannot update through a linked source path: ' + current);
+      checked.add(current);
+    }
+    return current;
+  }
+  for (const [file, sha] of now) {
+    if (!matches(sourcePath(shipped, file), file, sha)) throw problem(file);
+  }
+  // Never recurse into the installed game junction, SDK or build output.
+  const separate = path.relative(shipped, root) !== '';
   let changed = 0;
   for (const [file, sha] of now) {
-    if (before.get(file) === sha || file.startsWith('Setup/')) continue;
-    fs.utimesSync(path.join(root, file), time, time);
-    ++changed;
+    if (file.startsWith('Setup/')) continue;
+    const target = sourcePath(root, file);
+    const repair = separate && !matches(target, file, sha);
+    if (repair) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(shipped, file), target);
+    }
+    if (repair || before.get(file) !== sha) {
+      const time = new Date();
+      fs.utimesSync(target, time, time);
+      ++changed;
+    }
   }
-  for (const file of before.keys()) {
-    if (!now.has(file) && file.startsWith('BFBC2-recomp/')) fs.rmSync(path.join(root, file), { force: true });
+  for (const [file, sha] of before) {
+    if (!file.startsWith('BFBC2-recomp/')) continue;
+    const target = sourcePath(root, file);
+    if (!now.has(file) && matches(target, file, sha))
+      fs.rmSync(target, { force: true });
   }
-  fs.copyFileSync(listed, seen);
-  job.log(`Source: ${now.size} files, ${changed} new or changed.`);
+  fs.writeFileSync(seen + '.tmp', list);
+  fs.renameSync(seen + '.tmp', seen);
+  job.log('Source: ' + now.size + ' files verified, ' + changed + ' new or repaired.');
 }
 
 // The finished game has the version of the source it was made from. The starter compares it.
@@ -129,14 +181,18 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
 (async () => {
   const began = Date.now();
   const pending = path.join(L.dir, 'build.pending');
+  const runtime = path.join(L.app, 'runtime.txt');
+  const binaries = fs.existsSync(runtime) ? fs.readFileSync(runtime, 'utf8').trim().split(/\r?\n/) : [];
+  const complete = binaries.includes('bfbc2_recomp.exe') &&
+    binaries.every(name => path.basename(name) === name && fs.existsSync(path.join(L.app, name)));
   const current = workspace ? !fs.existsSync(pending) :
-    fs.existsSync(version) && fs.existsSync(made) && fs.readFileSync(version, 'utf8').trim() &&
+    complete && fs.existsSync(version) && fs.existsSync(made) && fs.readFileSync(version, 'utf8').trim() &&
     fs.readFileSync(version, 'utf8').trim() === fs.readFileSync(made, 'utf8').trim();
   const mapsOnly = maps.length && !source && !packages.length && current && fs.existsSync(path.join(L.app, 'bfbc2_recomp.exe'));
   for (const dir of maps) dlc.mapFolder(dir);
   if (!mapsOnly) {
-    dropLocks();
     if (!workspace) takeSource();
+    dropLocks();
   }
   // Before anything is downloaded.
   const wrong = source && checkSource(id, source).error;
@@ -153,9 +209,11 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
     const mark = (file) => { try { const s = fs.statSync(file); return `${file}|${s.size}|${s.mtimeMs}`; } catch { return null; } };
     const done = readJson(unpacked, []);
     for (const file of packages) {
-      if (done.includes(mark(file))) { job.log(`Already in: ${file}`); continue; }
+      const identity = mark(file);
+      if (!identity) throw new Error('Selected package is unavailable: ' + file);
+      if (done.includes(identity)) { job.log(`Already in: ${file}`); continue; }
       await dlc.install(job, root, id, file);
-      done.push(mark(file));
+      done.push(identity);
       writeJson(unpacked, done);
     }
   }
@@ -167,13 +225,16 @@ const version = path.join(__dirname, 'version.txt'), made = path.join(L.app, 've
   if (!mapsOnly) {
     // A copied checkout can still point at another workspace's extracted disc.
     // Preserve explicitly selected external folders and validate before rebinding.
-    if (workspace && !source) {
+    if (!source) {
       const old = games.loadState(root, id).data;
-      const managed = !old || /[\\/]Games[\\/]bfbc2[\\/]files[\\/]?$/i.test(old);
-      if (managed && old !== L.files && fs.existsSync(path.join(L.files, 'default.xex')) &&
-          game.checkData(L.files) === null) {
-        games.saveState(root, id, { data: L.files });
-        job.log('Using workspace game files in ' + L.files);
+      const managed = old && /[\\/]Games[\\/]bfbc2[\\/]files[\\/]?$/i.test(old);
+      if (old !== L.files && (managed || !old || !fs.existsSync(path.join(old, 'default.xex')))) {
+        const local = fs.existsSync(path.join(L.files, 'default.xex')) && game.checkData(L.files) === null;
+        if (!local && managed) throw new Error('Game files missing in this installation. Select your disc again.');
+        if (local) {
+          games.saveState(root, id, { data: L.files });
+          job.log('Using local game files in ' + L.files);
+        }
       }
     }
     await game.install(root, job, step, { source, jobs: 'auto' });
