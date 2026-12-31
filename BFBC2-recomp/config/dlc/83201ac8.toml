@@ -116,6 +116,16 @@ name = "Bfbc2ZoomFov"
 registers = ["f0"]
 after_instruction = false
 
+# CameraBobbing in r23 normally gates both locomotion and the active
+# weapon transform. At this one check, continue to the weapon null check
+# even with bob disabled. Leave r23 unchanged for the later bob checks.
+[[midasm_hook]]
+address = 0x82E6C408
+name = "Bfbc2KeepWeaponRecoil"
+registers = ["r23"]
+jump_address_on_true = 0x82E6C410
+after_instruction = false
+
 # The three shake curve values (f28 yaw, f29 roll, f0 pitch), loaded from
 # curve+8 in the camera shake function, before they become a rotation:
 # the camera-shake setting scales them (src/bfbc2_camera_shake.cpp).

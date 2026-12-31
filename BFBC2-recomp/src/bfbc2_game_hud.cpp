@@ -1070,6 +1070,7 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     return id == "xm8" || id == "xm8p" || id == "xm8prototype" ||
            id == "usrglxm8" || id == "usrifxm8";
   };
+  bridge.weapon_reloading.store(apt.Number(game, "reloading", 0) > 0, std::memory_order_relaxed);
   bridge.xm8_prototype_equipped.store(!now.killed && !victory &&
       (xm8_prototype(weapon_id) || xm8_prototype(weapon_name)), std::memory_order_relaxed);
   now.ammo = !now.killed && !victory && True(apt, ammo, "_visible");

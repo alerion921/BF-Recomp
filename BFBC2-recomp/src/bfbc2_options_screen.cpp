@@ -282,6 +282,11 @@ void OptionsScreen::BuildControls() {
   Toggle("bfbc2_vehicle_mnk", "Own keys in vehicles", "W and S are the throttle, the mouse turns turrets and flies. Off: as a controller.");
   Toggle("mnk_raw_aim", "Direct mouse aim", "The mouse turns the soldier itself. Off: it moves a pretended controller stick.");
 
+  Header("Camera");
+  Slider("bfbc2_camera_shake", "Camera shake", "From blasts and hits. 1.00 is the game's own.", Save::kLive, 0, 2, 0.05,
+         "%.2f", "Off");
+  Toggle("bfbc2_head_bob", "Head bob", "The view moves up and down when you walk and run.");
+
   const auto keys = [this](size_t index, bool vehicle) {
     const keybinds::Action& action = vehicle ? keybinds::kVehicleActions[index] : keybinds::kActions[index];
     if (!IsLiveSetting(action.cvar)) return;
@@ -361,9 +366,6 @@ void OptionsScreen::BuildGameplay() {
          "While driving or at a vehicle's gun. A tank's sight fills the screen at the game's own view; wider makes it smaller.",
          Save::kLive, 0, 55, 1, "%.0f");
   rows_.back().shown_from = 55;
-  Slider("bfbc2_camera_shake", "Camera shake", "From blasts and hits. 1.00 is the game's own.", Save::kLive, 0, 2, 0.05,
-         "%.2f", "Off");
-  Toggle("bfbc2_head_bob", "Head bob", "The view moves up and down when you walk and run.");
   Toggle("bfbc2_turn_tilt", "Tilt when turning", "The view leans over when you turn fast.");
   Header("Smoothness");
   Toggle("bfbc2_smooth_match_camera", "Smooth camera",

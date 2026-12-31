@@ -898,9 +898,21 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   auto* in = REX_INPUT();
   const uint32_t state = state_reg.u32;
   if (!memory || !in || !state || !g.node_reset) return;
+  // Sample the merged trigger on PC and the original one on pad.
+  const auto publish_weapon = [&](bool action) {
+    const auto trigger = memory->Load<rex::be_u32>(state + 8 + 4 * kFire);
+    const bool firing = trigger && std::bit_cast<float>(static_cast<uint32_t>(*trigger)) > .01f;
+    bfbc2::g_aim_motion.firing.store(firing, std::memory_order_relaxed);
+    bfbc2::g_aim_motion.weapon_action.store(firing || action, std::memory_order_relaxed);
+  };
   if (!in->GetSettings().mnk_mode.Get()) {
     g.personal = {};
     g.in_seat = g.awaiting_aim = false;
+    const auto pad = memory->Load<rex::be_u64>(state + 0x68);
+    const uint64_t held_bits = pad ? static_cast<uint64_t>(*pad) : 0;
+    constexpr uint64_t actions = (1ull << kZoom) | (1ull << kReload) | (1ull << kSprint) |
+                                 (1ull << kMelee) | (1ull << kGrenade) | (1ull << kSwitchWeapon);
+    publish_weapon((held_bits & actions) != 0);
     bfbc2::g_aim_motion.mounted.store(false, std::memory_order_relaxed);
     bfbc2::g_place.store(0, std::memory_order_relaxed);
     SetFeed(*in, true);
@@ -1180,6 +1192,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       press(kZoom, g.personal.Aim(buttons(kZoom), interrupt, aim_updates));
     else
       g.personal.aiming = false;
+    if (on_foot) publish_weapon(interrupt || active(kZoom));
     if (on_foot && g.node[kChangePose] != kUndefined) {
       // Mapper and pad feed write ChangePose while the crouch key is held.
       // press() only turns bits on, so a held pad bit would keep the concept

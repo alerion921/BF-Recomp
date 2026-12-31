@@ -150,7 +150,7 @@ struct WeaponTrack {
   uint64_t meshes = 0;
   bool xm8 = false, holding_idle = false;
   std::vector<float> xm8_ready;  // camera-relative, never blended or zoomed
-  uint32_t xm8_tick = 0;
+  uint32_t xm8_tick = 0, idle_changes = 0;
   size_t near_bones = 0, in_view = 0;
   uint32_t report_tick = 0;
   std::vector<float> local;  // unblended pose, before camera placement
@@ -160,7 +160,6 @@ std::atomic<uint32_t> g_xm8_poses{0}, g_xm8_empty{0}, g_xm8_recovered{0};
 std::mutex g_weapon_mutex;
 std::unordered_map<uint64_t, WeaponTrack> g_weapon_tracks;
 bfbc2::CameraPicker g_weapon_picker;
-uint32_t g_weapon_picker_frame = 0, g_weapon_picker_bones = 0, g_weapon_picker_owner = 0;
 std::array<std::atomic<uint32_t>, kWeaponCameras> g_weapon_camera{};
 
 // Shader bones: three rows of four. Axis `axis` is the column at axis, 4+axis, 8+axis.
@@ -261,24 +260,15 @@ bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, co
       }
       last.swap(places);
     }
-    // One choice per frame, from the largest first-person rig. Arms and the gun
-    // are separate skins; a later, smaller palette must not pick again.
-    if (next && (g_weapon_picker_frame != f.frame || count > g_weapon_picker_bones)) {
-      if (g_weapon_picker_owner != owner || f.frame > g_weapon_picker_frame + 1) g_weapon_picker.Reset();
+    // Once per frame for all weapons: the first one of the frame decides.
+    static uint32_t picked = 0;
+    if (next && picked != f.frame) {
+      picked = f.frame;
       const size_t was = g_weapon_picker.chosen();
-      float most = 0;
-      for (float m : moved) {
-        if (std::isfinite(m)) most = std::max(most, m);
-      }
-      size_t chosen_now = was;
-      // Standing still cannot tell the cameras apart. Keep the last choice.
-      if (most > 0.002f) chosen_now = g_weapon_picker.Update(moved, 0.35f);
-      g_weapon_picker_frame = f.frame;
-      g_weapon_picker_bones = uint32_t(count);
-      g_weapon_picker_owner = owner;
-      if (chosen_now != was) {
+      const size_t chosen = g_weapon_picker.Update(moved);
+      if (chosen != was) {
         REXLOG_INFO("[SmoothObjects] the first-person weapon hangs on {} (scores {:.3f} {:.3f} {:.3f} {:.3f} {:.3f})",
-                    kWeaponCameraNames[chosen_now], g_weapon_picker.score(0), g_weapon_picker.score(1),
+                    kWeaponCameraNames[chosen], g_weapon_picker.score(0), g_weapon_picker.score(1),
                     g_weapon_picker.score(2), g_weapon_picker.score(3), g_weapon_picker.score(4));
       }
     }
@@ -320,32 +310,34 @@ bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, co
     recover = xm8 && continuous && w.near_bones >= 3 &&
               (!finite || near * 4 < w.near_bones ||
                (kind == kWeapon && now.on_foot && w.in_view >= 3 && !in_view));
-    // Attachments change the number of origins inside the cone (11 vs
-    // 20 with the same idle bounds). Use camera-space bounds instead,
-    // with a wider exit threshold to tolerate sway between ticks.
+    // The bounds identify entry into idle, not every frame of the loop.
+    // A single moving attachment can change the entire palette's bounds.
+    // Stay in camera space until a real action, zoom or rig change.
     const bool rig = xm8 && meshes && kind == kWeapon && count == 147 && now.on_foot &&
                      finite && near == count && !bfbc2::g_aim_motion.mounted.load(std::memory_order_relaxed);
     const double fov = rig ? bfbc2::g_aim_motion.game_fov.load(std::memory_order_relaxed) : 0.;
     const bool hip = rig && (fov == 0. || fov >= 54.);
-    const float margin = was_idle ? .04f : 0.f;
-    const bool idle = hip && std::abs(low_y + 1.66f) < .06f + margin &&
-                      std::abs(high_y - .25f) < .05f + margin &&
-                      std::abs(low_z + .85f) < .07f + margin &&
-                      std::abs(high_z - 1.02f) < .08f + margin;
-    // Keep a raised pose from before the transition. Avoid capturing a
-    // partially lowered weapon or a zoomed scope as the resting pose.
-    if (hip && !recover && low_y < -1.5f && high_y > .4f && high_y < .65f &&
-        low_z < -.93f && low_z > -1.65f && high_z > .65f && high_z < 1.09f)
+    const bool action = hip && (bfbc2::g_aim_motion.weapon_action.load(std::memory_order_relaxed) ||
+                                bfbc2::WeaponReloading());
+    const bool lowered = std::abs(low_y + 1.66f) < .08f && std::abs(high_y - .25f) < .06f &&
+                         std::abs(low_z + .85f) < .09f;
+    const bool idle = hip && !action && (was_idle || lowered);
+    // Only learn from the raised rifle before idle. Do not replace a
+    // good reference with a recoil frame or the end of an idle cycle.
+    if (hip && !action && !idle && !recover && low_y < -1.5f && high_y > .4f && high_y < .65f &&
+        low_z < -.65f && low_z > -1.65f && high_z > .65f && high_z < 1.09f)
       w.xm8_ready = values;
     const bool use_ready = idle && w.xm8_ready.size() == values.size();
     w.holding_idle = use_ready;
+    if (was_idle != use_ready) ++w.idle_changes;
     if (use_ready) recover = true;
     if (xm8) {
       if (kind == kWeapon && (f.tick - w.report_tick >= 30 || !w.report_tick)) {
         w.report_tick = f.tick;
-        REXLOG_INFO("[SmoothObjects] XM8 P owner={:08X} bones={} visible={} near={} cone={} y=[{:.2f},{:.2f}] z=[{:.2f},{:.2f}] onFoot={} recovering={} fov={:.1f} idle={} ready={}",
+        REXLOG_INFO("[SmoothObjects] XM8 P owner={:08X} bones={} visible={} near={} cone={} y=[{:.2f},{:.2f}] z=[{:.2f},{:.2f}] onFoot={} recovering={} fov={:.1f} idle={} ready={} action={} changes={}",
                     owner, count, visible, near, in_view, low_y, high_y, low_z, high_z, now.on_foot, recover,
-                    fov, idle, !w.xm8_ready.empty());
+                    fov, idle, !w.xm8_ready.empty(), action, w.idle_changes);
+        w.idle_changes = 0;
       }
       ++g_xm8_poses;
       if (!near) ++g_xm8_empty;

@@ -31,7 +31,9 @@ constexpr Entry kEntries[] = {
     // How long a frame waits for the programs of things that were never shown before; what is not ready by then shows
     // up a moment later. Waiting for each (-1) stood still for as long as all of them took, one after the other: 4.4
     // seconds when the next part of a Rush map came into view (Ascension, log 157, 28 December 2026).
-    {"native_x_renderer.scene_pipeline_wait_ms", "8"},
+    // Some first-use compiles take 9 ms. Allow a second 8 ms slice,
+    // still shared by all draws in the frame.
+    {"native_x_renderer.scene_pipeline_wait_ms", "16"},
     {"native_x_renderer.skip_steady_passes", "false"},
     {"native_x_renderer.shadow_scale", "0.5"},
     {"native_x_renderer.shadow_lift", "0"},
@@ -50,8 +52,6 @@ constexpr Entry kEntries[] = {
     {"apu.peak_limit", "8"},
     // The game.
     {"bfbc2.bfbc2_fov", "30"},
-    {"bfbc2.bfbc2_camera_shake", "0"},
-    {"bfbc2.bfbc2_head_bob", "false"},
     {"bfbc2.bfbc2_turn_tilt", "false"},
     {"bfbc2.bfbc2_motion_blur", "off"},
     {"bfbc2.bfbc2_foreground_blur", "off"},

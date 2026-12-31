@@ -321,6 +321,7 @@ struct UiBridge {
   Hud hud{};
   std::atomic<bool> hud_up{false};          // it is on the screen now
   std::atomic<bool> hud_on{false};          // the setting (bfbc2_hud): the game's own parts are hidden
+  std::atomic<bool> weapon_reloading{false};
   std::atomic<bool> xm8_prototype_equipped{false};  // guard against a collapsed XM8 P idle pose
   std::atomic<bool> big_map{false};         // the full map is open (the big map key)
   std::atomic_flag tactical_lock = ATOMIC_FLAG_INIT;
