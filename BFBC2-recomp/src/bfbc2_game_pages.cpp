@@ -1895,6 +1895,12 @@ std::string Build(Apt& apt, const Place& place, Nav& nav) {
   }
   if (!apt.Defined(b.owner)) b.owner = b.page;
   if (!apt.Defined(b.page)) b.page = b.owner;
+  if (place.pause_loadout) {
+    if (!b.Slots()) return {};
+    b.out.Line({"prompt", std::to_string(apt::kA), "Apply next spawn"});
+    b.out.Line({"prompt", std::to_string(apt::kB), "Back"});
+    return b.out.Take();
+  }
   if (!b.Page()) return {};
   b.Tabs();
   b.Prompts();

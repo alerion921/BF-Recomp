@@ -1307,8 +1307,11 @@ void PcPages::DrawHost(const Shown& c) {
     }
     if (host::Onslaught(p)) {
       if (const int by = value("players", "Player limit", std::to_string(host::PlayersOf(p)) + " (Onslaught)")) p.players = StepOf({1, 2, 3, 4}, host::PlayersOf(p), by);
+    } else if (host::SquadMatch(p)) {
+      if (const int by = value("players", "Player limit", std::to_string(host::PlayersOf(p)) + " (squad modes)"))
+        p.players = StepOf({2, 4, 8, 12, 16}, host::PlayersOf(p), by);
     } else if (const int by = value("players", p.bots ? "Slots incl. bots" : "Player limit",
-                                    std::to_string(p.players) + (p.players > host::kStandardSlots ? " (experimental)" : ""))) {
+                                    std::to_string(p.players))) {
       p.players = StepOf({2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64}, p.players, by);
     }
     heading(host::Onslaught(p) ? "CO-OP" : "MATCH");

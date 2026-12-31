@@ -34,7 +34,9 @@ const DEFAULT_NAME = 'BC2 Server';
 const STANDARD_SLOTS = 24;
 const MAX_SLOTS = 64;
 const MAX_FILL = MAX_SLOTS / 2;
+const SQUAD_SLOTS = 16;
 const PLAYER_STEPS = [2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64];
+const SQUAD_PLAYER_STEPS = [2, 4, 8, 12, 16];
 const ONSLAUGHT_PLAYER_STEPS = [1, 2, 3, 4];
 const BOT_STEPS = [0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32];
 const TICKET_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000];
@@ -95,9 +97,20 @@ function onslaught(p) {
   return !!(p && p.maps && p.maps.length && String(p.maps[0]).startsWith('ONS_'));
 }
 
+function squadMap(map) {
+  const id = String(map || '');
+  return /(?:_SDM|SDM|_SQR|_SR|SQR|SR)$/.test(id);
+}
+
+function squadMatch(p) {
+  return !!(p && Array.isArray(p.maps) && p.maps.some(squadMap));
+}
+
 function playersOf(p) {
   const n = Number(p && p.players) || 0;
-  return onslaught(p) ? Math.min(n, 4) : n;
+  if (onslaught(p)) return Math.min(n, 4);
+  if (squadMatch(p)) return Math.min(n, SQUAD_SLOTS);
+  return n;
 }
 
 function ruleOf(s) {
@@ -116,6 +129,7 @@ function limit(p) {
   out.port = clamp(out.port, 1024, 65535, d.port);
   out.beacon = clamp(out.beacon, 1024, 65535, d.beacon);
   out.players = clamp(out.players, 2, MAX_SLOTS, d.players);
+  if (squadMatch(out)) out.players = Math.min(out.players, SQUAD_SLOTS);
   out.start = clamp(out.start, 1, out.players, 1);
   out.tickets = clamp(out.tickets, 10, 1000, d.tickets);
   out.rate = Number(out.rate) > 30 ? 60 : Math.max(atoi(out.rate), 0);
@@ -234,8 +248,8 @@ function saveFile(file, plan) {
 
 module.exports = {
   SKIES, WEAPON_SETS, RULES, RULE_TEXT, DEFAULT_NAME,
-  STANDARD_SLOTS, MAX_SLOTS, MAX_FILL,
-  PLAYER_STEPS, ONSLAUGHT_PLAYER_STEPS, BOT_STEPS, TICKET_STEPS, RATE_STEPS, XP_STEPS, KICK_STEPS,
+  STANDARD_SLOTS, MAX_SLOTS, MAX_FILL, SQUAD_SLOTS,
+  PLAYER_STEPS, SQUAD_PLAYER_STEPS, ONSLAUGHT_PLAYER_STEPS, BOT_STEPS, TICKET_STEPS, RATE_STEPS, XP_STEPS, KICK_STEPS,
   HEALTH_STEPS, DIFFICULTIES, SKILLS,
-  defaults, cleanServerName, goodMap, onslaught, playersOf, limit, loadFile, saveFile,
+  defaults, cleanServerName, goodMap, onslaught, squadMatch, playersOf, limit, loadFile, saveFile,
 };

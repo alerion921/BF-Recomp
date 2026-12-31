@@ -69,7 +69,6 @@
 #include "bfbc2_keybinds.h"
 #include "bfbc2_settings_access.h"
 #include "bfbc2_ui_bridge.h"
-#include "bfbc2_tick_frame.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -126,7 +125,6 @@ struct PersonalControls {
   uint32_t started = 0;
   int slot = -1;
   bool crouch_requested = false, crouch_key = false, crouch_target = false, cancel_sprint = false;
-  Clock::time_point pose_until{}, pose_ready{};
 
   bool Aim(bool down, bool cancel, uint32_t updates) {
     const bool pressed = down && !aim_down;
@@ -155,50 +153,36 @@ struct PersonalControls {
     return aiming;
   }
 
-  Clock::time_point settled{}, mismatch{};
-  int corrections = 0;
+  // ChangePose is a rising-edge toggle. A pulse must last one mapping tick,
+  // then stay up for a tick so the next pulse can fire wentDown again.
+  // The soldier also ignores the next ChangePose until the crouch or stand
+  // transition finishes. A tap releases inside that window, the stand pulse
+  // is dropped, and the soldier stays crouched until the next press.
+  bool pulse_release = false;
+  Clock::time_point pose_busy{};
 
-  bool Pose(bool down, bool stand, Clock::time_point now, int observed) {
+  bool Pose(bool down, bool stand, Clock::time_point now) {
     const bool pressed = down && !crouch_key;
     crouch_key = down;
     const bool hold = bfbc2::ReadSetting<bool>("bfbc2.bfbc2_hold_to_crouch", true);
     const bool target = !stand && (hold ? down : pressed != crouch_target);
-    if (target != crouch_target || stand) {
-      crouch_target = target;
-      corrections = 0;
-      mismatch = {};
-    }
+    if (target != crouch_target || stand) crouch_target = target;
     if (stand) {
       crouch_requested = false;
-      pose_until = {};
-      settled = now + std::chrono::milliseconds(300);
+      pulse_release = false;
+      pose_busy = {};
       return false;
     }
 
-    // ChangePose is a toggle sampled at simulation rate. After a pulse always
-    // send a release (even if a long frame consumed the entire gap).
-    if (now < pose_until) return true;
-    if (pose_until != Clock::time_point{}) {
-      pose_until = {};
-      pose_ready = now + std::chrono::milliseconds(45);
+    if (pulse_release) {
+      pulse_release = false;
       return false;
     }
-    if (now < pose_ready) return false;
-    // A jump, spawn transition or blocked stand can leave the game in the
-    // opposite pose. Require a sustained mismatch outside the animation.
-    if (!hold || now < settled || observed < 0 || observed == int(crouch_target)) {
-      mismatch = {};
-    } else if (mismatch == Clock::time_point{}) {
-      mismatch = now;
-    } else if (now - mismatch >= std::chrono::milliseconds(140) && corrections < 2) {
-      crouch_requested = bool(observed);
-      ++corrections;
-    }
     if (crouch_target == crouch_requested) return false;
+    if (now < pose_busy) return false;
     crouch_requested = crouch_target;
-    pose_until = now + std::chrono::milliseconds(55);
-    settled = now + std::chrono::milliseconds(400);
-    mismatch = {};
+    pulse_release = true;
+    pose_busy = now + std::chrono::milliseconds(400);
     return true;
   }
 };
@@ -986,8 +970,23 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   const bool changed_seat = role != kUnknown && (g.in_seat != !on_foot);
   if ((role != kUnknown && g.personal.soldier != seat.soldier) || now - g.last_layout > std::chrono::milliseconds(500) ||
       (role != kUnknown && !on_foot && !soldier_aims) || changed_seat) {
+    // A layout gap used to wipe crouch tracking while the soldier stayed
+    // crouched. The next crouch key then pulsed ChangePose and stood them up.
+    const bool keep_crouch = seat.soldier && g.personal.soldier == seat.soldier;
+    const bool crouch_requested = g.personal.crouch_requested;
+    const bool crouch_key = g.personal.crouch_key;
+    const bool crouch_target = g.personal.crouch_target;
+    const bool pulse_release = g.personal.pulse_release;
+    const auto pose_busy = g.personal.pose_busy;
     g.personal = {};
     g.personal.soldier = seat.soldier;
+    if (keep_crouch) {
+      g.personal.crouch_requested = crouch_requested;
+      g.personal.crouch_key = crouch_key;
+      g.personal.crouch_target = crouch_target;
+      g.personal.pulse_release = pulse_release;
+      g.personal.pose_busy = pose_busy;
+    }
   }
   // An unmapped tick can occur between the pilot and soldier layouts. Keep
   // the transition through that tick, but never carry it across a loading screen.
@@ -1015,8 +1014,9 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.in_seat = true;
     g.awaiting_aim = false;
   }
-  const bool native = on_foot ? bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true) &&
-                                    (soldier_aims || g.awaiting_aim)
+  // On foot, keep native keys even when soldier aim updates pause. Otherwise
+  // leave() turns pad feed back on and Control becomes a crouch toggle.
+  const bool native = on_foot ? bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true)
                               : bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_mnk", true);
   // The window has no focus, or the F1 menu has the pointer: the pad is blocked, so are these.
   const bool blocked = in->GetPointerModeToApply() == rex::PointerMode::kFree &&
@@ -1163,31 +1163,6 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     }
     return false;
   };
-  // Compare the unblended eye and the local soldier origin. Ignore ambiguous
-  // heights, detached cameras and moving transitions. No simulated pad input.
-  const auto observed_pose = [&]() -> int {
-#ifdef BFBC2_TU6_EFFECTS
-    bfbc2::CameraFrame camera;
-    if (!seat.soldier || !bfbc2::LatestCamera(bfbc2::CurrentTickFrame(), camera) || !camera.on_foot) return -1;
-    auto transform = memory->Load<rex::be_u32>(seat.soldier + 0x28);
-    auto flags = memory->Load<rex::be_u16>(seat.soldier + 0x26);
-    if (!transform || !flags || !uint32_t(*transform)) return -1;
-    uint32_t at = *transform;
-    if (uint16_t(*flags) & 0x100) {
-      const auto index = memory->Load<uint8_t>(at + 0xe);
-      if (!index) return -1;
-      at += uint32_t(*index) * 0x50 + 0x10;
-    }
-    const auto feet = memory->Load<std::array<rex::be_u32, 3>>(at + 0x30);
-    if (!feet) return -1;
-    const auto delta = [&](int i) { return camera.raw[12+i] - std::bit_cast<float>(uint32_t((*feet)[i])); };
-    if (!(std::hypot(delta(0), delta(2)) < .65f)) return -1;
-    const float h = delta(1);
-    if (h > .78f && h < 1.24f) return 1;
-    if (h > 1.45f && h < 1.88f) return 0;
-#endif
-    return -1;
-  };
   // Resolve after weapon changes so a latched sight cannot operate the next gadget.
   const auto personal = [&]() {
     const auto active = [&](uint32_t c) { return (bits & (uint64_t(1) << c)) != 0; };
@@ -1205,8 +1180,13 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       press(kZoom, g.personal.Aim(buttons(kZoom), interrupt, aim_updates));
     else
       g.personal.aiming = false;
-    if (on_foot && g.node[kChangePose] != kUndefined)
-      press(kChangePose, g.personal.Pose(crouch, stand, now, observed_pose()));
+    if (on_foot && g.node[kChangePose] != kUndefined) {
+      // Mapper and pad feed write ChangePose while the crouch key is held.
+      // press() only turns bits on, so a held pad bit would keep the concept
+      // down and the game would see one wentDown, which is toggle crouch.
+      bits &= ~(uint64_t(1) << kChangePose);
+      press(kChangePose, g.personal.Pose(crouch, stand, now));
+    }
   };
   // The soldier's own actions: Back and Y have several, each with its key (InputNodeType 1 and 2).
   const auto foot = [&](uint32_t c) {
@@ -1422,7 +1402,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       // Number keys belong to seats here, even when firing a personal weapon.
       if (c == kChangeEntry || c == kChangeVehicle) continue;
       if (seat_key && (c == kSwitchWeapon || HasButton(c, 8) || HasButton(c, 9) || HasButton(c, 1))) continue;
-      if (c != kZoom && g.node[c] != kUndefined) press(c, foot(c));
+      if (c != kZoom && c != kChangePose && g.node[c] != kUndefined) press(c, foot(c));
     }
     personal();
     if (g.node[kFire] != kUndefined && NodeOf(g.node[kFire]).family == kOther) analog(kFire, buttons(kFire));

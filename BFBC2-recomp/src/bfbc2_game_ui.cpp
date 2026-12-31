@@ -424,6 +424,8 @@ struct State {
   uint32_t version = 0;
   int squad = 1;               // the answer about a squad while a level loads, until the match is entered
   bool squad_sent = false;
+  Clock::time_point loadout_since{}, loadout_hidden_until{};
+  bool loadout_hidden = false, loadout_applied = false, deploy_dismissed = false;
   bool loadout_pending = false;   // the loadout row asked for the kit page
   bool loadout_from_pause = false;  // it is up, and Escape goes back to the in-game menu
 } g;
@@ -1180,6 +1182,30 @@ bool SocialKey(Apt& apt, uint32_t common, uint32_t code) {
   return false;
 }
 
+// Store the selection directly. Sending the normal accept event also queues
+// newspawn, which opens after exitPageMenu has already returned to play.
+bool FinishPauseKit(Apt& apt, bfbc2::UiBridge& bridge, uint32_t root, uint32_t code) {
+  if (!g.loadout_from_pause || (code != kA && code != kB && code != kStart)) return false;
+  const auto movie = apt.Member(root, "mcMenu");
+  const auto owner = apt.Path(root, {"menuCommon", "dpadVObj"});
+  g.loadout_pending = g.loadout_from_pause = false;
+  g.going = g.click.on = false;
+  g.loadout_hidden = true;
+  g.loadout_applied = code == kA;
+  g.deploy_dismissed = false;
+  g.loadout_hidden_until = Clock::now() + milliseconds(450);
+  apt.Hide(movie, true);
+  if (code == kA && apt.Length(apt.Member(owner, "slots")) > 2) {
+    apt.InvokeOn(owner, "storeSelectionForKit", {});
+  }
+  if (code == kA) apt.InvokeOn(movie, "exitPageMenu", {});
+  else apt.InvokeOn(movie, "gotoPageMenu", {apt.Make("start")});
+  apt.Hide(movie, true);
+  Publish(bridge.page_sheet, g.page_text, {});
+  g.built = {};
+  return true;
+}
+
 // A click on a page or question of ours.
 void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::pages::Place& place, float x, float y,
                Clock::time_point now) {
@@ -1197,6 +1223,7 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
   switch (kind) {
     case UiAction::kPrompt:
       if (bridge.dialog_sheet.version.load()) Answer(apt, ui, uint32_t(b));
+      else if (FinishPauseKit(apt, bridge, place.root, uint32_t(b))) return;
       else if (place.in_level && (b == kPlayers || (b <= kRB && SocialKey(apt, place.common, b)))) ShowPlayers(apt, bridge, place.common);
       else if (b == kAdmin && place.in_level) {
         if (bridge.is_host.load()) {
@@ -1385,17 +1412,22 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
 
   const uint32_t root = apt.Variable("_root");
   const uint32_t common = apt.Member(root, "menuCommon");
-  if (!in_level) g.loadout_pending = g.loadout_from_pause = false;
+  if (!in_level) g.loadout_applied = g.loadout_hidden = g.loadout_pending = g.loadout_from_pause = false;
   if (bridge->loadout_asked.exchange(false) && in_level) {
     const uint32_t movie = apt.Member(root, "mcMenu");
     if (apt.Defined(movie)) {
       apt.InvokeOn(movie, "gotoPageMenu", {apt.Make("spawn")});
-      g.loadout_pending = true;
+      g.loadout_applied = false;
+      g.loadout_pending = g.loadout_hidden = true;
+      g.loadout_since = now;
+      apt.Hide(movie, true);
+      g.built = {};
       poll = true;
       REXLOG_INFO("[GameUI] the loadout page was asked for while alive");
     }
   }
   bfbc2::pages::Place place{root, common, 0, in_level, {}};
+  place.pause_loadout = g.loadout_from_pause;
   place.tab_goal = g.tab;
   if (bridge->browse_back.exchange(false)) {
     // Also while it still opens: A is not pressed again then.
@@ -1408,7 +1440,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     const uint32_t menu = apt.Member(common, "currentMenu");
     const int type = apt.Defined(menu) ? apt.TypeOf(menu) : -1;
     bool up = type == kTypeString || type == kTypeArray;
-    bool start = false;
+    bool start = false, movie_open = false;
     place.menu = menu;
     place.in_level = in_level;
     const bool level_there = apt.Defined(apt.Member(root, "mcMenu"));
@@ -1447,8 +1479,27 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       // in _root.
       const uint32_t menu_page = apt.Member(root, "_page_menu"), hud_page = apt.Member(root, "_page_hud");
       const bool menu_up = apt.Defined(menu_page) && apt.TypeOf(menu_page) == kTypeString;
+      movie_open = menu_up;
       const bool hud_up = apt.Defined(hud_page) && apt.TypeOf(hud_page) == kTypeString;
       place.level_page = menu_up || hud_up ? apt.String(menu_up ? menu_page : hud_page) : std::string();
+      // The movie can still advertise the old deployment page after it
+      // has released input. Never publish that page for a living player
+      // closing the pause editor. A death always owns its real deploy UI.
+      if (g.loadout_applied) {
+        const auto state = apt.String(apt.Member(root, "layerState"));
+        if (state == "killed" || state == "victory" || now > g.loadout_hidden_until + milliseconds(1000) ||
+            (menu_up && place.level_page != "spawn" && place.level_page != "newspawn")) {
+          g.loadout_applied = false;
+        } else if (place.level_page == "newspawn" || place.level_page == "spawn") {
+          if (menu_up && place.level_page == "newspawn" && !g.deploy_dismissed) {
+            g.deploy_dismissed = true;
+            apt.InvokeOn(apt.Member(root, "mcMenu"), "exitPageMenu", {});
+          }
+          place.level_page.clear();
+          up = false;
+          movie_open = false;
+        }
+      }
       // The big map key opens and closes the full map while the match is played.
       const uint32_t big_presses = bfbc2::g_bigmap_presses.load(std::memory_order_relaxed);
       const uint32_t game = Extern(apt);
@@ -1552,13 +1603,18 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       g.known_at = g.unknown_since = now;
     }
     g.level_page = place.level_page;
-    if (g.loadout_pending && (place.level_page == "spawn" || place.level_page == "newspawn")) {
+    const bool kit_page = place.level_page == "spawn";
+    if (g.loadout_pending && kit_page) {
       g.loadout_pending = false;
       g.loadout_from_pause = true;
-    } else if (g.loadout_from_pause && !place.level_page.empty() &&
-               place.level_page != "spawn" && place.level_page != "newspawn") {
-      g.loadout_from_pause = false;
     }
+    if (g.loadout_pending && now - g.loadout_since > milliseconds(1500)) g.loadout_pending = false;
+    if (g.loadout_from_pause && !kit_page) {
+      g.loadout_from_pause = false;
+      g.loadout_hidden_until = now + milliseconds(450);
+    }
+    place.pause_loadout = g.loadout_from_pause;
+    if (place.pause_loadout) up = true;
     g.browser = place.browser;
     bridge->browser_up = place.browser;
     if (place.browser) ReadServers(apt, *bridge);
@@ -1616,6 +1672,14 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       bfbc2::g_weapon_slot = in_level && level_there && !g.active ? int(apt.Number(Extern(apt), "sw", -1)) : -1;
     }
     PausePoll(apt, *bridge, root, common, start, up, in_level && level_there && !place.level_page.empty(), now);
+    // The fade handler may restore alpha during close. Keep the legacy
+    // clip hidden until a subsequent menu owns it, even over a live HUD.
+    if (g.loadout_hidden && level_there &&
+        (movie_open || now < g.loadout_hidden_until || g.loadout_pending)) {
+      g.loadout_hidden = g.loadout_pending || g.loadout_from_pause ||
+                         !movie_open || now < g.loadout_hidden_until;
+      apt.Hide(apt.Member(root, "mcMenu"), g.loadout_hidden || g.score_hidden);
+    }
     if (!up) {
       Page asked;
       up = ReadDialog(apt, asked);
@@ -1797,6 +1861,10 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       DialogKey(apt, ui, *bridge, code);
       continue;
     }
+    if (FinishPauseKit(apt, *bridge, root, code)) {
+      g.held = held;
+      return;
+    }
     if (LoadingKey(apt, ui, *bridge, root, code)) continue;
     if (hidden && code != kB) continue;
     if (ours && in_level && SocialKey(apt, common, code)) {
@@ -1810,12 +1878,6 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       if (!look || ours) ReadPage(apt, prompts, common);
       const Page& seen = look && !ours ? page : prompts;
       if (seen.start && !seen.accept) code = kStart;
-    }
-    if (code == kB && in_level && g.loadout_from_pause &&
-        (g.level_page == "spawn" || g.level_page == "newspawn")) {
-      g.loadout_pending = g.loadout_from_pause = false;
-      apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
-      continue;
     }
     if (code == kB) leaves();
     if (code == kStart && in_level && (g.level_page == "spawn" || g.level_page == "newspawn")) {
@@ -1838,6 +1900,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     g.going = g.click.on = false;
     g.built = {};
     if (bridge->dialog_sheet.version.load()) DialogKey(apt, ui, *bridge, kB);
+    else if (FinishPauseKit(apt, *bridge, root, kB)) return;
     else if (!LoadingKey(apt, ui, *bridge, root, kB)) leaves(), apt.Press(ui, kB);
   }
   if (clicked && !FormUp() && !hidden) {

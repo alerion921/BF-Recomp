@@ -2,11 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 
 namespace bfbc2::host {
 inline constexpr int kStandardSlots = 24;
 inline constexpr int kMaxSlots = 64;
 inline constexpr int kMaxFill = kMaxSlots / 2;
+inline constexpr int kSquadSlots = 16;  // four squads of four
+
+inline bool SquadMap(std::string_view map) {
+  auto ends = [&](std::string_view suffix) {
+    return map.size() >= suffix.size() && map.compare(map.size() - suffix.size(), suffix.size(), suffix) == 0;
+  };
+  return ends("_SDM") || ends("SDM") || ends("_SQR") || ends("_SR") || ends("SQR") || ends("SR");
+}
 
 // Index zero is the unassigned team. Unassigned people still occupy slots.
 inline std::array<int, 5> BotTargets(int teams, int slots, int fill, int persons,

@@ -55,6 +55,7 @@ struct Place {
   std::string level_page;  // _root's _page_menu or _page_hud; "loading": the movie that loads a level
   int squad = 1;           // while a level loads: whether to look for a squad there (1) or not (0)
   int tab_goal = -1;       // the tab that is on its way after a click
+  bool pause_loadout = false;
   bool browser = false;    // PS Restored's server browser is in the main menu's or the in-game menu's rows
 };
 

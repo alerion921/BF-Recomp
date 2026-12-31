@@ -739,19 +739,41 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
     while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
     std::memcpy(level, bridge.loading_level, sizeof(level));
     bridge.loading_lock.clear(std::memory_order_release);
-    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
-    if (lower(level[0]) == 'b' && lower(level[1]) == 'f' && level[2] == '2' && level[3] == '_') {
+    std::string id(level);
+    for (char& c : id) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (id.starts_with("bf2_") || id.starts_with("bf3_") || id.starts_with("bf1943_") || id.starts_with("bfbc1_")) {
       UiBridge::Tactical tactical;
       while (bridge.tactical_lock.test_and_set(std::memory_order_acquire)) {}
       tactical = bridge.tactical;
       bridge.tactical_lock.clear(std::memory_order_release);
       DrawPauseOverview(s, map, MenuText(pause.mode), tactical);
     }
+    constexpr float friends_x = look::kRight - 236;
+    const bool friends_over = ours && mx >= friends_x && mx < friends_x + 236 && my >= 8 && my < 48;
+    look::Plate(s, friends_x, 8, 236, 40, friends_over, true, friends_over);
+    look::Words(s, friends_x, 8, 236, 40, "PLAYERS & FRIENDS", look::On(s, friends_over, true, false), 'c');
+    if (bridge.is_host.load()) {
+      const bool admin_over = ours && mx >= friends_x - 190 && mx < friends_x - 10 && my >= 8 && my < 48;
+      look::Plate(s, friends_x - 190, 8, 180, 40, admin_over, true, admin_over);
+      look::Words(s, friends_x - 190, 8, 180, 40, "SERVER ADMIN", look::On(s, admin_over, true, false), 'c');
+    }
   }
   look::Title(s, MenuText(pause.mode), map, kLeft + kWidth, pause.failed);
 
   float y = look::kTop;
   const bool click = ours && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+  if (!pause.campaign && click) {
+    constexpr float friends_x = look::kRight - 236;
+    if (mx >= friends_x && mx < friends_x + 236 && my >= 8 && my < 48) {
+      choice = Choice::kPlayers;
+      accept = false;
+      bridge.sound = kSoundSelect;
+    } else if (bridge.is_host.load() && mx >= friends_x - 190 && mx < friends_x - 10 && my >= 8 && my < 48) {
+      choice = Choice::kAdmin;
+      accept = false;
+      bridge.sound = kSoundSelect;
+    }
+  }
   const bool moving = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
   for (int i = 0; i < pause.count; ++i) {
     const bool off = pause.rows[i].disabled;
@@ -782,7 +804,7 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
     accept = false;
   }
 
-  if (accept && free_row(row_)) {
+  if (choice == Choice::kNone && accept && free_row(row_)) {
     bridge.sound = kSoundSelect;
     if (pause.rows[row_].action == UiBridge::PauseRow::kOptions) {
       choice = Choice::kOptions;

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bfbc2::icons {
@@ -22,10 +23,16 @@ struct Palette {
 
 // The game's three icon atlases (menu/minimap/icons0 of the disc and of Update 3, and Vietnam's icons_nam0).
 enum class Atlas { kUpdate3, kDisc, kVietnam };
+struct Cell {
+  std::string_view name;
+  int frame, x, y, w, h;
+};
 struct Picture {
   uint32_t width = 0, height = 0;
   std::vector<uint8_t> pixels;  // blue, green, red, alpha: as the game's texture reaches its shaders
 };
+// Where `name` sits in that atlas, first frame. False when the atlas has no such icon.
+bool FindCell(Atlas atlas, std::string_view name, Cell& cell);
 uint64_t Hash(Atlas atlas);  // XXH3 of the texture's data in the game's memory
 
 // The atlas with every icon drawn anew, `scale` times as large. conquest: the marks that conquest and rush share have

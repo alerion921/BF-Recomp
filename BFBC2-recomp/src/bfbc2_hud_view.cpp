@@ -8,11 +8,13 @@
 #include <string_view>
 #include <vector>
 
+#include <imgui_internal.h>
 #include <rex/cvar.h>
 
 #include "bfbc2_crosshair.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
+#include "bfbc2_icon_atlas.h"
 #include "bfbc2_icons.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_kits.h"
@@ -883,6 +885,39 @@ void RewardCard(Stage s, UiBridge::Rewards& pending, float dt) {
   look::Fit(s, x + 96, y + 34, 225, card.title, 21, ink.white);
 }
 
+struct MinimapAtlasView {
+  ImTextureData* texture = nullptr;
+  int scale = 1, texture_w = 1, texture_h = 1;
+};
+
+MinimapAtlasView MinimapAtlas(bool conquest) {
+  static ImTextureData* texture = nullptr;
+  static icons::Palette painted{};
+  static bool painted_conquest = false;
+  static int scale = 2;
+  const icons::Palette colors = icons::Colors();
+  if (!texture || painted != colors || painted_conquest != conquest) {
+    icons::Picture picture = icons::Draw(icons::Atlas::kUpdate3, scale, colors, conquest);
+    if (!texture) {
+      texture = IM_NEW(ImTextureData)();
+      texture->Create(ImTextureFormat_RGBA32, int(picture.width), int(picture.height));
+      texture->UseColors = true;
+      ImGui::RegisterUserTexture(texture);
+    }
+    // The atlas stores blue, green, red, alpha. ImGui wants red, green, blue, alpha.
+    for (size_t i = 0; i + 3 < picture.pixels.size(); i += 4) {
+      texture->Pixels[i] = picture.pixels[i + 2];
+      texture->Pixels[i + 1] = picture.pixels[i + 1];
+      texture->Pixels[i + 2] = picture.pixels[i];
+      texture->Pixels[i + 3] = picture.pixels[i + 3];
+    }
+    ImTextureDataQueueUpload(texture, 0, 0, int(picture.width), int(picture.height));
+    painted = colors;
+    painted_conquest = conquest;
+  }
+  return {texture, scale, texture ? texture->Width : 1, texture ? texture->Height : 1};
+}
+
 void TacticalViewport(const Pen& p, float vx, float vy, float vw, float vh, const UiBridge::Tactical& tac,
                       int& own_flags, int& foe_flags, int& free_flags) {
   const Stage& s = p.s;
@@ -899,56 +934,86 @@ void TacticalViewport(const Pen& p, float vx, float vy, float vw, float vh, cons
     while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
     std::memcpy(level, bridge.loading_level, sizeof(level));
     bridge.loading_lock.clear(std::memory_order_release);
-    const std::string id(level);
-    const auto* map = id.starts_with("bf2_") || id.starts_with("bf3_")
-        ? game_images::Find("levels/" + id + "/ui/minimaptexture", false) : nullptr;
+    std::string id(level);
+    for (char& c : id) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    const bool converted = id.starts_with("bf2_") || id.starts_with("bf3_") ||
+                           id.starts_with("bf1943_") || id.starts_with("bfbc1_");
+    const auto* map = converted ? game_images::Find("levels/" + id + "/ui/minimaptexture", false) : nullptr;
     // Converted overviews are 2048 metres wide. One pixel per metre, both
     // axes reversed. Use the same projection for every overlay and direction.
-    const float cx = (tac.min_x + tac.max_x) * .5f, cz = (tac.min_z + tac.max_z) * .5f;
-    const float scale = std::min(vw / std::max(tac.max_x - tac.min_x, 600.f),
-                                 vh / std::max(tac.max_z - tac.min_z, 480.f));
+    // Lock that frame so walking players cannot slide the picture.
+    const float min_x = map ? -1024.f : tac.min_x, max_x = map ? 1024.f : tac.max_x;
+    const float min_z = map ? -1024.f : tac.min_z, max_z = map ? 1024.f : tac.max_z;
+    const float cx = (min_x + max_x) * .5f, cz = (min_z + max_z) * .5f;
+    const float scale = std::min(vw / std::max(max_x - min_x, 600.f),
+                                 vh / std::max(max_z - min_z, 480.f));
     const auto px = [&](float wx) { return vx + vw * .5f + (cx - wx) * scale; };
     const auto py = [&](float wz) { return vy + vh * .5f + (cz - wz) * scale; };
     s.list->PushClipRect(s.At(vx, vy), s.At(vx + vw, vy + vh), true);
     if (map) s.list->AddImage(map->texture->GetTexRef(), s.At(px(1024), py(1024)), s.At(px(-1024), py(-1024)));
+    const auto atlas = MinimapAtlas(tac.rush ? false : true);
+    const auto blit = [&](std::string_view name, float wx, float wz, float heading, float size) {
+      if (!atlas.texture) return;
+      icons::Cell cell{};
+      if (!icons::FindCell(icons::Atlas::kUpdate3, name, cell)) return;
+      const float u0 = float(cell.x) * atlas.scale / float(atlas.texture_w);
+      const float v0 = float(cell.y) * atlas.scale / float(atlas.texture_h);
+      const float u1 = float(cell.x + cell.w) * atlas.scale / float(atlas.texture_w);
+      const float v1 = float(cell.y + cell.h) * atlas.scale / float(atlas.texture_h);
+      const float cx = px(wx), cy = py(wz), half = size * 0.5f;
+      const float c = std::cos(heading), sn = std::sin(heading);
+      const auto corner = [&](float lx, float ly) {
+        return s.At(cx + lx * c - ly * sn, cy + lx * sn + ly * c);
+      };
+      s.list->AddImageQuad(atlas.texture->GetTexRef(), corner(-half, -half), corner(half, -half), corner(half, half),
+                           corner(-half, half), ImVec2(u0, v0), ImVec2(u1, v0), ImVec2(u1, v1), ImVec2(u0, v1));
+    };
+    const auto ride_name = [](uint8_t kind, uint8_t side) -> std::string_view {
+      switch (kind) {
+        case 1: return side == 1 ? "TankSquad" : side == 3 ? "TankEnemy" : side ? "TankFriendly" : "TankNeutral";
+        case 2: return side == 1 ? "CarSquad" : side == 3 ? "CarEnemy" : side ? "CarFriendly" : "CarNeutral";
+        case 3: return side == 1 ? "BoatSquad" : side == 3 ? "BoatEnemy" : side ? "BoatFriendly" : "BoatNeutral";
+        case 4: return side == 1 ? "HeliSquad" : side == 3 ? "HeliEnemy" : side ? "HeliFriendly" : "HeliNeutral";
+        case 5: return side == 1 ? "AirplaneSquad" : side == 3 ? "AirplaneEnemy" : side ? "AirplaneFriendly" : "AirplaneNeutral";
+        case 6: return side == 1 ? "UAVSquad" : side == 3 ? "UAVEnemy" : side ? "UAVFriendly" : "UAVNeutral";
+        default: return "Stationary";
+      }
+    };
+    const auto soldier_name = [](uint8_t side) -> std::string_view {
+      return side == 4 ? "LocalPlayer" : side == 1 ? "SquadMember" : side == 3 ? "EnemyPlayer" : "FriendlyPlayer";
+    };
+    for (int i = 0; i < tac.ride_count; ++i) {
+      const auto& ride = tac.rides[i];
+      blit(ride_name(ride.kind, ride.side), ride.x, ride.z, ride.heading, ride.kind ? 18.f : 16.f);
+    }
     for (int i = 0; i < tac.ally_count; ++i) {
       const auto& mate = tac.allies[i];
-      const auto pos = s.At(px(mate.x), py(mate.z));
-      s.list->AddCircleFilled(pos, 4.2f * s.scale, s.Color(5, 10, 14, 210));
-      s.list->AddCircleFilled(pos, 3.f * s.scale, p.own);
+      blit(soldier_name(mate.side), mate.x, mate.z, mate.heading, 14.f);
     }
     // A stopped HUD update (e.g. opening a menu) must not leave stale enemy markers.
     const bool fresh = std::chrono::steady_clock::now() - tac.sampled < std::chrono::milliseconds(150);
     for (int i = 0; fresh && i < tac.spotted_count; ++i) {
       const auto& target = tac.spotted[i];
-      const float x = px(target.x), y = py(target.z);
-      s.Box(x - 4, y - 4, 8, 8, s.Color(22, 7, 5, 230));
-      s.Box(x - 3, y - 3, 6, 6, p.Of(p.colors.enemy));
+      blit(soldier_name(target.side), target.x, target.z, target.heading, 14.f);
     }
-    const auto flag_color = [&](int owner, int alpha) {
-      if (tac.rush) return p.Of(owner == tac.team ? p.colors.bomb_defend : p.colors.bomb_attack, alpha);
-      if (!owner) return p.Of(p.colors.flag_free, alpha);
-      if (tac.team && owner == tac.team) return p.Of(p.colors.flag_own, alpha);
-      return p.Of(p.colors.flag_enemy, alpha);
-    };
     for (int i = 0; i < tac.flags; ++i) {
       const auto& flag = tac.flag[i];
       if (!flag.owner) ++free_flags;
       else if (tac.team && flag.owner == tac.team) ++own_flags;
       else ++foe_flags;
       const float fx = px(flag.x), fy = py(flag.z);
-      const ImVec2 a = s.At(fx, fy - 12), b = s.At(fx + 12, fy), c = s.At(fx, fy + 12), d = s.At(fx - 12, fy);
-      s.list->AddQuadFilled(a, b, c, d, s.Color(9, 12, 16, 220));
-      s.list->AddQuadFilled(a, b, c, d, flag_color(flag.owner, 78));
-      s.list->AddQuad(a, b, c, d, flag_color(flag.owner, 255), 2.0f * s.scale);
+      std::string_view icon = "ConquestFlagNeutral";
+      if (tac.rush) icon = flag.owner == tac.team ? "FocusPointDefend" : "FocusPointAttack";
+      else if (flag.owner && tac.team && flag.owner == tac.team) icon = "ConquestFlagFriendly";
+      else if (flag.owner) icon = "ConquestFlagEnemy";
+      blit(icon, flag.x, flag.z, 0.f, tac.rush ? 20.f : 18.f);
       const std::string letter(1, flag.letter ? flag.letter : char('A' + i));
       const float lw = s.Width(letter, 12);
       s.Write(fx - lw * 0.5f, fy - 7.5f, letter, 12, s.Color(255, 255, 255, 245));
     }
     if (tac.player) {
-      const auto pos = s.At(px(tac.x), py(tac.z));
-      s.list->AddCircleFilled(pos, 4.2f * s.scale, s.Color(5, 10, 14, 210));
-      s.list->AddCircleFilled(pos, 3.f * s.scale, p.orange);
+      if (tac.player_kind) blit(ride_name(tac.player_kind, tac.player_side), tac.x, tac.z, tac.heading, 18.f);
+      else blit("LocalPlayer", tac.x, tac.z, tac.heading, 16.f);
     }
     s.list->PopClipRect();
   } else {

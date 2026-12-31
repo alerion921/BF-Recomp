@@ -243,6 +243,9 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
       GetUiBridge().admin_asked = true;
       GetUiBridge().request_players = true;
       break;
+    case PauseMenu::Choice::kPlayers:
+      GetUiBridge().request_players = true;
+      break;
     case PauseMenu::Choice::kLoadout:
       GetUiBridge().loadout_asked = true;
       break;
@@ -406,11 +409,11 @@ void RuntimeSettingsDialog::DrawFrameRate(ImGuiIO& io) {
 
 // kHidden still supplies absolute coordinates. Leave the system cursor to
 // the OS and SDK overlays whenever they take the pointer back.
-static void DrawMenuPointer(const ImGuiIO& io) {
+static void DrawMenuPointer(const ImGuiIO& io, bool exclusive) {
   auto* input = REX_INPUT();
-  if (!input || input->GetPointerModeToApply() != rex::PointerMode::kHidden ||
+  if (!input || (!exclusive && input->GetPointerModeToApply() != rex::PointerMode::kHidden) ||
       !ImGui::IsMousePosValid(&io.MousePos)) return;
-  const float scale = std::clamp(std::min(io.DisplaySize.x / 1280.f, io.DisplaySize.y / 720.f), 0.85f, 3.f);
+  const float scale = .5f * std::clamp(std::min(io.DisplaySize.x / 1280.f, io.DisplaySize.y / 720.f), 0.85f, 3.f);
   auto* draw = ImGui::GetForegroundDrawList();
   const auto p = [&](float x, float y) {
     return ImVec2(io.MousePos.x + x * scale, io.MousePos.y + y * scale);
@@ -438,7 +441,7 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
   DrawStart(io);
   if (view_.visible()) view_.Draw(io, true);
   DrawScreen(io);
-  DrawMenuPointer(io);
+  if (ui_.IsFocused() && !ui_.IsAnyOverlayVisible()) DrawMenuPointer(io, visible());
   HoldClosingKey();
   return true;
 }

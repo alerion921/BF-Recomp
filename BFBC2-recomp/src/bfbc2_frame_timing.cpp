@@ -218,7 +218,7 @@ void Bfbc2FrameTiming(PPCRegister& mode, PPCRegister& game) {
         bfbc2::ReadSetting<bool>("bfbc2.mnk_capture_mouse", true);
     const bool raw = bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true);
     static thread_local int previous = -1;
-    const bool custom = keyboard && (board || menu || frontend);
+    const bool custom = board || menu || frontend;
     const int mode_key = (custom ? 4 : 0) | (capture ? 2 : 0) | (raw ? 1 : 0);
     if (previous != mode_key) {
       previous = mode_key;

@@ -188,7 +188,7 @@ function info(rawId) {
     constants: {
       skies: planMod.SKIES, rules: planMod.RULES, difficulties: planMod.DIFFICULTIES, skills: planMod.SKILLS,
       standardSlots: planMod.STANDARD_SLOTS, maxSlots: planMod.MAX_SLOTS, maxFill: planMod.MAX_FILL,
-      playerSteps: planMod.PLAYER_STEPS, onslaughtPlayerSteps: planMod.ONSLAUGHT_PLAYER_STEPS,
+      playerSteps: planMod.PLAYER_STEPS, squadPlayerSteps: planMod.SQUAD_PLAYER_STEPS, onslaughtPlayerSteps: planMod.ONSLAUGHT_PLAYER_STEPS,
       botSteps: planMod.BOT_STEPS, ticketSteps: planMod.TICKET_STEPS, rateSteps: planMod.RATE_STEPS,
       xpSteps: planMod.XP_STEPS, kickSteps: planMod.KICK_STEPS, healthSteps: planMod.HEALTH_STEPS,
     },

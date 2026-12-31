@@ -133,7 +133,7 @@ function buildServers(root, g) {
     field('Server name', null, name),
     h('div', { class: 'setting sv-maps-row' }, h('div', {}, h('div', { class: 's-label' }, listen ? 'Map' : 'Maps'),
       h('div', { class: 's-help' }, listen ? 'The game hosts it from its own window; you play on it. Onslaught is co-op for up to 4.' : 'Played in the order you pick them.')), maps),
-    ...(listen ? [field('Max players', 'Above 24 is experimental. All players need the updated game.', h('div', { class: 'slider' }, maxP, maxPOut))] : [
+    ...(listen ? [field('Max players', 'All players need the updated game. Squad Rush and Squad Deathmatch stay at 16.', h('div', { class: 'slider' }, maxP, maxPOut))] : [
       field('Bots', 'Fill the empty slots. 0 for none.', h('div', { class: 'slider' }, bots, botsOut)),
       field('Tick rate', 'Updates a second. 75 is the default; 30 is the original game\'s.', pick('tickrate', [['30', 30], ['60', 60], ['75', 75], ['100', 100]])),
       field('Weather', null, pick('weather', [['Clear', 'clear'], ['Rain', 'rain']])),
@@ -189,7 +189,8 @@ function updateServers(g) {
   for (const t of document.querySelectorAll('#sv-form .toggle[data-key]')) t.classList.toggle('on', !!f[t.dataset.key]);
   const maxP = $('sv-maxp');
   if (maxP) {
-    const cap = /^ONS_/.test(f.maps[0] || '') ? 4 : 64;
+    const squad = (f.maps || []).some((map) => /(?:_SDM|SDM|_SQR|_SR|SQR|SR)$/.test(String(map || '')));
+    const cap = /^ONS_/.test(f.maps[0] || '') ? 4 : squad ? 16 : 64;
     if ((f.maxPlayers || 24) > cap) f.maxPlayers = cap;
     maxP.max = cap;
     maxP.value = f.maxPlayers || 24;

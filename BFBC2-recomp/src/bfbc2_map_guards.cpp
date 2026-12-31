@@ -39,6 +39,7 @@
 // a radius, which also empties it). Only for explosions that go through walls (+199 of what the level says of one,
 // DisableStaticEntityOcclusion), as those of falling houses do: all others count as they did in the game.
 #include "bfbc2_recomp_init.h"
+#include "bfbc2_tick_frame.h"
 
 #include <atomic>
 #include <cstdint>
@@ -62,9 +63,10 @@ REX_HOOK_RAW(sub_82CCFBD8) {
 REX_EXTERN(__imp__sub_82F0E780);
 REX_HOOK_RAW(sub_82F0E780) {
   if (!ctx.r4.u32) {
-    static std::atomic<bool> told{false};
-    if (!told.exchange(true, std::memory_order_relaxed)) {
-      REXLOG_WARN("[Maps] the level has no shader program for a mesh it shows: that piece is not drawn");
+    static std::atomic<unsigned> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+      REXLOG_WARN("[Maps] the level has no shader program for a mesh it shows: that piece is not drawn ({:08X})",
+                  ctx.r4.u32);
     }
     return;
   }
@@ -193,7 +195,26 @@ void Draw(PPCContext& ctx, uint8_t* base, PPCFunc* draw) {
 }  // namespace
 
 REX_EXTERN(__imp__sub_82EDE040);
-REX_HOOK_RAW(sub_82EDE040) { Draw(ctx, base, __imp__sub_82EDE040); }
+REX_HOOK_RAW(sub_82EDE040) {
+  // TU6 skinned draw loops. Only here is r31 the model packet whose
+  // +204 byte identifies a first-person draw. Sample each loop once
+  // per second to distinguish a prepared pose from a submitted mesh.
+  const auto caller = uint32_t(ctx.lr);
+  if ((caller == 0x82C40C44 || caller == 0x82C40CA0 || caller == 0x82C40D44 || caller == 0x82C40D94) &&
+      REX_LOAD_U8(ctx.r31.u32 + 204) && bfbc2::Xm8PrototypeEquipped()) {
+    static thread_local uint32_t last[4]{};
+    const unsigned index = (caller >= 0x82C40D44 ? 2u : 0u) +
+                           (caller == 0x82C40CA0 || caller == 0x82C40D94 ? 1u : 0u);
+    const auto tick = bfbc2::CurrentTickFrame().tick;
+    if (tick - last[index] >= 30) {
+      last[index] = tick;
+      REXLOG_INFO("[SmoothObjects] XM8 P submission loop={} mesh={:08X} look={} palette={:08X} pass={}",
+                  index, uint32_t(REX_LOAD_U32(ctx.r3.u32 + 12)), uint32_t(REX_LOAD_U8(ctx.r3.u32 + 9)),
+                  uint32_t(REX_LOAD_U32(ctx.r3.u32 + 16)), uint32_t(REX_LOAD_U32(ctx.r28.u32)));
+    }
+  }
+  Draw(ctx, base, __imp__sub_82EDE040);
+}
 
 REX_EXTERN(__imp__sub_82EDDE78);
 REX_HOOK_RAW(sub_82EDDE78) { Draw(ctx, base, __imp__sub_82EDDE78); }

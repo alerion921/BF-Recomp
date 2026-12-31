@@ -24,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <ranges>
 #include <thread>
 #include <utility>
 
@@ -210,7 +211,14 @@ void SaveMasters(const std::vector<std::string>& masters) {
 }
 
 bool Onslaught(const Plan& p) { return !p.maps.empty() && p.maps.front().starts_with("ONS_"); }
-int PlayersOf(const Plan& p) { return Onslaught(p) ? std::min(p.players, 4) : p.players; }
+bool SquadMatch(const Plan& p) {
+  return std::ranges::any_of(p.maps, [](const std::string& map) { return SquadMap(map); });
+}
+int PlayersOf(const Plan& p) {
+  if (Onslaught(p)) return std::min(p.players, 4);
+  if (SquadMatch(p)) return std::min(p.players, kSquadSlots);
+  return p.players;
+}
 
 // Replicated object numbering is fixed at boot. Our builds always boot with the
 // 64-slot layout so host settings and map picks never need a restart.

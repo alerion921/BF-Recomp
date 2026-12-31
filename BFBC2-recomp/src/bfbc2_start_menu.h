@@ -113,7 +113,7 @@ class StartMenu {
 // left half, the level and the game's map beside it. The game's page works on behind it, unseen.
 class PauseMenu {
  public:
-  enum class Choice { kNone, kOptions, kAdmin, kLoadout };
+  enum class Choice { kNone, kOptions, kAdmin, kLoadout, kPlayers };
   bool visible() const { return visible_; }
   // Once a frame. interactive: nothing else is over it.
   Choice Draw(ImGuiIO& io, bool interactive, bool dialog);

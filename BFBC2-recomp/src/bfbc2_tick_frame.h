@@ -8,6 +8,7 @@ namespace bfbc2 {
 
 // The frame that the client is in (bfbc2_smooth_view.cpp). Any thread may ask.
 TickFrame CurrentTickFrame();
+bool Xm8PrototypeEquipped();
 
 // What the last committed world camera was, and what was shown for it.
 struct CameraFrame {

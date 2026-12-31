@@ -103,9 +103,15 @@ function isOnslaught(plan) {
   return !!(plan && Array.isArray(plan.maps) && plan.maps.length && String(plan.maps[0]).startsWith('ONS_'));
 }
 
+function isSquadMatch(plan) {
+  return !!(plan && Array.isArray(plan.maps) && plan.maps.some((map) => /(?:_SDM|SDM|_SQR|_SR|SQR|SR)$/.test(String(map || ''))));
+}
+
 function playersOf(plan) {
   const n = Number(plan && plan.players) || 0;
-  return isOnslaught(plan) ? Math.min(n, 4) : n;
+  if (isOnslaught(plan)) return Math.min(n, 4);
+  if (isSquadMatch(plan)) return Math.min(n, 16);
+  return n;
 }
 
 function rosterInfo(s, maxPlayers) {
@@ -638,10 +644,13 @@ function renderQuickTab() {
   const standardSlots = Number(C.standardSlots) || 24;
   const maxSlots = Number(C.maxSlots) || 64;
   const maxFill = Number(C.maxFill) || 32;
-  const playerSteps = coop ? (C.onslaughtPlayerSteps || [1, 2, 3, 4]) : (C.playerSteps || [2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64]);
-  const curPlayers = coop ? playersOf(p) : Number(p.players) || 0;
-  const largeMatch = !coop && (Number(p.players) || 0) > standardSlots;
-  const playerLabel = (v) => (coop ? `${v} (Onslaught)` : v > standardSlots ? `${v} (experimental)` : String(v));
+  const squad = !coop && isSquadMatch(p);
+  const playerSteps = coop ? (C.onslaughtPlayerSteps || [1, 2, 3, 4])
+    : squad ? (C.squadPlayerSteps || [2, 4, 8, 12, 16])
+    : (C.playerSteps || [2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64]);
+  const curPlayers = coop || squad ? playersOf(p) : Number(p.players) || 0;
+  const largeMatch = !coop && !squad && (Number(p.players) || 0) > standardSlots;
+  const playerLabel = (v) => (coop ? `${v} (Onslaught)` : squad ? `${v} (squad modes)` : String(v));
   const botLabel = (v) => (v === maxFill ? 'Fill all slots' : v ? String(v) : 'No bots');
   const accessHelp = p.where === 0
     ? 'Only players on this PC can join at 127.0.0.1.'
@@ -706,7 +715,7 @@ function renderQuickTab() {
     <div class="setting${largeMatch ? ' col' : ''}">
       <div>
         <div class="s-label">${coop ? 'Player limit' : (p.bots > 0 ? 'Slots incl. bots' : 'Player limit')}</div>
-        ${largeMatch ? `<div class="s-help">Large matches over ${standardSlots} slots are experimental: all current Remastered builds use the same ${maxSlots}-slot layout.</div>` : ''}
+        ${squad ? `<div class="s-help">Squad Rush and Squad Deathmatch use four squads of four, so the limit stays at 16.</div>` : ''}
       </div>
       <select class="ds-select" id="plan-players" data-plan-select="players">${numOptions(playerSteps, curPlayers, playerLabel)}</select>
     </div>

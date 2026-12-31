@@ -94,7 +94,7 @@ struct UiBridge {
     bool disabled;
   };
   struct Pause {
-    PauseRow rows[8];
+    PauseRow rows[10];
     int count;
     bool campaign, failed;
     char map[64], mode[64];                        // the level and the kind of game
@@ -302,13 +302,18 @@ struct UiBridge {
       int owner;
       char letter;
     };
-    struct Dot { float x, z; };
-    Dot allies[64], spotted[64];
-    int ally_count, spotted_count;
+    struct Dot {
+      float x, z, heading;
+      uint8_t kind;  // 0 soldier, 1 tank, 2 car, 3 boat, 4 heli, 5 plane, 6 uav, 7 gun
+      uint8_t side;  // 0 empty, 1 squad, 2 friendly, 3 enemy, 4 local
+    };
+    Dot allies[64], spotted[64], rides[64];
+    int ally_count, spotted_count, ride_count;
     std::chrono::steady_clock::time_point sampled;
     bool valid, player, rush;
     int team, flags;
-    float x, z;   // the local soldier
+    float x, z, heading;   // the local soldier
+    uint8_t player_kind, player_side;
     float min_x, min_z, max_x, max_z;  // the bounds of everything shown, with room around it
     Flag flag[16];
   };
@@ -316,11 +321,13 @@ struct UiBridge {
   Hud hud{};
   std::atomic<bool> hud_up{false};          // it is on the screen now
   std::atomic<bool> hud_on{false};          // the setting (bfbc2_hud): the game's own parts are hidden
+  std::atomic<bool> xm8_prototype_equipped{false};  // guard against a collapsed XM8 P idle pose
   std::atomic<bool> big_map{false};         // the full map is open (the big map key)
   std::atomic_flag tactical_lock = ATOMIC_FLAG_INIT;
   Tactical tactical{};
   std::atomic<bool> campaign{false};        // the match is a mission
   std::atomic<bool> conquest{false};        // the match is about flags (else bombs, or the campaign's objectives)
+  std::atomic<bool> rush{false};            // goldrush or squadrush, even while dead or paused
   std::atomic<float> icon_size{1};          // of the icons on the small map and in the world (bfbc2_icon_size)
   std::atomic<float> name_size{1};          // of the players' names and their bars of health in the world (bfbc2_name_size)
   std::atomic<float> prompt_size{1};        // of what the match says on the screen (bfbc2_prompt_size)

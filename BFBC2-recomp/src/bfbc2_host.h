@@ -71,6 +71,7 @@ int PlayersOf(const Plan& plan);
 bool LargeMatches();
 bool RestartForCapacity(bool large);
 bool Onslaught(const Plan& plan);
+bool SquadMatch(const Plan& plan);
 
 // The settings file's lines for a plan.
 std::vector<std::string> Directives(const Plan& plan);

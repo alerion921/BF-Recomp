@@ -115,6 +115,8 @@ foreach(module IN ITEMS bfbc2_recomp_Game bfbc2_recomp_GameDlc)
             src/bfbc2_weather.cpp
             src/bfbc2_precipitation.cpp
         )
+        # src/rex/cvar.h is the project's compatibility header for these modules.
+        target_include_directories(${module} PRIVATE src)
     endif()
 endforeach()
 # The function that places an effect (bfbc2_smooth_objects.cpp), in each module.

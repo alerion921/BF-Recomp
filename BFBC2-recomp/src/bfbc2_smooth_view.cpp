@@ -26,6 +26,10 @@
 #include "bfbc2_aim_motion.h"
 #include "bfbc2_settings_access.h"
 #include "bfbc2_tick_frame.h"
+#ifdef BFBC2_TU6_EFFECTS
+#include "bfbc2_game_ui.h"
+#include "bfbc2_ui_bridge.h"
+#endif
 #include <rex/hid/input_system.h>
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
@@ -140,6 +144,16 @@ bool SameTransform(const Matrix& a, const Matrix& b) {
   return true;
 }
 
+// Weapon views are copied through the renderer and can differ from the published
+// camera by more than a float rounding. Hip fire still has to count as that camera.
+bool CloseWeaponView(const Matrix& a, const Matrix& b) {
+  for (size_t i = 0; i < 16; ++i) {
+    if ((i & 3) == 3) continue;
+    if (!(std::abs(a[i] - b[i]) <= (i < 12 ? 2.0e-3f : 2.0e-3f))) return false;
+  }
+  return true;
+}
+
 // The last frames. Render jobs read them on other threads.
 std::array<bfbc2::TickFrame, 8> g_frames;
 std::atomic<uint32_t> g_frame{0};
@@ -154,6 +168,16 @@ void Publish(const bfbc2::CameraFrame& camera) {
 }
 
 }  // namespace
+
+bool bfbc2::Xm8PrototypeEquipped() {
+#ifdef BFBC2_TU6_EFFECTS
+  // Only GameDlc includes the HUD that identifies the equipped weapon.
+  const auto* bridge = GameUiBridge();
+  return bridge && bridge->xm8_prototype_equipped.load(std::memory_order_relaxed);
+#else
+  return false;
+#endif
+}
 
 bfbc2::TickFrame bfbc2::CurrentTickFrame() {
   return g_frames[g_frame.load(std::memory_order_acquire) % g_frames.size()];
@@ -387,8 +411,8 @@ void Bfbc2WeaponView(PPCRegister& view, PPCRegister& fov) {
       const MovedView& entry = g_moved[(g_moved_next - i) % g_moved.size()];
       const Matrix& want = to_shown ? entry.shown : entry.raw;
       const Matrix& have = to_shown ? entry.raw : entry.shown;
-      if (SameTransform(want, current)) return;  // drawn through the right one already
-      if (SameTransform(have, current)) {
+      if (SameTransform(want, current) || CloseWeaponView(want, current)) return;  // drawn through the right one already
+      if (SameTransform(have, current) || CloseWeaponView(have, current)) {
         target = want;
         found = true;
       }
@@ -415,7 +439,12 @@ void Bfbc2WeaponView(PPCRegister& view, PPCRegister& fov) {
           found = true;
         }
       }
-      if (!found) return;  // a view that is neither
+      if (!found) {
+        static unsigned reports = 0;
+        if (reports++ < 8)
+          REXLOG_WARN("[SmoothView] first-person weapon view matched neither the shown nor the game camera");
+        return;  // a view that is neither
+      }
     }
   }
 
