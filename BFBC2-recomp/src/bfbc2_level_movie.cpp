@@ -175,7 +175,7 @@ std::string FriendlyFire(const std::string& level, bool hardcore) {
   if (level != g_damage_level) return {};
   const int percent = hardcore ? g_damage.hardcore : g_damage.normal;
   if (percent < 0) return {};
-  return percent ? std::to_string(percent) + "% (MAP)" : "OFF (MAP)";
+  return percent ? "YES (MAP)" : "NO (MAP)";
 }
 
 State Draw(ImDrawList* list, ImVec2 size, const std::string& level) {

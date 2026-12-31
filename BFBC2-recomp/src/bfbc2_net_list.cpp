@@ -93,6 +93,9 @@ bool ReadBeacon(std::string_view text, Match& m) {
         m.bots = count;
     }
     if (more.starts_with("sky=")) m.sky = Clean(more.substr(4), 12);
+    if (more == "hardcore" || more == "hardcore=1") m.hardcore = 1;
+    if (more == "hardcore=0") m.hardcore = 0;
+    if (more == "ff=1" || more == "ff=0") m.friendly_fire = more.back() - '0';
     if (more == "on=1") m.online = true;
     if (more == "lg=1") m.large = true;
     if (more.starts_with("hz=")) m.rate = RateOf(more.substr(3));
@@ -175,6 +178,8 @@ void AskBeacons(std::vector<Match>& list) {
     m.listed = same->listed;
     m.online = m.online || same->online;
     m.large = m.large || same->large;
+    if (m.hardcore < 0) m.hardcore = same->hardcore;
+    if (m.friendly_fire < 0) m.friendly_fire = same->friendly_fire;
     if (!m.rate) m.rate = same->rate;
     if (m.weapons.empty()) m.weapons = same->weapons, m.weapon_contents = same->weapon_contents;
     m.mode = same->mode;
@@ -324,6 +329,7 @@ void MatchList::Run(const std::vector<std::string>& added) {
       if (f.size() > 5) m.most = std::atoi(f[5].c_str());
       if (f.size() > 6) m.mode = Clean(f[6], 24);
       if (f.size() > 7 && f[7].starts_with("pc-")) m.rate = RateOf(f[7].substr(3));
+      if (f.size() > 9 && (f[9] == "1" || f[9] == "0")) m.hardcore = f[9][0] - '0';
       m.listed = true;
       m.lan = Private(m.address);
       m.online = !m.lan;
@@ -438,7 +444,14 @@ bool ReadLive(std::string_view text, Live& to) {
     s.map = MapOf(from["map"].text);
     s.map_name = Clean(from["mapName"].text, 32);
     s.mode = ModeOf(from["mode"].text);
-    s.hardcore = from["hardcore"].True(false);
+    const auto flag = [](const Json& v) {
+      if (v.kind == Json::kBool || v.kind == Json::kNumber) return int(v.number != 0);
+      if (v.text == "1" || v.text == "true") return 1;
+      if (v.text == "0" || v.text == "false") return 0;
+      return -1;
+    };
+    s.hardcore = flag(from["hardcore"]);
+    s.friendly_fire = flag(from["friendlyFire"]);
     s.open = from["joinable"].True(true);
     s.down = from["down"].True(false);
     s.players = from["players"].Int();

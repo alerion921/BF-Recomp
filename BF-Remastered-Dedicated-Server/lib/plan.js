@@ -65,6 +65,8 @@ function defaults() {
     master: '',
     destruction: 0,
     spotting: 0,
+    hardcore: false,
+    friendly_fire: 0,
     unlocks: 2,
     difficulty: 1,
     enemy_health: 100,
@@ -137,6 +139,8 @@ function limit(p) {
   if (out.xp !== 0) out.xp = Math.min(1000, Math.max(10, out.xp));
   out.where = Math.min(2, Math.max(0, atoi(out.where)));
   out.destruction = Math.min(2, Math.max(0, atoi(out.destruction)));
+  out.hardcore = !!out.hardcore;
+  out.friendly_fire = Math.min(2, Math.max(0, atoi(out.friendly_fire)));
   out.spotting = Math.min(2, Math.max(0, atoi(out.spotting)));
   out.unlocks = atoi(out.unlocks) === 1 ? 1 : 2;
   out.kicks = clamp(out.kicks, 0, 50, 0);
@@ -190,6 +194,8 @@ function loadFile(file, opts = {}) {
       case 'weapons': p.weapons = value; break;
       case 'master': p.master = value.slice(0, 120); break;
       case 'destruction': p.destruction = ruleOf(value); break;
+      case 'hardcore': p.hardcore = atoi(value) !== 0; break;
+      case 'friendly_fire': p.friendly_fire = ruleOf(value); break;
       case 'spotting': p.spotting = ruleOf(value); break;
       case 'unlocks': if (!hostFile) p.unlocks = ruleOf(value); break;
       case 'kicks': p.kicks = atoi(value); break;
@@ -226,6 +232,8 @@ function saveFile(file, plan) {
     `sky=${p.sky}`,
     `weapons=${p.weapons}`,
     `destruction=${RULE_TEXT[p.destruction]}`,
+    `hardcore=${p.hardcore ? 1 : 0}`,
+    `friendly_fire=${RULE_TEXT[p.friendly_fire]}`,
     `spotting=${RULE_TEXT[p.spotting]}`,
     `unlocks=${RULE_TEXT[p.unlocks]}`,
     `kicks=${p.kicks}`,

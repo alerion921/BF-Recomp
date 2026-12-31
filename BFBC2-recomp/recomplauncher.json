@@ -585,9 +585,8 @@
       "id": "mouse", "label": "Mouse and keyboard", "group": "Controls",
       "help": "Press F1 in game and open Controls to rebind infantry, vehicle, helicopter and UAV keys. Capture keeps the cursor in the game.",
       "choices": [
-        { "label": "On, capture mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "true" } },
-        { "label": "On, free mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "false" } },
-        { "label": "Controller only", "set": { "mnk_mode": "false", "mnk_capture_mouse": "false" } }
+        { "label": "Capture mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "true" } },
+        { "label": "Free mouse", "set": { "mnk_mode": "true", "mnk_capture_mouse": "false" } }
       ],
       "defaults": { "mnk_mode": "true", "mnk_capture_mouse": "true" }
     },
@@ -599,7 +598,7 @@
         { "label": "Toggle", "set": { "bfbc2_hold_to_aim": "false" } }
       ],
       "defaults": { "bfbc2_hold_to_aim": "true" },
-      "when": { "mnk_mode": "true", "mnk_raw_aim": "true", "bfbc2_native_keys": "true" }
+      "when": { "mnk_raw_aim": "true", "bfbc2_native_keys": "true" }
     },
     {
       "id": "bfbc2_hold_to_crouch", "label": "Hold to crouch", "group": "Controls",
@@ -609,7 +608,7 @@
         { "label": "Toggle", "set": { "bfbc2_hold_to_crouch": "false" } }
       ],
       "defaults": { "bfbc2_hold_to_crouch": "true" },
-      "when": { "mnk_mode": "true", "mnk_raw_aim": "true", "bfbc2_native_keys": "true" }
+      "when": { "mnk_raw_aim": "true", "bfbc2_native_keys": "true" }
     },
     {
       "id": "bfbc2_native_keys", "label": "Infantry input", "group": "Controls",
@@ -619,7 +618,7 @@
         { "label": "Keyboard pad", "set": { "bfbc2_native_keys": "false" } }
       ],
       "defaults": { "bfbc2_native_keys": "true" },
-      "when": { "mnk_mode": "true", "mnk_raw_aim": "true" }
+      "when": { "mnk_raw_aim": "true" }
     },
     {
       "id": "raw_aim", "label": "1:1 infantry mouse aim", "group": "Controls",
@@ -628,22 +627,20 @@
         { "label": "On", "set": { "mnk_raw_aim": "true" } },
         { "label": "Off", "set": { "mnk_raw_aim": "false" } }
       ],
-      "defaults": { "mnk_raw_aim": "true" },
-      "when": { "mnk_mode": "true" }
+      "defaults": { "mnk_raw_aim": "true" }
     },
     {
       "id": "sensitivity", "label": "Mouse sensitivity", "group": "Controls",
       "help": "With 1:1 infantry aim, 1.0 turns the view by 0.07 degrees per mouse count before zoom.",
       "slider": { "key": "mnk_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
-      "defaults": { "mnk_sensitivity": "1.0" },
-      "when": { "mnk_mode": "true" }
+      "defaults": { "mnk_sensitivity": "1.0" }
     },
     {
       "id": "ads_sensitivity", "label": "Mouse sensitivity when aiming", "group": "Controls",
       "help": "The same scale as the mouse sensitivity. Used when the game's option \"Same sensitivity when aiming\" is off.",
       "slider": { "key": "mnk_ads_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
       "defaults": { "mnk_ads_sensitivity": "1.0" },
-      "when": { "mnk_mode": "true", "mnk_raw_aim": "true" }
+      "when": { "mnk_raw_aim": "true" }
     },
     {
       "id": "invert_y", "label": "Invert mouse Y", "group": "Controls",
@@ -652,8 +649,7 @@
         { "label": "Off", "set": { "mnk_invert_y": "false" } },
         { "label": "On", "set": { "mnk_invert_y": "true" } }
       ],
-      "defaults": { "mnk_invert_y": "false" },
-      "when": { "mnk_mode": "true" }
+      "defaults": { "mnk_invert_y": "false" }
     },
     {
       "id": "bfbc2_vehicle_mnk", "label": "Vehicle input", "group": "Controls",
@@ -662,15 +658,14 @@
         { "label": "Native keys", "set": { "bfbc2_vehicle_mnk": "true" } },
         { "label": "Keyboard pad", "set": { "bfbc2_vehicle_mnk": "false" } }
       ],
-      "defaults": { "bfbc2_vehicle_mnk": "true" },
-      "when": { "mnk_mode": "true" }
+      "defaults": { "bfbc2_vehicle_mnk": "true" }
     },
     {
       "id": "bfbc2_vehicle_mouse_sensitivity", "label": "Vehicle mouse speed", "group": "Controls",
       "help": "Adjusts turret and helicopter response independently of infantry aim.",
       "slider": { "key": "bfbc2_vehicle_mouse_sensitivity", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
       "defaults": { "bfbc2_vehicle_mouse_sensitivity": "1.0" },
-      "when": { "mnk_mode": "true", "bfbc2_vehicle_mnk": "true" }
+      "when": { "bfbc2_vehicle_mnk": "true" }
     },
     {
       "id": "bfbc2_vehicle_invert_y", "label": "Invert vehicle mouse Y", "group": "Controls",
@@ -680,7 +675,7 @@
         { "label": "On", "set": { "bfbc2_vehicle_invert_y": "true" } }
       ],
       "defaults": { "bfbc2_vehicle_invert_y": "false" },
-      "when": { "mnk_mode": "true", "bfbc2_vehicle_mnk": "true" }
+      "when": { "bfbc2_vehicle_mnk": "true" }
     }
   ],
   "actions": [

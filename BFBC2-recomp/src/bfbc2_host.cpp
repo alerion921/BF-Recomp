@@ -274,6 +274,8 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "sky") p.sky = value;
     else if (key == "weapons") p.weapons = value;
     else if (key == "master") p.master = value.substr(0, 120);
+    else if (key == "hardcore") p.hardcore = number != 0;
+    else if (key == "friendly_fire") p.friendly_fire = RuleOf(value);
     else if (key == "destruction") p.destruction = RuleOf(value);
     else if (key == "spotting") p.spotting = RuleOf(value);
     // A dedicated server receives the active session's rule in plan.txt.
@@ -309,6 +311,7 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
       << "\nplayers=" << p.players << "\nstart=" << p.start << "\ntickets=" << p.tickets << "\nrate=" << p.rate
       << "\nxp=" << p.xp
       << "\nsky=" << p.sky << "\nweapons=" << p.weapons << "\ndestruction=" << RuleText(p.destruction) << "\nspotting=" << RuleText(p.spotting)
+      << "\nhardcore=" << int(p.hardcore) << "\nfriendly_fire=" << RuleText(p.friendly_fire)
       << "\nunlocks=" << RuleText(p.unlocks) << "\nkicks=" << p.kicks
       << "\ndifficulty=" << p.difficulty << "\nenemy_health=" << p.enemy_health
       << "\nbots=" << p.bots << "\nbot_skill=" << p.bot_skill << "\ninfantry_only=" << int(p.infantry_only) << '\n';
@@ -344,6 +347,7 @@ std::vector<std::string> Directives(const Plan& p) {
   const auto rule = [&out](const char* name, Rule r) {
     if (r != Rule::kGame) out.push_back(std::string(name) + (r == Rule::kOn ? " true" : " false"));
   };
+  rule("Server.IsHardcore", p.hardcore ? Rule::kOn : Rule::kOff);
   rule("Server.IsDestructionEnabled", p.destruction);
   rule("Server.IsSpotWhenZoomedEnabled", p.spotting);
   rule("Server.UnrestrictedUnlocks", p.unlocks);
@@ -379,6 +383,8 @@ void Publish(const Plan& p) {
   hosting.roster_bots = hosting.roster_people = hosting.engine_slots = 0;
   hosting.bots = Onslaught(p) ? 0 : p.bots;
   hosting.bot_skill = p.bot_skill;
+  hosting.hardcore = p.hardcore;
+  hosting.friendly_fire = int(p.friendly_fire);
   hosting.infantry_only = p.infantry_only;
   std::snprintf(hosting.folder, sizeof(hosting.folder), "%s", Utf8(install::GetLayout().root).c_str());
   const auto progress = ServerMode() ? ServerFolder() / "progression.txt" : install::GetLayout().root / "progression.txt";

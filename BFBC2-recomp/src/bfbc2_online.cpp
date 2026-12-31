@@ -456,6 +456,7 @@ void SetRules(PPCContext& ctx, uint8_t* base, const host::Plan& plan) {
   set("Network.MaxClientCount", kIntType, uint32_t(host::PlayersOf(plan)));
   set("Server.PlayerCountNeededForMultiplayer", kIntType, uint32_t(plan.start));
   if (plan.rate) set("Server.OutgoingFrequency", kFloatType, std::bit_cast<uint32_t>(float(plan.rate)));
+  set("Server.IsHardcore", kBoolType, plan.hardcore);
   rule("Server.IsDestructionEnabled", plan.destruction);
   rule("Server.IsSpotWhenZoomedEnabled", plan.spotting);
   rule("Server.UnrestrictedUnlocks", plan.unlocks);
@@ -1318,6 +1319,9 @@ void OnlineMode::StartServices(const host::Plan& plan) {
         const int bots = std::clamp(hosting.roster_bots.load(), 0, max - humans);
         std::string reply = "BBC2!" + name + "|" + map_now() + "|" + std::to_string(port) + "|" +
                             std::to_string(humans) + "|" + std::to_string(max) + "|bots=" + std::to_string(bots);
+        reply += hosting.hardcore.load() ? "|hardcore" : "|hardcore=0";
+        const int fire = hosting.friendly_fire.load();
+        if (fire != int(host::Rule::kGame)) reply += fire == int(host::Rule::kOn) ? "|ff=1" : "|ff=0";
         if (sky != "map") reply += "|sky=" + sky;
         if (weapons != "maps") reply += "|w=" + weapons;
         if (!contents.empty()) reply += "|wc=" + contents;
@@ -1339,7 +1343,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
   }
   // Who joins has to run at the same rate, also when the beacon does not reach him.
   const std::string version = plan.rate > 30 ? "pc-" + std::to_string(plan.rate) + "hz" : "pc";
-  master_ = std::thread([this, master, port, max, map_now, version] {
+  master_ = std::thread([this, master, port, max, map_now, version, hardcore = plan.hardcore] {
     bool listed = false, first = true;
     auto next = Clock::now() + std::chrono::seconds(5);
     while (!stop_ && !services_stop_) {
@@ -1347,7 +1351,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
         next = Clock::now() + std::chrono::seconds(30);
         std::string body;
         const bool ok = HttpGet(master + "?a=announce&game=bfbc2&port=" + std::to_string(port) + "&max=" + std::to_string(max) +
-                                    "&mode=" + ModeName(map_now()) + "&v=" + version, body);
+                                    "&mode=" + ModeName(map_now()) + "&v=" + version + "&hardcore=" + (hardcore ? "1" : "0"), body);
         const bool now_listed = ok && body.find("\"listed\":true") != std::string::npos;
         // "local" is left out when it was asked a moment ago.
         const bool outside = now_listed && (body.find("\"local\":false") != std::string::npos ||

@@ -182,7 +182,7 @@ void PcPages::ReadPlan() {
 
 void PcPages::Open(Page page) {
   if (page == page_) return;
-  if (page == Page::kHost) host_tab_ = page_ == Page::kMasters ? HostTab::kRules : HostTab::kQuick;
+  if (page == Page::kHost) host_tab_ = page_ == Page::kMasters ? HostTab::kNetwork : HostTab::kQuick;
   pending_match_.reset();
   page_ = page;
   leaving_ = 0;
@@ -213,7 +213,7 @@ void PcPages::Open(Page page) {
       port_text_ = std::to_string(plan_.port);
       // A DLC that is gone takes its weapons with it.
       if (!preparing_match_.valid() && !armory::Available(plan_.weapons)) plan_.weapons = "maps";
-      form_.Reset(host_tab_ == HostTab::kRules ? "master" : "where_runs");
+      form_.Reset(host_tab_ == HostTab::kNetwork ? "master" : "where_runs");
       break;
     case Page::kPlayers:
       form_.Reset("roster");
@@ -380,7 +380,7 @@ bool PcPages::CheckCapacity(int slots) {
 }
 
 void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate, const std::string& weapons,
-                        const std::string& weapon_contents) {
+                        const std::string& weapon_contents, int hardcore, int friendly_fire) {
   // A map of a pack that is not installed here: the game would wait for files that do not come.
   const auto& levels = online_.private_levels();
   const bool own = map.starts_with("MP_") || map.starts_with("NAM_") || map.starts_with("ONS_") || map.starts_with("BC1_") || map.find('_') == std::string::npos;
@@ -397,6 +397,8 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
   admin::Leave();
   join_server_.clear();
   join_rate_ = rate;
+  join_hardcore_ = hardcore;
+  join_friendly_fire_ = friendly_fire;
   join_address_ = address + ":" + std::to_string(port);
   join_map_ = map;
   join_sky_ = sky;
@@ -430,6 +432,11 @@ void PcPages::Update(bool in_menu, bool dialog) {
   if (!friends_read_) {
     friends_.Load(install::GetLayout().root / "friends.txt");
     friends_read_ = true;
+  }
+  if (phase == 2) rules_entered_ = true;
+  if (in_menu && phase != 2 && (rules_entered_ || now - joined_at_ > 30)) {
+    bridge.joined_hardcore = bridge.joined_friendly_fire = -1;
+    rules_entered_ = false;
   }
   host::UpdateSky(phase == 2, in_menu);
   host::UpdateRate(phase == 2, in_menu);
@@ -610,6 +617,8 @@ void PcPages::Update(bool in_menu, bool dialog) {
       }
       host::WantSky(join_sky_);
       host::WantRate(join_rate_);
+      bridge.joined_hardcore = join_hardcore_;
+      bridge.joined_friendly_fire = join_friendly_fire_;
       playing_on_.clear();
       join_address_.clear();
       joined_at_ = now;
@@ -635,6 +644,9 @@ void PcPages::Update(bool in_menu, bool dialog) {
     }
     return;
   }
+  const auto* live = live_.Find(join_server_);
+  bridge.joined_hardcore = live ? live->hardcore : -1;
+  bridge.joined_friendly_fire = live ? live->friendly_fire : -1;
   bridge.browse_join = int(found - servers.begin()) + 1;
   playing_on_ = found->name;
   joined_at_ = now;
@@ -816,7 +828,7 @@ void PcPages::DrawLivePanel(const Shown& c, float x, float top, float w, const n
   (void)c.Picture(Picture(s.map), in, y, kPicture, 116);
   const float rx = in + kPicture + 14, rw = iw - kPicture - 14;
   c.Fit(rx, y - 2, rw, Upper(s.map_name), 22, c.orange);
-  c.Fit(rx, y + 26, rw, s.mode + (s.hardcore ? ", hardcore" : "") + (s.map.starts_with("NAM_") ? ", Vietnam" : ""), 17, c.white);
+  c.Fit(rx, y + 26, rw, s.mode + (s.hardcore == 1 ? ", hardcore" : "") + (s.map.starts_with("NAM_") ? ", Vietnam" : ""), 17, c.white);
   std::string round = s.rounds > 1 ? "Round " + std::to_string(s.round) + " of " + std::to_string(s.rounds) : s.rounds == 1 ? "One round" : "";
   if (s.seconds >= 0) round += (round.empty() ? "" : ", ") + Clock(s.seconds) + " played";
   c.Fit(rx, y + 49, rw, round, 15, c.grey);
@@ -1213,7 +1225,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
     if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
     else if (CheckCapacity(host::kMaxSlots))
-      JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
+      JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents, m.hardcore, m.friendly_fire);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -1268,9 +1280,9 @@ void PcPages::DrawHost(const Shown& c) {
   }
   constexpr float x = kLeft, w = 520, kRow = 38, kPlate = 35, kText = 16;
   const host::ServerState& server = host::Server();
-  constexpr const char* tabs[] = {"Quick setup", "Rules & server", "Progression", "Player history"};
-  constexpr float tab_width = (kFull - 18) / 4;
-  for (int i = 0; i < 4; ++i) {
+  constexpr const char* tabs[] = {"Quick setup", "Rules", "Network", "Progression", "Player history"};
+  constexpr float tab_width = (kFull - 24) / 5;
+  for (int i = 0; i < 5; ++i) {
     const float tx = x + i * (tab_width + 6);
     if (form_.Button("hosttab" + std::to_string(i), tx, 122, tab_width, tabs[i], false, 'c', 36)) {
       host_tab_ = HostTab(i);
@@ -1377,11 +1389,20 @@ void PcPages::DrawHost(const Shown& c) {
       constexpr const char* kRules[] = {"Game's own", "On", "Off"};
       if (const int by = value(id, name, kRules[int(r)])) r = static_cast<host::Rule>((int(r) + by + 3) % 3);
     };
+    if (value("hardcore", "Hardcore", p.hardcore ? "On" : "Off")) p.hardcore = !p.hardcore;
+    rule("friendly_fire", "Friendly fire", p.friendly_fire);
     rule("destruction", "Destruction", p.destruction);
     rule("spotting", "Spotting while aiming", p.spotting);
     if (value("infantry_rule", "Infantry only", p.infantry_only ? "On" : "Off")) p.infantry_only = !p.infantry_only;
     if (const int by = value("kicks", "Kick after team kills", p.kicks ? std::to_string(p.kicks) : "Game's own")) p.kicks = StepOf({0, 2, 3, 5, 10, 20}, p.kicks, by);
-    y += 6;
+    c.s.WriteWrapped(x, y + 12, w,
+                     p.friendly_fire == host::Rule::kGame
+                         ? "Friendly fire follows each map's setting for normal or Hardcore play."
+                         : p.friendly_fire == host::Rule::kOn
+                               ? "Teammates take full friendly fire damage on every map."
+                               : "Friendly fire is disabled on every map, including in Hardcore.",
+                     16, c.grey);
+  } else if (host_tab_ == HostTab::kNetwork) {
     heading("NETWORK");
     if (const int by = value("rate", "Updates a second", p.rate > 30 ? "60 (experimental)" : p.rate ? std::to_string(p.rate) : "Game's own")) p.rate = StepOf({0, 10, 15, 20, 30, 60}, p.rate, by);
     if (form_.Text("port", x, y + 6, w, "UDP port", port_text_, 5, "19567", Digit)) {
@@ -1523,7 +1544,8 @@ void PcPages::DrawHost(const Shown& c) {
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
       if (CheckCapacity(host::kMaxSlots))
-        JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
+        JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons, {},
+                  int(server.plan.hardcore), server.plan.friendly_fire == host::Rule::kGame ? -1 : int(server.plan.friendly_fire == host::Rule::kOn));
     }
     if (form_.Button("stop", mx + half + 8, y, half, "Stop your server", false, 'c', 40)) {
       host::StopServer();
@@ -1542,14 +1564,14 @@ void PcPages::DrawHost(const Shown& c) {
     } else {
       const std::string master = host::MasterUrl();
       Question("Add it to the master server?",
-               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Choose a master server in Rules & server before listing.")
+               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Choose a master server in Network before listing.")
                                                                              : "Yes: everybody who uses " + host::MasterName(master) + " sees yours.") +
                    " No: others add your address to their list.",
                {"Yes", "No", "Cancel"}, [this, master](int button) {
                  if (button == 2) return;
                  if (button == 0 && master.empty()) {
                    Note("Choose a master server first, or add one with Edit.", true);
-                   host_tab_ = HostTab::kRules;
+                   host_tab_ = HostTab::kNetwork;
                    form_.Choose(masters_.empty() ? "masters" : "master");
                    return;
                  }
@@ -1557,7 +1579,7 @@ void PcPages::DrawHost(const Shown& c) {
                });
     }
   }
-  if (!port_good) c.Fit(mx, y + 41, mw, "Set a UDP port from 1024 to 65535 in Rules & server.", 14, c.red);
+  if (!port_good) c.Fit(mx, y + 41, mw, "Set a UDP port from 1024 to 65535 in Network.", 14, c.red);
   const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_C, "C", "CLEAR MAPS", !p.maps.empty()},
                               {ImGuiKey_Escape, "ESC", "BACK"}});
   if (key == 1) p.maps.clear();

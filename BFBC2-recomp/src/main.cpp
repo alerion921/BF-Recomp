@@ -465,6 +465,12 @@ void SettleInstallation() {
   install::SetLayout(layout);
   if (bfbc2::host::ServerMode()) return;
   bfbc2::standard::Apply();
+  // Older controller-only profiles also switched off mouse capture.
+  // Restore that pair together, preserving intentional free-pointer settings.
+  if (!rex::cvar::Query<bool>("mnk_mode")) {
+    (void)REX_SETTINGS().SetText(rex::SettingLayer::kRuntime, "bfbc2.mnk_capture_mouse", "true");
+  }
+  Lock("hid.mnk_mode", "true");
   if (REXCVAR_GET(bfbc2_reflections) == "fine") rex::cvar::SetFlagByName("bfbc2_reflections", "game");  // there for one day
 
   const std::string name = REXCVAR_GET(user_profile_name);

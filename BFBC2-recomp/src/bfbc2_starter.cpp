@@ -49,6 +49,7 @@
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_text.h"
 #include "bfbc2_menu_stage.h"
+#include "bfbc2_menu_pointer.h"
 #include "bfbc2_ui_bridge.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -1083,6 +1084,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       ImGui_ImplWin32_NewFrame();
       ImGui::NewFrame();
       page.Draw(io, window);
+      // The Win32 backend handles non-client resize cursors and native dialogs.
+      if (GetForegroundWindow() == window && ImGui::IsMousePosValid(&io.MousePos)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        bfbc2::DrawMenuPointer(io);
+      }
       ImGui::Render();
       constexpr float black[4] = {0, 0, 0, 1};
       g_screen.context->OMSetRenderTargets(1, &g_screen.target, nullptr);

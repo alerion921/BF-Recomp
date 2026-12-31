@@ -113,7 +113,7 @@ class PcPages {
   void Back();
   bool CheckCapacity(int slots);
   void JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate,
-                 const std::string& weapons, const std::string& weapon_contents = {});
+                 const std::string& weapons, const std::string& weapon_contents = {}, int hardcore = -1, int friendly_fire = -1);
   void JoinPsRestored(const std::string& server);
   std::string MapName(const std::string& id) const;
   std::string RotationName(const std::string& id) const;
@@ -159,7 +159,8 @@ class PcPages {
   double asked_ = -100;
   // What is joined: first the game's pages behind have to close.
   std::string join_server_, join_address_, join_map_, join_sky_, join_name_, join_weapons_, join_contents_;
-  int join_rate_ = 0;
+  int join_rate_ = 0, join_hardcore_ = -1, join_friendly_fire_ = -1;
+  bool rules_entered_ = false;
   double join_at_ = 0, joined_at_ = -100, browser_at_ = -100;
   std::string playing_on_;
   // A server that was chosen: not in its match yet, and whether its map began to load.
@@ -174,7 +175,7 @@ class PcPages {
   bool plan_read_ = false;
   std::string port_text_;
   int map_row_ = 0, map_kind_ = 0, map_game_ = 0, map_size_ = 0;
-  enum class HostTab { kQuick, kRules, kProgress, kHistory };
+  enum class HostTab { kQuick, kRules, kNetwork, kProgress, kHistory };
   HostTab host_tab_ = HostTab::kQuick;
   bool history_dedicated_ = false;
   std::vector<host::RankedPlayer> history_;

@@ -39,7 +39,6 @@ enum ControlId {
   kMonitorCombo,
   kVsyncCheck,
   kInputBackendCombo,
-  kMnkCheck,
   kCaptureMouseCheck,
   kAudioBufferCombo,
   kLaunchModeCombo,
@@ -167,10 +166,6 @@ constexpr wchar_t kAudioBufferTooltip[] =
     L"latency but are more likely to crackle or underrun; larger buffers are "
     L"more stable but add latency. Auto lets the audio driver choose. "
     L"Changing this requires restarting the game.";
-constexpr wchar_t kMnkTooltip[] =
-    L"Maps keyboard and mouse input to a virtual Xbox 360 controller. This "
-    L"port does not use the original PC game's input backend. It can also be "
-    L"changed from the in-game Escape menu.";
 constexpr wchar_t kCaptureMouseTooltip[] =
     L"Uses relative mouse input for camera control and keeps the pointer in "
     L"the game while playing. Capture releases when the game loses focus or "
@@ -651,19 +646,12 @@ private:
     AddSettingTooltip(audio_buffer_label, audio_buffer_combo_,
                       kAudioBufferTooltip);
 
-    mnk_check_ = AddPageControl(
-        LauncherPage::kInputAudio, L"BUTTON", L"Enable mouse and keyboard",
-        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 52, 254, 300, 26, kMnkCheck);
-    SendMessageW(mnk_check_, BM_SETCHECK,
-                 settings_.mnk_mode ? BST_CHECKED : BST_UNCHECKED, 0);
-    AddTooltip(mnk_check_, kMnkTooltip);
     capture_mouse_check_ = AddPageControl(
         LauncherPage::kInputAudio, L"BUTTON", L"Capture mouse while playing",
-        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 52, 298, 300, 26,
+        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 52, 254, 300, 26,
         kCaptureMouseCheck);
     SendMessageW(capture_mouse_check_, BM_SETCHECK,
                  settings_.mnk_capture_mouse ? BST_CHECKED : BST_UNCHECKED, 0);
-    EnableWindow(capture_mouse_check_, settings_.mnk_mode);
     AddTooltip(capture_mouse_check_, kCaptureMouseTooltip);
 
     AddPageLabel(
@@ -797,8 +785,6 @@ private:
         SendMessageW(vsync_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     settings.input_backend = kInputBackendChoices[input_backend].value;
     settings.audio_device_sample_frames = kAudioBufferValues[audio];
-    settings.mnk_mode =
-        SendMessageW(mnk_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     settings.mnk_capture_mouse =
         SendMessageW(capture_mouse_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     return bfbc2::ValidateLauncherSettings(settings, true, error);
@@ -960,15 +946,6 @@ private:
         BrowseForGameData();
         return 0;
       }
-      if (id == kMnkCheck && notification == BN_CLICKED) {
-        const bool enabled =
-            SendMessageW(mnk_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        EnableWindow(capture_mouse_check_, enabled);
-        if (!enabled) {
-          SendMessageW(capture_mouse_check_, BM_SETCHECK, BST_UNCHECKED, 0);
-        }
-        return 0;
-      }
       if ((id == kLaunchModeCombo || id == kCampaignLevelCombo) &&
           notification == CBN_SELCHANGE) {
         UpdateDeveloperControlState();
@@ -1021,7 +998,6 @@ private:
   HWND monitor_combo_ = nullptr;
   HWND vsync_check_ = nullptr;
   HWND input_backend_combo_ = nullptr;
-  HWND mnk_check_ = nullptr;
   HWND capture_mouse_check_ = nullptr;
   HWND audio_buffer_combo_ = nullptr;
   HWND launch_mode_combo_ = nullptr;

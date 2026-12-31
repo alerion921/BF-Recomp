@@ -165,6 +165,8 @@ struct UiBridge {
     std::atomic<int> roster_bots{0}, roster_people{0}, engine_slots{0};
     std::atomic<int> bots{0};               // computer players fill each side up to so many (bfbc2_bots.cpp)
     std::atomic<int> bot_skill{1};          // 0 to 3
+    std::atomic<bool> hardcore{false};
+    std::atomic<int> friendly_fire{0};  // host::Rule
     std::atomic<bool> infantry_only{false}; // no vehicles in this match
     char folder[1024]{};                    // Games\bfbc2, UTF-8: their walking maps are kept there
     char progression[1024]{};               // where hosted rank and XP are kept, UTF-8
@@ -491,6 +493,8 @@ struct UiBridge {
   std::atomic<bool> is_host{false};      // can open admin UI. Ownership is checked separately.
   // The match that is played is a player's: hosted here, or joined from the list of them. Never on PS Restored.
   std::atomic<bool> players_match{false};
+  // Browser rules for this join only. The loading movie may omit either.
+  std::atomic<int> joined_hardcore{-1}, joined_friendly_fire{-1};
   std::atomic<bool> admin_asked{false};  // with players_asked: for the host's page
   std::atomic<bool> loadout_asked{false};  // the in-game menu asks for the kit page
 };

@@ -24,6 +24,7 @@ struct Match {
   bool listed = false;                              // on the master server's list
   bool large = false;                               // boots the 64-slot layout
   std::string added;                                // as the player typed it: "1.2.3.4", "play.example.com:19567"
+  int hardcore = -1, friendly_fire = -1;  // -1 when omitted by the host
   int bots = -1;  // Older hosts only report human connections.
   std::string Population() const {
     if (players < 0 || most <= 0) return "?";
@@ -79,7 +80,8 @@ struct Soldier {
 };
 struct LiveServer {
   std::string id, name, map, map_name, mode;  // map: its level folder, as MP_006CQ; mode: "Conquest"
-  bool hardcore = false, open = true, down = false;
+  int hardcore = -1, friendly_fire = -1;
+  bool open = true, down = false;
   int players = 0, most = 0, seconds = -1, round = 0, rounds = 0;  // seconds: played of this round
   std::vector<int> tickets;                   // of team 1, team 2 ...
   std::vector<Soldier> soldiers;

@@ -256,7 +256,6 @@ void OptionsScreen::Fixed(const char* label, const char* hint, std::vector<std::
 
 void OptionsScreen::BuildControls() {
   Header("Mouse");
-  Toggle("mnk_mode", "Keyboard and mouse", "Off: the game is played with a controller only.");
   Slider("mnk_sensitivity", "Mouse sensitivity", "How far the soldier turns for a movement of the mouse.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
   Toggle("mnk_ads_linked", "Same sensitivity when aiming",
@@ -682,8 +681,6 @@ void OptionsScreen::Set(const Row& row, const std::string& value) {
   if (key == "mnk_ads_linked" && value == "false") {
     store_.Apply("mnk_ads_sensitivity", Format("%.4f", rex::cvar::Query<double>("mnk_sensitivity")));
   }
-  if (key == "mnk_mode" && value == "false") store_.Apply("mnk_capture_mouse", "false");
-  if (key == "mnk_mode" && value == "true") store_.Apply("mnk_capture_mouse", "true");
   stale_ = true;
 }
 

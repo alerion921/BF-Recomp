@@ -42,6 +42,7 @@
 #include <rex/types.h>
 
 #include "bfbc2_settings_access.h"
+#include "bfbc2_host.h"
 #include "bfbc2_progression.h"
 #include "bfbc2_ui_bridge.h"
 
@@ -268,6 +269,28 @@ void SetTickets(uint32_t counter) {
 }
 
 }  // namespace
+
+// The server reads LevelData +520 (normal) or +536 (hardcore) for
+// same-team damage. Override the returned scale without mutating the map.
+static void HostedFriendlyDamage(PPCContext& ctx) {
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (!bridge || !bridge->hosting.on.load()) return;
+  const auto rule = static_cast<bfbc2::host::Rule>(bridge->hosting.friendly_fire.load());
+  if (rule == bfbc2::host::Rule::kOn) ctx.f1.f64 = 1.0;
+  if (rule == bfbc2::host::Rule::kOff) ctx.f1.f64 = 0.0;
+}
+
+REX_EXTERN(__imp__sub_82C0E4B0);
+REX_HOOK_RAW(sub_82C0E4B0) {
+  __imp__sub_82C0E4B0(ctx, base);
+  HostedFriendlyDamage(ctx);
+}
+
+REX_EXTERN(__imp__sub_82C0E4C0);
+REX_HOOK_RAW(sub_82C0E4C0) {
+  __imp__sub_82C0E4C0(ctx, base);
+  HostedFriendlyDamage(ctx);
+}
 
 REX_EXTERN(__imp__sub_82C035E8);
 REX_HOOK_RAW(sub_82C035E8) {

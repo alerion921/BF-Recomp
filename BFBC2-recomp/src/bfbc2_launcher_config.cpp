@@ -235,6 +235,8 @@ bool LoadLauncherSettings(const std::filesystem::path& config_path,
     return false;
   }
 
+  if (!settings.mnk_mode) settings.mnk_capture_mouse = true;
+  settings.mnk_mode = true;
   settings.game_data_root = game_data_root;
   settings.resolution_scale = static_cast<int>(resolution_scale);
   settings.anisotropic_override = static_cast<int>(anisotropic_override);
@@ -303,8 +305,8 @@ bool ValidateLauncherSettings(const LauncherSettings& settings,
     error = "Unsupported audio buffer size.";
     return false;
   }
-  if (!settings.mnk_mode && settings.mnk_capture_mouse) {
-    error = "Mouse capture cannot be enabled while mouse and keyboard input is disabled.";
+  if (!settings.mnk_mode) {
+    error = "Keyboard and mouse input must be enabled.";
     return false;
   }
   return true;

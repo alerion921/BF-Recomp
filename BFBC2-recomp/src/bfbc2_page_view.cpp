@@ -859,11 +859,14 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
       s.Box(left, row, 306, 25, s.Color(255, 255, 255, 14));
       c.Fit(left + 7, row + 4, 152, Field(*rules, 1 + i * 2), 15, c.grey);
       auto value = Field(*rules, 2 + i * 2);
-      if (i == 1 && value == "NOT REPORTED" && cover && Field(*rules, 2) != "NOT REPORTED") {
-        const auto fallback = level_movie::FriendlyFire(Field(*cover, 2), Field(*rules, 2) == "ON");
-        if (!fallback.empty()) value = fallback;
+      if (i == 0 && value == "NOT REPORTED") value = "NO (DEFAULT)";
+      if (i == 1 && value == "NOT REPORTED") {
+        const bool hardcore = Field(*rules, 2) == "YES";
+        if (cover) value = level_movie::FriendlyFire(Field(*cover, 2), hardcore);
+        if (value.empty() || value == "NOT REPORTED") value = hardcore ? "YES (DEFAULT)" : "NO (DEFAULT)";
       }
-      c.Fit(left + 162, row + 4, 136, Upper(FieldText(value)), 15, value == "ON" ? c.orange : c.white, 'r');
+      const bool enabled = value == "ON" || value == "YES" || value.starts_with("YES (");
+      c.Fit(left + 162, row + 4, 136, Upper(FieldText(value)), 15, enabled ? c.orange : c.white, 'r');
     }
   }
   if (!unlocks.empty()) {
