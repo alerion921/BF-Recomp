@@ -13,6 +13,7 @@
 #include <rex/app/app.h>
 #include <rex/cvar.h>
 #include <rex/input_keys.h>
+#include <rex/hid/input_system.h>
 #include <rex/ui/ui_system.h>
 #include <rex/gpu/graphics_system.h>
 #include <utility>
@@ -242,6 +243,12 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
       GetUiBridge().admin_asked = true;
       GetUiBridge().request_players = true;
       break;
+    case PauseMenu::Choice::kPlayers:
+      GetUiBridge().request_players = true;
+      break;
+    case PauseMenu::Choice::kLoadout:
+      GetUiBridge().loadout_asked = true;
+      break;
     default: break;
   }
   GetUiBridge().covered = (start_.visible() || pause_.visible() || pc_.up()) && !dialog;
@@ -400,6 +407,23 @@ void RuntimeSettingsDialog::DrawFrameRate(ImGuiIO& io) {
   fps_.Draw(io, detail, gpu->GetFrameStats().frame_count);
 }
 
+// kHidden still supplies absolute coordinates. Leave the system cursor to
+// the OS and SDK overlays whenever they take the pointer back.
+static void DrawMenuPointer(const ImGuiIO& io, bool exclusive) {
+  auto* input = REX_INPUT();
+  if (!input || (!exclusive && input->GetPointerModeToApply() != rex::PointerMode::kHidden) ||
+      !ImGui::IsMousePosValid(&io.MousePos)) return;
+  const float scale = .5f * std::clamp(std::min(io.DisplaySize.x / 1280.f, io.DisplaySize.y / 720.f), 0.85f, 3.f);
+  auto* draw = ImGui::GetForegroundDrawList();
+  const auto p = [&](float x, float y) {
+    return ImVec2(io.MousePos.x + x * scale, io.MousePos.y + y * scale);
+  };
+  const ImVec2 arrow[]{p(0,0), p(15,13), p(8,13), p(12,21), p(8,23), p(4,15), p(0,20)};
+  draw->AddPolyline(arrow, 7, IM_COL32(12, 10, 8, 235), ImDrawFlags_Closed, 3.2f * scale);
+  draw->AddConcavePolyFilled(arrow, 7, IM_COL32(255, 144, 12, 255));
+  draw->AddTriangleFilled(p(1,2), p(11,11), p(4,10), IM_COL32(255, 212, 112, 255));
+}
+
 bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
   const bool keys_free = !view_.capturing() && !screen_.capturing();
   if (const std::string key = keys_free ? PressedKeyName(false) : std::string(); !key.empty()) {
@@ -417,6 +441,7 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
   DrawStart(io);
   if (view_.visible()) view_.Draw(io, true);
   DrawScreen(io);
+  if (ui_.IsFocused() && !ui_.IsAnyOverlayVisible()) DrawMenuPointer(io, visible());
   HoldClosingKey();
   return true;
 }

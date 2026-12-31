@@ -7,6 +7,12 @@ address = 0x82CCE3F0
 name = "Bfbc2MouseLook"
 registers = ["f12", "f31", "r30"]
 
+# The start of the same function, with its two arguments in place: no slowing over, pull to or snap on a soldier.
+[[midasm_hook]]
+address = 0x82CCE09C
+name = "Bfbc2NoAimAssist"
+registers = ["r30", "r29"]
+
 # Base Game.xex input mapper sub_82D288E8. Capture r3 after each mapping
 # lookup and before the analog / digital readers consume it. At loop exit
 # the mapper and input state are still in r27 and r28.

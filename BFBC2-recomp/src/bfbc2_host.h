@@ -1,4 +1,5 @@
 #pragma once
+#include "bfbc2_capacity.h"
 
 // A match of one's own: what the host page (bfbc2_pc_pages.cpp) sets, and the dedicated server that runs beside the
 // game. That server is this same program without a picture, sound and player (--bfbc2.server=true; the game's side of
@@ -34,6 +35,7 @@ struct Plan {
   int kicks = 0;                   // team kills until a kick, 0: the game's
   int bots = 8;                    // computer players fill each side up to so many, 0: none; not in Onslaught
   int bot_skill = 1;               // easy, normal, hard, expert
+  bool infantry_only = false;      // no vehicles: nobody enters one, bots stay on foot
 };
 
 // The light that a match has for everybody with this program: the game itself has no setting for the time of day.
@@ -66,7 +68,10 @@ std::vector<std::string> Masters();
 void SaveMasters(const std::vector<std::string>& masters);
 // Onslaught is for four.
 int PlayersOf(const Plan& plan);
+bool LargeMatches();
+bool RestartForCapacity(bool large);
 bool Onslaught(const Plan& plan);
+bool SquadMatch(const Plan& plan);
 
 // The settings file's lines for a plan.
 std::vector<std::string> Directives(const Plan& plan);
@@ -100,6 +105,7 @@ struct ServerState {
   std::string state, map;
   std::string listing;             // the master server's answer: "listed" (for the internet), "listed in the network", or why not
   int players = 0, round = 0;
+  int roster_people = 0, roster_bots = 0, engine_slots = 0;
   int bots = -1, bot_skill = 1, tickets = 100;  // as they are now; bots -1: it has not said
   bool locked = false;
   double seconds = 0;              // since this run of the game started it

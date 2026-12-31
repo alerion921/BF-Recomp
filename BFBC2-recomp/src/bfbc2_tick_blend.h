@@ -125,7 +125,7 @@ class CameraPicker {
   static constexpr size_t kCandidates = 5;
   // How far the thing moved in each candidate's view since the frame before,
   // in meters; not a number where that is not known.
-  size_t Update(const std::array<float, kCandidates>& moved) {
+  size_t Update(const std::array<float, kCandidates>& moved, float ratio = 0.5f) {
     for (size_t k = 0; k < kCandidates; ++k) {
       if (std::isfinite(moved[k])) score_[k] = 0.97f * score_[k] + moved[k];
     }
@@ -133,8 +133,15 @@ class CameraPicker {
     for (size_t k = 0; k < kCandidates; ++k) {
       if (score_[k] < score_[best]) best = k;
     }
-    if (best != chosen_ && score_[chosen_] > 0.01f && score_[best] < 0.5f * score_[chosen_]) chosen_ = best;
+    if (best != chosen_ && score_[chosen_] > 0.01f && score_[best] < ratio * score_[chosen_]) chosen_ = best;
     return chosen_;
+  }
+  void Choose(size_t camera) {
+    if (camera < kCandidates) chosen_ = camera;
+  }
+  void Reset() {
+    score_.fill(0);
+    chosen_ = 0;
   }
   size_t chosen() const { return chosen_; }
   float score(size_t k) const { return score_[k]; }
@@ -199,7 +206,7 @@ class BlendStore {
   // already: it is shown as the last two ticks had it, like the rest.
   // With before, a thing that was not remembered stood there until the last tick (StillThings).
   bool Blend(uint64_t key, const TickFrame& f, std::span<float> values, Layout layout, bool always = false,
-             const float* before = nullptr) {
+             const float* before = nullptr, bool reset_history = false) {
     const size_t n = values.size();
     if (!n) return false;
     Shard& shard = shards_[(key ^ (key >> 7) ^ (key >> 13) ^ (key >> 32)) % shards_.size()];
@@ -227,6 +234,7 @@ class BlendStore {
       Note(key, 0);
       return false;
     };
+    if (reset_history) return restart();
     // New, or not drawn for a whole tick.
     if (!t.known || f.tick - t.tick > 1) {
       if (!before) return restart();

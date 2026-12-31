@@ -1,0 +1,16 @@
+--- a/src/ui/ui_event.cpp
++++ b/src/ui/ui_event.cpp
+@@ -57,7 +57,12 @@ void UISystem::State::RefreshCapture() {
+     return;
+   }
+   input->SetInputCaptured(IsCaptureActive());
+-  ApplyPointerMode(input->GetPointerModeToApply());
++  // BC2 draws its pointer in the exclusive menu dialog. Keep gameplay
++  // blocked and the coordinates absolute, hiding only the system arrow.
++  const bool menu_pointer = focused.load() && !overlay_visible_count.load() &&
++                            !prompt_count && imgui && imgui->HasExclusiveDialog();
++  ApplyPointerMode(menu_pointer ? PointerMode::kHidden
++                                : input->GetPointerModeToApply());
+ }
+ 
+ void UISystem::State::UpdateCursorTimeout() {

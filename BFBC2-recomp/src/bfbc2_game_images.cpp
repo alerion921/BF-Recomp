@@ -206,9 +206,28 @@ Pixels Read(const std::string& name) {
   const auto it = g_sources.find(name);
   if (it == g_sources.end()) return out;
   const Source& source = it->second;
-  std::ifstream in(source.file, std::ios::binary);
-  std::vector<uint8_t> data(source.size);
-  if (!in.seekg(std::streamoff(source.offset)) || !in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) return out;
+  std::vector<uint8_t> data;
+  const bool minimap = name.ends_with("/ui/minimaptexture");
+  if (minimap) {
+    // The converted level's compressed archive is opened only on demand, on this worker.
+    FbrbArchive archive;
+    std::string error;
+    if (!ReadFbrbArchiveIndex(source.file, archive, error)) return {};
+    for (const auto& entry : archive.entries) {
+      if (!entry.active || Lower(entry.path) != name + ".res") continue;
+      std::vector<uint8_t> payload;
+      if (!ReadFbrbPayload(archive, size_t(64) << 20, payload, error) ||
+          entry.payload_offset > payload.size() || entry.payload_size > payload.size() - entry.payload_offset) return {};
+      const auto begin = payload.begin() + entry.payload_offset;
+      data.assign(begin, begin + entry.payload_size);
+      break;
+    }
+    if (data.empty()) return {};
+  } else {
+    std::ifstream in(source.file, std::ios::binary);
+    data.resize(source.size);
+    if (!in.seekg(std::streamoff(source.offset)) || !in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) return out;
+  }
   // "RES" and the kind of resource stand before the texture.
   const size_t skip = data.size() > 64 && !std::memcmp(data.data(), "RES", 3) ? 64 : 0;
   const std::span<const uint8_t> body(data.data() + skip, data.size() - skip);
@@ -221,6 +240,11 @@ Pixels Read(const std::string& name) {
     return {};
   }
   // Weapons and the like keep their frame: so they stay as large beside each other as the game has them.
+  if (minimap) {
+    // Preserve the full world frame without pinning 16 MiB per variant.
+    while (std::min(out.width, out.height) >= 2 && std::max(out.width, out.height) > 1024) Halve(out);
+    return out;
+  }
   if (name.find("/size") == std::string::npos) Crop(out);
   while (std::max(out.width, out.height) > 640) Halve(out);
   return out;
@@ -235,6 +259,10 @@ void Work(const std::vector<std::filesystem::path>& archives) {
   }
 #endif
   for (const auto& path : archives) {
+    if (path.filename() == "ingame-00.fbrb") {
+      g_sources["levels/" + Lower(path.parent_path().filename().string()) + "/ui/minimaptexture"] = {path};
+      continue;
+    }
     FbrbArchive archive;
     std::string error;
     if (!ReadFbrbArchiveIndex(path, archive, error) || archive.payload_compressed) {

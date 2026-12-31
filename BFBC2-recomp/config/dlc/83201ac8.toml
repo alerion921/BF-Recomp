@@ -6,6 +6,22 @@
 longjmp_address = 0x83208A30
 setjmp_address = 0x83208760
 
+# The server's bullet that hits a soldier (sub_82E4E4D0): r3 whether its material is called "FireBullets", r24 its data.
+[[midasm_hook]]
+address = 0x82E4EA10
+name = "Bfbc2FireHitsSoldier"
+registers = ["r3", "r24"]
+after_instruction = false
+
+# Collision query sub_831F05B8. r11 is the candidate's vtable, already
+# loaded at 831F061C. Reject stale entries before lwz r11,184(r11).
+[[midasm_hook]]
+address = 0x831F0638
+name = "Bfbc2StaleCollisionTarget"
+registers = ["r11"]
+jump_address_on_true = 0x831F06C4
+after_instruction = false
+
 # The client's player movement (sub_82DDE260) takes time slices off a list until they add up to this frame's time. A
 # slice that is used only partly ends that; its rest is worked out in single precision, and the sum could stay one
 # rounding step short for ever: black picture, the main thread at 100 % (campaign, 23 Dec 2026, bfbc2_hang_report.txt).
@@ -40,6 +56,12 @@ after_instruction = false
 address = 0x82C70F08
 name = "Bfbc2MouseLook"
 registers = ["f12", "f31", "r30"]
+
+# The start of the same function, with its two arguments in place: no slowing over, pull to or snap on a soldier.
+[[midasm_hook]]
+address = 0x82C70BB4
+name = "Bfbc2NoAimAssist"
+registers = ["r30", "r29"]
 
 # Main client clock only, immediately before the game's timer mode setter.
 [[midasm_hook]]
@@ -92,6 +114,16 @@ after_instruction = true
 address = 0x82DE5CCC
 name = "Bfbc2ZoomFov"
 registers = ["f0"]
+after_instruction = false
+
+# CameraBobbing in r23 normally gates both locomotion and the active
+# weapon transform. At this one check, continue to the weapon null check
+# even with bob disabled. Leave r23 unchanged for the later bob checks.
+[[midasm_hook]]
+address = 0x82E6C408
+name = "Bfbc2KeepWeaponRecoil"
+registers = ["r23"]
+jump_address_on_true = 0x82E6C410
 after_instruction = false
 
 # The three shake curve values (f28 yaw, f29 roll, f0 pitch), loaded from

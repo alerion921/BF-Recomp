@@ -18,6 +18,8 @@
 #include "bfbc2_recomp_init.h"
 
 #include <algorithm>
+#include <atomic>
+#include <rex/logging/log_category.h>
 #include <cmath>
 
 #include <rex/ppc/recompiled_code.h>
@@ -46,6 +48,19 @@ void Bfbc2CameraShake(PPCRegister& yaw, PPCRegister& roll, PPCRegister& pitch) {
 }
 
 #ifdef BFBC2_TU6_EFFECTS
+// TU6 uses the same profile flag for several unrelated camera transforms.
+// After the active weapon lookup, the call through vtable +104 supplies
+// its transform, including the recoil springs. Skipping that call leaves
+// the gun rotating against a stationary world. Keep the game's own null
+// check, transform composition and spring recovery, even after trigger-up.
+bool Bfbc2KeepWeaponRecoil(PPCRegister& bob) {
+  if (bob.u32) return false;
+  static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+  if (!reported.test_and_set(std::memory_order_relaxed))
+    REXLOG_INFO("[SmoothView] weapon camera transform enabled independently of head bob");
+  return true;
+}
+
 // (the profile's options, a name, what it is without an entry)
 REX_EXTERN(__imp__sub_82DE10D0);
 REX_HOOK_RAW(sub_82DE10D0) {

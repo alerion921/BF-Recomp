@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -56,7 +57,7 @@ std::string Clean(std::string_view text, size_t most) {
 
 std::string MapOf(std::string text) {
   for (char& c : text) c = c == ' ' ? '_' : char(std::toupper(static_cast<unsigned char>(c)));
-  return Clean(text, 31);
+  return Clean(text, 32);
 }
 
 bool SameText(std::string_view a, std::string_view b) {
@@ -82,9 +83,18 @@ bool ReadBeacon(std::string_view text, Match& m) {
   m.map = MapOf(f[1]);
   m.port = std::atoi(f[2].c_str());
   if (f.size() >= 5) m.players = std::atoi(f[3].c_str()), m.most = std::atoi(f[4].c_str());
-  for (const std::string& more : f) {
+  for (size_t i = 5; i < f.size(); ++i) {
+    const auto& more = f[i];
+    if (more.starts_with("bots=")) {
+      int count = -1;
+      const char* end = more.data() + more.size();
+      const auto r = std::from_chars(more.data() + 5, end, count);
+      if (r.ec == std::errc{} && r.ptr == end && count >= 0 && count <= host::kMaxSlots && count <= m.most)
+        m.bots = count;
+    }
     if (more.starts_with("sky=")) m.sky = Clean(more.substr(4), 12);
     if (more == "on=1") m.online = true;
+    if (more == "lg=1") m.large = true;
     if (more.starts_with("hz=")) m.rate = RateOf(more.substr(3));
     if (more.starts_with("w=")) m.weapons = Clean(more.substr(2), 10);
     if (more.starts_with("wc=")) m.weapon_contents = Clean(more.substr(3), 16);
@@ -164,6 +174,7 @@ void AskBeacons(std::vector<Match>& list) {
     }
     m.listed = same->listed;
     m.online = m.online || same->online;
+    m.large = m.large || same->large;
     if (!m.rate) m.rate = same->rate;
     if (m.weapons.empty()) m.weapons = same->weapons, m.weapon_contents = same->weapon_contents;
     m.mode = same->mode;

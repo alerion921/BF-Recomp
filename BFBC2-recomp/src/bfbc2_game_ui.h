@@ -20,6 +20,8 @@ extern std::atomic<bool> g_game_menu;
 extern std::atomic<int> g_weapon_slot;
 // The key for the scoreboard was held at this time (steady_clock's count), bfbc2_vehicle_input.cpp.
 extern std::atomic<int64_t> g_score_key;
+// Counted each time the big map key goes down, bfbc2_vehicle_input.cpp.
+extern std::atomic<uint32_t> g_bigmap_presses;
 
 // Where the player's controls are: 0 on foot, a driver's keybinds::VehicleContext, or one of these. For the keys that
 // the HUD shows. Defined in bfbc2_vehicle_input.cpp.

@@ -57,9 +57,8 @@ std::string Text(Apt& apt, uint32_t array, int index) {
 }
 float Fade(Apt& apt, uint32_t clip) { return float(std::clamp(apt.Number(clip, "_alpha", 100) / 100, 0.0, 1.0)); }
 
-std::string WeaponName(Apt& apt, uint32_t game) {
+std::string WeaponName(Apt& apt, uint32_t game, const std::string& id) {
   static std::string last, name;
-  const std::string id = apt.String(apt.At(apt.Member(game, "wname"), 0));
   if (id == last) return name;
   last = id;
   name.clear();
@@ -774,13 +773,36 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   if (level) {
     const uint32_t match = pages::Extern(apt);
     bridge.campaign = True(apt, match, "singleplayer");
-    bridge.conquest = !bridge.campaign && apt.String(apt.Member(match, "gameModeID")) == "conquest";
+    const std::string mode = apt.String(apt.Member(match, "gameModeID"));
+    bridge.conquest = !bridge.campaign && mode == "conquest";
+    bridge.rush = !bridge.campaign && (mode == "goldrush" || mode == "squadrush");
   }
   PollExtra(apt, bridge, root, level ? pages::Extern(apt) : 0, level, on);
   Layer layer = level && (on || hidden) ? LayerOf(apt, root) : Layer::kOther;
   const bool hardcore = layer == Layer::kHardcore, victory = layer == Layer::kVictory;
   if (hardcore) layer = Layer::kPlaying;
+  static std::array<std::string, 2> clips;
+  static int last_rank = -1;
+  static TeamClock::time_point rank_check{};
+  static bool had_level = false;
+  static bool end_pending = false;
+  static TeamClock::time_point end_since{};
+  if (!level && had_level) {
+    bridge.xm8_prototype_equipped = false;
+    bridge.rewards.Clear();
+    clips = {};
+    bridge.earned_items.Clear();
+    last_rank = -1;
+  }
+  if (!level) {
+    end_pending = false;
+    while (bridge.tactical_lock.test_and_set(std::memory_order_acquire)) {}
+    bridge.tactical = {};
+    bridge.tactical_lock.clear(std::memory_order_release);
+  }
+  had_level = level;
   if (layer == Layer::kOther) {
+    end_pending = false;
     bridge.hud_up = false;
     if (!level) hidden = false;  // the next level's movies are new
     return;
@@ -844,7 +866,43 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     return;
   }
 
+  // Resolve one earned ID per poll on the movie thread, never from the
+  // server's score callback or while holding the cross-module queue lock.
+  UiBridge::Reward item;
+  if (bridge.earned_items.Pop(item)) {
+    const auto& look = LookOf(apt, game, item.title);
+    auto title = look.name.empty() ? std::string(item.title) : look.name;
+    std::replace(title.begin(), title.end(), '_', ' ');
+    const auto image = look.picture.empty() ? pages::UnlockIcon(item.title) : look.picture;
+    bridge.rewards.Push(item.kind, title.c_str(), image.c_str());
+  }
+  // Clients can receive a replicated promotion without an award movie.
+  // Establish a baseline first so joining a server never counts as a level-up.
+  if (!alone && !bridge.hosting.on.load() && TeamClock::now() >= rank_check) {
+    rank_check = TeamClock::now() + std::chrono::seconds(1);
+    const auto mark = apt.Mark();
+    const auto rows = apt.Member(game, "friendlyTeamScores");
+    for (int i = 0; i < std::min(apt.Length(rows), 64); ++i) {
+      const auto row = apt.At(rows, i);
+      if (apt.Number(apt.At(row, 7), 0) != 1) continue;
+      const int rank = int(apt.Number(apt.At(row, 3), -1));
+      if (rank < 0 || rank > 50) break;
+      if (last_rank >= 0 && rank > last_rank) {
+        char icon[64];
+        std::snprintf(icon, sizeof(icon), "awards/images/ranks/r%03d", rank);
+        bridge.rewards.Push(UiBridge::Reward::Promotion, ("Rank " + std::to_string(rank)).c_str(), icon);
+      }
+      last_rank = std::max(last_rank, rank);
+      break;
+    }
+    apt.Release(mark);
+  }
+
   Hud now{};
+  if (const uint32_t info = apt.At(apt.Member(game, "mapInfo"), 0); apt.Defined(info)) {
+    Copy(now.map_name, sizeof(now.map_name), Text(apt, info, 0));
+    Copy(now.mode_id, sizeof(now.mode_id), apt.String(apt.Member(game, "gameModeID")));
+  }
   now.killed = layer == Layer::kKilled;
   now.hardcore = hardcore;
   now.item_kit = -1;
@@ -852,10 +910,29 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   now.place = int8_t(g_place.load(std::memory_order_relaxed));
   if (victory) {
     const uint32_t text = apt.Member(shared, "outcomeText"), more = apt.Member(shared, "onsMessage");
-    if (apt.Defined(text) && True(apt, text, "_visible")) apt.Set(text, "_visible", apt.Int(0));
-    apt.Hide(more, on);
-    now.outcome = True(apt, game, "eorWasWinning") ? 1 : 2;
+    // Read the game's actual result before hiding its movie. The victory
+    // layer is used for both results, and a previous win can persist briefly.
+    const auto caption = apt.Defined(text) ? apt.Caption(text) : std::string{};
     if (apt.Defined(more) && True(apt, more, "_visible")) Copy(now.outcome_text, sizeof(now.outcome_text), apt.Caption(more));
+    apt.Hide(text, on);
+    apt.Hide(more, on);
+    if (!end_pending) {
+      end_pending = true;
+      end_since = TeamClock::now();
+    }
+    if (TeamClock::now() - end_since >= std::chrono::milliseconds(450)) {
+      std::string result = caption;
+      for (char& ch : result) if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+      const auto win = apt.Number(game, "eorWasWinning", -1);
+      // Captions may be localization keys (possibly followed by arguments).
+      if (const auto sep = result.find('\x1f'); sep != std::string::npos) result.resize(sep);
+      const auto has = [&](std::string_view token) { return result.find(token) != std::string::npos; };
+      if (has("DEFEAT") || has("LOST") || has("LOSE") || has("LOSS")) now.outcome = 2;
+      else if (has("VICTORY") || has("WON") || has("_WIN")) now.outcome = 1;
+      else if (win == 0 || win == 1) now.outcome = win == 1 ? 1 : 2;
+    }
+  } else {
+    end_pending = false;
   }
   if (!now.killed && !victory) {
     InVehicle(apt, game, root, maps, now.vehicle);
@@ -892,18 +969,26 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     }
     // An award or something found: its name comes with it, its picture's name is what the game loaded.
     for (const uint32_t clip : {award, found}) {
-      if (!apt.Defined(clip) || !True(apt, clip, "_visible") || apt.Number(clip, "animCount", 0) >= 240) continue;
-      if (int(apt.Number(clip, "_currentframe", 1)) == 4) continue;
+      auto& previous = clips[clip == award ? 0 : 1];
+      if (!apt.Defined(clip) || !True(apt, clip, "_visible")) {
+        previous.clear();
+        continue;
+      }
       const uint32_t picture = clip == award ? apt.Member(clip, "preload")
                                              : apt.Path(clip, {"awardPos", "awardRot", "awardScale", "awardImage"});
-      // The PC HUD fades on render time. Don't wait for the movie's 60-tick intro.
       const auto name = apt.Caption(apt.Member(clip, "awardName"));
-      if (name.empty() || apt.Number(clip, "animCount", 0) >= (clip == award ? 130 : 190)) continue;
-      Copy(now.award, sizeof(now.award), name);
-      Copy(now.award_picture, sizeof(now.award_picture), apt.String(apt.Member(picture, "_id")));
-      Copy(now.award_rank, sizeof(now.award_rank), apt.Caption(apt.Member(clip, "awardRank")));
-      now.award_fade = 1;
-      break;
+      if (name.empty() || name == "undefined" || previous == name) continue;
+      const auto image = apt.String(apt.Member(picture, "_id"));
+      const auto rank = apt.Caption(apt.Member(clip, "awardRank"));
+      const bool promotion = image.find("/ranks/") != std::string::npos;
+      const bool equipment = image.find("/items/") != std::string::npos ||
+                             image.find("/weapons/") != std::string::npos ||
+                             image.find("/specializations/") != std::string::npos;
+      const auto kind = promotion ? UiBridge::Reward::Promotion :
+                        clip == found || equipment ?
+                        UiBridge::Reward::Unlock : UiBridge::Reward::Award;
+      bridge.rewards.Push(kind, name.c_str(), image.c_str(), rank.c_str());
+      previous = name;
     }
     if (const int frame = int(apt.Number(order, "_currentframe", 1)); frame > 1 && frame < 224) {
       now.order = True(apt, game, "isAttacker") ? 1 : 2;
@@ -969,13 +1054,32 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
     const uint32_t sum = apt.Member(score, "summer");
     if (apt.Defined(apt.Member(sum, "t")) && apt.Number(sum, "count", 0) > 1) now.total = int(apt.Number(sum, "sum", 0));
   }
+  // wname is available even while the ammo bar fades or is hidden.
+  const std::string weapon_id = apt.String(apt.At(apt.Member(game, "wname"), 0));
+  const auto weapon_name = WeaponName(apt, game, weapon_id);
+  const auto xm8_prototype = [](std::string_view name) {
+    // Match the rifle only, leaving the Compact and LMG on the normal path.
+    char key[20]{};
+    size_t n = 0;
+    for (char c : name) {
+      if (c == ' ' || c == '_' || c == '-') continue;
+      if (n == sizeof(key)) return false;
+      key[n++] = c >= 'A' && c <= 'Z' ? char(c + 'a' - 'A') : c;
+    }
+    const std::string_view id(key, n);
+    return id == "xm8" || id == "xm8p" || id == "xm8prototype" ||
+           id == "usrglxm8" || id == "usrifxm8";
+  };
+  bridge.weapon_reloading.store(apt.Number(game, "reloading", 0) > 0, std::memory_order_relaxed);
+  bridge.xm8_prototype_equipped.store(!now.killed && !victory &&
+      (xm8_prototype(weapon_id) || xm8_prototype(weapon_name)), std::memory_order_relaxed);
   now.ammo = !now.killed && !victory && True(apt, ammo, "_visible");
   if (now.ammo) {
     now.clip = int(apt.Number(game, "sldAmmo", 0));
     now.reserve = int(apt.Number(game, "sldAmmoBP", 0));
     now.low = apt.Number(game, "ammo", 1) < 0.3;
     now.grenades = True(apt, grenades, "_visible") ? int(apt.Number(game, "ammoGrenades", 0)) : -1;
-    Copy(now.weapon, sizeof(now.weapon), WeaponName(apt, game));
+    Copy(now.weapon, sizeof(now.weapon), weapon_name);
   }
   if (!alone && True(apt, squad, "isVis")) {
     now.looking = True(apt, game, "lookingForSquad");
@@ -1272,6 +1376,296 @@ KillWatch g_kills;
 // them by number at +0xB8. A player has his side at +0x30 (the soldier has a function for it, the player does not) and
 // gives his soldier, or none, by the function at 0x34; a soldier has his health's at +0x2C, function 8.
 REX_EXTERN(sub_82CED8F0);
+static void WatchTactical(PPCContext& from, uint8_t* base) {
+  using bfbc2::hud::Real;
+  using bfbc2::hud::Word;
+  // Client HUD classes from sub_82D93660 (flags) and sub_82D93D90
+  // (objective markers). Server capture entities live in a different world.
+  constexpr uint32_t kFlagClass = 0x83D15B48, kMarkerClass = 0x83D18C50;
+  auto* bridge = bfbc2::hud::g_bridge;
+  if (!bridge) return;
+  const auto now = std::chrono::steady_clock::now();
+  static auto looked = now - std::chrono::milliseconds(50);
+  if (now - looked < std::chrono::milliseconds(33)) return;
+  looked = now;
+  bfbc2::UiBridge::Tactical tac{};
+  tac.sampled = now;
+  uint32_t own = 0, lists = 0;
+  static int reported = -1;
+  const auto report = [&](int state) {
+    if (state == reported) return;
+    reported = state;
+    REXLOG_INFO("[Tactical] state={} player={} flags={} own=0x{:X} lists=0x{:X}",
+                state, tac.player ? 1 : 0, tac.flags, own, lists);
+  };
+  const auto clear = [&] {
+    report(0);
+    while (bridge->tactical_lock.test_and_set(std::memory_order_acquire)) {}
+    bridge->tactical = {};
+    bridge->tactical_lock.clear(std::memory_order_release);
+  };
+  PPCContext ctx = from;
+  ctx.r1.u64 = (from.r1.u32 - 512) & ~15u;
+  sub_82CED8F0(ctx, base);
+  const uint32_t client = ctx.r3.u32, players = client ? Word(base, client + 0x2C) : 0;
+  own = players ? Word(base, players + 0xB4) : 0;
+  const uint32_t world = client ? Word(base, client + 4) : 0, entities = world ? Word(base, world + 4) : 0;
+  lists = entities ? Word(base, entities + 0x30A4) : 0;
+  if (!own) return clear();
+  const auto call = [&](uint32_t object, uint32_t slot) -> uint32_t {
+    ctx.r3.u64 = object;
+    const uint32_t functions = Word(base, object), function = functions ? Word(base, functions + slot) : 0;
+    if (!function) return 0;
+    ctx.ctr.u64 = function;
+    REX_CALL_INDIRECT_FUNC(function);
+    return ctx.r3.u32;
+  };
+  auto* memory = REX_GUEST_MEMORY();
+  const auto readable = [&](uint32_t at, uint32_t n) {
+    return memory && at >= 0x10000 && n && n - 1 <= UINT32_MAX - at && memory->GetReadOnlySpan(at, n).has_value();
+  };
+  const auto byte_at = [&](uint32_t address) { return readable(address, 1) ? base[address] : uint8_t(0); };
+  const auto half_at = [&](uint32_t address) {
+    return readable(address & ~3u, 4) ? Word(base, address & ~3u) >> ((address & 2) ? 0 : 16) & 0xFFFF : 0;
+  };
+  const auto matrix = [&](uint32_t entity) -> uint32_t {
+    if (!readable(entity + 0x26, 6)) return 0;
+    const uint32_t at = Word(base, entity + 0x28);
+    if (!at) return 0;
+    if (!(half_at(entity + 0x26) & 0x100)) return readable(at, 0x3C) ? at : 0;
+    if (!readable(at + 0xE, 1)) return 0;
+    const uint32_t posed = at + uint32_t(byte_at(at + 0xE)) * 0x50 + 0x10;
+    return readable(posed, 0x3C) ? posed : 0;
+  };
+  const auto place = [&](uint32_t entity, float& x, float& z) -> bool {
+    const uint32_t at = matrix(entity);
+    if (!at) return false;
+    x = Real(base, at + 0x30), z = Real(base, at + 0x38);
+    return std::isfinite(x + z) && std::abs(x) < 20000 && std::abs(z) < 20000;
+  };
+  const auto heading_of = [&](uint32_t entity) {
+    const uint32_t at = matrix(entity);
+    if (!at) return 0.f;
+    const float h = std::atan2(Real(base, at + 0x20), Real(base, at + 0x28));
+    return std::isfinite(h) ? h : 0.f;
+  };
+  const auto text_at = [&](uint32_t string) {
+    std::string out;
+    if (!readable(string, 8)) return out;
+    const uint32_t begin = Word(base, string), end = Word(base, string + 4);
+    if (!begin || end <= begin || end - begin > 96 || !readable(begin, end - begin)) return out;
+    out.assign(reinterpret_cast<const char*>(base + begin), end - begin);
+    return out;
+  };
+  const auto ride_kind = [&](std::string_view name) -> uint8_t {
+    const auto id = name.substr(name.find_last_of("/\\") + 1);
+    std::string lower(id);
+    for (char& c : lower) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (lower.find("corsair") != std::string::npos || lower.find("zero") != std::string::npos) return 5;
+    if (lower.find("uav") != std::string::npos) return 6;
+    constexpr std::pair<std::string_view, uint8_t> kKinds[] = {
+        {"willys", 2}, {"kurogane", 2}, {"cobra", 2}, {"stalker", 2}, {"humv", 2}, {"cavj", 2}, {"vodn", 2},
+        {"cobr", 2}, {"quad", 2}, {"trck", 2}, {"g69v", 2}, {"m151v", 2}, {"tuktuk", 2},
+        {"sherman", 1}, {"chi-ha", 1}, {"m1a2", 1}, {"t90", 1}, {"m3a3", 1}, {"bmd", 1}, {"m48", 1}, {"t54", 1},
+        {"pblb", 3}, {"pbr", 3}, {"jets", 3}, {"pwc", 3}, {"mrk", 3}, {"lcvp", 3},
+        {"ah60", 4}, {"ah64", 4}, {"mi24", 4}, {"mi28", 4}, {"huey", 4}, {"heli", 4},
+        {"hmg", 7}, {"bofors", 7}, {"x312", 7}, {"kord", 7}, {"x307", 7}, {"qlz", 7}, {"zu23", 7}, {"vads", 7},
+        {"tow", 7}, {"korn", 7},
+    };
+    for (const auto& [key, kind] : kKinds) if (lower.find(key) != std::string::npos) return kind;
+    return 0;
+  };
+  tac.team = int(Word(base, own + 0x30));
+  const uint32_t own_squad = Word(base, own + 0x34);
+  tac.player_kind = 0;
+  tac.player_side = 4;
+  if (const uint32_t me = call(own, 0x34); me) {
+    if (int(call(me + 0x3C, 4)) != tac.team) return clear();
+    if (place(me, tac.x, tac.z)) {
+      tac.player = true;
+      tac.heading = heading_of(me);
+    }
+  }
+  // The HUD iterates the packed active roster (sub_82CE6A78). Slot
+  // numbers can have holes after disconnects and bot replacements.
+  const uint32_t roster = Word(base, players + 0x94), last = Word(base, players + 0x98);
+  const uint32_t count = last >= roster && last - roster <= 64 * 4 ? (last - roster) / 4 : 0;
+  for (uint32_t i = 0; roster && tac.team >= 1 && tac.team <= 4 && i < count; ++i) {
+    const uint32_t player = Word(base, roster + i * 4);
+    if (!player || player == own) continue;
+    const int team = int(Word(base, player + 0x30));
+    if (team < 1 || team > 4) continue;
+    const uint32_t soldier = call(player, 0x34);
+    if (!soldier || int(call(soldier + 0x3C, 4)) != team) continue;
+    // TU6 HUD sub_82D92800, 82D92B04: only spotting state 2 admits an
+    // opposing infantry marker. Never use the crosshair target exception.
+    // Rebuild every snapshot, with no last-known position or enemy bounds.
+    const bool friendly = team == tac.team;
+    if (!friendly && (!tac.player || base[from.r3.u32 + 144] || Word(base, soldier + 0x44) != 2)) continue;
+    ctx.f1.f64 = 0;
+    (void)call(soldier + 0x2C, 8);
+    if (!(ctx.f1.f64 > 0)) continue;
+    auto& n = friendly ? tac.ally_count : tac.spotted_count;
+    auto& dot = friendly ? tac.allies[n] : tac.spotted[n];
+    if (place(soldier, dot.x, dot.z)) {
+      dot.heading = heading_of(soldier);
+      dot.kind = 0;
+      const uint32_t squad = Word(base, player + 0x34);
+      dot.side = !friendly ? 3 : (own_squad < 24 && squad == own_squad ? 1 : 2);
+      ++n;
+    }
+  }
+  while (bridge->hud_lock.test_and_set(std::memory_order_acquire)) {}
+  tac.rush = bridge->rush.load(std::memory_order_relaxed) || bridge->hud.rush;
+  const bool attacking = bridge->hud.attacking;
+  bridge->hud_lock.clear(std::memory_order_release);
+  if (lists && (bridge->conquest.load(std::memory_order_relaxed) || tac.rush)) {
+    const uint32_t type = half_at((tac.rush ? kMarkerClass : kFlagClass) + 0x1C);
+    if (type >= half_at(entities + 104) && type <= half_at(entities + 106)) {
+      const uint32_t list = lists + 16 * type;
+      const uint32_t begin = Word(base, list), end = Word(base, list + 4);
+      if (begin && end >= begin && end - begin <= 4 * 512) {
+        for (uint32_t at = begin; at < end && tac.flags < 16; at += 4) {
+          const uint32_t entity = Word(base, at);
+          if (!entity) continue;
+          // The client flag's weak link (+100, sub_82CF9930) resolves
+          // to the visible HUD marker. Use its actual position and label.
+          uint32_t marker = entity;
+          if (!tac.rush) {
+            const auto link = Word(base, entity + 100);
+            const auto ref = link ? Word(base, link) : 0;
+            if (ref <= 4) continue;
+            marker = ref - 4;
+          }
+          if (!tac.rush && !byte_at(marker + 184)) continue;
+          const auto data = Word(base, marker + 12);
+          if (!data) continue;
+          if (tac.rush) {
+            const int side = int(Word(base, marker + 176));
+            if ((side && side != tac.team) || Word(base, data + 132) != 0 || Real(base, data + 164) > 0) continue;
+          }
+          auto& flag = tac.flag[tac.flags];
+          if (!place(marker, flag.x, flag.z)) continue;
+          flag.owner = tac.rush ? (attacking ? -1 : tac.team) : int(Word(base, entity + 104));
+          const auto start = Word(base, data + 168);
+          if (start && Word(base, data + 172) == start + 1 && base[start] >= 'A' && base[start] <= 'Z')
+            flag.letter = char(base[start]);
+          ++tac.flags;
+        }
+      }
+    }
+  }
+  // Vehicles of the match, empty ones too: the same names the game's files give them.
+  // The world lists hold every client entity, not only vehicles. Many of those
+  // have no live Data at +12, so the name at Data+0xC must be read only when
+  // that memory is mapped. The first HUD marks after spawn walk this list.
+  if (lists && entities) {
+    const uint32_t type_min = half_at(entities + 104), type_max = half_at(entities + 106);
+    if (type_max >= type_min && type_max - type_min < 512) {
+      for (uint32_t type = type_min; type <= type_max && tac.ride_count < 64; ++type) {
+        const uint32_t list = lists + 16 * type;
+        if (!readable(list, 8)) continue;
+        const uint32_t begin = Word(base, list), end = Word(base, list + 4);
+        if (!begin || end < begin || end - begin > 4 * 512 || !readable(begin, end - begin)) continue;
+        for (uint32_t at = begin; at < end && tac.ride_count < 64; at += 4) {
+          const uint32_t entity = Word(base, at);
+          if (!entity || (entity & 3) || !readable(entity, 0x98)) continue;
+          const uint32_t data = Word(base, entity + 12);
+          if (!data || (data & 3) || !readable(data + 0xC, 8)) continue;
+          const uint8_t kind = ride_kind(text_at(data + 0xC));
+          if (!kind) continue;
+          auto& ride = tac.rides[tac.ride_count];
+          if (!place(entity, ride.x, ride.z)) continue;
+          ride.heading = heading_of(entity);
+          ride.kind = kind;
+          ride.side = 0;
+          const uint32_t seats = Word(base, entity + 0x90), last_seat = Word(base, entity + 0x94);
+          if (seats && last_seat > seats && last_seat - seats <= 4 * 8 && readable(seats, last_seat - seats)) {
+            for (uint32_t seat = seats; seat < last_seat; seat += 4) {
+              const uint32_t slot = Word(base, seat);
+              if (!slot || !readable(slot + 0xE8, 4)) continue;
+              const uint32_t who = Word(base, slot + 0xE8);
+              if (!who || !readable(who + 0x30, 8)) continue;
+              const int team = int(Word(base, who + 0x30));
+              const uint32_t squad = Word(base, who + 0x34);
+              ride.side = team != tac.team ? 3 : (own_squad < 24 && squad == own_squad ? 1 : 2);
+              break;
+            }
+          }
+          if (!ride.side) {
+            const auto near = [&](float x, float z) { return std::hypot(x - ride.x, z - ride.z) < 4.f; };
+            if (tac.player && near(tac.x, tac.z)) ride.side = 2;
+            for (int i = 0; !ride.side && i < tac.ally_count; ++i)
+              if (near(tac.allies[i].x, tac.allies[i].z)) ride.side = 2;
+            for (int i = 0; !ride.side && i < tac.spotted_count; ++i)
+              if (near(tac.spotted[i].x, tac.spotted[i].z)) ride.side = 3;
+          }
+          ++tac.ride_count;
+        }
+      }
+    }
+  }
+  const auto boarded = [&](float x, float z, uint8_t& kind, uint8_t& side) {
+    for (int i = 0; i < tac.ride_count; ++i) {
+      const auto& ride = tac.rides[i];
+      if (std::hypot(x - ride.x, z - ride.z) >= 4.f) continue;
+      kind = ride.kind;
+      if (ride.side) side = ride.side;
+      return true;
+    }
+    return false;
+  };
+  if (tac.player) boarded(tac.x, tac.z, tac.player_kind, tac.player_side);
+  const auto hide_riders = [&](bfbc2::UiBridge::Tactical::Dot* dots, int& count) {
+    int kept = 0;
+    for (int i = 0; i < count; ++i) {
+      uint8_t kind = 0, side = dots[i].side;
+      if (boarded(dots[i].x, dots[i].z, kind, side)) continue;
+      dots[kept++] = dots[i];
+    }
+    count = kept;
+  };
+  hide_riders(tac.allies, tac.ally_count);
+  hide_riders(tac.spotted, tac.spotted_count);
+  // Keep the overview still. Flags and bombs stay put; soldiers walking about
+  // must not recenter or rescale the picture.
+  bool any = tac.flags > 0;
+  if (any) {
+    tac.min_x = tac.max_x = tac.flag[0].x;
+    tac.min_z = tac.max_z = tac.flag[0].z;
+    for (int i = 1; i < tac.flags; ++i) {
+      const auto& flag = tac.flag[i];
+      tac.min_x = std::min(tac.min_x, flag.x), tac.max_x = std::max(tac.max_x, flag.x);
+      tac.min_z = std::min(tac.min_z, flag.z), tac.max_z = std::max(tac.max_z, flag.z);
+    }
+  } else if (tac.player) {
+    tac.min_x = tac.max_x = tac.x, tac.min_z = tac.max_z = tac.z, any = true;
+  } else if (tac.ally_count || tac.ride_count) {
+    const auto& first = tac.ally_count ? tac.allies[0] : tac.rides[0];
+    tac.min_x = tac.max_x = first.x, tac.min_z = tac.max_z = first.z, any = true;
+  }
+  if (!any) {
+    char level[sizeof(bridge->loading_level)]{};
+    while (bridge->loading_lock.test_and_set(std::memory_order_acquire)) {}
+    std::memcpy(level, bridge->loading_level, sizeof(level));
+    bridge->loading_lock.clear(std::memory_order_release);
+    std::string id(level);
+    for (char& c : id) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (id.starts_with("bf2_") || id.starts_with("bf3_") || id.starts_with("bf1943_") || id.starts_with("bfbc1_")) {
+      tac.min_x = tac.min_z = -1024.f, tac.max_x = tac.max_z = 1024.f, any = true;
+    }
+  }
+  if (!any) return clear();
+  const float span = std::max({tac.max_x - tac.min_x, tac.max_z - tac.min_z});
+  const float margin = std::max(span * 0.12f, 70.f);
+  tac.min_x -= margin, tac.max_x += margin, tac.min_z -= margin, tac.max_z += margin;
+  tac.valid = true;
+  report(1 + (tac.player ? 2 : 0) + (tac.flags ? 4 : 0));
+  while (bridge->tactical_lock.test_and_set(std::memory_order_acquire)) {}
+  bridge->tactical = tac;
+  bridge->tactical_lock.clear(std::memory_order_release);
+}
+
 static void WatchKills(PPCContext& from, uint8_t* base) {
   using bfbc2::hud::Word;
   auto& watch = bfbc2::hud::g_kills;
@@ -1373,6 +1767,20 @@ static void WatchSoldiers(PPCContext& from, uint8_t* base) {
   std::erase_if(watch.soldiers, [&](const auto& entry) { return entry.second.look != watch.look; });
 }
 
+// These calls are only for predicting hit markers. A contact can outlive
+// its target. Never treat a recycled object's contents as a virtual table.
+static uint32_t MarkerMethod(uint32_t object, uint32_t slot) {
+  auto* mem = REX_GUEST_MEMORY();
+  if (!mem || object < 0x10000 || object > 0xfffffffc || (object & 3)) return 0;
+  const auto table = mem->Load<rex::be_u32>(object);
+  if (!table) return 0;
+  const uint32_t p = *table;
+  if (p < REX_IMAGE_BASE || p > REX_IMAGE_BASE + REX_IMAGE_SIZE - slot - 4 || (p & 3)) return 0;
+  const auto target = mem->Load<rex::be_u32>(p + slot);
+  const uint32_t fn = target ? uint32_t(*target) : 0;
+  return fn >= REX_CODE_BASE && fn < REX_CODE_BASE + REX_CODE_SIZE && !(fn & 3) ? fn : 0;
+}
+
 // What a bullet of this side runs into: r3 the bullet (ClientBulletEntity), r4 the contact, with the body at +0x20 and the
 // body's owner at +0x0C. An entity gives its class by the function at 8; the soldier's is 83D18780. The bullet's player as
 // sub_82CEBAD8 finds him: a link at +0x12C to who fired (4 bytes on), function 0 of that, function 4 of what it gives. A
@@ -1388,7 +1796,7 @@ static uint32_t StruckEnemy(PPCContext& from, uint8_t* base) {
   ctx.r1.u64 = (from.r1.u32 - 512) & ~15u;
   const auto call = [&](uint32_t object, uint32_t slot) -> uint32_t {
     ctx.r3.u64 = object;
-    const uint32_t functions = object ? Word(base, object) : 0, function = functions ? Word(base, functions + slot) : 0;
+    const auto function = MarkerMethod(object, slot);
     if (!function) return 0;
     ctx.ctr.u64 = function;
     REX_CALL_INDIRECT_FUNC(function);
@@ -1437,7 +1845,7 @@ REX_HOOK_RAW(sub_82E8C458) {
       if (mine) {
         // Not oneself, and nobody of the own side.
         const auto ask = [&](uint32_t object, uint32_t slot) -> uint32_t {
-          const uint32_t functions = Word(base, object), function = functions ? Word(base, functions + slot) : 0;
+          const auto function = MarkerMethod(object, slot);
           if (!function) return 0;
           call.r3.u64 = object;
           call.ctr.u64 = function;
@@ -1445,7 +1853,8 @@ REX_HOOK_RAW(sub_82E8C458) {
           REX_CALL_INDIRECT_FUNC(function);
           return ctx.r3.u32;
         };
-        mine = ask(own, 0x34) != soldier && ask(soldier + 0x3C, 4) != Word(base, own + 0x30);
+        const auto side = ask(soldier + 0x3C, 4);
+        mine = side && side != Word(base, own + 0x30) && ask(own, 0x34) != soldier;
       }
       bfbc2::hud::g_kills.Arrive(soldier, health, mine);
     }
@@ -1466,7 +1875,29 @@ REX_HOOK_RAW(sub_82EA5290) {
 // sub_82EA6C40 sends who killed whom: r5 to the player's own rows, r10 whose side the dead one was on (3 the enemy's).
 REX_EXTERN(__imp__sub_82EA6C40);
 REX_HOOK_RAW(sub_82EA6C40) {
-  if ((ctx.r5.u32 & 0xFF) && ctx.r10.u32 == 3) bfbc2::hud::g_kills.Message();
+  if ((ctx.r5.u32 & 0xFF) && ctx.r10.u32 == 3) {
+    bfbc2::hud::g_kills.Message();
+    // The event packs r6 (killer), r8 (weapon before '#') and r7 (victim)
+    // into indices 0, 1 and 2. Copy the strings while the event owns them.
+    auto* bridge = bfbc2::hud::g_bridge;
+    if (bridge && bridge->hud_on.load() && !bridge->campaign.load()) {
+      const auto read = [](uint32_t at) -> std::string {
+        auto* mem = REX_GUEST_MEMORY();
+        if (!mem || at < 0x10000 || at > 0xfffffff8) return {};
+        const auto begin = mem->Load<rex::be_u32>(at), end = mem->Load<rex::be_u32>(at + 4);
+        if (!begin || !end) return {};
+        const uint32_t p = *begin, n = uint32_t(*end) - p;
+        if (p < 0x10000 || !n || n > 192 || p + n < p) return {};
+        const auto bytes = mem->GetReadOnlySpan(p, n);
+        return bytes ? std::string(reinterpret_cast<const char*>(bytes->data()), n) : std::string{};
+      };
+      auto id = bfbc2::pack_weapons::Lower(read(ctx.r8.u32));
+      id = id.substr(0, id.find('#'));
+      if (id == "knv-1" || id == "knv" || id == "kni" || id.find("knife") != id.npos ||
+          bfbc2::pack_weapons::Lower(bfbc2::pack_weapons::Listed(id)) == "knv-1")
+        bridge->rewards.Push(bfbc2::UiBridge::Reward::Dogtags, read(ctx.r7.u32).c_str());
+    }
+  }
   __imp__sub_82EA6C40(ctx, base);
 }
 
@@ -1477,6 +1908,10 @@ REX_HOOK_RAW(sub_82D98BA0) {
   if (bfbc2::hud::g_bridge) {
     // Whichever sees an enemy fall first takes the hit with it, so a kill is marked once.
     WatchSoldiers(ctx, base);
+    // The full entity survey is only consumed by the two overview screens.
+    auto& ui = *bfbc2::hud::g_bridge;
+    if (ui.big_map.load(std::memory_order_relaxed) || ui.pause.load(std::memory_order_relaxed))
+      WatchTactical(ctx, base);
     if (!bfbc2::hud::g_bridge->campaign.load()) WatchKills(ctx, base);
   }
   if (const uint32_t hud = bfbc2::hud::Word(base, ctx.r3.u32)) bfbc2::hud::SizeIcons(base, bfbc2::hud::Word(base, hud + 0x275A4 + 4));

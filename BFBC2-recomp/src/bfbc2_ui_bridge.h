@@ -5,9 +5,12 @@
 // options screen shows them. Numbers only, so nothing is allocated in one module and freed in the other.
 
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 namespace bfbc2 {
 
@@ -84,14 +87,14 @@ struct UiBridge {
 
   // The game's in-game menu (Escape in a level), for the PC one (PauseMenu in bfbc2_start_menu.cpp).
   struct PauseRow {
-    enum Action : uint8_t { kGame, kResume, kOptions, kBrowser, kAdmin };
+    enum Action : uint8_t { kGame, kResume, kOptions, kBrowser, kAdmin, kLoadout };
     char text[48], hint[48];  // the game's text keys
     uint8_t action;
     uint8_t choose;           // what pause_choose takes for it
     bool disabled;
   };
   struct Pause {
-    PauseRow rows[8];
+    PauseRow rows[10];
     int count;
     bool campaign, failed;
     char map[64], mode[64];                        // the level and the kind of game
@@ -151,7 +154,7 @@ struct UiBridge {
   // turn, folder names as MP_001; empty: the game's way.
   struct Hosting {
     std::atomic<bool> on{false};
-    char maps[32][24]{};
+    char maps[32][33]{};
     uint32_t marks[32]{};                   // of a map pack's map: the size of its level file; else 0
     int map_count = 0, map = 0;             // the one that is played
     std::atomic<int> port{0};               // the server's own UDP port
@@ -159,8 +162,10 @@ struct UiBridge {
     std::atomic<int> difficulty{-1};        // Onslaught's, 3 to 6 (bfbc2_server.cpp); -1: as it is
     std::atomic<int> enemy_health{100};     // Onslaught's enemies', in percent
     std::atomic<int> players{24};           // at most in a match, computer players too
+    std::atomic<int> roster_bots{0}, roster_people{0}, engine_slots{0};
     std::atomic<int> bots{0};               // computer players fill each side up to so many (bfbc2_bots.cpp)
     std::atomic<int> bot_skill{1};          // 0 to 3
+    std::atomic<bool> infantry_only{false}; // no vehicles in this match
     char folder[1024]{};                    // Games\bfbc2, UTF-8: their walking maps are kept there
     char progression[1024]{};               // where hosted rank and XP are kept, UTF-8
     char weapons[16]{"maps"};               // whose kits the match uses (host::WeaponSets)
@@ -206,6 +211,7 @@ struct UiBridge {
     bool ammo, low;          // the ammunition is shown; little is left in the magazine
     int clip, reserve, grenades;  // grenades -1: not shown
     char weapon[48];         // a text key, or its name
+    char map_name[64], mode_id[24];  // the level and the kind of game, for our own map
     bool looking;            // for a squad
     int mate_count;
     Mate mates[4];
@@ -214,8 +220,8 @@ struct UiBridge {
     char team[2][28];        // text keys: the own one, the other
     int tickets[2];
     int flags;
-    uint8_t flag[8];         // 0 nobody's, 1 the other team's, 2 the own
-    bool flag_blinks[8];
+    uint8_t flag[16];         // 0 nobody's, 1 the other team's, 2 the own
+    bool flag_blinks[16];
     bool capture, capture_own;
     float capture_part;
     bool rush, attacking;    // the head has the attackers' tickets (their side's) and the crates
@@ -279,8 +285,6 @@ struct UiBridge {
     char revived[72];
     float revived_fade;
     float lock;              // a missile's lock, 0 to 1
-    char award[128], award_picture[96], award_rank[12];
-    float award_fade;
     int8_t order;            // a rush round begins: 1 attack, 2 defend
     float order_fade;
     char timer[24], best[24];  // the round's time in co-op
@@ -290,12 +294,41 @@ struct UiBridge {
     bool mission_done, mission_death;
     float mission_fade;
   };
+  // The world positions of the flags and of the local soldier, for the full map (bfbc2_game_hud.cpp reads them,
+  // bfbc2_hud_view.cpp draws them). Held under tactical_lock.
+  struct Tactical {
+    struct Flag {
+      float x, z;
+      int owner;
+      char letter;
+    };
+    struct Dot {
+      float x, z, heading;
+      uint8_t kind;  // 0 soldier, 1 tank, 2 car, 3 boat, 4 heli, 5 plane, 6 uav, 7 gun
+      uint8_t side;  // 0 empty, 1 squad, 2 friendly, 3 enemy, 4 local
+    };
+    Dot allies[64], spotted[64], rides[64];
+    int ally_count, spotted_count, ride_count;
+    std::chrono::steady_clock::time_point sampled;
+    bool valid, player, rush;
+    int team, flags;
+    float x, z, heading;   // the local soldier
+    uint8_t player_kind, player_side;
+    float min_x, min_z, max_x, max_z;  // the bounds of everything shown, with room around it
+    Flag flag[16];
+  };
   std::atomic_flag hud_lock = ATOMIC_FLAG_INIT;
   Hud hud{};
   std::atomic<bool> hud_up{false};          // it is on the screen now
   std::atomic<bool> hud_on{false};          // the setting (bfbc2_hud): the game's own parts are hidden
+  std::atomic<bool> weapon_reloading{false};
+  std::atomic<bool> xm8_prototype_equipped{false};  // guard against a collapsed XM8 P idle pose
+  std::atomic<bool> big_map{false};         // the full map is open (the big map key)
+  std::atomic_flag tactical_lock = ATOMIC_FLAG_INIT;
+  Tactical tactical{};
   std::atomic<bool> campaign{false};        // the match is a mission
   std::atomic<bool> conquest{false};        // the match is about flags (else bombs, or the campaign's objectives)
+  std::atomic<bool> rush{false};            // goldrush or squadrush, even while dead or paused
   std::atomic<float> icon_size{1};          // of the icons on the small map and in the world (bfbc2_icon_size)
   std::atomic<float> name_size{1};          // of the players' names and their bars of health in the world (bfbc2_name_size)
   std::atomic<float> prompt_size{1};        // of what the match says on the screen (bfbc2_prompt_size)
@@ -347,6 +380,9 @@ struct UiBridge {
 
   // Where the pointer is on the stage while the game's menus have it.
   std::atomic<float> pointer_x{-1}, pointer_y{-1};
+  // The held scoreboard takes the mouse independently of the pause menu.
+  std::atomic<bool> quick_board{false}, score_mouse{false};
+  std::atomic<int> score_wheel{0};
   // Where the program's own menus see it, on the same stage: known before it moves on a page that just opened.
   std::atomic<float> mouse_x{-1}, mouse_y{-1};
   // Counted at each update of the game's interface.
@@ -383,10 +419,57 @@ struct UiBridge {
   std::atomic<bool> request_players{false};
   std::atomic<int> host_destruction{0}, host_spotting{0};
 
-  // What the host of a match tells his own server (bfbc2_bots.cpp does it, on the server's thread). A line for each:
-  // "next", "restart", "map 3", "kick NAME", "keepout NAME", "team NAME", "respawn NAME", "bots 4", "skill 1",
-  // "tickets 100", "lock 1", and "host NAME", who is never sent away.
-  // Only this program and the file of a server that it started put something here; nothing from the network does.
+  ProgressionFile humans_lock;
+  std::array<std::array<char, 16>, 64> humans{};
+  unsigned humans_session{};
+  std::chrono::steady_clock::time_point humans_at{};
+
+  struct Reward {
+    enum Kind { Award, Unlock, Promotion, Dogtags };
+    Kind kind{};
+    char title[128]{}, image[128]{}, detail[40]{};
+  };
+  // Events outlive short movie clips and render-thread frame skips.
+  struct Rewards {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    Reward queue[32]{};
+    unsigned head = 0, size = 0;
+    std::atomic<unsigned> epoch{0};
+    void Push(Reward::Kind kind, const char* title, const char* image = "", const char* detail = "") {
+      if (!title || !*title) return;
+      Reward r{kind};
+      std::snprintf(r.title, sizeof(r.title), "%s", title);
+      std::snprintf(r.image, sizeof(r.image), "%s", image);
+      std::snprintf(r.detail, sizeof(r.detail), "%s", detail);
+      while (lock.test_and_set(std::memory_order_acquire)) {}
+      bool duplicate = false;
+      for (unsigned i = 0; i < size; ++i) {
+        auto& old = queue[(head + i) % 32];
+        if (old.kind == kind && !std::strcmp(old.title, r.title)) {
+          if (!old.image[0] && r.image[0]) old = r;
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate && size < 32) queue[(head + size++) % 32] = r;
+      lock.clear(std::memory_order_release);
+    }
+    bool Pop(Reward& r) {
+      while (lock.test_and_set(std::memory_order_acquire)) {}
+      const bool have = size != 0;
+      if (have) { r = queue[head]; head = (head + 1) % 32; --size; }
+      lock.clear(std::memory_order_release);
+      return have;
+    }
+    void Clear() {
+      while (lock.test_and_set(std::memory_order_acquire)) {}
+      head = size = 0;
+      ++epoch;
+      lock.clear(std::memory_order_release);
+    }
+  } rewards, earned_items;
+  // Host commands are consumed on the server thread by bfbc2_bots.cpp.
+  // Network orders enter only after bfbc2_admin verifies permission and a signature.
   struct Orders {
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
     char line[16][64]{};
@@ -405,10 +488,11 @@ struct UiBridge {
       return room;
     }
   } orders;
-  std::atomic<bool> is_host{false};      // the match that is played runs on this player's own server
+  std::atomic<bool> is_host{false};      // can open admin UI. Ownership is checked separately.
   // The match that is played is a player's: hosted here, or joined from the list of them. Never on PS Restored.
   std::atomic<bool> players_match{false};
   std::atomic<bool> admin_asked{false};  // with players_asked: for the host's page
+  std::atomic<bool> loadout_asked{false};  // the in-game menu asks for the kit page
 };
 
 // A click on a page: a prompt's button (its code), a row (list, row), a value's arrows (left or right, list, row), a

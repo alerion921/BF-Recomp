@@ -11,10 +11,6 @@
 namespace bfbc2::icons {
 namespace {
 
-struct Cell {
-  std::string_view name;
-  int frame, x, y, w, h;
-};
 #include "bfbc2_icon_atlas.inl"
 
 struct V {
@@ -365,6 +361,21 @@ Rgb Icon(Canvas& c, const Cell& cell, const Palette& colors, bool conquest, bool
 
 uint64_t Hash(Atlas atlas) {
   return atlas == Atlas::kUpdate3 ? 0xC9E04044605EACEDull : atlas == Atlas::kDisc ? 0xC752F57A3632F51Dull : 0x861F4633F32DFC81ull;
+}
+
+bool FindCell(Atlas atlas, std::string_view name, Cell& cell) {
+  const auto find = [&](const auto& cells) {
+    for (const Cell& one : cells) {
+      if (one.name == name && one.frame == 0) {
+        cell = one;
+        return true;
+      }
+    }
+    return false;
+  };
+  if (atlas == Atlas::kUpdate3) return find(kUpdate3);
+  if (atlas == Atlas::kDisc) return find(kDisc);
+  return find(kVietnam);
 }
 
 Picture Draw(Atlas atlas, int scale, const Palette& palette, bool conquest, bool fighter_map) {

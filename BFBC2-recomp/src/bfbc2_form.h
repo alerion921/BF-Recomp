@@ -53,6 +53,10 @@ class Form {
   bool on() const { return on_; }
   float wheel() const { return wheel_; }
 
+  void ResetScroll(std::string_view id) {
+    for (auto& item : scrolls_) if (item.id == id) item.first = 0, item.seen = -1;
+  }
+
  private:
   struct Item {
     std::string id;

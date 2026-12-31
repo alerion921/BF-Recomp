@@ -1,0 +1,47 @@
+{
+  "name": "bf-remastered-dedicated-server",
+  "productName": "BF Remastered Dedicated Server",
+  "version": "1.0.0",
+  "description": "Standalone dedicated server launcher for BFBC2 Remastered.",
+  "author": "alerion921",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "start-shared": "..\\Launcher\\node_modules\\.bin\\electron.cmd .",
+    "check": "node --check main.js && node --check preload.js && node --check lib/util.js && node --check lib/plan.js && node --check lib/masters.js && node --check lib/maps.js && node --check lib/content.js && node --check lib/admin.js && node --check lib/progression.js && node --check lib/server.js && node --check lib/instances.js && node --check lib/resources.js && node --check lib/gamefiles.js && node --check lib/xiso.js && node --check lib/identify.js && node --check ui/app.js",
+    "dist": "electron-builder --win portable --x64"
+  },
+  "devDependencies": {
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "com.bfbc2recomp.dedicatedserver",
+    "productName": "BF Remastered Dedicated Server",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "lib/**/*",
+      "ui/**/*",
+      "icon.ico"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "icon.ico"
+    },
+    "portable": {
+      "artifactName": "BF-Remastered-Dedicated-Server-${version}.exe"
+    }
+  }
+}

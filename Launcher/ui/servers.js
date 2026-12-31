@@ -84,24 +84,56 @@ function buildServers(root, g) {
     opts.map(([text, x]) => h('button', { 'data-x': String(x), onclick: () => { f[key] = x; save(); updateServers(g); } }, text)));
   const toggle = (key) => h('button', { class: 'toggle', 'data-key': key, onclick: () => { f[key] = !f[key]; save(); updateServers(g); } });
   const listen = !!MP[g.id].listen;
-  const maxP = h('input', { type: 'range', min: 2, max: 32, step: 1, value: f.maxPlayers || 24, id: 'sv-maxp' });
+  const maxP = h('input', { type: 'range', min: 2, max: 64, step: 1, value: f.maxPlayers || 24, id: 'sv-maxp' });
   const maxPOut = h('output', { id: 'sv-maxp-out' }, String(f.maxPlayers || 24));
   maxP.addEventListener('input', () => { f.maxPlayers = Number(maxP.value); maxPOut.textContent = maxP.value; save(); });
-  const maps = h('div', { class: 'sv-maps', id: 'sv-maps' }, v.info.maps.map(([m, label]) => h('button', {
-    class: 'sv-map', 'data-m': m, onclick: () => {
+  v.mapMode ||= {};
+  const mapKey = (m) => String(m || '').toUpperCase().replace(/_?(CQ|GR|SQR|SR|SDM|R)$/, '').replace(/_(16|32|64)$/, '');
+  const mapTitle = (label) => String(label || '').replace(/ \([^)]*\)\s*$/, '');
+  const mapMode = (label) => { const x = /\(([^)]*)\)\s*$/.exec(String(label || '')); return x ? x[1] : ''; };
+  const mapLayout = (m) => { const x = /_(16|32|64)(?:_(?:CQ|GR|SQR|SR|SDM|R))?$/.exec(String(m || '').toUpperCase()); return x ? x[1] + ' players' : ''; };
+  const groups = [];
+  const byKey = new Map();
+  for (const pair of v.info.maps) {
+    const key = mapKey(pair[0]);
+    let grp = byKey.get(key);
+    if (!grp) { grp = { key, title: mapTitle(pair[1]), maps: [] }; byKey.set(key, grp); groups.push(grp); }
+    grp.maps.push(pair);
+  }
+  const activeMap = (grp) => grp.maps.find(([m]) => f.maps.includes(m))?.[0]
+    || grp.maps.find(([m]) => m === v.mapMode[grp.key])?.[0] || grp.maps[0][0];
+  const maps = h('div', { class: 'sv-maps', id: 'sv-maps' }, groups.map((grp) => {
+    let current = activeMap(grp);
+    const pick = h('button', { class: 'sv-map', 'data-m': current, 'data-map-key': grp.key, onclick: () => {
       if (listen) {
-        f.maps = [m];
-        if (/^ONS_/.test(m)) f.maxPlayers = Math.min(f.maxPlayers || 4, 4);
-      } else f.maps = f.maps.includes(m) ? f.maps.filter((x) => x !== m) : [...f.maps, m];
+        f.maps = [current];
+        if (/^ONS_/.test(current)) f.maxPlayers = Math.min(f.maxPlayers || 4, 4);
+      } else f.maps = f.maps.includes(current) ? f.maps.filter((x) => x !== current) : [...f.maps, current];
       save();
       updateServers(g);
-    },
-  }, h('i'), label)));
+    } }, h('i'), grp.title);
+    const mode = h('select', { class: 'sv-map-mode', 'data-map-key': grp.key, 'aria-label': `Game mode for ${grp.title}` },
+      grp.maps.map(([m, label]) => {
+        const bits = [mapMode(label), mapLayout(m)].filter(Boolean).join(' · ');
+        return h('option', { value: m, selected: m === current }, bits || m);
+      }));
+    mode.addEventListener('change', () => {
+      if (v.info && v.info.running) return;
+      const id = mode.value;
+      current = id;
+      pick.dataset.m = id;
+      v.mapMode[grp.key] = id;
+      if (f.maps.some((m) => mapKey(m) === grp.key)) f.maps = f.maps.map((m) => (mapKey(m) === grp.key ? id : m));
+      save();
+      updateServers(g);
+    });
+    return h('span', { class: 'sv-map-group' }, pick, grp.maps.length > 1 ? mode : null);
+  }));
   const form = h('fieldset', { class: 'sv-form', id: 'sv-form' },
     field('Server name', null, name),
     h('div', { class: 'setting sv-maps-row' }, h('div', {}, h('div', { class: 's-label' }, listen ? 'Map' : 'Maps'),
       h('div', { class: 's-help' }, listen ? 'The game hosts it from its own window; you play on it. Onslaught is co-op for up to 4.' : 'Played in the order you pick them.')), maps),
-    ...(listen ? [field('Max players', null, h('div', { class: 'slider' }, maxP, maxPOut))] : [
+    ...(listen ? [field('Max players', 'All players need the updated game. Squad Rush and Squad Deathmatch stay at 16.', h('div', { class: 'slider' }, maxP, maxPOut))] : [
       field('Bots', 'Fill the empty slots. 0 for none.', h('div', { class: 'slider' }, bots, botsOut)),
       field('Tick rate', 'Updates a second. 75 is the default; 30 is the original game\'s.', pick('tickrate', [['30', 30], ['60', 60], ['75', 75], ['100', 100]])),
       field('Weather', null, pick('weather', [['Clear', 'clear'], ['Rain', 'rain']])),
@@ -157,7 +189,8 @@ function updateServers(g) {
   for (const t of document.querySelectorAll('#sv-form .toggle[data-key]')) t.classList.toggle('on', !!f[t.dataset.key]);
   const maxP = $('sv-maxp');
   if (maxP) {
-    const cap = /^ONS_/.test(f.maps[0] || '') ? 4 : 32;
+    const squad = (f.maps || []).some((map) => /(?:_SDM|SDM|_SQR|_SR|SQR|SR)$/.test(String(map || '')));
+    const cap = /^ONS_/.test(f.maps[0] || '') ? 4 : squad ? 16 : 64;
     if ((f.maxPlayers || 24) > cap) f.maxPlayers = cap;
     maxP.max = cap;
     maxP.value = f.maxPlayers || 24;
@@ -166,7 +199,7 @@ function updateServers(g) {
   const dj = $('sv-direct-join');
   dj.disabled = !g.status.installed || !!g.running;
   dj.title = !g.status.installed ? `Build ${g.title} to join.` : g.running ? `${g.title} is running already.` : '';
-  for (const b of $('sv-maps').children) {
+  for (const b of $('sv-maps').querySelectorAll('.sv-map')) {
     const i = f.maps.indexOf(b.dataset.m);
     b.classList.toggle('on', i >= 0);
     b.firstChild.textContent = i >= 0 ? String(i + 1) : '';
@@ -286,7 +319,8 @@ function drawList(g) {
         h('b', { title: s.name }, s.name || 'Server'),
         s.hardcore ? h('span', { class: 'tag bad sv-badge' }, 'Hardcore') : null),
       h('span', { class: 'sv-cell' }, mapName(g.id, s.map)),
-      h('span', { class: 'r' }, s.players == null ? '—' : `${s.players}/${s.max || 24}`),
+      h('span', { class: 'r', title: s.bots == null ? '' : `${s.players} human players, ${s.bots} bots` },
+        s.players == null ? '—' : `${s.players}/${s.max || 24}${s.bots == null ? '' : ' (' + s.bots + ')'}`),
       ping,
       h('span', { class: 'sv-addr' }, key),
       h('span', { class: 'sv-cell' }, geo),
@@ -304,7 +338,7 @@ function drawList(g) {
 }
 
 async function joinServer(g, s, password) {
-  const ok = await tryDo(() => window.bfr.join(g.id, { address: s.address, port: s.port, map: s.map, password: password || '' }));
+  const ok = await tryDo(() => window.bfr.join(g.id, { address: s.address, port: s.port, map: s.map, max: s.max, password: password || '' }));
   if (!ok) return;
   sv(g.id).join = null;
   toast(`Joining ${s.name}…`, 'ok');

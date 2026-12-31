@@ -54,12 +54,10 @@
 #include <rex/types.h>
 
 #include "bfbc2_settings_access.h"
+#include "bfbc2_bot_ladders.h"
+#include "bfbc2_capacity.h"
 #include "bfbc2_progression.h"
 #include "bfbc2_ui_bridge.h"
-
-extern "C" {
-#include "../third_party/phoenix/nav.h"
-}
 
 namespace bfbc2 {
 UiBridge* GameUiBridge();  // bfbc2_server.cpp
@@ -86,6 +84,7 @@ REX_EXTERN(sub_82C2A668);  // out of it: (player, 0)
 REX_EXTERN(sub_82C6BEB0);  // the health of a vehicle: (armour), in f1
 REX_EXTERN(sub_82C6BF88);  // and its health when whole
 REX_EXTERN(sub_82CAE5D0);  // whether he may have a seat: (vehicle, player, seat)
+REX_EXTERN(__imp__sub_82CAE5D0);
 REX_EXTERN(sub_82CA09B8);  // the weapon in the hands: (weapon switching, place, only if it can be)
 REX_EXTERN(sub_82C454B0);  // the number of a thing of the game's files: (all of them, the thing)
 REX_EXTERN(sub_82C67878);  // the number of a spawn point: (spawn point)
@@ -112,13 +111,14 @@ REX_EXTERN(sub_82C4C3D8);  // the next level: (its name, empty at a round's end,
 namespace {
 
 constexpr float kPi = std::numbers::pi_v<float>;
-constexpr int kMost = 22;           // computer players
+constexpr int kMost = bfbc2::host::kMaxSlots;
 constexpr uint32_t kRoom = 0x200;   // of the game's memory for each
+static_assert(kRoom * kMost <= 0x8000);  // Calls() uses the second half
+static_assert(kMost <= 64);  // Phoenix owners 0..63 on foot and 64..127 driving
 constexpr uint32_t kIsComputer = 0xC5D, kSoldier = 0xB3C, kInput = 0xB38, kTeam = 0x30, kNumber = 0x64, kKit = 0xC14, kName = 0xB2C;
 constexpr uint32_t kVehicle = 0xB44, kSeat = 0xB40;  // the vehicle he sits in and where; 0 on foot (sub_82C1E7F0)
 constexpr uint32_t kFiles = 0x836899F0, kPlaces = 0x83634B14;  // all files' things; how many each side takes
 constexpr uint32_t kFlagClass = 0x83D18340, kInteractionClass = 0x83D16FD0, kVehicleClass = 0x83D15150;
-constexpr int kFewestFree = 2;      // places of the program that stay free: who joins gets one before a bot has gone
 
 // The game's own numbers of what a player can do (EntryInputActionEnum).
 enum Action {
@@ -126,9 +126,9 @@ enum Action {
   kParachute = 17, kReload = 18, kSprint = 20, kMelee = 28, kThrowGrenade = 29
 };
 
-struct Vec {
-  float x = 0, y = 0, z = 0;
-};
+using bfbc2::bot_navigation::Vec;
+using bfbc2::bot_navigation::Ladder;
+using bfbc2::bot_navigation::Crossing;
 float Flat(const Vec& a, const Vec& b) { return std::hypot(a.x - b.x, a.z - b.z); }
 float Far(const Vec& a, const Vec& b) { return std::hypot(Flat(a, b), a.y - b.y); }
 float Heading(const Vec& from, const Vec& to) { return std::atan2(to.x - from.x, to.z - from.z); }
@@ -213,6 +213,7 @@ struct Someone {
   bool ours = false, person = false;
   float health = 0;
   Vec at;
+  double revive_until = 0;
 };
 struct Goal {
   enum Kind { kFlag, kArm, kDisarm } kind = kFlag;
@@ -249,7 +250,7 @@ struct Match {
   bool carrier = false, logged_flags = false;
   int carrier_logs = 0;
   uint32_t context = 0, players = 0, level = 0, teams = 0, spawns = 0, rays = 0, step = 0;
-  std::vector<Someone> all;
+  std::vector<Someone> all, previous;
   std::vector<Goal> goals;
   std::vector<Vec> stations;                          // of the whole match, those of later bases too
   std::unordered_map<uint32_t, uint32_t> defuser;     // each live charge: the one who goes to it (a player)
@@ -280,12 +281,6 @@ struct Who {
 // What a kit's second place and fifth place hold.
 enum class Tool { kNone, kRocket, kLauncher, kMine, kC4, kMortar, kDefibrillator, kAmmo, kMedkit, kRepair, kSensor };
 
-// Up is y from 0 on; the rungs are at z 0 and are climbed from +z.
-struct Ladder {
-  Vec at;
-  float x = 0, z = 0;  // where its front looks
-  float top = 0;
-};
 struct Bot {
   enum State { kGone, kWaiting, kAlive, kLeaving } state = kGone;
   uint32_t player = 0, soldier = 0;
@@ -337,20 +332,26 @@ struct Bot {
     enum Stage { kNone, kBack, kAim, kCharge, kCheck } stage = kNone;
   } breach;
   Vec progress_from;
-  double progress_at = 0, cut_again = 0, cut_since = 0;
+  double progress_at = 0, cut_again = 0;
   bool cut = false;
-  int cuts = 0;
+  Vec smash_at;
+  double smash_until = 0, smash_again = 0, panel_probe = 0;
+  int smash_tries = 0;
+  uint32_t waiting_player = 0;
+  double waiting_since = 0;
   float escape = 0, wall_side = 0;
   double wall_until = 0, wall_report = 0;
   double escape_until = 0, probe_at = 0, jump_again = 0;
-  double local_drive_at = 0;
+  double local_drive_at = 0, detour_until = 0, blocked_since = 0;
+  float detour_side = 0, detour_heading = 0, steering = 0;
   Vec local_drive;
   bool local_clear = false;
   bool jump = false;
-  // On a ladder, or right before it
-  Ladder ladder;
-  double climb_until = 0, climb_moved = 0;
-  float climbed = 0;
+  bfbc2::bot_navigation::Climb climb;
+  int ladder_exit = -1, ladder_link = -1;
+  uint32_t failed_ladder = 0;
+  double ladder_retry = 0, ladder_probe = 0, edge_until = 0;
+  float edge_side = 0;
   // Something on the way to it
   enum Errand { kNothing, kRevive, kRepair, kBoard, kBlast } errand = kNothing;
   uint32_t errand_for = 0;            // a player or a vehicle
@@ -375,10 +376,10 @@ struct Bot {
   double fall_at = 0, chute_until = 0, chute_again = 0;
   // A vehicle
   uint32_t vehicle = 0;
-  double ride_check = 0, in_since = 0, no_ride = 0, back_until = 0, moved_at = 0, idle_since = 0, alone_since = 0, speed_at = 0, ahead_at = 0, wait_until = 0, shot = 0;
+  double ride_check = 0, in_since = 0, no_ride = 0, back_until = 0, recover_at = 0, moved_at = 0, idle_since = 0, alone_since = 0, speed_at = 0, ahead_at = 0, wait_until = 0, shot = 0;
   float speed = 0, back_yaw = 0, turn_sum = 0, raise_sum = 0;
-  bool ahead = false;
-  Vec speed_from, moved_from;
+  bool ahead = false, wall_ahead = false;
+  Vec speed_from, moved_from, back_from;
   int troubles = 0, no_way = 0;
   uint32_t target = 0;                // a player or a vehicle
   Vec target_at, target_speed;
@@ -399,7 +400,7 @@ struct Bot {
 std::array<Bot, kMost> g_bots;
 std::array<Who, kMost> g_who;
 std::array<uint32_t, kMost> g_ours{};  // their players, for the game's functions below
-double g_now = 0, g_next_new = 0, g_people_at = -1000;
+double g_now = 0, g_next_new = 0;
 int g_people = 0;
 float g_dt = 1.f / 30;
 std::minstd_rand g_random{std::random_device{}()};
@@ -518,7 +519,7 @@ bool Ray(const Vec& from, const Vec& to, uint32_t without, Vec* hit = nullptr, V
   return true;
 }
 
-Vec g_ray_from, g_ray_to, g_ray_hit;
+Vec g_ray_from, g_ray_to, g_ray_hit, g_ray_normal;
 
 int MapRay(const float* from, const float* to, float* hit, float* normal) {
   Vec h, n;
@@ -526,19 +527,128 @@ int MapRay(const float* from, const float* to, float* hit, float* normal) {
   g_ray_to = {to[0], to[1], to[2]};
   if (!Ray(g_ray_from, g_ray_to, 0x18, &h, &n) || !Good(h)) return 0;
   g_ray_hit = h;
+  g_ray_normal = n;
   if (hit) hit[0] = h.x, hit[1] = h.y, hit[2] = h.z;
   if (normal) normal[0] = n.x, normal[1] = n.y, normal[2] = n.z;
   return 1;
 }
-// Water stops a ray unless it is a bullet's.
+// Measure perpendicular to the face. A side offset used to count as
+// thickness, and nine reverse probes ran for every wall and vehicle path.
+bool ThinSheet(const Vec& hit, const Vec& normal, uint32_t ignore) {
+  if (!Good(normal) || std::abs(normal.y) > .35f) return false;
+  const Vec behind{hit.x - .38f * normal.x, hit.y, hit.z - .38f * normal.z};
+  const Vec front{hit.x + .06f * normal.x, hit.y, hit.z + .06f * normal.z};
+  Vec back, n;
+  if (!Ray(behind, front, 0x18, &back, &n, ignore) || !Good(back) || !Good(n)) return false;
+  return Flat(hit, back) < .115f && n.x * normal.x + n.z * normal.z < -.75f;
+}
+
+// A bullet that meets the same face stops near the movement hit. A hit a
+// few centimetres away is still that wall: the old 8 cm test called those
+// walls fences, and every bot stopped to shoot them.
+bool BulletPasses(const Vec& from, const Vec& to, const Vec& hit, uint32_t ignore = 0) {
+  Vec bullet;
+  if (!Ray(from, to, 0x1A, &bullet, nullptr, ignore) || !Good(bullet)) return true;
+  return Flat(from, bullet) > Flat(from, hit) + 0.28f;
+}
+bool NearRide(const Vec& hit) {
+  return std::ranges::any_of(g_match.rides, [&](const Ride& ride) {
+    return ride.health > 0 && Flat(ride.at, hit) < 3.6f && std::abs(ride.at.y - hit.y) < 3.2f;
+  });
+}
+// A bar fence stops a soldier. A long fence still hits on both sides, so a
+// gap is a nearby ray that misses the bars or a bullet that passes them.
+// A brick wall, a container and a vehicle hit on every nearby ray.
+bool BarredFace(const Vec& from, const Vec& to, const Vec& hit, const Vec& normal, uint32_t ignore = 0) {
+  if (!Good(hit) || normal.y >= kFlatEnough || NearRide(hit)) return false;
+  const float dx = to.x - from.x, dz = to.z - from.z, len = std::hypot(dx, dz);
+  if (len < 0.05f) return false;
+  const float x = dx / len, z = dz / len, reach = Flat(from, hit);
+  int left_gaps = 0, right_gaps = 0, solid = 0;
+  for (const float side : {-0.34f, -0.18f, 0.18f, 0.34f}) {
+    const Vec a{from.x - side * z, from.y, from.z + side * x};
+    const Vec b{a.x + (reach + 0.7f) * x, a.y, a.z + (reach + 0.7f) * z};
+    Vec other, n;
+    const bool blocked = Ray(a, b, 0x18, &other, &n, ignore) && Good(other) && n.y < kFlatEnough &&
+                         Flat(a, other) < reach + 0.32f;
+    if (!blocked || BulletPasses(a, b, other, ignore)) {
+      if (side < 0) ++left_gaps;
+      else ++right_gaps;
+    } else {
+      ++solid;
+    }
+  }
+  // A wall corner misses on one side only. Bars leave a gap on both sides.
+  if (left_gaps < 1 || right_gaps < 1 || solid < 1) return false;
+  const Vec open{hit.x + 0.42f * x, hit.y, hit.z + 0.42f * z};
+  Vec again;
+  return !Ray(open, {open.x + 0.7f * x, open.y, open.z + 0.7f * z}, 0x18, &again, nullptr, ignore) ||
+         Flat(open, again) > 0.35f;
+}
+bool OpenBeyond(const Vec& from, const Vec& to, const Vec& hit, uint32_t ignore = 0) {
+  const float dx = to.x - from.x, dz = to.z - from.z, len = std::hypot(dx, dz);
+  if (len < 0.05f) return false;
+  const float x = dx / len, z = dz / len;
+  const Vec open{hit.x + 0.5f * x, hit.y, hit.z + 0.5f * z};
+  Vec again;
+  return !Ray(open, {open.x + 0.7f * x, open.y, open.z + 0.7f * z}, 0x18, &again, nullptr, ignore) ||
+         Flat(open, again) > 0.35f;
+}
+// Corrugated panels stop both movement and bullets. Their rails and
+// projecting posts can make them thicker than a sheet. Check for a low
+// top and walkable ground immediately behind the face, not a roof.
+bool PanelWithClearBack(const Vec& hit, const Vec& n, uint32_t ignore) {
+  if (!Good(n) || std::abs(n.y) > .28f) return false;
+  const Vec above{hit.x + .4f * n.x, hit.y + 2.3f, hit.z + .4f * n.z};
+  const Vec behind{hit.x - .45f * n.x, above.y, hit.z - .45f * n.z};
+  if (Ray(above, behind, 0x18, nullptr, nullptr, ignore)) return false;
+  Vec floor, up;
+  if (!Ray(behind, {behind.x, hit.y - 2.f, behind.z}, 0x18, &floor, &up, ignore) ||
+      up.y < kFlatEnough || floor.y > hit.y - .55f) return false;
+  Vec back, normal;
+  const Vec rear{behind.x, hit.y, behind.z}, front{above.x, hit.y, above.z};
+  if (Ray(rear, front, 0x18, &back, &normal, ignore))
+    return Flat(hit, back) < .31f && normal.x * n.x + normal.z * n.z < -.65f;
+  // A one-sided sheet has no back face. Confirm the projectile mesh
+  // touches the front and that the sheet continues above the lower rail.
+  Vec bullet, upper;
+  return Ray(front, rear, 0x1A, &bullet, nullptr, ignore) && Flat(hit, bullet) < .14f &&
+         Ray({front.x, front.y + .55f, front.z}, {rear.x, rear.y + .55f, rear.z},
+             0x18, &upper, nullptr, ignore) && Flat(hit, upper) < .16f;
+}
+
+bool FenceToShoot(const Vec& from, const Vec& to, const Vec& hit, const Vec& normal, uint32_t ignore) {
+  if (!Good(hit) || normal.y >= kFlatEnough || NearRide(hit)) return false;
+  if (ThinSheet(hit, normal, ignore) && OpenBeyond(from, to, hit, ignore)) return true;
+  if (PanelWithClearBack(hit, normal, ignore) || BarredFace(from, to, hit, normal, ignore)) return true;
+  if (!BulletPasses(from, to, hit, ignore) || !OpenBeyond(from, to, hit, ignore)) return false;
+  // A wall edge can let one bullet slip past. A fence or pane lets the nearby shots through too.
+  const float dx = to.x - from.x, dz = to.z - from.z, len = std::hypot(dx, dz);
+  if (len < 0.05f) return false;
+  const float x = dx / len, z = dz / len;
+  int through = 0;
+  for (const float side : {-0.22f, 0.22f}) {
+    const Vec a{from.x - side * z, from.y, from.z + side * x};
+    const Vec b{a.x + (Flat(from, hit) + 0.8f) * x, a.y, a.z + (Flat(from, hit) + 0.8f) * z};
+    Vec other;
+    if (!Ray(a, b, 0x18, &other, nullptr, ignore) || BulletPasses(a, b, other, ignore)) ++through;
+  }
+  return through >= 2;
+}
+// Water stops a soldier's ray unless it is a bullet's. A standing face that
+// bullets pass through, a thin face, or a bar fence is a fence.
 int MapRayHit() {
   Vec h;
-  return !Ray(g_ray_from, g_ray_to, 0x1A, &h) || Far(h, g_ray_hit) > 0.05f ? NAV_HIT_WATER : 0;
+  if (std::abs(g_ray_from.y - g_ray_to.y) > Flat(g_ray_from, g_ray_to))
+    return !Ray(g_ray_from, g_ray_to, 0x1A, &h) || Far(h, g_ray_hit) > 0.05f ? NAV_HIT_WATER : 0;
+  if (!Good(g_ray_normal) || std::abs(g_ray_normal.y) > .35f) return 0;
+  return ThinSheet(g_ray_hit, g_ray_normal, 0) || BulletPasses(g_ray_from, g_ray_to, g_ray_hit)
+      ? NAV_HIT_FENCE : 0;
 }
 
 // ---- Ladders
 
-std::vector<Ladder> LaddersAround(const Vec& where, float far) {
+std::vector<uint32_t> WorldLadders() {
   std::vector<uint32_t> things;
   {
     const uint32_t world = Word(Word(g_match.context + 4) + 4);
@@ -546,20 +656,31 @@ std::vector<Ladder> LaddersAround(const Vec& where, float far) {
     for (const auto& [thing, in] : g_ladders)
       if (in == world && Word(thing) == kLadderFunctions) things.push_back(thing);
   }
+  return things;
+}
+
+bool ReadLadder(uint32_t thing, Ladder& one, const Vec& where, float far) {
+  if (Word(thing) != kLadderFunctions) return false;
+  const uint32_t at = Matrix(thing);
+  one = {Place(thing), Real(at + 0x20), Real(at + 0x28)};
+  const float length = std::hypot(one.x, one.z);
+  if (!at || !Good(one.at) || Flat(one.at, where) > far || !(length > 0.9f && length < 1.1f) || Real(at + 0x14) < 0.95f) return false;
+  one.entity = thing;
+  one.x /= length, one.z /= length;
+  // sub_82E08648: its box, low and high.
+  const uint32_t box = Calls() + 0x400;
+  Call(&sub_82E08648, {thing, box});
+  const float height = Real(box + 0x14) - Real(box + 4);
+  if (!(height > 1.5f && height < 60)) return false;
+  one.top = one.at.y + height;
+  return true;
+}
+
+std::vector<Ladder> LaddersAround(const Vec& where, float far) {
   std::vector<Ladder> out;
-  for (const uint32_t thing : things) {
-    const uint32_t at = Matrix(thing);
-    Ladder one{Place(thing), Real(at + 0x20), Real(at + 0x28)};
-    const float length = std::hypot(one.x, one.z);
-    if (!Good(one.at) || Flat(one.at, where) > far || !(length > 0.9f) || Real(at + 0x14) < 0.95f) continue;  // it stands upright
-    one.x /= length, one.z /= length;
-    // sub_82E08648: its box, low and high.
-    const uint32_t box = Calls() + 0x400;
-    Call(&sub_82E08648, {thing, box});
-    const float height = Real(box + 0x14) - Real(box + 4);
-    if (!(height > 1.5f && height < 60)) continue;
-    one.top = one.at.y + height;
-    out.push_back(one);
+  for (const uint32_t thing : WorldLadders()) {
+    Ladder one;
+    if (ReadLadder(thing, one, where, far)) out.push_back(one);
   }
   return out;
 }
@@ -580,6 +701,14 @@ struct GridKey {
 };
 struct Walking {
   NavGrid* grid = nullptr;
+  struct Passage { Crossing route; int link = -1; bool tried = false; };
+  std::vector<Passage> passages;
+  std::vector<uint32_t> survey;
+  int ladder_logs = 0;
+  int ladder_count = 0;
+  std::array<int, 3> last_survey{-1, -1, -1};
+  bool survey_changed = false;
+  double survey_at = 0;
   bool ready = false, failed = false, stairs = false, dirty = false;
   unsigned char* drive = nullptr;
   bool slopes = false;                // every link that climbs was looked at
@@ -596,6 +725,59 @@ struct Walking {
   std::ofstream checkpoint;
   size_t written = 0;
 } g_walk;
+
+// One measurement per step, even during the initial navigation build. Keep
+// usable local escapes when the grid has no node on a narrow landing.
+void KeepLadders() {
+  auto& w = g_walk;
+  if (w.survey.empty() && g_now >= w.survey_at) {
+    w.survey_at = g_now + 6;
+    w.survey = WorldLadders();
+    w.ladder_count = int(w.survey.size());
+    w.survey_changed = true;
+    std::erase_if(w.passages, [&](const Walking::Passage& p) {
+      const auto found = std::ranges::find(w.survey, p.route.ladder.entity);
+      if (found == w.survey.end()) {
+        nav_disable_link(p.link);
+        return true;
+      }
+      w.survey.erase(found);
+      return false;
+    });
+  }
+  if (!w.survey.empty()) {
+    Crossing c;
+    const uint32_t thing = w.survey.back();
+    w.survey.pop_back();
+    const auto floor = [](Vec& p, float above, float below) {
+      Vec hit, normal;
+      if (!Ray({p.x, p.y + above, p.z}, {p.x, p.y - below, p.z}, 0x18, &hit, &normal) ||
+          !Good(hit) || normal.y < kFlatEnough ||
+          Ray({hit.x, hit.y + 0.2f, hit.z}, {hit.x, hit.y + 1.8f, hit.z}, 0x18)) return false;
+      p = hit;
+      return true;
+    };
+    if (ReadLadder(thing, c.ladder, {}, 30000) && c.Measure(floor)) w.passages.push_back({c});
+  }
+  if (!w.survey_changed) return;
+  if (w.ready) {
+    for (auto& passage : w.passages) {
+      if (passage.tried) continue;
+      passage.tried = true;
+      passage.link = passage.route.Connect(w.grid);
+      return;
+    }
+  }
+  if (!w.survey.empty()) return;
+  w.survey_changed = !w.ready;
+  const int links = w.ready ? int(std::ranges::count_if(w.passages, [](const auto& p) { return p.link >= 0; })) : -1;
+  const std::array<int, 3> counts{w.ladder_count, int(w.passages.size()), links};
+  if (counts != w.last_survey) {
+    w.last_survey = counts;
+    REXLOG_INFO("[Bots] {} ladders, {} with clear landings, walking map links: {}",
+                w.ladder_count, w.passages.size(), w.ready ? std::to_string(links) : "pending");
+  }
+}
 
 GridKey KeyFor(const NavGrid& grid) {
   GridKey key{1, grid.w, grid.h, grid.x0, grid.z0, grid.cell, {}};
@@ -764,6 +946,12 @@ void ForgetApproaches();
 void ForgetWalking() {
   FlushWalking();
   nav_cancel_paths();
+  nav_clear_links();
+  for (Bot& bot : g_bots) {
+    bot.climb = {};
+    bot.ladder_link = bot.ladder_exit = -1;
+    bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
+  }
   nav_set_road_mask(nullptr, nullptr);
   nav_set_danger(nullptr, nullptr);
   if (g_walk.drive) nav_mask_free(g_walk.drive);
@@ -862,7 +1050,7 @@ void LearnPassages() {
   w.learn_at = g_now + 0.35;
   for (const auto& one : g_match.all) {
     const bool driver = one.vehicle != 0;
-    if (!one.body || (!one.person && !one.ours) || (driver && one.seat != 0)) {
+    if (!one.soldier || (!one.person && !one.ours) || (driver && one.seat != 0)) {
       w.tracks.erase(one.player);
       continue;
     }
@@ -872,8 +1060,8 @@ void LearnPassages() {
     }
     auto& track = w.tracks[one.player];
     const auto prev = track;
-    track = {one.at, one.body, one.vehicle, g_now};
-    if (prev.body != one.body || prev.vehicle != one.vehicle || g_now - prev.time > 0.75) continue;
+    track = {one.at, one.soldier, one.vehicle, g_now};
+    if (prev.body != one.soldier || prev.vehicle != one.vehicle || g_now - prev.time > 0.75) continue;
     const float distance = Flat(prev.at, one.at);
     if (distance < (driver ? 2.f : 1.f) || distance > (driver ? 14.f : 4.f) ||
         std::abs(prev.at.y - one.at.y) > (driver ? 2.5f : 1.25f)) continue;
@@ -913,7 +1101,7 @@ void KeepWalking() {
         // A pack's map can be another one after the pack is installed anew: what was learnt on the old one does not
         // fit it.
         if (const uint32_t mark = hosting.marks[hosting.map]) name += "-" + std::to_string(mark);
-        g_walk.file = (folder / (name + ".nav")).string();  // as fopen takes it
+        g_walk.file = (folder / (name + "-fence6.nav")).string();  // as fopen takes it
       } catch (const std::exception&) {
         g_walk.file.clear();
       }
@@ -947,7 +1135,7 @@ void KeepWalking() {
   if (!g_walk.ready) {
     if (SaveScan(false)) return;
     // Next to a game that is played there is less time for it.
-    if (nav_build_step(g_walk.grid, &MapRay, 200000, server ? 8 : 3)) {
+    if (nav_build_step(g_walk.grid, &MapRay, server ? 24000 : 8000, server ? 3 : 1.2)) {
       g_walk.ready = true;
       bool kept = false;
       if (!g_walk.file.empty() && nav_save(g_walk.grid, (g_walk.file + ".tmp").c_str())) {
@@ -965,7 +1153,7 @@ void KeepWalking() {
   }
   if (!g_walk.stairs) {
     int removed = 0;
-    if (nav_fix_stairs_step(g_walk.grid, &MapRay, server ? 1500 : 400, &removed)) {
+    if (nav_fix_stairs_step(g_walk.grid, &MapRay, server ? 700 : 160, &removed)) {
       g_walk.stairs = true;
       int open = 0;
       g_walk.drive = nav_drive_mask(g_walk.grid, &open);
@@ -974,7 +1162,7 @@ void KeepWalking() {
     }
   }
   if (g_walk.stairs && !g_walk.slopes &&
-      nav_fix_slopes_step(g_walk.grid, &MapRay, server ? 90 : 30, &g_walk.slope_cursor, &g_walk.slope_removed)) {
+      nav_fix_slopes_step(g_walk.grid, &MapRay, server ? 40 : 12, &g_walk.slope_cursor, &g_walk.slope_removed)) {
     g_walk.slopes = true;
     REXLOG_INFO("[Bots] {} ways up of the walking map are too steep for a soldier", g_walk.slope_removed);
   }
@@ -1519,6 +1707,24 @@ bool ChooseKit(Bot& bot) {
     return name;
   };
   for (uint32_t place = 0; place < 8; ++place) {
+    // Keep the paddles on kits that carry them, including mixed-era kits
+    // where a launcher competes for the same gadget slot.
+    if (place == 2 || place == 5) {
+      auto& name = place == 2 ? second : fifth;
+      const auto own = carried(place);
+      if (ToolOf(own) == Tool::kDefibrillator) {
+        name = own;
+        continue;
+      }
+      const auto paddles = std::ranges::find_if(choices, [place](const Choice& c) {
+        return c.place == place && c.free && ToolOf(c.name) == Tool::kDefibrillator;
+      });
+      if (paddles != choices.end()) {
+        name = paddles->name;
+        take(*paddles);
+        continue;
+      }
+    }
     float all = 0;
     for (const Choice& c : choices) all += c.place == place && c.free ? c.weight : 0;
     if (all <= 0) continue;
@@ -1579,7 +1785,7 @@ bool ChooseKit(Bot& bot) {
 
 // Somebody of another side is at this flag.
 bool Threatened(const Goal& goal, int team) {
-  return std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.body && one.team && one.team != team && Flat(one.at, goal.at) < 40; });
+  return std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.soldier && one.team && one.team != team && Flat(one.at, goal.at) < 40; });
 }
 
 // A flag that its side has is no goal, unless somebody comes for it. 0: there is nothing to take.
@@ -1696,7 +1902,7 @@ bool FriendBetween(const Bot& bot, const Vec& from, const Vec& to) {
   if (far < 1) return false;
   const float x = (to.x - from.x) / far, z = (to.z - from.z) / far;
   for (const Someone& one : g_match.all) {
-    if (!one.body || one.team != bot.team || one.player == bot.player) continue;
+    if (!one.soldier || one.team != bot.team || one.player == bot.player) continue;
     const float dx = one.at.x - from.x, dz = one.at.z - from.z, along = dx * x + dz * z;
     if (along < 0.5f || along > far - 1) continue;
     const float height = from.y + (to.y - from.y) * along / far - one.at.y;
@@ -1741,12 +1947,15 @@ void NewWay(Bot& bot) {
     nav_cancel_path(IndexOf(bot) + 64);
   }
   bot.way.clear();
+  bot.ladder_exit = bot.ladder_link = -1;
   bot.on = 0;
   bot.asked = false;
   bot.way_again = 0;
   bot.stuck = 0;
   bot.escape_until = bot.progress_at = bot.wall_until = bot.wall_report = 0;
   bot.cut = false;
+  bot.smash_until = 0;
+  bot.smash_tries = 0;
 }
 
 // ---- Tools and weapons
@@ -1810,6 +2019,7 @@ void SetErrand(Bot& bot, Bot::Errand errand, uint32_t whom, const Vec& at, float
   NewWay(bot);
 }
 void EndErrand(Bot& bot) {
+  if (bot.errand == Bot::kRevive && bot.tool >= 0) PutAway(bot);
   bot.errand = Bot::kNothing;
   bot.goal_until = 0;
 }
@@ -1873,7 +2083,8 @@ bool GoesByWater(const Ride& ride, const Vec& goal) {
 
 // Something to drive to a goal that is far, a seat next to one of its side, or a gun that stands there.
 bool FindRide(Bot& bot, float left) {
-  if (g_now < bot.no_ride) return false;
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (g_now < bot.no_ride || (bridge && bridge->hosting.infantry_only.load())) return false;
   const Ride* best = nullptr;
   int seat = 0, drivers = 0, flying = 0, afloat = 0;
   float least = std::numeric_limits<float>::max();
@@ -1893,25 +2104,32 @@ bool FindRide(Bot& bot, float left) {
     const float far = Far(bot.at, ride.at);
     const bool gun = ride.kind == Ride::kGun || ride.kind == Ride::kRocketGun;
     const bool flies = Aircraft(ride), swims = ride.kind == Ride::kBoat;
-    if (far > (gun ? 16.f : ride.team ? (flies ? 40.f : 24.f) : flies ? 80.f : 55.f) || std::abs(bot.at.y - ride.at.y) > 12) continue;
+    const float seek = gun ? 16.f : ride.team ? (flies ? 40.f : 24.f) : flies ? 80.f : left > 90.f ? 85.f : 60.f;
+    if (far > seek || std::abs(bot.at.y - ride.at.y) > 12) continue;
     int free = -1;
     if (gun) {
       if (ride.who[0] || !Chance(0.5f)) continue;
       free = 0;
     } else if (!ride.team) {
-      // Its own way there; it leaves it to a person who stands there.
+      // Empty: take it when the goal is far enough that driving beats running.
+      // A person who is already closer keeps it. A seat a teammate sits in is not free.
+      if (ride.who[0]) continue;
       if (flies || swims) {
         // People have some time to take it first.
         if (left < 110 || (people && ride.stood < (g_match.carrier ? 3 : flies ? 20 : 10)) || (flies ? flying >= 2 : afloat >= 3)) continue;
         if (flies && g_match.lost[Word(ride.entity + 0xC)] >= 3) continue;
-      } else if (left < 70 || drivers >= (g_walk.drive ? 5 : 2)) {
+      } else if (left < 48 || far + 18.f > left || drivers >= (g_walk.drive ? 6 : 3)) {
         continue;
       }
-      if (std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < (g_match.carrier ? 6 : 12); })) continue;
+      if (std::ranges::any_of(g_match.all, [&](const Someone& one) {
+            return one.person && one.soldier && one.team == bot.team && !one.vehicle &&
+                   Flat(one.at, ride.at) + 1.5f < far && Flat(one.at, ride.at) < (g_match.carrier ? 6.f : 9.f);
+          }))
+        continue;
       free = 0;
     } else {
-      // With one of its own who is about to go, or waits.
-      if (left < 40 || !ride.who[0]) continue;
+      // With one of its own who is about to go, or waits. The driver's seat stays his.
+      if (left < 40 || !ride.who[0] || ride.team != bot.team) continue;
       for (int i = 1; i < ride.seats && free < 0; ++i) free = ride.who[size_t(i)] || Reserved(bot, ride.entity, i) ? -1 : i;
     }
     if (free < 0 || Reserved(bot, ride.entity, free)) continue;
@@ -1924,6 +2142,10 @@ bool FindRide(Bot& bot, float left) {
   }
   if (!best) return false;
   SetErrand(bot, Bot::kBoard, best->entity, best->at, best->team ? 11.f : 14 + 0.3f * Far(bot.at, best->at), seat);
+  static int said = 0;
+  if (said++ < 10)
+    REXLOG_INFO("[Bots] number {} walks to a free vehicle, {:.0f} m, goal {:.0f} m", Word(bot.player + kNumber),
+                Far(bot.at, best->at), left);
   return true;
 }
 
@@ -1937,6 +2159,12 @@ Vec OnGround(const Vec& at) {
 }
 
 void NewGoal(Bot& bot) {
+  if (bot.errand == Bot::kRevive) EndErrand(bot);
+  if (bot.errand == Bot::kBoard) {
+    const Ride* ride = RideOf(bot.errand_for);
+    if (ride && ride->health > 0 && !ride->who[size_t(bot.errand_seat)] && g_now < bot.errand_until) return;
+    EndErrand(bot);
+  }
   bot.guard_until = 0;
   bot.work_since = bot.reposition_until = 0;
   bot.has_goal = false;
@@ -1974,7 +2202,7 @@ void NewGoal(Bot& bot) {
       if (left < 25 && goal->kind != Goal::kFlag) bot.goal_until = g_now + Random(5, 12);
     }
     bot.step_again = g_now + Random(2, 5);
-    if (!bot.work || (goal->kind == Goal::kArm && left > 65)) FindRide(bot, left);
+    if (left > 48) FindRide(bot, left);
     return;
   }
   // Nothing to take: where the nearest enemy is.
@@ -2026,7 +2254,15 @@ void KeepWay(Bot& bot, bool wheels, float left, const Vec& goal) {
   }
   if (n > 0) {
     bot.way.clear();
-    for (int i = 0; i < n; ++i) bot.way.push_back({points[3 * i], points[3 * i + 1], points[3 * i + 2]});
+    bot.ladder_exit = bot.ladder_link = -1;
+    for (int i = 0; i < n; ++i) {
+      bot.way.push_back({points[3 * i], points[3 * i + 1], points[3 * i + 2]});
+      // Replan from the landing, so only the first crossing matters.
+      if (!wheels && bot.ladder_exit < 0 && nav_path_link(i) >= 0) {
+        bot.ladder_exit = i;
+        bot.ladder_link = nav_path_link(i);
+      }
+    }
     bot.on = 0;
     bot.asked = false;
     bot.no_way = 0;
@@ -2044,12 +2280,13 @@ void KeepWay(Bot& bot, bool wheels, float left, const Vec& goal) {
 // obstruction keep one world-space heading long enough to clear a corner,
 // even if a replacement path arrives while the bot is moving sideways.
 void AvoidObstacle(Bot& bot, float& heading, float left) {
+  if (g_now < bot.smash_until) return;
   if (g_now < bot.escape_until) {
     heading = bot.escape;
     return;
   }
-  if (g_now < bot.probe_at || left < 1.6f || std::abs(bot.fall) > 4) return;
-  bot.probe_at = g_now + Random(0.19f, 0.32f);
+  if (g_now < bot.probe_at || left < .8f || std::abs(bot.fall) > 4) return;
+  bot.probe_at = g_now + Random(.12f, .21f);
   const auto clear = [&](float angle, float height, float length) {
     const Vec p{bot.at.x, bot.at.y + height, bot.at.z};
     Vec normal;
@@ -2064,38 +2301,104 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
   const float reach = following ? 3.2f : 1.6f;
   const bool blocked = Ray(start, {start.x + std::sin(heading) * reach, start.y, start.z + std::cos(heading) * reach},
                            0x18, &hit, &wall, bot.soldier) && wall.y < kFlatEnough;
-  if (!blocked && !bot.stuck) {
+  // JumpHeight is 0.95. A tiny wall that stops the shin or chest and is open
+  // above that is jumped. The fence probe used to shoot it first.
+  const Vec shin{bot.at.x, bot.at.y + 0.38f, bot.at.z};
+  Vec shin_hit, shin_n;
+  const bool shin_blocked = !blocked && Ray(shin, {shin.x + std::sin(heading) * reach, shin.y, shin.z + std::cos(heading) * reach},
+                                0x18, &shin_hit, &shin_n, bot.soldier) && shin_n.y < kFlatEnough;
+  const bool jumpable = (blocked || shin_blocked) && clear(heading, 1.15f, reach) && clear(heading, 1.55f, reach);
+  // A clear chest ray can lead straight into a pool. Follow the rim in a
+  // consistent direction, allowing deliberate descents to a lower waypoint.
+  const Vec& next = bot.on < bot.way.size() ? bot.way[bot.on] : bot.goal;
+  if (!blocked && !bot.on_approach && next.y >= bot.at.y - 1.6f &&
+      std::ranges::any_of(g_walk.passages, [&](const auto& p) {
+        return std::abs(p.route.exit.y - bot.at.y) < 0.9f && Flat(bot.at, p.route.exit) < 22;
+      })) {
+    const auto supported = [&](float angle, float distance) {
+      const float x = bot.at.x + distance * std::sin(angle), z = bot.at.z + distance * std::cos(angle);
+      Vec normal;
+      return Ray({x, bot.at.y + 0.65f, z}, {x, bot.at.y - 1.6f, z}, 0x18, nullptr, &normal, bot.soldier) &&
+             normal.y >= kFlatEnough;
+    };
+    if (!supported(heading, std::min(left, 2.8f))) {
+      if (g_now >= bot.edge_until) bot.edge_side = IndexOf(bot) % 2 ? 1.f : -1.f;
+      for (float side : {bot.edge_side, -bot.edge_side}) {
+        for (float offset : {0.75f, 1.2f, 1.65f, 2.1f}) {
+          const float angle = Turn(heading + side * offset);
+          if (!supported(angle, 3.2f) || !supported(angle, 1.5f) || !clear(angle, 0.75f, 3.2f)) continue;
+          bot.edge_side = side;
+          bot.edge_until = g_now + 1.6;
+          bot.escape = heading = angle;
+          bot.escape_until = g_now + 0.32;
+          return;
+        }
+      }
+    }
+  }
+  // Approach a low obstacle before jumping. Never shoot it on cooldown.
+  if (jumpable && bot.stuck < 3) {
+    if (Flat(bot.at, blocked ? hit : shin_hit) < 1.55f && g_now >= bot.jump_again) {
+      bot.jump = true;
+      bot.jump_again = g_now + 1.05;
+      bot.escape = heading;
+      bot.escape_until = g_now + .36;
+    }
+    return;
+  }
+  // A route along the fence can keep the forward probe clear forever.
+  // Check for a shortcut across a tall panel toward the objective at
+  // most once per second, even when the path has turned parallel to it.
+  if (!jumpable && bot.has_goal && bot.tool < 0 && bot.charge == Bot::kNoCharge &&
+      g_now >= bot.panel_probe && g_now >= bot.smash_again && g_now >= bot.cut_again) {
+    bot.panel_probe = g_now + Random(.9f, 1.3f);
+    const float direct = Heading(bot.at, bot.goal);
+    if (std::abs(Turn(direct - heading)) > .45f && left > 3) {
+      const Vec a{bot.at.x, bot.at.y + 1.12f, bot.at.z};
+      const Vec b{a.x + 3 * std::sin(direct), a.y, a.z + 3 * std::cos(direct)};
+      Vec face, n;
+      if (Ray(a, b, 0x18, &face, &n, bot.soldier) && Good(face) &&
+          !NearRide(face) && PanelWithClearBack(face, n, bot.soldier)) {
+        bot.smash_at = face;
+        bot.smash_until = g_now + 1.65;
+        bot.smash_again = bot.smash_until + 6;
+        return;
+      }
+    }
+  }
+  if (!blocked && !shin_blocked && !bot.stuck) {
     bot.wall_until = 0;
     return;
   }
-  // The knife on what is thin and lets bullets through: a fence, or the pane of a window, whose sill is a solid wall
-  // with glass from the chest up. Up to three strikes; what is still there then is walked around.
-  if (blocked && !bot.enemy && bot.tool < 0 && bot.charge == Bot::kNoCharge &&
-      g_now >= bot.cut_again && std::abs(Turn(heading + bot.yaw)) < 0.35f) {
-    const auto thin = [&](float height) {
-      const Vec from{bot.at.x, bot.at.y + height, bot.at.z};
-      const Vec end{from.x + 1.3f * std::sin(heading), from.y, from.z + 1.3f * std::cos(heading)};
-      return Ray(from, end, 0x18, nullptr, nullptr, bot.soldier) && !Ray(from, end, 0x1A, nullptr, nullptr, bot.soldier);
-    };
-    if ((thin(1.05f) || thin(1.5f)) && std::ranges::none_of(g_match.all, [&](const Someone& one) {
-          return one.body && one.player != bot.player && one.team == bot.team && Far(bot.at, one.at) < 2.5f;
-        })) {
-      if (g_now - bot.cut_since > 6) {
-        bot.cut_since = g_now;
-        bot.cuts = 0;
+  // Only examine the face in the path of travel. A goal bearing through
+  // a building is not evidence that the wall is blocking the next step.
+  if (blocked && !jumpable && bot.tool < 0 && bot.charge == Bot::kNoCharge &&
+      g_now >= bot.smash_again && g_now >= bot.cut_again) {
+    const Vec chest{bot.at.x, bot.at.y + 1.12f, bot.at.z};
+    const Vec end{chest.x + 3.4f * std::sin(heading), chest.y, chest.z + 3.4f * std::cos(heading)};
+    Vec face, n;
+    if (Ray(chest, end, 0x18, &face, &n, bot.soldier) && Good(face) &&
+        Flat(face, hit) < .5f && FenceToShoot(chest, end, face, n, bot.soldier)) {
+      if (Flat(face, bot.smash_at) > 1.8f) bot.smash_tries = 0;
+      if (bot.smash_tries < 2) {
+        bot.smash_at = face;
+        ++bot.smash_tries;
+        bot.smash_until = g_now + 1.65;
+        bot.smash_again = bot.smash_until;
+        return;
       }
-      bot.cut = true;
-      bot.cut_again = g_now + (++bot.cuts < 3 ? 0.9 : 6);
-      bot.probe_at = g_now + 0.55;
-      return;
+      bot.smash_again = g_now + 8;
+      bot.smash_tries = 0;
+      // Some panes pass bullets but still block movement. Try a close
+      // melee hit before routing around one that survived both bursts.
+      if (Flat(chest, face) < 1.45f && BulletPasses(chest, end, face, bot.soldier) &&
+          !FriendBetween(bot, chest, face)) {
+        bot.cut = true;
+        bot.cut_again = g_now + 1;
+        bot.probe_at = g_now + .55;
+        return;
+      }
     }
-  }
-  if (bot.stuck < 2 && clear(heading, 1.55f, reach)) {
-    if (g_now >= bot.jump_again) {
-      bot.jump = true;
-      bot.jump_again = g_now + kNextJump;
-    }
-    return;
   }
   if (blocked && Good(hit) && Good(wall) && std::hypot(wall.x, wall.z) > 0.5f) {
     if (bot.stuck && g_now >= bot.wall_report) {
@@ -2125,7 +2428,13 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
     }
   }
   const float prefer = bot.aside < 0 ? -1.f : 1.f;
-  for (const float offset : {0.88f, -0.88f, 1.55f, -1.55f, 2.35f, -2.35f, kPi}) {
+  // Turn back only when both sides are closed. A random about-face is the wander.
+  const float offsets_open[] = {0.88f, -0.88f, 1.55f, -1.55f, 2.2f, -2.2f};
+  const float offsets_stuck[] = {0.88f, -0.88f, 1.55f, -1.55f, 2.2f, -2.2f, kPi};
+  const float* offsets = bot.stuck >= 2 ? offsets_stuck : offsets_open;
+  const int offset_count = bot.stuck >= 2 ? 7 : 6;
+  for (int i = 0; i < offset_count; ++i) {
+    const float offset = offsets[i];
     const float angle = Turn(heading + offset * prefer);
     if (!clear(angle, 0.85f, 2.4f)) continue;
     const float x = bot.at.x + 2 * std::sin(angle), z = bot.at.z + 2 * std::cos(angle);
@@ -2142,6 +2451,11 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
 bool Walk(Bot& bot, float& heading, float& left) {
   left = Flat(bot.at, bot.goal);
   bot.on_approach = false;
+  // Final approach must be closer than defibrillator reach.
+  if (bot.has_goal && bot.errand == Bot::kRevive && left < 2.5f && std::abs(bot.goal.y - bot.at.y) < 1.1f) {
+    heading = Heading(bot.at, bot.goal);
+    return left > 0.8f;
+  }
   if (!bot.has_goal || (left < (bot.work ? 1.1f : 1.5f) && std::abs(bot.goal.y - bot.at.y) < 2.2f)) return false;
   Vec to = bot.goal;
   if (Approach* a = bot.work && left < 400 ? ApproachTo(bot.goal) : nullptr) {
@@ -2157,11 +2471,10 @@ bool Walk(Bot& bot, float& heading, float& left) {
       bot.on_approach = true;
       bot.entry = -1;
       const auto& node = a->nodes[size_t(here)];
-      if (node.climb >= 0) {
-        bot.ladder = a->ladders[size_t(node.climb)];
-        bot.climb_until = g_now + 8 + (bot.ladder.top - bot.ladder.at.y);
-        bot.climb_moved = g_now;
-        bot.climbed = bot.at.y;
+      if (node.climb >= 0 && node.next >= 0 && bot.charge == Bot::kNoCharge) {
+        const Ladder& l = a->ladders[size_t(node.climb)];
+        bot.climb.Begin({l, l.Point(0.9f, node.at.y), a->nodes[size_t(node.next)].at}, g_now, true);
+        return true;
       }
       const int next = a->Ahead(here);
       heading = Heading(bot.at, next >= 0 ? a->nodes[size_t(next)].at : bot.goal);
@@ -2170,7 +2483,7 @@ bool Walk(Bot& bot, float& heading, float& left) {
         bot.jump_again = g_now + kNextJump;
       }
       left = std::max(left, node.cost);
-      if (bot.stuck) AvoidObstacle(bot, heading, std::max(left, 2.f));
+      AvoidObstacle(bot, heading, std::max(left, 2.f));
       return true;
     }
     if (a->ready && !a->rim.empty() && left > 2) {
@@ -2191,14 +2504,16 @@ bool Walk(Bot& bot, float& heading, float& left) {
     }
   }
   KeepWay(bot, false, Flat(bot.at, to), to);
-  while (bot.on < bot.way.size() && Flat(bot.at, bot.way[bot.on]) < 1.0f && std::abs(bot.at.y - bot.way[bot.on].y) < 2) ++bot.on;
+  while (bot.on < bot.way.size() && int(bot.on) != bot.ladder_exit &&
+         Flat(bot.at, bot.way[bot.on]) < 1.0f && std::abs(bot.at.y - bot.way[bot.on].y) < 2) ++bot.on;
   heading = Heading(bot.at, bot.on < bot.way.size() ? bot.way[bot.on] : to);
   AvoidObstacle(bot, heading, left);
   return true;
 }
 
 // What a kit is for: who is down, what is broken, who has nothing left. True while it stands and works.
-bool Help(Bot& bot, bool danger, float left) {
+bool Help(Bot& bot, bool danger, float left, bool holding_flag) {
+  const int defib = bot.second == Tool::kDefibrillator ? 2 : bot.fifth == Tool::kDefibrillator ? 5 : -1;
   // What it walks to
   if (bot.errand != Bot::kNothing) {
     if (g_now > bot.errand_until) {
@@ -2210,9 +2525,9 @@ bool Help(Bot& bot, bool danger, float left) {
     float reach = 0;
     if (bot.errand == Bot::kRevive) {
       const Someone* one = PlayerOf(bot.errand_for);
-      if (!one || one->soldier || !one->body || one->team != bot.team) return EndErrand(bot), false;
+      if (!one || one->soldier || one->revive_until <= g_now || one->team != bot.team || defib < 0) return EndErrand(bot), false;
       there = one->at;
-      reach = 1.4f;
+      reach = 1.15f;
     } else {
       const Ride* ride = RideOf(bot.errand_for);
       const bool blast = bot.errand == Bot::kBlast;
@@ -2222,11 +2537,11 @@ bool Help(Bot& bot, bool danger, float left) {
       there = ride->at;
       reach = bot.errand == Bot::kBoard ? Reach(*ride) : std::max(Reach(*ride) - 1, 3.5f);
     }
-    if (Flat(there, bot.goal) > 2) {
+    if (Flat(there, bot.goal) > (bot.errand == Bot::kRevive ? 0.25f : 2.f)) {
       bot.goal = there;
       if (!bot.asked) NewWay(bot);
     }
-    if (Flat(bot.at, there) > reach || std::abs(bot.at.y - there.y) > 4) return false;
+    if (Flat(bot.at, there) > reach || std::abs(bot.at.y - there.y) > (bot.errand == Bot::kRevive ? 1.1f : 4.f)) return false;
     if (bot.errand == Bot::kBoard) {
       const uint32_t vehicle = bot.errand_for;
       if (Call(&sub_82CAE5D0, {vehicle, bot.player, uint32_t(bot.errand_seat)}) & 0xFF) Call(&sub_82C2CEA8, {bot.player, vehicle, uint32_t(bot.errand_seat)});
@@ -2253,23 +2568,42 @@ bool Help(Bot& bot, bool danger, float left) {
       return true;
     }
     if (bot.errand == Bot::kRevive) {
-      if (bot.tool < 0 && g_now >= bot.second_again && UseTool(bot, 2, {there.x, there.y + 0.2f, there.z}, 0.7f)) bot.second_again = g_now + 1.5;
+      if (bot.tool < 0 && g_now >= bot.second_again) {
+        const Vec target{there.x, there.y + 0.3f, there.z};
+        if (Ray({bot.at.x, bot.at.y + 1.3f, bot.at.z}, target, 0x18, nullptr, nullptr, bot.soldier)) {
+          EndErrand(bot);
+          bot.errand_look = g_now + 0.6;
+          return false;
+        }
+        if (UseTool(bot, defib, target, 0.55f)) bot.second_again = g_now + 1.25;
+      }
       return true;
     }
     if (bot.tool < 0) UseTool(bot, 5, {there.x, there.y + 0.9f, there.z}, 4.f);
     return true;
   }
-  if (bot.tool >= 0 || bot.charge != Bot::kNoCharge || danger || g_now < bot.errand_look || (bot.work && left < 30)) return false;
-  bot.errand_look = g_now + Random(0.8f, 1.4f);
-
-  if (bot.second == Tool::kDefibrillator) {
+  if (bot.tool >= 0 || bot.charge != Bot::kNoCharge || g_now < bot.errand_look || (bot.work && left < 30)) return false;
+  if (defib >= 0) {
+    bot.errand_look = g_now + Random(0.18f, 0.35f);
+    const Someone* closest = nullptr;
+    float best = holding_flag ? 5.f : danger ? 7.f : 24.f;
     for (const Someone& one : g_match.all) {
-      if (one.body || !one.body || one.team != bot.team || one.player == bot.player || Far(bot.at, one.at) > 32) continue;
-      if (std::ranges::any_of(g_bots, [&](const Bot& other) { return other.errand == Bot::kRevive && other.errand_for == one.player; })) continue;
-      SetErrand(bot, Bot::kRevive, one.player, one.at, 12);
+      if (one.soldier || one.revive_until <= g_now || one.team != bot.team || one.player == bot.player) continue;
+      const float distance = Far(bot.at, one.at);
+      if (distance >= best || distance > (one.revive_until - g_now) * 5.f || std::abs(bot.at.y - one.at.y) > 3.f) continue;
+      if (std::ranges::any_of(g_bots, [&](const Bot& other) {
+            return other.state == Bot::kAlive && other.errand == Bot::kRevive && other.errand_for == one.player && other.errand_until > g_now;
+          })) continue;
+      best = distance;
+      closest = &one;
+    }
+    if (closest) {
+      SetErrand(bot, Bot::kRevive, closest->player, closest->at, float(closest->revive_until - g_now));
       return false;
     }
   }
+  if (danger || holding_flag) return false;
+  if (defib < 0) bot.errand_look = g_now + Random(0.8f, 1.4f);
   if (bot.fifth == Tool::kRepair) {
     for (const Ride& ride : g_match.rides) {
       if (ride.health <= 0 || ride.whole <= 0 || ride.health > ride.whole * 0.8f || ride.team != bot.team || Far(bot.at, ride.at) > 30) continue;
@@ -2279,7 +2613,7 @@ bool Help(Bot& bot, bool danger, float left) {
   }
   if (g_now >= bot.fifth_again && (bot.fifth == Tool::kMedkit || bot.fifth == Tool::kAmmo)) {
     for (const Someone& one : g_match.all) {
-      if (!one.body || one.team != bot.team || one.vehicle || Far(bot.at, one.at) > 7) continue;
+      if (!one.soldier || one.team != bot.team || one.vehicle || Far(bot.at, one.at) > 7) continue;
       const bool me = one.player == bot.player;
       // How many rounds somebody has left is not looked at: a box now and then where some of them are.
       if (bot.fifth == Tool::kMedkit ? one.health > (me ? 55.f : 70.f) : me) continue;
@@ -2304,7 +2638,7 @@ void CallShells(Bot& bot) {
   const Vec eye{bot.at.x, bot.at.y + 1.6f, bot.at.z};
   std::vector<std::pair<float, const Someone*>> near;
   for (const Someone& one : g_match.all) {
-    if (!one.body || !one.team || one.team == bot.team) continue;
+    if (!one.soldier || !one.team || one.team == bot.team) continue;
     const Ride* ride = RideOf(one.vehicle);
     if (ride && (ride->speed > 3 || ride->kind == Ride::kHeli)) continue;
     const float far = Far(bot.at, one.at);
@@ -2314,7 +2648,7 @@ void CallShells(Bot& bot) {
   if (near.size() > 4) near.resize(4);
   for (const auto& [cost, whom] : near) {
     const Vec at = whom->at;
-    if (std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.body && one.team == bot.team && Flat(one.at, at) < 14; })) continue;
+    if (std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.soldier && one.team == bot.team && Flat(one.at, at) < 14; })) continue;
     const Vec over{at.x, at.y + 1.2f, at.z};
     if (Ray(eye, over, 0x1A, nullptr, nullptr, bot.soldier, whom->vehicle) || Ray({at.x, at.y + 2.5f, at.z}, {at.x, at.y + 60, at.z}, 0x1A, nullptr, nullptr, whom->vehicle)) continue;
     // Its key is held for 2.6 s (mortarstrike_firing), then it is called.
@@ -2425,8 +2759,8 @@ void Spot(Bot& bot, const Ride& ride, const Vec& eye, bool big) {
   std::vector<Target> near;
   const float reach = big ? 260.f : 170.f;
   for (const Someone& one : g_match.all) {
-    if (!one.body || one.vehicle || !one.team || one.team == bot.team) continue;
-    if (const float far = Far(eye, one.at); far < reach * 0.8f) near.push_back({far, one.player, one.body, {one.at.x, one.at.y + 1.1f, one.at.z}});
+    if (!one.soldier || one.vehicle || !one.team || one.team == bot.team) continue;
+    if (const float far = Far(eye, one.at); far < reach * 0.8f) near.push_back({far, one.player, one.soldier, {one.at.x, one.at.y + 1.1f, one.at.z}});
   }
   for (const Ride& one : g_match.rides) {
     if (!one.team || one.team == bot.team || one.health <= 0) continue;
@@ -2508,6 +2842,11 @@ void Shoot(Bot& bot, const Ride& ride, int seat, Input& input) {
   bot.pitch = std::clamp(up, -1.2f, 1.2f);
   if (!has || g_now - bot.target_seen > 0.7 || g_now - bot.enemy_since < TheSkill().react) return;
   if (std::hypot(turn * std::cos(up), raise) > std::min(0.09f, 1.3f / far + 0.006f) || FriendBetween(bot, gun.at, bot.target_at)) return;
+  // A wall between the gun and the target is driven around, not shot.
+  Vec wall_hit, wall_n;
+  if (Ray(eye, bot.target_at, 0x18, &wall_hit, &wall_n, ride.entity) && Good(wall_hit) &&
+      Flat(eye, wall_hit) + 1.6f < far && wall_n.y < 0.55f)
+    return;
   if (big) {
     if (g_now >= bot.shot) {
       input.level[kFire] = 1;
@@ -2528,7 +2867,10 @@ void Move(Bot& bot, const Ride& ride) {
     if (time < 0.5) {
       const float speed = ((ride.at.x - bot.speed_from.x) * std::sin(ride.heading) + (ride.at.z - bot.speed_from.z) * std::cos(ride.heading)) / float(time);
       if (std::abs(speed) < 60) bot.speed += (speed - bot.speed) * 0.4f;
+      const float rate = Turn(ride.heading - bot.was_heading) / float(time);
+      if (std::abs(rate) < 6.f) bot.turn_rate += (rate - bot.turn_rate) * .35f;
     }
+    bot.was_heading = ride.heading;
     bot.speed_from = ride.at;
     bot.speed_at = g_now;
   }
@@ -2542,18 +2884,21 @@ bool LocalDrive(Bot& bot, const Ride& ride) {
   bot.local_clear = false;
   const float toward = std::clamp(Turn(Heading(ride.at, bot.goal) - ride.heading), -0.65f, 0.65f);
   const float half = ride.kind == Ride::kTank ? 1.7f : 1.15f;
-  for (const float offset : {toward, 0.f, -0.68f, 0.68f}) {
+  const float side_hint = bot.detour_side ? bot.detour_side : (toward < 0 ? -1.f : 1.f);
+  for (const float offset : {toward, 0.f, side_hint * .68f, -side_hint * .68f, side_hint * 1.15f, -side_hint * 1.15f}) {
     const float x = std::sin(ride.heading + offset), z = std::cos(ride.heading + offset);
     bool ok = true;
     for (const float side : {-half, half}) {
       const Vec p{ride.at.x + side * z, ride.at.y + 1, ride.at.z - side * x};
       const Vec q{p.x + 8 * x, p.y, p.z + 8 * z};
       Vec floor, normal;
-      if (Ray(p, q, 0x18, nullptr, nullptr, ride.entity) ||
-          !Ray(q, {q.x, q.y - 3.5f, q.z}, 0x1A, &floor, &normal, ride.entity) ||
+      Vec block, face;
+      if (Ray(p, q, 0x18, &block, &face, ride.entity) && face.y < .6f) { ok = false; break; }
+      if (!Ray(q, {q.x, q.y - 3.5f, q.z}, 0x1A, &floor, &normal, ride.entity) ||
           !Good(floor) || normal.y < 0.75f) { ok = false; break; }
     }
     if (!ok) continue;
+    if (std::abs(offset) >= .68f) bot.detour_side = offset > 0 ? 1.f : -1.f;
     bot.local_drive = {ride.at.x + x * 8, ride.at.y, ride.at.z + z * 8};
     bot.local_clear = true;
     break;
@@ -2569,6 +2914,10 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     bot.moved_at = g_now;
     bot.moved_from = ride.at;
   };
+  if (Flat(ride.at, bot.back_from) > 14.f) {
+    bot.troubles = 0;
+    bot.back_from = ride.at;
+  }
   if (g_now < bot.back_until) {
     input.level[kBrake] = 1;
     input.level[kYaw] = bot.back_yaw;
@@ -2578,7 +2927,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
   }
   // People who run to it are taken along.
   if (g_now - bot.in_since < 6 && std::ranges::any_of(g_match.all, [&](const Someone& one) {
-        return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
+        return one.person && one.soldier && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
       }) && std::ranges::any_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return !who; })) {
     return stop();
   }
@@ -2589,20 +2938,30 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     stop();
     if (!bot.idle_since) bot.idle_since = g_now;
     const bool busy = bot.target && g_now - bot.target_seen < 4;
-    if (!tracks && std::abs(bot.speed) < 3) return GetOut(bot, "it is there");
+    if (bot.has_goal && !tracks && ride.speed < 1 && g_now - bot.idle_since > 1.5 && !busy) return GetOut(bot, "it is there");
     if (tracks && !busy && g_now - bot.idle_since > 22) bot.idle_since = 0, bot.goal_until = 0;  // on to the next
     return;
   }
   bot.idle_since = 0;
   KeepWay(bot, true, left, bot.goal);
   const bool local = bot.way.empty() || bot.on >= bot.way.size();
-  if (local && ((g_walk.drive && !bot.no_way) || !LocalDrive(bot, ride))) {
-    if (bot.no_way >= 3 || (!g_walk.drive && g_now - bot.in_since > 12)) {
+  if (local && g_now >= bot.detour_until && ((g_walk.drive && !bot.no_way) || !LocalDrive(bot, ride))) {
+    if (!bot.asked && g_now >= bot.recover_at && (bot.no_way || !g_walk.drive) && bot.troubles < 3) {
+      // Make room for a different heading before giving up a disconnected route.
+      ++bot.troubles;
+      if (!bot.detour_side) bot.detour_side = Turn(Heading(ride.at, bot.goal) - ride.heading) < 0 ? -1.f : 1.f;
+      bot.back_yaw = bot.detour_side * .75f;
+      bot.back_until = g_now + 1.1;
+      bot.recover_at = bot.back_until + 1.5;
+      bot.local_drive_at = 0;
+      return stop();
+    }
+    if (bot.no_way >= 5 || (!g_walk.drive && g_now - bot.in_since > 25)) {
       Ban(ride.entity, 45);
       return GetOut(bot, "no way to the goal");
     }
     // The end of the way: the rest is on foot.
-    if (!bot.way.empty() && left < 75 && !tracks && std::abs(bot.speed) < 3) return GetOut(bot, "the way ends");
+    if (!bot.way.empty() && bot.no_way >= 2 && left < 35 && !tracks && ride.speed < 1) return GetOut(bot, "the way ends");
     if (!bot.way.empty() && bot.no_way >= 1 && left < 75) bot.goal_until = 0;
     return stop();
   }
@@ -2619,7 +2978,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     return;
   }
   const float ahead = std::clamp(4 + std::abs(bot.speed) * 0.55f, 5.f, 12.f);
-  Vec to = local ? bot.local_drive : bot.way[bot.on];
+  Vec to = local ? (g_now < bot.detour_until ? bot.goal : bot.local_drive) : bot.way[bot.on];
   if (!local && bot.on > 0) {  // on the line between the places, not straight at the next one
     const Vec& a = bot.way[bot.on - 1];
     const float x = to.x - a.x, z = to.z - a.z, length = std::hypot(x, z);
@@ -2632,32 +2991,66 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
   if (bot.on + 1 < bot.way.size() && Flat(ride.at, bot.way[bot.on]) < 8 + std::abs(bot.speed) * 1.4f) {
     corner = std::abs(Turn(Heading(bot.way[bot.on], bot.way[bot.on + 1]) - Heading(ride.at, bot.way[bot.on])));
   }
-  const float turn = Turn(Heading(ride.at, to) - ride.heading);
-  input.level[kYaw] = -std::clamp(turn * 1.8f, -1.f, 1.f);
-  if (!tracks && std::abs(turn) > 2.1f && std::abs(bot.speed) < 4) {  // it turns by going back
+  float turn = Turn(Heading(ride.at, to) - ride.heading);
+  if (g_now < bot.detour_until) turn = Turn(bot.detour_heading - ride.heading);
+  // At the wrap boundary both turns are equally good. Keep the same side.
+  if (std::abs(turn) > 2.8f && bot.detour_side) turn = bot.detour_side * std::abs(turn);
+  if (!tracks && g_now >= bot.recover_at && std::abs(turn) > 2.1f && std::abs(bot.speed) < 4) {  // it turns by going back
     bot.back_until = g_now + 1.4;
-    bot.back_yaw = turn > 0 ? 1.f : -1.f;
+    bot.back_yaw = bot.detour_side = turn > 0 ? 1.f : -1.f;
+    bot.recover_at = bot.back_until + 2;
+    bot.steering = 0;
     return;
   }
-  float want = local ? 4.f : tracks ? 11.f : 15.f;
+  const float demand = std::abs(turn) < .045f ? 0.f :
+      std::clamp(-turn * 1.25f + bot.turn_rate * .32f, -1.f, 1.f);
+  bot.steering += std::clamp(demand - bot.steering, -3.5f * g_dt, 3.5f * g_dt);
+  input.level[kYaw] = bot.steering;
+  float want = local || g_now < bot.detour_until ? 4.f : tracks ? 11.f : 15.f;
   want *= 1 - std::min(std::abs(turn) * 0.75f, 0.75f);
   if (corner > 0.5f) want = std::min(want, tracks ? 4.f : 6.f);
   if (left < near + 25) want = std::min(want, 7.f);
   if (bot.target && tracks && g_now - bot.target_seen < 1) want = std::min(want, 4.f);
 
-  // What stands in front of it: two rays along its sides
+  // Sweep both tracks and the center. Choose an exit once, then commit.
   if (g_now >= bot.ahead_at) {
     bot.ahead_at = g_now + 0.15;
     bot.ahead = false;
     const float half = tracks ? 1.7f : 1.1f, x = std::sin(ride.heading), z = std::cos(ride.heading), reach = 3.5f + 4 + std::abs(bot.speed) * 0.6f;
-    for (const float side : {-half, half}) {
+    for (const float side : {-half, 0.f, half}) {
       const Vec from{ride.at.x + z * side, ride.at.y + 1.1f, ride.at.z - x * side};
       Vec hit, normal;
       if (Ray(from, {from.x + x * reach, from.y + ride.front.y * reach, from.z + z * reach}, 0x18, &hit, &normal, ride.entity) && normal.y < 0.6f) bot.ahead = true;
     }
+    if (!bot.ahead) bot.blocked_since = 0;
+    else if (!bot.blocked_since) bot.blocked_since = g_now;
+    else if (g_now >= bot.detour_until && g_now - bot.blocked_since > .3) {
+      const float prefer = bot.detour_side ? bot.detour_side : (turn < 0 ? -1.f : 1.f);
+      bot.blocked_since = g_now;
+      for (const float side : {prefer, -prefer}) {
+        const float angle = ride.heading + side * .92f;
+        const float dx = std::sin(angle), dz = std::cos(angle);
+        bool open = true;
+        for (const float edge : {-half, half}) {
+          const Vec a{ride.at.x + dz * edge, ride.at.y + 1, ride.at.z - dx * edge};
+          const Vec b{a.x + 7 * dx, a.y, a.z + 7 * dz};
+          Vec n;
+          if (Ray(a, b, 0x18, nullptr, nullptr, ride.entity) ||
+              !Ray(b, {b.x, b.y - 3.5f, b.z}, 0x1A, nullptr, &n, ride.entity) || n.y < .75f) {
+            open = false;
+            break;
+          }
+        }
+        if (!open) continue;
+        bot.detour_side = side;
+        bot.detour_heading = angle;
+        bot.detour_until = g_now + 1.5;
+        break;
+      }
+    }
     // Its own people are not run over.
     for (const Someone& one : g_match.all) {
-      if (!one.body || one.vehicle || one.team != bot.team) continue;
+      if (!one.soldier || one.vehicle || one.team != bot.team) continue;
       const float dx = one.at.x - ride.at.x, dz = one.at.z - ride.at.z, along = dx * x + dz * z;
       if (along > 0 && along < 5 + std::abs(bot.speed) * 0.8f && std::abs(dx * z - dz * x) < half + 0.8f && std::abs(one.at.y - ride.at.y) < 3) bot.ahead = true;
     }
@@ -2680,7 +3073,13 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     ObserveRoute({ride.at.x + x * 5, ride.at.y, ride.at.z + z * 5}, true, -2);
     if (g_walk.drive) nav_mask_dear(g_walk.grid, g_walk.drive, ride.at.x + x * 5, ride.at.z + z * 5, 3.5f);
     bot.back_until = g_now + Random(1.3f, 2.2f);
-    bot.back_yaw = bot.back_yaw > 0 ? -0.8f : 0.8f;
+    if (!bot.detour_side) bot.detour_side = turn < 0 ? -1.f : 1.f;
+    if (bot.troubles == 3) bot.detour_side = -bot.detour_side;
+    bot.back_yaw = .8f * bot.detour_side;
+    bot.detour_heading = ride.heading + bot.detour_side * .85f;
+    bot.detour_until = bot.back_until + 1.3;
+    bot.recover_at = bot.detour_until + .6;
+    bot.steering = 0;
     nav_cancel_path(IndexOf(bot) + 64);
     NewWay(bot);
     bot.way_again = bot.back_until;
@@ -2701,7 +3100,7 @@ void Steer(Bot& bot, const Ride& ride, Input& input) {
   }
   if (left < bot.closest - 6) bot.closest = left, bot.closer_at = g_now;
   if (g_now - bot.in_since < 6 && std::ranges::any_of(g_match.all, [&](const Someone& one) {
-        return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
+        return one.person && one.soldier && one.team == bot.team && !one.vehicle && Flat(one.at, ride.at) < 14;
       }) && std::ranges::any_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return !who; })) {
     bot.closer_at = bot.aground = g_now;
     return;
@@ -2818,7 +3217,7 @@ void Fly(Bot& bot, const Ride& ride, Input& input) {
   if (high < 3 && in < 14 && bot.air == Bot::kUp) {
     const bool comes = std::ranges::any_of(g_bots, [&](const Bot& other) { return other.state == Bot::kAlive && other.errand == Bot::kBoard && other.errand_for == ride.entity; }) ||
                        (in < 9 && std::ranges::any_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return !who; }) &&
-                        std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.body && one.team == bot.team && !one.vehicle && Flat(one.at, at) < 20; }));
+                        std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.soldier && one.team == bot.team && !one.vehicle && Flat(one.at, at) < 20; }));
     if (comes || in < 3) {
       bot.air_at = bot.closer_at = g_now;
       return;
@@ -2997,7 +3396,7 @@ bool KeepCapture(Bot& bot) {
   if (it->owner != bot.team) {
     bot.defends = false;
     bot.guard_until = 0;
-    if (near_flag || (g_match.carrier && left + 12 < bot.flag_distance && bot.goal_until > 0)) {
+    if (near_flag || (left + 12 < bot.flag_distance && bot.goal_until > 0)) {
       bot.flag_distance = left;
       bot.goal_until = std::max(bot.goal_until, g_now + 24);
     }
@@ -3006,7 +3405,7 @@ bool KeepCapture(Bot& bot) {
   if (bot.vehicle) return false;
   if (!bot.defends && near_flag) {
     bot.defends = true;
-    bot.guard_until = g_now + Random(12, 20);
+    bot.guard_until = g_now + (Threatened(*it, bot.team) ? Random(8, 14) : Random(2, 5));
     bot.goal_until = bot.guard_until;
   }
   if (bot.defends && near_flag && Threatened(*it, bot.team))
@@ -3032,14 +3431,21 @@ void Sit(Bot& bot, const Someone& self) {
   const int seat = self.seat;
   if (bot.vehicle != ride.entity) {
     bot.breach = {};
+    bot.climb = {};
+    bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
     bot.vehicle = ride.entity;
+    bot.waiting_player = 0;
     bot.in_since = bot.moved_at = g_now;
     bot.moved_from = bot.speed_from = ride.at;
     bot.speed_at = g_now;
     bot.speed = 0;
     bot.troubles = bot.no_way = 0;
-    bot.local_drive_at = 0;
-    bot.back_until = bot.idle_since = bot.alone_since = bot.wait_until = 0;
+    bot.local_drive_at = bot.detour_until = bot.blocked_since = bot.ahead_at = 0;
+    bot.detour_side = bot.steering = bot.turn_rate = 0;
+    bot.was_heading = ride.heading;
+    bot.back_until = bot.recover_at = bot.idle_since = bot.alone_since = bot.wait_until = 0;
+    bot.back_from = ride.at;
+    bot.back_yaw = 0;
     bot.target = bot.enemy = 0;
     bot.look = 0;
     bot.tool = -1;
@@ -3066,9 +3472,27 @@ void Sit(Bot& bot, const Someone& self) {
     return;
   }
   const bool stands = ride.kind == Ride::kGun || ride.kind == Ride::kRocketGun;
-  // A person who stands at it and finds every seat taken gets one.
-  if (can_leave && std::abs(bot.speed) < 4 && std::ranges::all_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return who != 0; }) &&
-      std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.person && one.body && !one.vehicle && one.team == bot.team && Far(one.at, ride.at) < Reach(ride) + 1; })) {
+  // All riders see the same occupancy snapshot. Only one bot may yield,
+  // preferring the last passenger and keeping a multi-seat driver in place.
+  uint32_t waiting = 0;
+  if (can_leave && ride.speed < .65f && ride.seats > 0 &&
+      std::ranges::all_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t p) { return p != 0; })) {
+    int yield = ride.seats - 1;
+    while (yield > 0 && !Ours(ride.who[size_t(yield)])) --yield;
+    if (seat == yield && (seat != 0 || ride.seats == 1)) {
+      for (const auto& one : g_match.all) {
+        if (!one.person || !one.soldier || one.vehicle || one.team != bot.team ||
+            Far(one.at, ride.at) > Reach(ride)) continue;
+        waiting = one.player;
+        break;
+      }
+    }
+  }
+  if (waiting != bot.waiting_player) {
+    bot.waiting_player = waiting;
+    bot.waiting_since = g_now;
+  }
+  if (waiting && g_now - bot.waiting_since > 1.25) {
     bot.wait_until = g_now + 1;
     GetOut(bot, "somebody wants the seat");
     Push(bot, input);
@@ -3078,7 +3502,7 @@ void Sit(Bot& bot, const Someone& self) {
     Shoot(bot, ride, seat, input);
     if (bot.target) bot.idle_since = g_now;
     else if (!bot.idle_since) bot.idle_since = g_now;
-    const bool close = std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.body && one.team && one.team != bot.team && Far(one.at, ride.at) < 9; });
+    const bool close = std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.soldier && one.team && one.team != bot.team && Far(one.at, ride.at) < 9; });
     if (can_leave && (g_now - bot.idle_since > 14 || g_now - bot.in_since > 80 || close)) GetOut(bot, "nothing to do at the gun");
     Push(bot, input);
     return;
@@ -3124,7 +3548,9 @@ void Sit(Bot& bot, const Someone& self) {
       const auto banned = g_match.banned.find(ride.entity);
       const bool drives = (ride.kind == Ride::kHeli || ride.kind == Ride::kBoat || ride.kind == Ride::kCar || ride.kind == Ride::kTank) && (banned == g_match.banned.end() || g_now >= banned->second);
       if (drives) Call(&sub_82C2CEA8, {bot.player, ride.entity, 0});
-      if (Word(bot.player + kVehicle) == ride.entity && Word(bot.player + kSeat) != 0) GetOut(bot, "nobody drives");
+      if (Word(bot.player + kVehicle) == ride.entity && Word(bot.player + kSeat) == 0) bot.alone_since = 0;
+      else if (g_now - bot.alone_since > 8 && Word(bot.player + kVehicle) == ride.entity && Word(bot.player + kSeat) != 0)
+        GetOut(bot, "nobody drives");
     }
   } else {
     bot.alone_since = 0;
@@ -3141,7 +3567,8 @@ void Sit(Bot& bot, const Someone& self) {
       Push(bot, input);
       return;
     }
-    if (can_leave && !high && ride.kind != Ride::kTank && ((left < 22 && !bot.target) || g_now - bot.moved_at > (driver && driver->person ? 25 : 14))) {
+    if (can_leave && !high && ride.kind != Ride::kTank && ride.speed < 1 && !bot.target &&
+        g_now - bot.in_since > 5 && g_now - bot.moved_at > (left < 22 ? 2 : driver && driver->person ? 35 : 25)) {
       bot.wait_until = g_now + 1;
       GetOut(bot, left < 22 ? "it is where it goes" : "nobody drives on");
       Push(bot, input);
@@ -3158,7 +3585,11 @@ void Sit(Bot& bot, const Someone& self) {
       const Vec at{enemy->at.x, enemy->at.y + 1.1f, enemy->at.z};
       bot.yaw = -Heading(self.at, at);
       bot.pitch = std::atan2(at.y - (self.at.y + 1.3f), std::max(Flat(self.at, at), 0.5f));
-      if (g_now - bot.enemy_since > TheSkill().react + 0.3f && !FriendBetween(bot, self.at, at) && std::fmod(g_now + IndexOf(bot), 1.1) < 0.45) input.level[kFire] = 1;
+      const Vec eye{self.at.x, self.at.y + 1.3f, self.at.z};
+      if (g_now - bot.enemy_since > TheSkill().react + 0.3f && std::fmod(g_now + IndexOf(bot), 1.1) < 0.45 &&
+          !FriendBetween(bot, eye, at) &&
+          !Ray(eye, at, 0x1A, nullptr, nullptr, ride.entity, enemy->vehicle ? enemy->vehicle : enemy->soldier))
+        input.level[kFire] = 1;
     } else {
       bot.yaw = -ride.heading;
       bot.pitch = 0;
@@ -3171,7 +3602,7 @@ void Sit(Bot& bot, const Someone& self) {
 
 bool ClearOfTeam(const Bot& bot, const Vec& wall, float radius) {
   return std::ranges::none_of(g_match.all, [&](const Someone& one) {
-    return one.body && one.player != bot.player && one.team == bot.team && Far(one.at, wall) < radius;
+    return one.soldier && one.player != bot.player && one.team == bot.team && Far(one.at, wall) < radius;
   });
 }
 
@@ -3388,51 +3819,146 @@ bool BreachStep(Bot& bot, bool visible) {
   return true;
 }
 
-// Up a ladder: before it, facing it (LadderAcceptAngle 30), looking up and forward, until it stands behind it on the
-// upper floor. True while that has all of it.
-bool Climb(Bot& bot) {
-  if (g_now >= bot.climb_until) return false;
-  const Ladder& ladder = bot.ladder;
-  const float dx = bot.at.x - ladder.at.x, dz = bot.at.z - ladder.at.z;
-  const float before = dx * ladder.x + dz * ladder.z, aside = dx * ladder.z - dz * ladder.x;
-  const float up = bot.at.y - ladder.at.y;
-  const auto done = [&](bool there) {
-    bot.climb_until = 0;
-    bot.was_at = bot.progress_at = bot.fall_at = 0;
-    bot.stuck = 0;
-    if (!there) {
-      bot.approach_off = g_now + 4;
-      if (Approach* a = ApproachTo(bot.goal)) ++a->trouble;
+// Prefer the planned ladder. If the survey is unfinished or a bot keeps
+// circling a wall, let it reach a visible ladder on its own floor directly.
+bool SeekLadder(Bot& bot) {
+  if (!bot.has_goal || bot.work_since || bot.charge != Bot::kNoCharge ||
+      g_now < bot.grenade_until || std::abs(bot.fall) > 4) return false;
+  const bool planned = bot.ladder_exit >= 0 && bot.on < bot.way.size() &&
+                       int(bot.on) == bot.ladder_exit;
+  if (!planned && (g_now < bot.ladder_probe || bot.on_approach)) return false;
+  const bool stalled = bot.stuck || g_now < bot.wall_until || bot.no_way ||
+                       (bot.progress_at && g_now - bot.progress_at > 2.5);
+  const bool needs_up = bot.goal.y > bot.at.y + 1.25f;
+  const bool needs_down = bot.at.y > bot.goal.y + 1.25f;
+  if (!planned && !stalled && !needs_up && !needs_down) return false;
+  bot.ladder_probe = g_now + Random(0.45f, 0.8f);
+  const Crossing* best = nullptr;
+  bool best_down = false;
+  float least = 1e6f;
+  for (const auto& p : g_walk.passages) {
+    const auto& c = p.route;
+    const bool up = c.UpFrom(bot.at), down = c.DownFrom(bot.at) && (!up || bot.goal.y < bot.at.y - 1.25f);
+    if ((!up && !down) || (c.ladder.entity == bot.failed_ladder && g_now < bot.ladder_retry)) continue;
+    const Vec& start = down ? c.exit : c.foot;
+    const Vec& end = down ? c.foot : c.exit;
+    const bool chosen = planned && p.link == bot.ladder_link;
+    const float distance = Flat(bot.at, start);
+    if (!chosen) {
+      // Don't abandon a good ground route just to climb a nearby tower.
+      if (!stalled && ((!planned && bot.on < bot.way.size()) || distance > 16)) continue;
+      if (!down) {
+        if (end.y > std::max(bot.goal.y + 1.5f, bot.at.y + (stalled ? 4.5f : 0.f))) continue;
+        if (!stalled && Flat(end, bot.goal) > Flat(bot.at, bot.goal) + 2) continue;
+      } else {
+        if (end.y < std::min(bot.goal.y - 1.5f, bot.at.y - (stalled ? 4.5f : 0.f))) continue;
+        if (!stalled && Flat(end, bot.goal) > Flat(bot.at, bot.goal) + 2) continue;
+      }
     }
-    static int said = 0;
-    if (said++ < 16) REXLOG_INFO("[Bots] a ladder of {:.1f} m at {:.1f} {:.1f} {:.1f}: {}", ladder.top - ladder.at.y, ladder.at.x, ladder.at.y, ladder.at.z,
-                                 there ? "climbed" : up > 1 ? "came no higher" : "not climbed");
-    return false;
-  };
-  if (up > 1.4f && before < -0.4f) return done(true);
-  if (std::hypot(before, aside) > 3) return done(false);
-  if (bot.at.y > bot.climbed + 0.15f) {
-    bot.climbed = bot.at.y;
-    bot.climb_moved = g_now;
+    int using_it = 0;
+    for (const auto& other : g_bots) {
+      if (&other != &bot && other.state == Bot::kAlive && other.climb.phase != other.climb.kIdle &&
+          other.climb.route.ladder.entity == c.ladder.entity) ++using_it;
+    }
+    const float cost = distance + 0.35f * Flat(end, bot.goal) + 14.f * using_it - (chosen ? 10.f : 0.f);
+    if (cost >= least || Word(c.ladder.entity) != kLadderFunctions) continue;
+    const auto obstruction = [&](float y) {
+      return Ray({bot.at.x, bot.at.y + y, bot.at.z}, {start.x, start.y + y, start.z}, 0x18, nullptr, nullptr, bot.soldier);
+    };
+    if (distance > 0.3f && (obstruction(0.55f) || obstruction(1.45f))) continue;
+    if (distance > 4) {
+      const Vec mid{(bot.at.x + start.x) / 2, (bot.at.y + start.y) / 2, (bot.at.z + start.z) / 2};
+      if (!Ray({mid.x, mid.y + 0.6f, mid.z}, {mid.x, mid.y - 1, mid.z}, 0x18)) continue;
+    }
+    least = cost;
+    best = &c;
+    best_down = down;
   }
-  if (g_now - bot.climb_moved > 4) return done(false);
+  if (!best) {
+    if (planned) {
+      NewWay(bot);
+      bot.way_again = g_now + 1;
+    }
+    return false;
+  }
+  bot.climb.Begin(*best, g_now, false, best_down);
+  return true;
+}
+
+bool Climb(Bot& bot) {
+  auto& climb = bot.climb;
+  if (climb.phase == climb.kIdle) return false;
+  const auto& c = climb.route;
+  const auto& l = c.ladder;
+  const auto phase = Word(l.entity) == kLadderFunctions ? climb.Step(bot.at, g_now) : climb.kFailed;
+  if (phase == climb.kDone || phase == climb.kFailed) {
+    const bool success = phase == climb.kDone;
+    if (!success) {
+      bot.failed_ladder = l.entity;
+      bot.ladder_retry = g_now + 8;
+      if (climb.rush) {
+        bot.approach_off = g_now + 5;
+        if (Approach* a = ApproachTo(bot.goal)) ++a->trouble;
+      }
+    }
+    if (g_walk.ladder_logs++ < 30)
+      REXLOG_INFO("[Bots] ladder at {:.1f} {:.1f} {:.1f}: {} after {:.1f}s, height {:.1f}/{:.1f}",
+                  l.at.x, l.at.y, l.at.z, success ? "exited" : "retry elsewhere", g_now - climb.since,
+                  bot.at.y - c.foot.y, c.exit.y - c.foot.y);
+    climb = {};
+    NewWay(bot);
+    bot.was_at = bot.fall_at = bot.probe_at = 0;
+    bot.fall = 0;
+    bot.no_way = 0;
+    bot.entry = -1;
+    bot.ladder_probe = g_now + (success ? 1.5 : 0.2);
+    if (!success) bot.stuck = 1;
+    return false;
+  }
   if (bot.tool >= 0) PutAway(bot);
   bot.work_since = 0;
-  float heading = std::atan2(-ladder.x, -ladder.z);
-  const bool on_it = up > 0.6f;
-  if (!on_it && (std::abs(aside) > 0.22f || before < 0.1f || before > 1.1f))
-    heading = Heading(bot.at, {ladder.at.x + 0.6f * ladder.x, bot.at.y, ladder.at.z + 0.6f * ladder.z});
-  const float turn = TheSkill().turn * g_dt, want_pitch = bot.at.y < ladder.top - 1 ? 0.5f : 0.f;
-  bot.yaw += std::clamp(Turn(-heading - bot.yaw), -turn, turn);
-  bot.pitch += std::clamp(want_pitch - bot.pitch, -turn, turn);
+  bot.breach = {};
+  bot.cut = bot.jump = false;
+  const bool approaching = phase == climb.kApproach;
+  const bool down = climb.down;
+  const Vec& start = down ? c.exit : c.foot;
+  const float distance = Flat(bot.at, start);
+  const float upright = down ? std::atan2(l.x, l.z) : std::atan2(-l.x, -l.z);
+  const float heading = approaching ? Heading(bot.at, start) : upright;
+  const float face = approaching && distance > 1.4f ? heading : upright;
+  const float turn = TheSkill().turn * g_dt;
+  const float pitch = phase == climb.kOff ? 0.f : approaching ? 0.1f : 0.55f;
+  bot.yaw += std::clamp(Turn(-face - bot.yaw), -turn, turn);
+  bot.pitch += std::clamp(pitch - bot.pitch, -turn, turn);
   Input input;
-  const float to = Turn(heading + bot.yaw);
-  if (on_it || std::abs(to) < 0.5f) {
-    input.level[kThrottle] = std::cos(to);
-    input.level[kStrafe] = on_it ? 0.f : -std::sin(to);
+  // Take turns at the rungs. A tie between two approaching bots goes to
+  // the earlier arrival, and the progress timeout still bounds the wait.
+  if ((approaching || phase == climb.kMount) && distance < 1.6f) {
+    for (const auto& other : g_bots) {
+      if (&other == &bot || other.state != Bot::kAlive || other.climb.phase == climb.kIdle ||
+          other.climb.route.ladder.entity != l.entity || Flat(other.at, start) > 1.6f ||
+          other.at.y > bot.at.y + 1.9f) continue;
+      if (other.climb.phase == climb.kUp || other.climb.phase == climb.kDown ||
+          (other.climb.phase == phase && (other.climb.since < climb.since ||
+           (other.climb.since == climb.since && IndexOf(other) < IndexOf(bot)))) ||
+          (approaching && other.climb.phase == climb.kMount)) {
+        Push(bot, input);
+        return true;
+      }
+    }
   }
-  // Over the edge of a roof at its end
-  if (on_it && bot.at.y > ladder.top - 1.3f && g_now - bot.climb_moved > 1.2 && g_now >= bot.jump_again) {
+  const float to = Turn(heading + bot.yaw);
+  if (approaching) {
+    const float speed = std::clamp(distance * 1.8f, 0.3f, 1.f);
+    input.level[kThrottle] = speed * std::cos(to);
+    input.level[kStrafe] = -speed * std::sin(to);
+  } else if (std::abs(to) < 0.35f) {
+    input.level[kThrottle] = 1.f;
+    if (phase == climb.kMount) input.level[kStrafe] = std::clamp(l.Side(bot.at) * -2.f, -0.3f, 0.3f);
+  }
+  // A first rung above the floor or a lip at the top can need a jump.
+  if (!approaching && !down && (phase == climb.kMount || c.exit.y - bot.at.y < 0.75f) &&
+      g_now - climb.moved > 1.1 && g_now >= bot.jump_again && std::abs(to) < 0.3f) {
     input.Press(kJump);
     bot.jump_again = g_now + kNextJump;
   }
@@ -3451,6 +3977,7 @@ void Live(Bot& bot, const Someone& self) {
     bot.was_at = 0;
     bot.hands = 0;
   }
+  if (Climb(bot)) return;
   Look(bot);
   const Someone* enemy = PlayerOf(bot.enemy);
   if (enemy && (!enemy->soldier || enemy->team == bot.team)) enemy = nullptr;
@@ -3459,7 +3986,6 @@ void Live(Bot& bot, const Someone& self) {
   if (visible) bot.enemy_at = enemy->at;
   const float enemy_far = enemy ? Far(bot.at, bot.enemy_at) : 1000;
 
-  if (Climb(bot)) return;
   if (BreachStep(bot, visible)) return;
   const bool holding_flag = KeepCapture(bot);
   // The goal that it had may be done.
@@ -3468,16 +3994,26 @@ void Live(Bot& bot, const Someone& self) {
       std::ranges::any_of(g_match.goals, [&](const Goal& g) {
         return g.kind == Goal::kDisarm && g.interaction_team == bot.team;
       })) bot.goal_until = 0;
-  if (g_now >= bot.goal_until) NewGoal(bot);
-  // Reconsider seats after the initial grace period, before walking off the deck.
-  if (g_match.carrier && bot.has_goal && bot.errand == Bot::kNothing && !visible &&
-      g_now >= bot.ride_check && Flat(bot.at, bot.goal) > 110) {
-    bot.ride_check = g_now + Random(2, 4);
+  if (g_now >= bot.goal_until) {
+    // Keep the same objective while it is still far. A new random goal is the wander.
+    if (bot.has_goal && bot.goal_entity && Flat(bot.at, bot.goal) > 14 && bot.no_way < 4)
+      bot.goal_until = g_now + 18;
+    else
+      NewGoal(bot);
+  }
+  // A free vehicle beside the walk is taken when the goal is still far.
+  // This used to run only on the carrier, so on land they kept walking past it.
+  if (bot.has_goal && bot.errand == Bot::kNothing && !bot.vehicle &&
+      !(visible && enemy_far < 18) && g_now >= bot.ride_check && Flat(bot.at, bot.goal) > 48) {
+    bot.ride_check = g_now + Random(1.6f, 3.2f);
     FindRide(bot, Flat(bot.at, bot.goal));
   }
 
   float heading = 0, left = 0;
   bool walks = Walk(bot, heading, left);
+  const bool needs_height = bot.has_goal && bot.goal.y - bot.at.y > 2.2f;
+  const bool needs_drop = bot.has_goal && bot.at.y - bot.goal.y > 2.2f;
+  if ((bot.climb.phase != bot.climb.kIdle || ((walks || needs_height || needs_drop) && SeekLadder(bot))) && Climb(bot)) return;
   // While a flag is taken, or a charge is watched, it goes here and there around it.
   if (!walks && bot.has_goal && bot.goal_entity && !bot.work && bot.errand == Bot::kNothing && !enemy && g_now >= bot.step_again) {
     bot.step_again = g_now + Random(2, 5);
@@ -3499,10 +4035,13 @@ void Live(Bot& bot, const Someone& self) {
   }
   const bool rush_priority = bot.goal_entity && bot.goal_kind != Goal::kFlag &&
       (bot.goal_kind == Goal::kDisarm || (bot.work && left < 30));
-  const bool helps = !holding_flag && !rush_priority && Help(bot, visible && enemy_far < 45, left);
+  const bool medic = bot.second == Tool::kDefibrillator || bot.fifth == Tool::kDefibrillator;
+  const bool helps = (!holding_flag || medic) && !rush_priority &&
+      Help(bot, visible && enemy_far < (medic ? 16.f : 45.f), left, holding_flag);
+  const bool reviving = bot.errand == Bot::kRevive;
   if (Word(bot.player + kVehicle)) return Push(bot, {});  // it sits now
   if (helps) walks = false;
-  if (!rush_priority) Hunt(bot, holding_flag);
+  if (!rush_priority && !reviving) Hunt(bot, holding_flag);
   Input input;
   float want_yaw = bot.yaw, want_pitch = 0;
   bool fire = false;
@@ -3565,19 +4104,25 @@ void Live(Bot& bot, const Someone& self) {
     want_yaw = -Heading(eye, bot.tool_at);
     want_pitch = std::atan2(bot.tool_at.y - eye.y, std::max(Flat(eye, bot.tool_at), 0.3f));
     const bool on_it = std::abs(Turn(want_yaw - bot.yaw)) < (ride_at ? 0.04f : rocket ? 0.02f : 0.25f) && std::abs(std::clamp(want_pitch, -1.4f, 1.4f) - bot.pitch) < (ride_at ? 0.04f : rocket ? 0.02f : 0.3f);
-    if (g_now - bot.tool_since > bot.tool_time + (rocket ? 5 : 3.5) || working || (visible && enemy_far < (!rocket ? 14.f : bot.second == Tool::kMortar ? 30.f : 0.f))) {
+    if (g_now - bot.tool_since > bot.tool_time + (rocket ? 5 : 3.5) || working || (visible && enemy_far < (reviving ? 3.f : !rocket ? 14.f : bot.second == Tool::kMortar ? 30.f : 0.f))) {
       PutAway(bot);
     } else if (Held(bot.soldier) != bot.tool) {
       if (g_now >= bot.tool_taken && !Take(bot.soldier, bot.tool)) bot.tool_taken = g_now + 0.4;
     } else if (!bot.tool_used) {
-      if (g_now - bot.tool_since > (rocket ? 1.3 : 0.9) && on_it) bot.tool_used = g_now;
+      if (g_now - bot.tool_since > (reviving ? 0.4 : rocket ? 1.3 : 0.9) && on_it) {
+        bot.tool_used = g_now;
+        if (reviving) {
+          static int attempts = 0;
+          if (attempts++ < 16) REXLOG_INFO("[Bots] team {} medic using defibrillator at {:.2f} m", bot.team, Flat(bot.at, bot.tool_at));
+        }
+      }
     } else if (g_now - bot.tool_used < bot.tool_time) {
       fire = true;
     } else if (g_now - bot.tool_used > bot.tool_time + 0.5) {
       PutAway(bot);
     }
     if (rocket || g_now - bot.tool_since > 0.5) walks = false;
-  } else if (!working && !runs && enemy && g_now - bot.enemy_seen < 2.5) {
+  } else if (!working && !runs && !reviving && enemy && g_now - bot.enemy_seen < 2.5) {
     // Never with a tool in its hands
     if (Held(bot.soldier) != 0 && g_now >= bot.hands) {
       Take(bot.soldier, 0);
@@ -3605,7 +4150,9 @@ void Live(Bot& bot, const Someone& self) {
     } else if (ready && far < 2.6f && g_now >= bot.knife) {
       input.Press(kMelee);
       bot.knife = g_now + 1.1;
-    } else if (ready && on_him && !FriendBetween(bot, eye, aim)) {
+    } else if (ready && on_him && (g_now < bot.fire_until || g_now >= bot.pause_until) &&
+               !FriendBetween(bot, eye, aim) &&
+               !Ray(eye, aim, 0x1A, nullptr, nullptr, bot.soldier, enemy->vehicle ? enemy->vehicle : enemy->soldier)) {
       if (g_now < bot.fire_until) {
         fire = true;
       } else if (g_now >= bot.pause_until) {
@@ -3638,19 +4185,44 @@ void Live(Bot& bot, const Someone& self) {
   } else if (!working && walks) {
     want_yaw = -heading;
   }
+  // Shoot the breakable fence on the direct way. A few hits open it; a wall
+  // that stays is walked around after two bursts.
+  if ((!visible || enemy_far > 14) && !working && !helps && !blasts && bot.tool < 0 && g_now < bot.smash_until) {
+    Vec hit, normal;
+    // Cast through the surface, not exactly to it. An endpoint hit can
+    // disappear on the next frame even though the sheet is still there.
+    const Vec aim{bot.smash_at.x + .3f * (bot.smash_at.x - eye.x),
+                  bot.smash_at.y + .3f * (bot.smash_at.y - eye.y),
+                  bot.smash_at.z + .3f * (bot.smash_at.z - eye.z)};
+    fire = false;
+    if (!Ray(eye, aim, 0x18, &hit, &normal, bot.soldier) || !Good(hit) ||
+        Far(hit, bot.smash_at) > .45f || NearRide(hit)) {
+      bot.smash_until = 0;
+    } else {
+      want_yaw = -Heading(eye, bot.smash_at);
+      want_pitch = std::atan2(bot.smash_at.y - eye.y, std::max(Flat(eye, bot.smash_at), 0.4f));
+      walks = false;
+      // A teammate past the fence is not in the shot. Only one between the muzzle and the fence stops it.
+      if (std::abs(Turn(want_yaw - bot.yaw)) < 0.18f && std::abs(want_pitch - bot.pitch) < 0.22f &&
+          !FriendBetween(bot, eye, hit))
+        fire = true;
+    }
+  } else if (g_now >= bot.smash_until) {
+    bot.smash_until = 0;
+  }
   // Its weapon is in its hands again after a tool, a pistol, a vehicle.
   if (bot.tool < 0 && !blasts && g_now >= bot.hands && g_now >= bot.grenade_until) {
     bot.hands = g_now + 0.6;
     if (Held(bot.soldier) > 0) Take(bot.soldier, 0);
   }
   if (fire && bot.tool < 0 && !blasts) bot.fired += g_dt;
-  if (!enemy && bot.fired > (bot.slow ? 0.2 : 1.0)) {
+  if (!enemy && g_now >= bot.smash_until && bot.fired > (bot.slow ? 0.2 : 1.0)) {
     bot.fired = 0;
     bot.reload = g_now + 0.2;
   }
   if (!working && g_now < bot.reload && bot.tool < 0 && !blasts) input.Press(kReload);
   // Where nothing happens it looks around.
-  if (!walks && !enemy && !working && !helps && !blasts && bot.tool < 0) {
+  if (!walks && !enemy && !working && !helps && !blasts && bot.tool < 0 && g_now >= bot.smash_until) {
     if (g_now >= bot.glance_again) {
       bot.glance = Turn(bot.yaw + Random(-2.2f, 2.2f));
       bot.glance_again = g_now + Random(1.2f, 2.8f);
@@ -3686,7 +4258,7 @@ void Live(Bot& bot, const Someone& self) {
       if (loop) bot.stuck = std::max(bot.stuck, 1);
       const int again = ++bot.stuck;
       bot.probe_at = bot.escape_until = 0;
-      if (again % 2 == 0) {
+      if (again % 2 == 0 && g_now >= bot.wall_until) {
         bot.aside = bot.aside < 0 ? 1.f : -1.f;
         bot.wall_side = -bot.wall_side;
       }
@@ -3707,7 +4279,7 @@ void Live(Bot& bot, const Someone& self) {
         bot.asked = false;
         bot.way_again = 0;
       }
-      if (again >= 5) bot.goal_until = bot.errand_until = 0;
+      if (again >= 8 && bot.no_way >= 3) bot.goal_until = bot.errand_until = 0;
     }
 
     // Forward and sideways of where it looks; +1 sideways is to the left there.
@@ -3717,7 +4289,7 @@ void Live(Bot& bot, const Someone& self) {
     if ((!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
     bot.was_at = bot.progress_at = 0;
-    if (enemy && visible && !working && !blasts && bot.tool < 0) {
+    if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0) {
       // It does not stand still in front of him.
       if (g_now >= bot.aside_until) {
         bot.aside = Random(-1, 1);
@@ -3849,6 +4421,8 @@ bool See(uint32_t players) {
     m.began = g_now;
   }
   SeeRides();
+  if (other_level) m.all.clear();
+  m.previous.swap(m.all);
   m.all.clear();
   const uint32_t begin = Word(players + 0x58), end = Word(players + 0x5C);
   if (begin && end > begin && end - begin <= 4 * 64) {
@@ -3873,7 +4447,16 @@ bool See(uint32_t players) {
           one.at = Place(one.body);
         }
         if (!Good(one.at)) one.body = 0;
-        else if (one.health > 0) one.body = one.body;
+        else if (one.health > 0) one.soldier = one.body;
+      }
+      // A detached corpse can outlive its player->soldier link. Keep only the last
+      // position for a short rescue window, never dereference the old soldier.
+      if (!one.soldier && !one.vehicle && one.team) {
+        const auto prev = std::ranges::find(m.previous, one.player, &Someone::player);
+        if (prev != m.previous.end() && prev->team == one.team && prev->number == one.number && !prev->vehicle) {
+          one.revive_until = prev->soldier ? g_now + 7.0 : prev->revive_until;
+          if (!one.body && one.revive_until > g_now) one.at = prev->at;
+        }
       }
       m.all.push_back(one);
     }
@@ -3981,31 +4564,37 @@ void FindGoals() {
   }
 }
 
-// How many of them each side has now. People come first: with each of them there is one less, and when he goes somebody
-// comes again. On each side one place stays free, so that who joins or changes the side always gets in.
+// TU6 checks the first word of each 8-byte team entry in sub_82C2AB88.
+// Map defaults can still say twelve even after starting the larger player
+// manager. Never extend a guest array or advertise extra places to the AI
+// beyond the manager's actual capacity.
+void ExpandTeams(uint32_t players, int teams, int slots) {
+  const uint32_t capacity = Word(players + 4);
+  const uint32_t begin = Word(kPlaces), end = Word(kPlaces + 4);
+  const bool valid = begin && end > begin && end - begin >= 8u * (teams + 1) && end - begin <= 8u * 5;
+  static uint32_t last_level = 0, last_capacity = 0;
+  if (last_level != g_match.level || last_capacity != capacity) {
+    last_level = g_match.level;
+    last_capacity = capacity;
+    REXLOG_INFO("[Bots] {} requested slots, engine has {}, {} teams, map team limit {}",
+                slots, capacity, teams, valid ? Word(begin + 8) : 0);
+  }
+  if (!valid || capacity < uint32_t(slots) || capacity > kMost) return;
+  const uint32_t per_team = uint32_t((slots + teams - 1) / teams);
+  for (int team = 1; team <= teams; ++team) {
+    const uint32_t at = begin + 8 * uint32_t(team);
+    const uint32_t limit = Word(at);
+    if (limit && limit < per_team) Store(at, per_team);
+  }
+}
+
 std::array<int, 5> Wanted(int teams, const std::array<int, 5>& people, int persons) {
   const auto& hosting = bfbc2::GameUiBridge()->hosting;
-  const int each = hosting.on.load(std::memory_order_relaxed) ? hosting.bots.load(std::memory_order_relaxed) : 0;
-  const int most = std::min(hosting.players.load(std::memory_order_relaxed), int(Word(g_match.players + 4)) - kFewestFree);
-  std::array<int, 5> want{};
-  // A server where nobody is does not play with itself.
-  if (each <= 0 || g_now - g_people_at > 60) return want;
-  int all = 0;
-  for (int team = 1; team <= teams; ++team) {
-    const size_t t = size_t(team);
-    want[t] = std::max(0, std::min(each, PlacesOf(team) - 1) - people[t]);
-    all += want[t];
-  }
-  const int free = std::max(0, std::min(most - persons, kMost));
-  while (all > free) {  // one less where most are
-    size_t t = 1;
-    for (size_t i = 2; i <= size_t(teams); ++i) {
-      if (want[i] && (!want[t] || want[i] + people[i] > want[t] + people[t])) t = i;
-    }
-    --want[t];
-    --all;
-  }
-  return want;
+  if (!hosting.on.load() || hosting.difficulty.load() >= 0) return {};
+  const int slots = std::min(hosting.players.load(), int(Word(g_match.players + 4)));
+  std::array<int, 5> places{};
+  for (int team = 1; team <= teams; ++team) places[team] = PlacesOf(team);
+  return bfbc2::host::BotTargets(teams, slots, hosting.bots.load(), persons, people, places);
 }
 
 // The one that is missed least: who is dead, else who is farthest from all people.
@@ -4018,7 +4607,7 @@ Bot* WhoGoes(int team, bool dead) {
     float far = bot.state == Bot::kWaiting ? 10000.f : bot.vehicle ? 0.f : 1000.f;
     if (bot.state == Bot::kAlive && !bot.vehicle) {
       for (const Someone& one : g_match.all) {
-        if (one.person && one.body) far = std::min(far, Far(bot.at, one.at));
+        if (one.person && one.soldier) far = std::min(far, Far(bot.at, one.at));
       }
     }
     if (far > most) most = far, best = &bot;
@@ -4122,13 +4711,13 @@ void SquadOrders() {
     if (order.leader != one.player) order = {one.player};
     if (one.ours) {
       for (const auto& bot : g_bots) {
-        if (bot.player != one.player || !one.body || !bot.goal_entity) continue;
+        if (bot.player != one.player || !one.soldier || !bot.goal_entity) continue;
         order.goal = bot.goal_entity;
         order.until = g_now + 4;
       }
       continue;
     }
-    if (!one.person || !one.body) continue;
+    if (!one.person || !one.soldier) continue;
     // Current EntryInputState (82CCF1F8). EiaOrder immediately follows
     // ThrowGrenade. Only accept a mark aimed at an active objective.
     const auto input = Word(one.player + kInput);
@@ -4171,7 +4760,7 @@ void SquadOrders() {
 }
 
 void Step(uint32_t players) {
-  const auto* bridge = bfbc2::GameUiBridge();
+  auto* bridge = bfbc2::GameUiBridge();
   const bool hosted = bridge && bridge->hosting.on.load() && bridge->hosting.difficulty.load() < 0;
   const bool wanted = hosted && bridge->hosting.bots.load(std::memory_order_relaxed) > 0;
   const bool some = std::ranges::any_of(g_bots, [](const Bot& b) { return b.state != Bot::kGone; });
@@ -4182,7 +4771,11 @@ void Step(uint32_t players) {
                     map_index < int(std::size(bridge->hosting.maps)) ? bridge->hosting.maps[map_index] : "";
   const bool wake = !std::strcmp(map, "BF1943_WAKE_ISLAND_S") || !std::strcmp(map, "bf1943_wake_island_s");
   const bool carrier = wake || !std::strcmp(map, "BF1943_IWO_JIMA_S") || !std::strcmp(map, "bf1943_iwo_jima_s");
-  if (!some && !wanted && !g_remove_pending) return;
+  const bool expanded = hosted && bridge->hosting.players.load() > bfbc2::host::kStandardSlots;
+  if (!some && !wanted && !g_remove_pending && !expanded) {
+    if (hosted) bridge->hosting.roster_bots = 0;
+    return;
+  }
   g_match.carrier = carrier;
   g_match.rack_low = wake ? 224.f : 15.f;
   g_match.rack_high = wake ? 232.f : 23.f;
@@ -4193,6 +4786,12 @@ void Step(uint32_t players) {
     if (bot.state != Bot::kGone && !PlayerOf(bot.player)) Forget(bot);
   }
   if (hosted && g_remove_pending) RemoveMate();
+  if (hosted) {
+    bridge->hosting.roster_people = int(std::ranges::count(g_match.all, true, &Someone::person));
+    bridge->hosting.roster_bots = int(std::ranges::count(g_match.all, true, &Someone::ours));
+    bridge->hosting.engine_slots = int(Word(players + 4));
+  }
+  if (expanded) ExpandTeams(players, TeamsInPlay(), bridge->hosting.players.load());
   if (!some && !wanted) return;
   FindGoals();
   const int teams = TeamsInPlay();
@@ -4215,7 +4814,6 @@ void Step(uint32_t players) {
     ++persons;
     if (one.team >= 1 && one.team <= 4) ++people[size_t(one.team)];
   }
-  if (persons) g_people_at = g_now;
   if (persons < g_people) g_next_new = std::max(g_next_new, g_now + Random(4, 11));  // somebody else finds the free place
   g_people = persons;
   for (const Bot& bot : g_bots) {
@@ -4225,9 +4823,9 @@ void Step(uint32_t players) {
   int all_bots = 0, all_wanted = 0;
   for (size_t t = 1; t < 5; ++t) all_bots += bots[t], all_wanted += want[t];
 
-  // Survey even before the first human joins a dedicated host. Do not
-  // spawn bots or keep running path searches on an empty server.
-  if (wanted && (!g_walk.stairs || g_now - g_people_at < 60)) KeepWalking();
+  // A dedicated host can run bot-only rounds between human visits.
+  if (wanted) KeepWalking();
+  if (wanted) KeepLadders();
   if (wanted) KeepApproaches();
 
   // Too many: at once when the whole match is too full, else first who is dead anyway.
@@ -4250,7 +4848,7 @@ void Step(uint32_t players) {
   }
   if (!too_many) g_too_many = 0;
 
-  if (persons && g_now >= g_next_new) {
+  if (!too_many && g_now >= g_next_new) {
     // The side that lacks most first
     int team = 0;
     for (int t = 1; t <= teams; ++t) {
@@ -4259,7 +4857,8 @@ void Step(uint32_t players) {
       if (!team || want[size_t(t)] - bots[size_t(t)] > want[size_t(team)] - bots[size_t(team)]) team = t;
     }
     const auto free = std::ranges::find(g_bots, Bot::kGone, &Bot::state);
-    if (team && free != g_bots.end() && int(g_match.all.size()) < int(Word(players + 4)) - 1) {
+    if (team && free != g_bots.end() &&
+        int(g_match.all.size()) < std::min(int(Word(players + 4)), bridge->hosting.players.load())) {
       const bool made = Create(*free, team);
       // At the start they are there soon; later they come one by one, as people do.
       g_next_new = g_now + (!made ? 5.f : g_now - g_match.began < 40 ? 0.35f : Random(1.5f, 6));
@@ -4295,14 +4894,18 @@ void Step(uint32_t players) {
         bot.charge = Bot::kNoCharge;
         bot.errand = Bot::kNothing;
         bot.grenade = g_now + Random(3, 15);
-        bot.second_again = g_now + Random(2, 6);
+        bot.second_again = bot.second == Tool::kDefibrillator || bot.fifth == Tool::kDefibrillator ? g_now : g_now + Random(2, 6);
+        bot.errand_look = 0;
         bot.fifth_again = g_now + Random(5, 20);
         bot.breach = {};
-        bot.climb_until = 0;
+        bot.climb = {};
+        bot.panel_probe = bot.smash_until = bot.smash_again = 0;
+        bot.smash_tries = 0;
+        bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
         bot.guard_until = 0;
         bot.goal_entity = 0;
         bot.ride_check = 0;
-        bot.no_ride = g_now + (g_match.carrier ? 0.f : Chance(0.6f) ? 0.5f : Random(15, 40));
+        bot.no_ride = g_now + (g_match.carrier ? 0.f : 0.5f);
         static int said = 0;
         if (said++ < 8) REXLOG_INFO("[Bots] number {} of team {} is in the match at {:.0f} {:.0f} {:.0f}", self->number, bot.team, bot.at.x, bot.at.y, bot.at.z);
       }
@@ -4336,6 +4939,38 @@ void Step(uint32_t players) {
 
 namespace bfbc2 {
 void SaveBotNavigation() { FlushWalking(); }
+// The connection has been accepted. TU6 allocates its player immediately,
+// before the next Step can see the newcomer. Bots use sub_82C2E048 directly.
+void MakeRoomForPlayer(PPCContext& ctx, uint8_t* base) {
+  const uint32_t players = ctx.r3.u32;
+  if (!players || players != g_match.players || Word(g_match.context + 0x2C) != players) return;
+  const uint32_t begin = Word(players + 0x58), end = Word(players + 0x5C);
+  const uint32_t limit = std::min(Word(players + 4), uint32_t(GameUiBridge()->hosting.players.load()));
+  if (!limit || !begin || end <= begin || end - begin > 4 * kMost || (end - begin) / 4 < limit) return;
+  Bot* replace = nullptr;
+  for (uint32_t at = begin; at < end; at += 4) {
+    const uint32_t player = Word(at);
+    if (!player) continue;
+    const auto it = std::ranges::find(g_bots, player, &Bot::player);
+    if (it == g_bots.end() || it->state == Bot::kGone) continue;
+    if (!replace || it->state == Bot::kWaiting || (replace->vehicle && !it->vehicle)) replace = &*it;
+    if (it->state == Bot::kLeaving) { replace = &*it; break; }
+  }
+  if (!replace) return;
+  PPCContext own = ctx;
+  const auto old_ctx = g_ctx;
+  const auto old_stack = g_stack;
+  const auto old_base = g_base;
+  g_ctx = &own;
+  g_stack = (ctx.r1.u32 - 512) & ~15u;
+  g_base = base;
+  REXLOG_INFO("[Bots] {} gives a slot to a joining player", g_who[size_t(IndexOf(*replace))].name);
+  Remove(*replace);
+  g_next_new = g_now + 3;
+  g_ctx = old_ctx;
+  g_stack = old_stack;
+  g_base = old_base;
+}
 bool IsBotPlayer(uint32_t player) { return Ours(player); }
 void RemoveHostedMate(const std::string& target) {
   std::lock_guard lock(g_remove_lock);
@@ -4436,7 +5071,7 @@ void Orders(uint32_t players) {
       hosting.wanted = what == "next" ? -1 : what == "restart" ? hosting.map : std::clamp(number, 0, count - 1);
       level = done = true;
     } else if (what == "bots") {
-      hosting.bots = std::clamp(number, 0, 10);
+      hosting.bots = std::clamp(number, 0, bfbc2::host::kMaxFill);
       done = true;
     } else if (what == "tickets") {
       hosting.tickets = std::clamp(number, 10, 1000);  // of the next round (SetTickets)
@@ -4503,6 +5138,15 @@ void Orders(uint32_t players) {
 }  // namespace
 
 // The server's players, once a step: (players), f1 its time.
+REX_HOOK_RAW(sub_82CAE5D0) {
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (bridge && bridge->hosting.on.load() && bridge->hosting.infantry_only.load()) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_82CAE5D0(ctx, base);
+}
+
 REX_HOOK_RAW(sub_82C33A18) {
   const uint32_t players = ctx.r3.u32;
   const float dt = float(ctx.f1.f64);

@@ -9,6 +9,7 @@
 // a vehicle and the camera inside it move together.
 #include "bfbc2_recomp_init.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -21,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "bfbc2_aim_motion.h"
 #include "bfbc2_tick_frame.h"
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
@@ -145,33 +147,50 @@ constexpr const char* kWeaponCameraNames[kWeaponCameras] = {
 struct WeaponTrack {
   uint32_t frame = 0;
   std::array<std::vector<float>, kWeaponCameras> places;  // bone places in each view, last frame
+  uint64_t meshes = 0;
+  bool xm8 = false, holding_idle = false;
+  std::vector<float> xm8_ready;  // camera-relative, never blended or zoomed
+  uint32_t xm8_tick = 0, idle_changes = 0;
+  size_t near_bones = 0, in_view = 0;
+  uint32_t report_tick = 0;
+  std::vector<float> local;  // unblended pose, before camera placement
   std::vector<float> written;                             // what was written in that frame
 };
+std::atomic<uint32_t> g_xm8_poses{0}, g_xm8_empty{0}, g_xm8_recovered{0};
 std::mutex g_weapon_mutex;
 std::unordered_map<uint64_t, WeaponTrack> g_weapon_tracks;
 bfbc2::CameraPicker g_weapon_picker;
 std::array<std::atomic<uint32_t>, kWeaponCameras> g_weapon_camera{};
+
+// Shader bones: three rows of four. Axis `axis` is the column at axis, 4+axis, 8+axis.
+float BoneScale(const float* bone) {
+  float sum = 0;
+  for (size_t axis = 0; axis < 3; ++axis)
+    sum += bfbc2::Length3(bone[axis], bone[4 + axis], bone[8 + axis]);
+  return sum;
+}
+
+// The game hides a part by making it nothing. Scale-zero bones can keep a leftover
+// translation, so a zero-only test would treat them as visible.
+bool HiddenBone(const float* bone) { return BoneScale(bone) < 1.0e-5f; }
 
 // The weapon is drawn through the shown view (Bfbc2WeaponView), in the place
 // between the last two ticks that it had in front of its own camera. Its own
 // motion is taken from the ticks even where it also changes between them: a
 // part of it (the sway when turning) changes with the ticks only.
 bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, const bfbc2::CameraFrame& now,
-                 const bfbc2::CameraFrame& before) {
+                 const bfbc2::CameraFrame& before, uint64_t meshes, bool xm8) {
   const auto f = bfbc2::CurrentTickFrame();
   if (!count || count > kMostBones) return false;
   auto* data = Writable(address, count * 48);
   if (!data) return false;
   auto& values = Scratch(size_t(count) * 12);
   Read(data, values);
+  static thread_local std::vector<float> original;
+  original.assign(values.begin(), values.end());
   const size_t bytes = values.size() * sizeof(float);
-  // Bones that the game hides are nothing, and have to stay that.
-  auto hidden = [&values](size_t bone) {
-    for (size_t i = 0; i < 12; ++i) {
-      if (values[bone * 12 + i] != 0.0f) return false;
-    }
-    return true;
-  };
+  auto hidden_in = [](const std::vector<float>& pose, size_t bone) { return HiddenBone(&pose[bone * 12]); };
+  auto hidden = [&](size_t bone) { return hidden_in(values, bone); };
 
   const uint64_t key = Key(kind, owner, count);
   std::lock_guard lock(g_weapon_mutex);
@@ -179,22 +198,51 @@ bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, co
     std::erase_if(g_weapon_tracks, [&f](const auto& entry) { return f.frame - entry.second.frame > 600; });
   }
   WeaponTrack& w = g_weapon_tracks[key];
-  // The same bones drawn again in this frame, and placed already.
-  if (w.frame == f.frame && w.written.size() == values.size() &&
-      std::memcmp(w.written.data(), values.data(), bytes) == 0) {
-    return false;
+  // The same first-person owner and skeleton can draw different weapons.
+  // Discard both camera-local data and interpolation history on a swap.
+  const bool reset = w.meshes != meshes || w.xm8 != xm8 || (xm8 && f.tick - w.xm8_tick > 3);
+  if (reset) {
+    w.meshes = meshes;
+    w.xm8 = xm8;
+    w.holding_idle = false;
+    w.xm8_ready.clear();
+    w.near_bones = w.in_view = 0;
+    w.local.clear();
+    w.written.clear();
+    for (auto& places : w.places) places.clear();
   }
+  if (xm8) w.xm8_tick = f.tick;
+  const bool was_idle = w.holding_idle;
+  bool recover = false;
+  auto write_pose = [&](const std::vector<float>& pose, bool blended) {
+    Write(data, pose);
+    w.written.assign(pose.begin(), pose.end());
+    if (blended) ++g_weapons;
+    return blended;
+  };
+  auto restore = [&] {
+    w.written.clear();
+    Write(data, original);
+    return false;
+  };
+  // A render pass can reuse our output without a new animation update.
+  // Never treat that already transformed palette as new world-space input.
+  const bool repeated = w.written.size() == values.size() &&
+                        std::memcmp(w.written.data(), values.data(), bytes) == 0;
+  if (repeated && w.frame == f.frame) return false;
+  const bool continuous = w.frame + 1 == f.frame && w.local.size() == values.size();
   const std::array<const Matrix*, kWeaponCameras> cameras = {&now.raw, &before.raw, &now.tick_raw, &now.shown,
                                                              &before.shown};
-  if (w.frame != f.frame) {
+  if (!repeated && w.frame != f.frame) {
     const bool next = w.frame + 1 == f.frame;
     std::array<float, kWeaponCameras> moved;
     moved.fill(std::numeric_limits<float>::quiet_NaN());
     for (size_t k = 0; k < kWeaponCameras; ++k) {
-      std::vector<float> places(size_t(count) * 3, std::numeric_limits<float>::quiet_NaN());
+      static thread_local std::vector<float> places;
+      places.assign(size_t(count) * 3, std::numeric_limits<float>::quiet_NaN());
       for (size_t bone = 0; bone < count; ++bone) {
-        if (hidden(bone)) continue;
-        const auto p = bfbc2::ViewPlace(*cameras[k], &values[bone * 12]);
+        if (hidden_in(original, bone)) continue;
+        const auto p = bfbc2::ViewPlace(*cameras[k], &original[bone * 12]);
         std::copy(p.begin(), p.end(), places.begin() + bone * 3);
       }
       std::vector<float>& last = w.places[k];
@@ -224,22 +272,118 @@ bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, co
                     g_weapon_picker.score(2), g_weapon_picker.score(3), g_weapon_picker.score(4));
       }
     }
-    w.frame = f.frame;
   }
+  w.frame = f.frame;
 
   const size_t chosen = g_weapon_picker.chosen();
   ++g_weapon_camera[chosen];
-  for (size_t bone = 0; bone < count; ++bone) {
-    if (!hidden(bone)) bfbc2::BoneToView(*cameras[chosen], &values[bone * 12]);
+  if (repeated && continuous) {
+    values = w.local;
+  } else {
+    size_t visible = 0, near = 0, in_view = 0;
+    float low_y = 3.f, high_y = -3.f, low_z = 3.f, high_z = -3.f;
+    for (size_t bone = 0; bone < count; ++bone) {
+      if (hidden(bone)) continue;
+      ++visible;
+      float* v = &values[bone * 12];
+      bfbc2::BoneToView(*cameras[chosen], v);
+      if (!(bfbc2::Length3(v[3], v[7], v[11]) < 3.f)) continue;
+      ++near;
+      if (xm8) {
+        // Proximity alone also counts bones translated below the screen
+        // or collapsed onto the eye. Use a loose cone around the view axis.
+        const float depth = std::abs(v[11]);
+        if (depth > .04f && std::abs(v[3]) < depth * 1.5f && std::abs(v[7]) < depth * .9f)
+          ++in_view;
+        low_y = std::min(low_y, v[7]);
+        high_y = std::max(high_y, v[7]);
+        low_z = std::min(low_z, v[11]);
+        high_z = std::max(high_z, v[11]);
+      }
+    }
+    const bool finite = std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
+    // Preserve intentional hidden meshes. A complete first-person rig many
+    // metres away from the eye is a stale pose, e.g. after a camera cut.
+    // A hidden attachment is normal. Losing almost the entire rig on a
+    // continuous draw is not. Keep the last usable camera-relative pose
+    // until animation resumes, including the axes hidden by the bad draw.
+    recover = xm8 && continuous && w.near_bones >= 3 &&
+              (!finite || near * 4 < w.near_bones ||
+               (kind == kWeapon && now.on_foot && w.in_view >= 3 && !in_view));
+    // The bounds identify entry into idle, not every frame of the loop.
+    // A single moving attachment can change the entire palette's bounds.
+    // Stay in camera space until a real action, zoom or rig change.
+    const bool rig = xm8 && meshes && kind == kWeapon && count == 147 && now.on_foot &&
+                     finite && near == count && !bfbc2::g_aim_motion.mounted.load(std::memory_order_relaxed);
+    const double fov = rig ? bfbc2::g_aim_motion.game_fov.load(std::memory_order_relaxed) : 0.;
+    const bool hip = rig && (fov == 0. || fov >= 54.);
+    const bool action = hip && (bfbc2::g_aim_motion.weapon_action.load(std::memory_order_relaxed) ||
+                                bfbc2::WeaponReloading());
+    const bool lowered = std::abs(low_y + 1.66f) < .08f && std::abs(high_y - .25f) < .06f &&
+                         std::abs(low_z + .85f) < .09f;
+    const bool idle = hip && !action && (was_idle || lowered);
+    // Only learn from the raised rifle before idle. Do not replace a
+    // good reference with a recoil frame or the end of an idle cycle.
+    if (hip && !action && !idle && !recover && low_y < -1.5f && high_y > .4f && high_y < .65f &&
+        low_z < -.65f && low_z > -1.65f && high_z > .65f && high_z < 1.09f)
+      w.xm8_ready = values;
+    const bool use_ready = idle && w.xm8_ready.size() == values.size();
+    w.holding_idle = use_ready;
+    if (was_idle != use_ready) ++w.idle_changes;
+    if (use_ready) recover = true;
+    if (xm8) {
+      if (kind == kWeapon && (f.tick - w.report_tick >= 30 || !w.report_tick)) {
+        w.report_tick = f.tick;
+        REXLOG_INFO("[SmoothObjects] XM8 P owner={:08X} bones={} visible={} near={} cone={} y=[{:.2f},{:.2f}] z=[{:.2f},{:.2f}] onFoot={} recovering={} fov={:.1f} idle={} ready={} action={} changes={}",
+                    owner, count, visible, near, in_view, low_y, high_y, low_z, high_z, now.on_foot, recover,
+                    fov, idle, !w.xm8_ready.empty(), action, w.idle_changes);
+        w.idle_changes = 0;
+      }
+      ++g_xm8_poses;
+      if (!near) ++g_xm8_empty;
+    }
+    if (recover) {
+      ++g_xm8_recovered;
+      if (use_ready) w.local = w.xm8_ready;
+      values = w.local;
+    } else if (!finite || (visible && !near)) {
+      static unsigned reports = 0;
+      if (reports++ < 12)
+        REXLOG_WARN("[SmoothObjects] invalid first-person pose owner={} bones={} finite={} previous={}",
+                    owner, count, finite, continuous);
+      if (!continuous) {
+        w.local.clear();
+        return restore();
+      }
+      for (size_t i = 0; i < count; ++i) {
+        if (!hidden_in(original, i)) std::copy_n(w.local.data() + i * 12, 12, values.data() + i * 12);
+      }
+    } else {
+      w.local = values;
+      w.near_bones = near;
+      w.in_view = in_view;
+    }
   }
-  const bool blended = g_objects.Blend(key, f, values, Layout::kSkin, /*always=*/true);
+  // Never blend a substituted palette with a different weapon or the
+  // lowered animation. Normal camera placement still runs every frame.
+  const bool blended = g_objects.Blend(key, f, values, Layout::kSkin, true, nullptr,
+                                       reset || was_idle != w.holding_idle);
+  if (!std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }))
+    values = w.local;
+  // A hidden bone can retain an arbitrary translation. Reinstating just
+  // its axes stretches geometry to that translation. Keep each transform
+  // intact when visibility changes, including the game's hidden bones.
   for (size_t bone = 0; bone < count; ++bone) {
-    if (!hidden(bone)) bfbc2::BoneFromView(now.shown, &values[bone * 12]);
+    float* v = &values[bone * 12];
+    if (!recover && hidden_in(original, bone)) {
+      std::copy_n(original.data() + bone * 12, 12, v);
+      continue;
+    }
+    if (hidden(bone) != hidden_in(w.local, bone))
+      std::copy_n(w.local.data() + bone * 12, 12, v);
+    if (!HiddenBone(v)) bfbc2::BoneFromView(now.shown, v);
   }
-  Write(data, values);
-  w.written.assign(values.begin(), values.end());
-  if (blended) ++g_weapons;
-  return blended;
+  return write_pose(values, blended);
 }
 
 // ---- Effects ----
@@ -326,6 +470,10 @@ bool BlendEffect(uint64_t key, const bfbc2::TickFrame& f, Matrix& m) {
 void bfbc2::ReportObjects(double seconds, uint32_t frames) {
   if (!frames) return;
   auto per_frame = [frames](std::atomic<uint32_t>& count) { return double(count.exchange(0)) / frames; };
+  const auto xm8_poses = g_xm8_poses.exchange(0);
+  if (xm8_poses || Xm8PrototypeEquipped())
+    REXLOG_INFO("[SmoothObjects] XM8 P: {} input poses in {} frames, {} empty or distant, {} recovered",
+                xm8_poses, frames, g_xm8_empty.exchange(0), g_xm8_recovered.exchange(0));
   const double blended = per_frame(g_objects.blended), smooth = per_frame(g_objects.already_smooth),
                alone = per_frame(g_objects.left_alone), weapons = per_frame(g_weapons),
                effects = per_frame(g_effects_moved);
@@ -408,10 +556,24 @@ void Bfbc2SmoothSkinned(PPCRegister& item, PPCRegister& object) {
     const int32_t delta = int32_t(f.frame - camera.frame);
     ++g_fp_delta[delta >= -2 && delta <= 2 ? delta + 2 : 5];
     if (camera.frame != f.frame) return;
-    if (std::bit_cast<float>(word(196)) != -1.0f) ++g_fp_own_view;
+    const float view_fov = std::bit_cast<float>(word(196));
+    if (view_fov != -1.f) ++g_fp_own_view;
+    const bool xm8 = bfbc2::Xm8PrototypeEquipped();
+    const uint32_t first_mesh = word(160) ? Word(word(156)) : 0;
+    const uint32_t other_mesh = word(144) ? Word(word(140)) : 0;
+    const uint64_t meshes = (uint64_t(first_mesh) << 32) | other_mesh;
+    if (xm8) {
+      // Counts of queued meshes and their first handles, after LOD selection.
+      static thread_local uint32_t last_tick = 0;
+      if (f.tick - last_tick >= 30) {
+        last_tick = f.tick;
+        REXLOG_INFO("[SmoothObjects] XM8 P queue owner={:08X} meshes={}/{} first={:08X}/{:08X} fov={} flag207={}",
+                    object.u32, word(160), word(144), first_mesh, other_mesh, view_fov, static_cast<uint8_t>(data[207]));
+      }
+    }
     const bfbc2::CameraFrame before = bfbc2::PreviousCamera(camera);
-    if (BlendWeapon(kWeapon, object.u32, bones, count, camera, before)) ++g_fp_blended;
-    if (BlendWeapon(kSecondWeapon, object.u32, second, second_count, camera, before)) ++g_fp_blended;
+    if (BlendWeapon(kWeapon, object.u32, bones, count, camera, before, meshes, xm8)) ++g_fp_blended;
+    if (BlendWeapon(kSecondWeapon, object.u32, second, second_count, camera, before, meshes, xm8)) ++g_fp_blended;
   } else {
     BlendBones(kSkin, object.u32, bones, count, Layout::kSkin);
     BlendBones(kSecondSkin, object.u32, second, second_count, Layout::kSkin);

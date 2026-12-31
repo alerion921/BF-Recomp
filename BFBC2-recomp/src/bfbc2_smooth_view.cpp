@@ -26,6 +26,10 @@
 #include "bfbc2_aim_motion.h"
 #include "bfbc2_settings_access.h"
 #include "bfbc2_tick_frame.h"
+#ifdef BFBC2_TU6_EFFECTS
+#include "bfbc2_game_ui.h"
+#include "bfbc2_ui_bridge.h"
+#endif
 #include <rex/hid/input_system.h>
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
@@ -154,6 +158,25 @@ void Publish(const bfbc2::CameraFrame& camera) {
 }
 
 }  // namespace
+
+bool bfbc2::Xm8PrototypeEquipped() {
+#ifdef BFBC2_TU6_EFFECTS
+  // Only GameDlc includes the HUD that identifies the equipped weapon.
+  const auto* bridge = GameUiBridge();
+  return bridge && bridge->xm8_prototype_equipped.load(std::memory_order_relaxed);
+#else
+  return false;
+#endif
+}
+
+bool bfbc2::WeaponReloading() {
+#ifdef BFBC2_TU6_EFFECTS
+  const auto* bridge = GameUiBridge();
+  return bridge && bridge->weapon_reloading.load(std::memory_order_relaxed);
+#else
+  return false;
+#endif
+}
 
 bfbc2::TickFrame bfbc2::CurrentTickFrame() {
   return g_frames[g_frame.load(std::memory_order_acquire) % g_frames.size()];
@@ -297,8 +320,13 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
     const bool cut = (distance > 3.0f && change > 3.0f) || trace < 1.07;
     s.start = cut ? raw : s.last;
     if (!cut) {
-      s.yaw.Learn(Wrap(Yaw(raw) - Yaw(s.last)), fed_yaw);
-      s.pitch.Learn(Pitch(raw) - Pitch(s.last), fed_pitch);
+      // Recoil is part of the game's camera turn. Feeding it into the
+      // mouse calibration can switch prediction off mid-burst, especially
+      // while the player pulls down to compensate.
+      if (!on_foot || !aim.firing.load(std::memory_order_relaxed)) {
+        s.yaw.Learn(Wrap(Yaw(raw) - Yaw(s.last)), fed_yaw);
+        s.pitch.Learn(Pitch(raw) - Pitch(s.last), fed_pitch);
+      }
       // The mouse's part was already shown before the tick.
       TurnPitch(s.start, s.pitch.Sign() * fed_pitch);
       TurnYaw(s.start, s.yaw.Sign() * fed_yaw);
@@ -339,6 +367,15 @@ void Bfbc2SmoothView(PPCRegister& view, PPCRegister& transform, PPCRegister& cam
     if (std::isfinite(yaw) && std::isfinite(pitch)) {
       TurnPitch(shown, pitch);
       TurnYaw(shown, yaw);
+    }
+  }
+
+  if (on_foot && aim.firing.load(std::memory_order_relaxed)) {
+    static thread_local uint32_t last_report = 0;
+    if (f.tick - last_report >= 10) {
+      last_report = f.tick;
+      REXLOG_INFO("[SmoothView] firing tick={} fov={:.1f} pitch radians raw={:.5f} start={:.5f} shown={:.5f} alpha={:.3f}",
+                  f.tick, aim.game_fov.load(std::memory_order_relaxed), Pitch(raw), Pitch(s.start), Pitch(shown), f.alpha);
     }
   }
 
@@ -415,7 +452,12 @@ void Bfbc2WeaponView(PPCRegister& view, PPCRegister& fov) {
           found = true;
         }
       }
-      if (!found) return;  // a view that is neither
+      if (!found) {
+        static std::atomic<unsigned> reports{0};
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 8)
+          REXLOG_WARN("[SmoothView] first-person weapon view matched neither the shown nor the game camera");
+        return;  // a view that is neither
+      }
     }
   }
 

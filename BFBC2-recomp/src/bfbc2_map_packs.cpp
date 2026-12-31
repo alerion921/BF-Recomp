@@ -665,7 +665,7 @@ bool CleanLevel(const fs::path& source, const fs::path& folder, const std::strin
 
 // As the host page and its server take a map (bfbc2_host.cpp).
 bool GoodId(std::string_view id) {
-  return !id.empty() && id.size() < 24 && std::ranges::all_of(id, [](unsigned char c) { return std::isupper(c) || std::isdigit(c) || c == '_'; });
+  return !id.empty() && id.size() <= 32 && std::ranges::all_of(id, [](unsigned char c) { return std::isupper(c) || std::isdigit(c) || c == '_'; });
 }
 // The game's own levels are never taken from a pack.
 bool OwnLevel(std::string_view id) {

@@ -1,4 +1,5 @@
 #include "bfbc2_pc_pages.h"
+#include "bfbc2_admin.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -111,27 +112,10 @@ int StepOf(std::initializer_list<int> values, int now, int by) {
   return *(values.begin() + std::clamp(at + by, 0, int(values.size()) - 1));
 }
 
-// The modes of the host page's list, by the words the levels' labels start with.
-struct Kind {
-  const char *name, *mode, *map;
-  const char *ids = "", *more = "";  // or by the level's own name: maps that came from another game
-};
-constexpr Kind kKinds[] = {{"All", "", ""},
-                           {"Conquest", "Conquest", ""},
-                           {"Rush", "Rush", ""},
-                           {"Squad rush", "Squad Rush", ""},
-                           {"Squad deathmatch", "Squad Deathmatch", ""},
-                           {"Onslaught", "Onslaught", ""},
-                           {"Vietnam", "", "Vietnam"},
-                           {"Battlefield 1943", "", "", "BF1943_"},
-                           {"Bad Company 1", "", "", "BFBC1_", "BC1_"},  // the pack's, and the game's own two
-                           {"Battlefield 3", "", "", "BF3_"},
-                           {"Battlefield 2", "", "", "BF2_"}};
-bool Shows(const Kind& kind, const std::string& id, std::string_view mode, std::string_view map) {
-  if (*kind.mode && mode != kind.mode) return false;
-  if (*kind.ids && !id.starts_with(kind.ids) && !(*kind.more && id.starts_with(kind.more))) return false;
-  return map.starts_with(kind.map);
-}
+constexpr std::string_view kModes[] = {"All modes", "Conquest", "Rush", "Squad Rush", "Squad Deathmatch", "Onslaught"};
+constexpr const char* kGames[] = {"All games", "Bad Company 2", "Vietnam", "Bad Company 1", "Battlefield 1943", "Battlefield 2", "Battlefield 3", "Other packs"};
+constexpr std::string_view kSources[] = {"", "BC2", "NAM", "BC1", "1943", "BF2", "BF3", "PACK"};
+constexpr const char* kSizes[] = {"All sizes", "16", "32", "64", "Default"};
 
 // "Conquest - Vietnam / Hill 137": the mode and the map of a level's label.
 std::pair<std::string, std::string> Parts(const std::string& label) {
@@ -146,6 +130,22 @@ struct RotationMap {
   const char* game;
   std::string name, mode;
 };
+// The layout suffix ("16", "32", "64") of a level id, without its game mode suffix.
+std::string LayoutOf(std::string id, std::string_view mode) {
+  const bool stock = id.starts_with("MP_") || id.starts_with("NAM_") || id.starts_with("BC1_") || id.starts_with("ONS_");
+  const auto ends = [&id](std::string_view suffix) {
+    if (id.size() <= suffix.size() || id.compare(id.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+    id.resize(id.size() - suffix.size());
+    return true;
+  };
+  if (mode == "Squad Deathmatch") { if (!ends("_SDM") && stock) ends("SDM"); }
+  else if (mode == "Squad Rush") { if (!ends("_SQR")) { if (!ends("_SR") && stock) { if (!ends("SQR")) ends("SR"); } } }
+  else if (mode == "Rush") { if (!ends("_GR")) { if (!ends("_R") && stock) { if (!ends("GR")) ends("R"); } } }
+  else if (mode == "Conquest") { if (!ends("_CQ") && stock) ends("CQ"); }
+  if (id.ends_with("_16") || id.ends_with("_32") || id.ends_with("_64")) return id.substr(id.size() - 2);
+  return "";
+}
+
 RotationMap RotationEntry(const PrivateLevel& level) {
   const auto& id = level.id;
   auto [mode, name] = Parts(level.label);
@@ -276,6 +276,7 @@ void PcPages::OpenOnslaught() {
       plan_.maps = {first->id};
     }
   }
+  map_game_ = map_size_ = 0;
   map_kind_ = 5;
   map_row_ = 0;
 }
@@ -335,9 +336,11 @@ std::string PcPages::RotationName(const std::string& id) const {
   const auto level = std::ranges::find(levels, id, &PrivateLevel::id);
   if (level == levels.end()) return id;
   auto [game, name, mode] = RotationEntry(*level);
+  const auto size = LayoutOf(id, mode);
   if (mode == "Conquest") mode = "CQ";
   else if (mode == "Squad Rush") mode = "SQR";
   else if (mode == "Squad Deathmatch") mode = "SQDM";
+  if (!size.empty()) mode += " / " + size;
   return std::string(game) + " / " + name + (mode.empty() ? "" : " (" + mode + ")");
 }
 
@@ -363,6 +366,19 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
   return out;
 }
 
+bool PcPages::CheckCapacity(int slots) {
+  const bool large = slots > host::kStandardSlots;
+  if (host::LargeMatches() == large) return true;
+  Question(large ? "Remastered multiplayer" : "PS Restored multiplayer",
+           large ? "Leave PS Restored compatibility mode and reopen for Remastered multiplayer?"
+                 : "PS Restored uses the original network protocol. Reopen in compatibility mode?",
+           {"Restart", "Cancel"}, [this, large](int button) {
+             if (!button && !host::RestartForCapacity(large))
+               Note("Could not restart the game. Your server is still running.", true);
+           });
+  return false;
+}
+
 void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate, const std::string& weapons,
                         const std::string& weapon_contents) {
   // A map of a pack that is not installed here: the game would wait for files that do not come.
@@ -378,6 +394,7 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
       return;
     }
   }
+  admin::Leave();
   join_server_.clear();
   join_rate_ = rate;
   join_address_ = address + ":" + std::to_string(port);
@@ -395,6 +412,8 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
 }
 
 void PcPages::JoinPsRestored(const std::string& server) {
+  if (!CheckCapacity(host::kStandardSlots)) return;
+  admin::Leave();
   join_address_.clear();
   own_background_ = joined_match_ = false;
   host::WantRate(0);  // theirs is the game's own
@@ -454,7 +473,13 @@ void PcPages::Update(bool in_menu, bool dialog) {
   }
   if (own_background_ && !host::Server().running) own_background_ = false;
   bridge.players_match = bridge.hosting.on.load() || joined_match_;
-  bridge.is_host = bridge.hosting.on.load() || own_background_;
+  const bool owner = bridge.hosting.on.load() || own_background_;
+  if (!joined_match_ || owner) admin::Leave();
+  else if (phase == 2 && bridge.level_there.load()) {
+    admin::Tick();
+    if (auto note = admin::Notice(); !note.empty()) Note(note);
+  }
+  bridge.is_host = owner || (joined_match_ && phase == 2 && admin::Remote().allowed);
   if (page_ == Page::kAdmin && !bridge.is_host.load()) Close();
   if ((page_ == Page::kPlayers || page_ == Page::kAdmin) && (phase != 2 || !bridge.level_there.load())) Close();
   if (bridge.compare_asked.exchange(false) && page_ == Page::kNone) Open(Page::kCompare);
@@ -578,6 +603,11 @@ void PcPages::Update(bool in_menu, bool dialog) {
     } else if (in_menu) {
       host::WantWeapons(join_weapons_, join_map_, join_contents_);
       if (!online_.JoinServer(join_address_, join_map_)) return;
+      if (!own_background_) {
+        const auto colon = join_address_.rfind(':');
+        admin::Join(join_address_.substr(0, colon), rex::cvar::Query<int32_t>("online_beacon_port"),
+                    std::atoi(join_address_.c_str() + colon + 1), rex::cvar::GetFlagByName("user_profile_name"));
+      }
       host::WantSky(join_sky_);
       host::WantRate(join_rate_);
       playing_on_.clear();
@@ -808,7 +838,7 @@ void PcPages::DrawLivePanel(const Shown& c, float x, float top, float w, const n
     float ty = y + float((team - 1) / 2) * room;
     const float end = ty + room;
     c.Fit(tx, ty, tw * 0.5f, "TEAM " + std::to_string(team), 14, team % 2 ? c.orange : c.s.Color(120, 170, 220));
-    if (size_t(team) <= s.tickets.size()) c.Fit(tx, ty, tw, std::to_string(s.tickets[size_t(team - 1)]) + (counts ? " tickets" : " points"), 14, c.white, 'r');
+    if (size_t(team) <= s.tickets.size()) c.Fit(tx, ty, tw, std::to_string(s.tickets[size_t(team - 1)]) + (counts ? " tickets" : s.mode == "Squad Deathmatch" ? " kills" : " points"), 14, c.white, 'r');
     c.s.Box(tx, ty + 19, tw, 1, c.s.Color(255, 255, 255, 60));
     ty += 23;
     int left = 0;
@@ -1102,7 +1132,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     const char* name;
     float x, w;
     char align;
-  } columns[] = {{"SERVER", 14, 226, 'l'}, {"MAP", 250, 160, 'l'}, {"MODE", 418, 104, 'l'}, {"WHERE", 532, 112, 'l'}, {"PING", 646, 44, 'r'}, {"PLAYERS", 700, 68, 'r'}};
+  } columns[] = {{"SERVER", 14, 180, 'l'}, {"MAP", 204, 160, 'l'}, {"MODE", 372, 104, 'l'}, {"WHERE", 486, 112, 'l'}, {"PING", 600, 44, 'r'}, {"PLAYERS (BOTS)", 654, 114, 'r'}};
   for (const auto& column : columns) c.Fit(kLeft + column.x, top, column.w, column.name, 14, c.grey, column.align);
   const std::vector<net::Match> list = matches_.Get();
   const auto mode_of = [&](const net::Match& m) {
@@ -1115,13 +1145,13 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   const int chosen = form_.Table("matches", kLeft, rows, w, kBottom - rows - 72, int(list.size()), match_row_,
                                  [&](int i, float x, float y, float, bool here, ImU32 ink) {
     const net::Match& m = list[size_t(i)];
-    look::Words(c.s, x + 14, y, 226, look::kPlate, m.name.empty() ? m.address : m.name, ink);
-    look::Words(c.s, x + 250, y, 160, look::kPlate, MapName(m.map), ink);
-    look::Words(c.s, x + 418, y, 104, look::kPlate, mode_of(m), ink);
-    look::Words(c.s, x + 532, y, 112, look::kPlate, m.lan && m.online ? "LAN + ONLINE" : m.online ? "ONLINE" : m.lan ? "LAN" : "-",
+    look::Words(c.s, x + 14, y, 180, look::kPlate, m.name.empty() ? m.address : m.name, ink);
+    look::Words(c.s, x + 204, y, 160, look::kPlate, MapName(m.map), ink);
+    look::Words(c.s, x + 372, y, 104, look::kPlate, mode_of(m), ink);
+    look::Words(c.s, x + 486, y, 112, look::kPlate, m.lan && m.online ? "LAN + ONLINE" : m.online ? "ONLINE" : m.lan ? "LAN" : "-",
                 here ? ink : m.online ? c.s.Color(130, 210, 100) : m.lan ? c.s.Color(120, 170, 220) : c.grey, 'l', 15);
-    look::Words(c.s, x + 646, y, 44, look::kPlate, m.ping < 0 ? "-" : std::to_string(m.ping), ink, 'r');
-    look::Words(c.s, x + 700, y, 68, look::kPlate, m.players < 0 ? "?" : std::to_string(m.players) + " / " + std::to_string(m.most), ink, 'r');
+    look::Words(c.s, x + 600, y, 44, look::kPlate, m.ping < 0 ? "-" : std::to_string(m.ping), ink, 'r');
+    look::Words(c.s, x + 654, y, 114, look::kPlate, m.Population(), ink, 'r', 17);
   });
   if (list.empty()) {
     c.s.WriteWrapped(kLeft + 14, rows + 14, w - 28,
@@ -1142,6 +1172,8 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     for (const host::WeaponSet& ws : host::WeaponSets()) {
       if (m.weapons == ws.id) lines.push_back(std::string("Weapons: ") + ws.name);
     }
+    if (m.bots >= 0) lines.insert(lines.begin(), std::to_string(m.bots) + (m.bots == 1 ? " bot" : " bots") +
+                                (m.bots ? " (players take priority)" : ""));
     DrawServerPanel(c, top, m.name.empty() ? m.address : m.name, MapName(m.map), Picture(m.map), mode_of(m), m.players, m.most, lines);
   }
   constexpr float kOwn = 330, kAdd = 70;
@@ -1180,7 +1212,8 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   if ((chosen >= 0 || key == 0) && !list.empty() && join_address_.empty()) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
     if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
-    else JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
+    else if (CheckCapacity(host::kMaxSlots))
+      JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -1274,12 +1307,17 @@ void PcPages::DrawHost(const Shown& c) {
     }
     if (host::Onslaught(p)) {
       if (const int by = value("players", "Player limit", std::to_string(host::PlayersOf(p)) + " (Onslaught)")) p.players = StepOf({1, 2, 3, 4}, host::PlayersOf(p), by);
-    } else if (const int by = value("players", p.bots ? "Slots incl. bots" : "Player limit", std::to_string(p.players))) {
-      p.players = StepOf({2, 4, 8, 12, 16, 20, 24}, p.players, by);
+    } else if (host::SquadMatch(p)) {
+      if (const int by = value("players", "Player limit", std::to_string(host::PlayersOf(p)) + " (squad modes)"))
+        p.players = StepOf({2, 4, 8, 12, 16}, host::PlayersOf(p), by);
+    } else if (const int by = value("players", p.bots ? "Slots incl. bots" : "Player limit",
+                                    std::to_string(p.players))) {
+      p.players = StepOf({2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64}, p.players, by);
     }
     heading(host::Onslaught(p) ? "CO-OP" : "MATCH");
     if (!host::Onslaught(p)) {
-      if (const int by = value("bots", "Bot fill per team", p.bots ? std::to_string(p.bots) : "No bots")) p.bots = StepOf({0, 2, 4, 6, 8, 10}, p.bots, by);
+      if (const int by = value("bots", "Bot fill per team", p.bots == host::kMaxFill ? "Fill all slots" : p.bots ? std::to_string(p.bots) : "No bots"))
+        p.bots = StepOf({0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32}, p.bots, by);
       constexpr const char* kSkills[] = {"Easy", "Normal", "Hard", "Expert"};
       if (const int by = value("bot_skill", "Bot skill", kSkills[std::clamp(p.bot_skill, 0, 3)])) p.bot_skill = (p.bot_skill + by + 4) % 4;
     }
@@ -1290,9 +1328,12 @@ void PcPages::DrawHost(const Shown& c) {
         p.enemy_health = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 500}, p.enemy_health, by);
       }
     }
-    if (const int by = value("tickets", "Tickets", std::to_string(p.tickets) + "%")) {
+    const auto deathmatches = std::ranges::count_if(p.maps, [](const auto& id) { return id.ends_with("SDM"); });
+    const char* limit = !deathmatches ? "Tickets" : deathmatches == int(p.maps.size()) ? "Kills" : "Tickets / kills";
+    if (const int by = value("tickets", limit, std::to_string(p.tickets) + "%")) {
       p.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, p.tickets, by);
     }
+    if (value("infantry_quick", "Infantry only", p.infantry_only ? "On" : "Off")) p.infantry_only = !p.infantry_only;
     if (const int by = value("weapons", "Weapons", [&] {
           for (const host::WeaponSet& ws : host::WeaponSets()) {
             if (p.weapons == ws.id) return ws.name;
@@ -1338,6 +1379,7 @@ void PcPages::DrawHost(const Shown& c) {
     };
     rule("destruction", "Destruction", p.destruction);
     rule("spotting", "Spotting while aiming", p.spotting);
+    if (value("infantry_rule", "Infantry only", p.infantry_only ? "On" : "Off")) p.infantry_only = !p.infantry_only;
     if (const int by = value("kicks", "Kick after team kills", p.kicks ? std::to_string(p.kicks) : "Game's own")) p.kicks = StepOf({0, 2, 3, 5, 10, 20}, p.kicks, by);
     y += 6;
     heading("NETWORK");
@@ -1378,53 +1420,72 @@ void PcPages::DrawHost(const Shown& c) {
   }
   p.start = std::min(p.start, host::PlayersOf(p));
 
-  // The maps, played in turn.
+  // Each map has one row for the variant that matches all three filters.
   constexpr float mx = 616, mw = kRight - mx;
+  const float half = (mw - 8) * 0.5f;
   const auto& levels = online_.private_levels();
-  if (const int by = form_.Value("kind", mx, 180, mw, "Map rotation", kKinds[map_kind_].name)) {
-    const int n = int(std::size(kKinds));
-    // Not to one that has nothing: no map pack, no Update 3.
-    for (int i = 0; i < n; ++i) {
-      map_kind_ = (map_kind_ + by + n) % n;
-      if (std::ranges::any_of(levels, [&](const PrivateLevel& level) {
-            const auto [mode, map] = Parts(level.label);
-            return Shows(kKinds[map_kind_], level.id, mode, map);
-          })) break;
-    }
-    map_row_ = 0;
-  }
-  std::vector<const PrivateLevel*> shown;
-  for (const PrivateLevel& level : levels) {
-    const auto [mode, map] = Parts(level.label);
-    if (Shows(kKinds[map_kind_], level.id, mode, map)) shown.push_back(&level);
-  }
   const bool running = server.running;
   const float maps_end = running ? 388.f : 524.f;
-  const int chosen = form_.Table("maps", mx, 218, mw - 10, maps_end - 218, int(shown.size()), map_row_, [&](int i, float rx, float ry, float rw, bool here, ImU32 ink) {
-    const PrivateLevel& level = *shown[size_t(i)];
-    const auto [game, map, mode] = RotationEntry(level);
-    const auto at = std::ranges::find(p.maps, level.id);
-    look::Tick(c.s, rx + 10, ry + 7, at != p.maps.end(), here);
-    if (at != p.maps.end()) look::Words(c.s, rx + 34, ry, 26, look::kPlate, std::to_string(at - p.maps.begin() + 1), here ? ink : c.orange, 'c', 15);
-    c.s.Box(rx + 66, ry + 5, 52, look::kPlate - 10, here ? c.dark : c.s.Color(0, 0, 0, 135));
-    look::Words(c.s, rx + 68, ry, 48, look::kPlate, game, c.white, 'c', 14);
-    look::Words(c.s, rx + 128, ry, rw - 298, look::kPlate, map, ink);
-    look::Words(c.s, rx + rw - 164, ry, 150, look::kPlate, mode, here ? ink : c.grey, 'r', 16);
-  }, true);
+  // Each installed mode and layout is independently queueable. Never substitute another
+  // size or edit the rotation merely because the user browsed a different filter.
+  const auto filter = [&](const char* id, const char* caption, float left, float width,
+                          const auto& choices, int& index) {
+    c.Fit(left + 2, 177, width - 4, caption, 14, c.orange);
+    if (const int by = form_.Value(id, left, 198, width, "", std::string(choices[index]), true, true, 34, 15)) {
+      const int count = int(std::size(choices));
+      index = (index + count + by) % count;
+      map_row_ = 0;
+      form_.ResetScroll("maps");
+    }
+  };
+  filter("mode", "GAME MODE", mx, 232, kModes, map_kind_);
+  filter("source", "SOURCE GAME", mx + 240, 210, kGames, map_game_);
+  filter("layout", "MAP LAYOUT", mx + 458, mw - 458, kSizes, map_size_);
+
+  struct Choice {
+    const PrivateLevel* level;
+    RotationMap info;
+    std::string size;
+    int rotation;
+  };
+  std::vector<Choice> rows;
+  for (const PrivateLevel& level : levels) {
+    auto info = RotationEntry(level);
+    if (map_kind_ && info.mode != kModes[map_kind_]) continue;
+    if (map_game_ && info.game != kSources[map_game_]) continue;
+    const auto size = LayoutOf(level.id, info.mode);
+    if (map_size_ && (size.empty() ? "Default" : size) != kSizes[map_size_]) continue;
+    const auto it = std::ranges::find(p.maps, level.id);
+    rows.push_back({&level, std::move(info), size, it == p.maps.end() ? -1 : int(it - p.maps.begin())});
+  }
+  const int chosen = form_.Table("maps", mx, 240, mw - 10, maps_end - 240, int(rows.size()), map_row_,
+    [&](int i, float rx, float ry, float rw, bool here, ImU32 ink) {
+      const auto& row = rows[i];
+      const bool in = row.rotation >= 0;
+      look::Tick(c.s, rx + 8, ry + 7, in, here);
+      if (row.rotation >= 0)
+        look::Words(c.s, rx + 29, ry, 27, look::kPlate, std::to_string(row.rotation + 1), here ? ink : c.orange, 'c', 14);
+      c.s.Box(rx + 62, ry + 5, 48, look::kPlate - 10, here ? c.dark : c.s.Color(0, 0, 0, 135));
+      look::Words(c.s, rx + 63, ry, 46, look::kPlate, row.info.game, c.white, 'c', 14);
+      look::Words(c.s, rx + 120, ry, rw - 328, look::kPlate, row.info.name, ink, 'l', 17);
+      look::Words(c.s, rx + rw - 202, ry, 156, look::kPlate, row.info.mode, here ? ink : c.grey, 'r', 15);
+      look::Words(c.s, rx + rw - 40, ry, 34, look::kPlate, row.size.empty() ? "-" : row.size, here ? ink : c.orange, 'c', 15);
+    }, true);
   if (chosen >= 0) {
-    const std::string& id = shown[size_t(chosen)]->id;
-    const auto coop = [](const std::string& map) { return map.starts_with("ONS_"); };
-    if (const auto at = std::ranges::find(p.maps, id); at != p.maps.end()) {
-      p.maps.erase(at);
+    const auto& row = rows[size_t(chosen)];
+    const auto& id = row.level->id;
+    if (row.rotation >= 0) {
+      p.maps.erase(p.maps.begin() + row.rotation);
     } else {
-      // Onslaught is a game of its own: it cannot take turns with the others.
-      if (!p.maps.empty() && coop(p.maps.front()) != coop(id)) p.maps.clear();
+      if (!p.maps.empty() && host::Onslaught(p) != id.starts_with("ONS_")) p.maps.clear();
       if (p.maps.size() < 32) p.maps.push_back(id);
+      else Note("The rotation already has 32 maps.", true);
     }
   }
   y = maps_end + 8;
-  if (levels.empty()) {
-    c.s.WriteWrapped(mx, 226, mw, "The maps are there when Multiplayer Update 3 is installed. The page \"Game files\" shows what is missing.", 18, c.white);
+  if (rows.empty()) {
+    c.s.WriteWrapped(mx, 254, mw, levels.empty() ? "Install Multiplayer Update 3 in Game files to add maps."
+        : "No installed maps match. Try All sizes or another game mode.", 17, c.white);
   }
   std::string turn = p.maps.empty() ? "Choose at least one map." : p.maps.size() == 1 ? "Repeat   /   " : std::to_string(p.maps.size()) + " maps   /   ";
   for (size_t i = 0; i < p.maps.size(); ++i) {
@@ -1443,8 +1504,13 @@ void PcPages::DrawHost(const Shown& c) {
     c.s.Box(mx, y, 4, 102, c.orange);
     c.Fit(mx + 18, y + 8, mw - 36, Upper(server.plan.name) + (server.state == "playing" ? "  IS RUNNING" : server.seconds > 90 ? "  DOES NOT GET READY: STOP IT" : "  IS STARTING"), 20,
           server.state != "playing" && server.seconds > 90 ? c.red : c.orange);
-    c.Fit(mx + 18, y + 36, mw - 36, "Map: " + (server.map.empty() ? "-" : RotationName(server.map)) + "     Players: " + std::to_string(server.players) + " of " +
-                                        std::to_string(server.plan.players) + "     Port: " + std::to_string(server.plan.port), 17, c.white);
+    const bool limited = server.engine_slots > 0 && server.engine_slots < server.plan.players;
+    const auto roster = server.engine_slots > 0 && server.bots > 0
+        ? std::to_string(server.roster_people) + " human + " + std::to_string(server.roster_bots) + " bots"
+        : std::to_string(server.players) + " players";
+    c.Fit(mx + 18, y + 36, mw - 36, (server.map.empty() ? "-" : RotationName(server.map)) + "     " + roster +
+          " / " + std::to_string(server.plan.players) + (limited ? " (engine limit " + std::to_string(server.engine_slots) + ")" : "") +
+          "     Port " + std::to_string(server.plan.port), 17, limited ? c.note : c.white);
     const bool wanted = server.plan.where == host::Where::kInternet, there = server.listing.starts_with("listed");
     c.Fit(mx + 18, y + 60, mw - 36, !wanted ? "Not on a master server's list" : there ? server.listing == "listed" ? "Online: on the master server's list" : "LAN only: the master server has your network's address" :
           server.listing.empty() ? "Asking the master server ..." : "Not listed: " + server.listing, 16, there ? c.s.Color(130, 210, 100) : wanted && !server.listing.empty() ? c.red : c.grey);
@@ -1454,10 +1520,10 @@ void PcPages::DrawHost(const Shown& c) {
   const bool ready = online_.PrivateReady();
   const bool port_good = std::atoi(port_text_.c_str()) == p.port;
   const bool can = !p.maps.empty() && port_good && !levels.empty() && (p.dedicated ? !running : ready);
-  constexpr float half = (mw - 8) * 0.5f;
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
-      JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
+      if (CheckCapacity(host::kMaxSlots))
+        JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
     }
     if (form_.Button("stop", mx + half + 8, y, half, "Stop your server", false, 'c', 40)) {
       host::StopServer();
@@ -1466,7 +1532,11 @@ void PcPages::DrawHost(const Shown& c) {
     y += 48;
   }
   if (form_.Button("start", mx, y, mw, p.dedicated ? running ? "The server is running" : "Start the server" : "Start the match", !can, 'c', 40)) {
-    host::Save(host::PlanFile(), p);
+    if (!host::Save(host::PlanFile(), p)) {
+      Note("Could not save the host settings.", true);
+      return;
+    }
+    if (!p.dedicated && !CheckCapacity(host::kMaxSlots)) return;
     if (p.where == host::Where::kThisPc) {
       StartHosting(false);
     } else {
@@ -1683,7 +1753,9 @@ void PcPages::DrawPlayers(const Shown& c) {
 // ---- The host's own match
 
 void PcPages::Tell(const std::string& order) {
-  if (!host::Order(order, own_background_ && !GetUiBridge().hosting.on.load())) Note("Your server did not take it. Try it again.", true);
+  const bool here = GetUiBridge().hosting.on.load();
+  const bool accepted = here || own_background_ ? host::Order(order, !here) : admin::Send(order);
+  if (!accepted) Note("Command unavailable. Check your server access.", true);
 }
 
 void PcPages::DrawAdmin(const Shown& c) {
@@ -1693,6 +1765,8 @@ void PcPages::DrawAdmin(const Shown& c) {
   const auto& hosting = bridge.hosting;
   const double now = ImGui::GetTime();
   const bool here = hosting.on.load();
+  const bool delegated = !here && !own_background_;
+  const auto& remote = admin::Remote();
   const host::ServerState& server = host::Server();
   const std::string me = rex::cvar::GetFlagByName("user_profile_name");
 
@@ -1704,10 +1778,17 @@ void PcPages::DrawAdmin(const Shown& c) {
   // As the server says it is; what was just changed here is shown until it does.
   if (now - admin_set_at_ > 5) {
     if (here) admin_ = {hosting.bots.load(), hosting.bot_skill.load(), hosting.tickets.load(), hosting.locked.load()};
+    else if (delegated) admin_ = {remote.bots, remote.skill, remote.tickets, bool(remote.locked)};
     else if (server.bots >= 0) admin_ = {server.bots, server.bot_skill, server.tickets, server.locked};
   }
 
-  c.Fit(kLeft, 126, w, "PLAYERS", 14, c.grey);
+  const int slots = here ? hosting.players.load() : server.plan.players;
+  const int capacity = here ? hosting.engine_slots.load() : server.engine_slots;
+  const int bots = here ? hosting.roster_bots.load() : server.roster_bots;
+  const int humans = here ? hosting.roster_people.load() : server.roster_people;
+  c.Fit(kLeft, 126, w, !delegated && capacity > 0 && admin_.bots > 0
+        ? std::to_string(humans) + " HUMAN  +  " + std::to_string(bots) + " BOTS   /   " + std::to_string(std::min(slots, capacity)) + " SLOTS"
+        : "PLAYERS", 14, c.grey);
   const int asked = form_.Table("roster", kLeft, 150, w, kBottom - 150, int(cards_.size()), card_row_,
                                 [&](int i, float x, float y, float rw, bool, ImU32 ink) {
     const auto& p = cards_[size_t(i)];
@@ -1737,7 +1818,34 @@ void PcPages::DrawAdmin(const Shown& c) {
     });
   };
   c.Fit(sx, 126, sw, "CHOSEN PLAYER", 14, c.grey);
-  c.Fit(sx, 146, sw, nobody ? "-" : name, 22, c.orange);
+  c.Fit(sx, 146, half, nobody ? "-" : name, 22, c.orange);
+  if (!delegated && !mine && !nobody) {
+    // The background server and its owner share the same server folder.
+    // Read it at most twice a second, never once per rendered frame.
+    static admin::Grant grant;
+    static double refresh = 0;
+    static std::string chosen;
+    if (chosen != name || now >= refresh) {
+      chosen = name;
+      grant = admin::Lookup(name);
+      refresh = now + .5;
+    }
+    if (form_.Button("grant", sx + half + 10, 134, half, grant.approved ? "Revoke admin" : "Grant admin",
+                     grant.id.empty())) {
+      const bool revoke = grant.approved;
+      const auto code = grant.id.substr(0, 16);
+      Question(revoke ? "Revoke server admin" : "Grant server admin",
+               revoke ? "Take server admin away from " + name + "?" :
+               name + " can then change maps, bots and rules, and kick or ban players. It is saved on this PC with the ID of his (" +
+               code + "), so he has it again the next time, and nobody else gets it by taking his name.",
+               {revoke ? "Revoke" : "Grant access", "Cancel"}, [this, selected = grant](int button) {
+        if (button != 0 || (!GetUiBridge().hosting.on.load() && !own_background_)) return;
+        if (admin::Change(selected)) Note(selected.name + (selected.approved ? " no longer has admin access." : " is now a server admin."));
+        else Note("Request changed or could not be saved. Check the player's ID again.", true);
+        refresh = 0;
+      });
+    }
+  }
   if (form_.Button("kick", sx, 178, half, "Kick", nobody || mine, 'c', look::kPlate, true) || (asked >= 0 && !nobody && !mine)) send_away(false);
   if (form_.Button("ban", sx + half + 10, 178, half, "Kick and ban", nobody || mine, 'c', look::kPlate, true)) send_away(true);
   if (form_.Button("team", sx, 218, half, "Move to other team", nobody)) {
@@ -1755,6 +1863,9 @@ void PcPages::DrawAdmin(const Shown& c) {
   if (here) {
     for (int i = 0; i < hosting.map_count && i < int(std::size(hosting.maps)); ++i) maps.emplace_back(hosting.maps[i]);
     at = hosting.map;
+  } else if (delegated) {
+    maps = remote.maps;
+    at = remote.map;
   } else {
     maps = server.plan.maps;
     for (size_t i = 0; i < maps.size(); ++i) {
@@ -1789,10 +1900,10 @@ void PcPages::DrawAdmin(const Shown& c) {
     if (by) admin_set_at_ = now;
     return by;
   };
-  const bool coop = here ? hosting.difficulty.load() >= 0 : host::Onslaught(server.plan);
+  const bool coop = here ? hosting.difficulty.load() >= 0 : delegated ? remote.coop : host::Onslaught(server.plan);
   if (!coop) {
-    if (const int by = value("bots", "Bot fill per team", admin_.bots ? std::to_string(admin_.bots) : "No bots", admin_.bots > 0, admin_.bots < 10)) {
-      admin_.bots = StepOf({0, 2, 4, 6, 8, 10}, admin_.bots, by);
+    if (const int by = value("bots", "Bot fill per team", admin_.bots == host::kMaxFill ? "Fill all slots" : admin_.bots ? std::to_string(admin_.bots) : "No bots", admin_.bots > 0, admin_.bots < host::kMaxFill)) {
+      admin_.bots = StepOf({0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32}, admin_.bots, by);
       Tell("bots " + std::to_string(admin_.bots));
     }
     constexpr const char* kSkills[] = {"Easy", "Normal", "Hard", "Expert"};
@@ -1800,7 +1911,7 @@ void PcPages::DrawAdmin(const Shown& c) {
       admin_.skill = std::clamp(admin_.skill + by, 0, 3);
       Tell("skill " + std::to_string(admin_.skill));
     }
-    if (const int by = value("tickets", "Tickets, next round", std::to_string(admin_.tickets) + "%", admin_.tickets > 25, admin_.tickets < 1000)) {
+    if (const int by = value("tickets", count && at >= 0 && maps[(at + 1) % count].ends_with("SDM") ? "Kills, next round" : "Tickets, next round", std::to_string(admin_.tickets) + "%", admin_.tickets > 25, admin_.tickets < 1000)) {
       admin_.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, admin_.tickets, by);
       Tell("tickets " + std::to_string(admin_.tickets));
     }

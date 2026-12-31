@@ -1400,8 +1400,9 @@ struct Builder {
       const auto rule = [](int v) { return v == 1 ? "ON" : v == 2 ? "OFF" : "DEFAULT"; };
       out.Line({"rules", "HARDCORE", hardcore, "FRIENDLY FIRE", friendly,
                 "DESTRUCTION", rule(bridge.host_destruction.load()), "AIM SPOTTING", rule(bridge.host_spotting.load()),
-                "TICKETS", std::to_string(h.tickets.load()) + "%", "XP RATE", std::to_string(h.xp_percent.load()) + "%",
-                "MAX PLAYERS", std::to_string(h.players.load()), "UNLOCK ALL", rule(h.unlock_rule.load())});
+                Mode() == "@MP_LOADING_GAME_MODE_TDM" ? "KILLS" : "TICKETS", std::to_string(h.tickets.load()) + "%", "XP RATE", std::to_string(h.xp_percent.load()) + "%",
+                "MAX PLAYERS", std::to_string(h.players.load()), "UNLOCK ALL", rule(h.unlock_rule.load()),
+                "INFANTRY ONLY", h.infantry_only.load() ? "ON" : "OFF"});
     } else {
       out.Line({"rules", "HARDCORE", hardcore, "FRIENDLY FIRE", friendly, "RANKED", ranked,
                 "GAME MODE", Mode(), "KILL CAM", setting("killCam"), "DESTRUCTION", setting("isDestructionEnabled"),
@@ -1468,52 +1469,7 @@ struct Builder {
   std::string UnlockPicture(const std::string& id) {
     const auto picture = WeaponPicture(id);
     if (!picture.empty() || id.empty()) return picture;
-    // Persistent ids and the filenames in ondemand_awards do not always agree.
-    const auto key = kits::Lower(id);
-    static const std::map<std::string, std::string> icons = {
-        {"ammb", "items/size2/ammobox"},
-        {"rept", "items/size2/powertool"},
-        {"medk", "items/size2/medkit"},
-        {"mots", "items/size2/motionsensor"},
-        {"40mmsmk", "items/size2/gl_smoke"},
-        {"atm", "items/size2/atmine"},
-        {"defi", "items/size2/defib"},
-        {"mst", "items/size2/mortarstrike"},
-        {"40mmsg", "items/size2/gl_shotgun"},
-        {"m2cg", "items/size2/carlgustaf"},
-        {"m136", "items/size2/m136"},
-        {"sp_spscope", "items/size2/sniperspotter"},
-        {"sp_vehmosens", "specializations/spec_vehicle/size2/vehiclemotionsensor"},
-        {"sp_harveharm", "specializations/spec_vehicle/size2/hardenedarmor"},
-        {"sp_tnsmk", "specializations/spec_vehicle/size2/smokelaunchers"},
-        {"sp_vreload", "specializations/spec_vehicle/size2/reloadtimer"},
-        {"sp_tnzm", "specializations/spec_vehicle/size2/canonoptics"},
-        {"sp_coaxmg", "specializations/spec_vehicle/size2/coaxmg"},
-        {"sp_vdamage", "specializations/spec_vehicle/size2/extradamage"},
-        {"sp_medheal", "specializations/spec_item/size2/medkitspeed"},
-        {"sp_medradius", "specializations/spec_item/size2/medkitrange"},
-        {"sp_assault_r", "specializations/spec_weapon/size2/reddotscopear"},
-        {"sp_smg_r", "specializations/spec_weapon/size2/reddotscopesmg"},
-        {"sp_lmg_r", "specializations/spec_weapon/size2/reddotscopelmg"},
-        {"sp_sniper_r", "specializations/spec_weapon/size2/reddotscopesr"},
-        {"sp_assault_s", "specializations/spec_weapon/size2/scopear"},
-        {"sp_smg_s", "specializations/spec_weapon/size2/scopesmg"},
-        {"sp_lmg_s", "specializations/spec_weapon/size2/scopelmg"},
-        {"sp_sniper_s", "specializations/spec_weapon/size2/scopesr"},
-        {"sp_assault_a", "specializations/spec_weapon/size2/arplus"},
-        {"sp_smg_a", "specializations/spec_weapon/size2/smgplus"},
-        {"sp_lmg_aim", "specializations/spec_weapon/size2/lmgplus"},
-        {"sp_sczmplus", "specializations/spec_weapon/size2/srscopeplus"},
-        {"scar", "weapons/size2/fnscarl"},
-        {"m249", "weapons/size2/m249fnminimi"},
-        {"qby88", "weapons/size2/qbu88"},
-        {"qju88", "weapons/size2/qjy88"},
-        {"pp2", "weapons/size2/pp2000"},
-        {"m416", "weapons/size2/hk416"},
-        {"uzi", "weapons/size2/imiuzi"},
-    };
-    if (auto it = icons.find(key); it != icons.end()) return "/awards/images/" + it->second;
-    return "/awards/images/weapons/size2/" + key;
+    return UnlockIcon(id);
   }
 
   void RoundUnlocks() {
@@ -1939,10 +1895,65 @@ std::string Build(Apt& apt, const Place& place, Nav& nav) {
   }
   if (!apt.Defined(b.owner)) b.owner = b.page;
   if (!apt.Defined(b.page)) b.page = b.owner;
+  if (place.pause_loadout) {
+    if (!b.Slots()) return {};
+    b.out.Line({"prompt", std::to_string(apt::kA), "Apply next spawn"});
+    b.out.Line({"prompt", std::to_string(apt::kB), "Back"});
+    return b.out.Take();
+  }
   if (!b.Page()) return {};
   b.Tabs();
   b.Prompts();
   return b.out.Take();
+}
+
+std::string UnlockIcon(const std::string& id) {
+  // Persistent ids and the filenames in ondemand_awards do not always agree.
+  const auto key = kits::Lower(id);
+  static const std::map<std::string, std::string> icons = {
+      {"ammb", "items/size2/ammobox"},
+      {"rept", "items/size2/powertool"},
+      {"medk", "items/size2/medkit"},
+      {"mots", "items/size2/motionsensor"},
+      {"40mmsmk", "items/size2/gl_smoke"},
+      {"atm", "items/size2/atmine"},
+      {"defi", "items/size2/defib"},
+      {"mst", "items/size2/mortarstrike"},
+      {"40mmsg", "items/size2/gl_shotgun"},
+      {"m2cg", "items/size2/carlgustaf"},
+      {"m136", "items/size2/m136"},
+      {"sp_spscope", "items/size2/sniperspotter"},
+      {"sp_vehmosens", "specializations/spec_vehicle/size2/vehiclemotionsensor"},
+      {"sp_harveharm", "specializations/spec_vehicle/size2/hardenedarmor"},
+      {"sp_tnsmk", "specializations/spec_vehicle/size2/smokelaunchers"},
+      {"sp_vreload", "specializations/spec_vehicle/size2/reloadtimer"},
+      {"sp_tnzm", "specializations/spec_vehicle/size2/canonoptics"},
+      {"sp_coaxmg", "specializations/spec_vehicle/size2/coaxmg"},
+      {"sp_vdamage", "specializations/spec_vehicle/size2/extradamage"},
+      {"sp_medheal", "specializations/spec_item/size2/medkitspeed"},
+      {"sp_medradius", "specializations/spec_item/size2/medkitrange"},
+      {"sp_assault_r", "specializations/spec_weapon/size2/reddotscopear"},
+      {"sp_smg_r", "specializations/spec_weapon/size2/reddotscopesmg"},
+      {"sp_lmg_r", "specializations/spec_weapon/size2/reddotscopelmg"},
+      {"sp_sniper_r", "specializations/spec_weapon/size2/reddotscopesr"},
+      {"sp_assault_s", "specializations/spec_weapon/size2/scopear"},
+      {"sp_smg_s", "specializations/spec_weapon/size2/scopesmg"},
+      {"sp_lmg_s", "specializations/spec_weapon/size2/scopelmg"},
+      {"sp_sniper_s", "specializations/spec_weapon/size2/scopesr"},
+      {"sp_assault_a", "specializations/spec_weapon/size2/arplus"},
+      {"sp_smg_a", "specializations/spec_weapon/size2/smgplus"},
+      {"sp_lmg_aim", "specializations/spec_weapon/size2/lmgplus"},
+      {"sp_sczmplus", "specializations/spec_weapon/size2/srscopeplus"},
+      {"scar", "weapons/size2/fnscarl"},
+      {"m249", "weapons/size2/m249fnminimi"},
+      {"qby88", "weapons/size2/qbu88"},
+      {"qju88", "weapons/size2/qjy88"},
+      {"pp2", "weapons/size2/pp2000"},
+      {"m416", "weapons/size2/hk416"},
+      {"uzi", "weapons/size2/imiuzi"},
+  };
+  if (auto it = icons.find(key); it != icons.end()) return "/awards/images/" + it->second;
+  return "/awards/images/weapons/size2/" + key;
 }
 
 }  // namespace bfbc2::pages

@@ -24,7 +24,7 @@ void nav_set_probe_range(float top, float bottom) { if (top > bottom + 10) { g_p
 #define CHEST_HEIGHT     1.4f
 #define NAV_FILE_MAGIC   0x3556414e  // "NAV5" (NAV4 + water flags, fence crossings, top 2 + bottom 4 surfaces)
 #define NAV_FILE_MAGIC4  0x3456414e  // "NAV4" (still loads: no fences / water)
-#define FENCE_COST       40.0f       // m of walking a knifed fence crossing is worth: go round short fences, cut long ones
+#define FENCE_COST       8.0f        // m of walking a shot fence is worth: a short detour still wins, a yard does not
 #define WATER_COST_MUL   12.0f       // swimming (1.5.2: 4 sent Valparaiso's defenders across the bay - they could not climb out)
 #define L                NAV_LAYERS
 
