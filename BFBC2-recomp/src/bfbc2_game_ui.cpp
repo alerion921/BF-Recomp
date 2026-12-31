@@ -404,6 +404,7 @@ struct State {
   bool score = false;            // the scoreboard is up for its key
   bool score_hidden = false;     // the game's own of it is not drawn
   Clock::time_point score_at{};  // the key went down or up
+  uint32_t bigmap_seen = 0;      // the big map key's presses that were taken
   Clock::time_point lost{};      // the main menu stands there without its keys, since when
   // What was clicked on a page of ours: its list and row are stepped to, then code is pressed (0: only chosen).
   struct {
@@ -423,6 +424,8 @@ struct State {
   uint32_t version = 0;
   int squad = 1;               // the answer about a squad while a level loads, until the match is entered
   bool squad_sent = false;
+  bool loadout_pending = false;   // the loadout row asked for the kit page
+  bool loadout_from_pause = false;  // it is up, and Escape goes back to the in-game menu
 } g;
 
 // What can have closed a menu.
@@ -1352,7 +1355,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   // While it loads and just after, too: its first page must not be drawn once before it is seen.
   bool poll = g.covered || (in_level && (!bridge->level_there.load() || now - g.entered < milliseconds(8000))) ||
               now - g.polled >= milliseconds(in_level ? 12 : 50);
-  const bool work = bridge->form_press.load() || bridge->typed_version.load() != g.typed || bridge->browse_join.load() || bridge->browse_back.load() || bridge->browse_refresh.load() || g.browser || bridge->pause_back.load() || bridge->pause_choose.load() || bridge->sound.load() || bridge->leave.load() || g.frames_to_leave || screen != g.screen_was_open ||
+  const bool work = bridge->form_press.load() || bridge->typed_version.load() != g.typed || bridge->browse_join.load() || bridge->browse_back.load() || bridge->browse_refresh.load() || g.browser || bridge->pause_back.load() || bridge->pause_choose.load() || bridge->loadout_asked.load() || bridge->sound.load() || bridge->leave.load() || g.frames_to_leave || screen != g.screen_was_open ||
                     std::ranges::any_of(bridge->options, [](const auto& o) { return o.changed.load(); });
   if (!poll && !work && !g.active) return;
 
@@ -1382,6 +1385,16 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
 
   const uint32_t root = apt.Variable("_root");
   const uint32_t common = apt.Member(root, "menuCommon");
+  if (!in_level) g.loadout_pending = g.loadout_from_pause = false;
+  if (bridge->loadout_asked.exchange(false) && in_level) {
+    const uint32_t movie = apt.Member(root, "mcMenu");
+    if (apt.Defined(movie)) {
+      apt.InvokeOn(movie, "gotoPageMenu", {apt.Make("spawn")});
+      g.loadout_pending = true;
+      poll = true;
+      REXLOG_INFO("[GameUI] the loadout page was asked for while alive");
+    }
+  }
   bfbc2::pages::Place place{root, common, 0, in_level, {}};
   place.tab_goal = g.tab;
   if (bridge->browse_back.exchange(false)) {
@@ -1403,6 +1416,10 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
                          (apt.Defined(apt.Member(root, "jsquestion")) || apt.Defined(apt.Member(root, "levelInfo")));
     if (in_level && level_there && !bridge->level_there.load()) g.entered = now;
     bridge->level_there = in_level && level_there;
+    if (!in_level || !level_there) {
+      bridge->big_map = false;
+      g.bigmap_seen = bfbc2::g_bigmap_presses.load(std::memory_order_relaxed);
+    }
     if (bridge->request_players.exchange(false) && in_level && level_there && !bridge->campaign.load())
       ShowPlayers(apt, *bridge, common);
     // A server that does not let the player in often says nothing at all: the game then waits in front of its own menu,
@@ -1432,6 +1449,18 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       const bool menu_up = apt.Defined(menu_page) && apt.TypeOf(menu_page) == kTypeString;
       const bool hud_up = apt.Defined(hud_page) && apt.TypeOf(hud_page) == kTypeString;
       place.level_page = menu_up || hud_up ? apt.String(menu_up ? menu_page : hud_page) : std::string();
+      // The big map key opens and closes the full map while the match is played.
+      const uint32_t big_presses = bfbc2::g_bigmap_presses.load(std::memory_order_relaxed);
+      const uint32_t game = Extern(apt);
+      const bool over = apt.Number(apt.Member(game, "hudState"), -1) ==
+                        apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
+      if (big_presses != g.bigmap_seen) {
+        g.bigmap_seen = big_presses;
+        if (!menu_up && !over && !start && place.level_page != "lightboard" && !g.active &&
+            apt.Number(apt.Member(game, "singleplayer"), 0) == 0)
+          bridge->big_map = !bridge->big_map.load(std::memory_order_relaxed);
+      }
+      if (menu_up || over || start || g.active || place.level_page == "lightboard") bridge->big_map = false;
       // The scoreboard's key: the pad's button for it reaches the game's movies only while they have the keyboard.
       const bool score = Clock::now().time_since_epoch().count() - bfbc2::g_score_key.load(std::memory_order_relaxed) <
                          std::chrono::duration_cast<Clock::duration>(milliseconds(150)).count();
@@ -1523,6 +1552,13 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       g.known_at = g.unknown_since = now;
     }
     g.level_page = place.level_page;
+    if (g.loadout_pending && (place.level_page == "spawn" || place.level_page == "newspawn")) {
+      g.loadout_pending = false;
+      g.loadout_from_pause = true;
+    } else if (g.loadout_from_pause && !place.level_page.empty() &&
+               place.level_page != "spawn" && place.level_page != "newspawn") {
+      g.loadout_from_pause = false;
+    }
     g.browser = place.browser;
     bridge->browser_up = place.browser;
     if (place.browser) ReadServers(apt, *bridge);
@@ -1775,8 +1811,15 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       const Page& seen = look && !ours ? page : prompts;
       if (seen.start && !seen.accept) code = kStart;
     }
+    if (code == kB && in_level && g.loadout_from_pause &&
+        (g.level_page == "spawn" || g.level_page == "newspawn")) {
+      g.loadout_pending = g.loadout_from_pause = false;
+      apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      continue;
+    }
     if (code == kB) leaves();
     if (code == kStart && in_level && (g.level_page == "spawn" || g.level_page == "newspawn")) {
+      g.loadout_pending = g.loadout_from_pause = false;
       apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
       continue;
     }

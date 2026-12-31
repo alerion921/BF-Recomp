@@ -243,6 +243,9 @@ void RuntimeSettingsDialog::DrawStart(ImGuiIO& io) {
       GetUiBridge().admin_asked = true;
       GetUiBridge().request_players = true;
       break;
+    case PauseMenu::Choice::kLoadout:
+      GetUiBridge().loadout_asked = true;
+      break;
     default: break;
   }
   GetUiBridge().covered = (start_.visible() || pause_.visible() || pc_.up()) && !dialog;

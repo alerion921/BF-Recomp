@@ -87,7 +87,7 @@ struct UiBridge {
 
   // The game's in-game menu (Escape in a level), for the PC one (PauseMenu in bfbc2_start_menu.cpp).
   struct PauseRow {
-    enum Action : uint8_t { kGame, kResume, kOptions, kBrowser, kAdmin };
+    enum Action : uint8_t { kGame, kResume, kOptions, kBrowser, kAdmin, kLoadout };
     char text[48], hint[48];  // the game's text keys
     uint8_t action;
     uint8_t choose;           // what pause_choose takes for it
@@ -154,7 +154,7 @@ struct UiBridge {
   // turn, folder names as MP_001; empty: the game's way.
   struct Hosting {
     std::atomic<bool> on{false};
-    char maps[32][24]{};
+    char maps[32][33]{};
     uint32_t marks[32]{};                   // of a map pack's map: the size of its level file; else 0
     int map_count = 0, map = 0;             // the one that is played
     std::atomic<int> port{0};               // the server's own UDP port
@@ -165,6 +165,7 @@ struct UiBridge {
     std::atomic<int> roster_bots{0}, roster_people{0}, engine_slots{0};
     std::atomic<int> bots{0};               // computer players fill each side up to so many (bfbc2_bots.cpp)
     std::atomic<int> bot_skill{1};          // 0 to 3
+    std::atomic<bool> infantry_only{false}; // no vehicles in this match
     char folder[1024]{};                    // Games\bfbc2, UTF-8: their walking maps are kept there
     char progression[1024]{};               // where hosted rank and XP are kept, UTF-8
     char weapons[16]{"maps"};               // whose kits the match uses (host::WeaponSets)
@@ -210,6 +211,7 @@ struct UiBridge {
     bool ammo, low;          // the ammunition is shown; little is left in the magazine
     int clip, reserve, grenades;  // grenades -1: not shown
     char weapon[48];         // a text key, or its name
+    char map_name[64], mode_id[24];  // the level and the kind of game, for our own map
     bool looking;            // for a squad
     int mate_count;
     Mate mates[4];
@@ -218,8 +220,8 @@ struct UiBridge {
     char team[2][28];        // text keys: the own one, the other
     int tickets[2];
     int flags;
-    uint8_t flag[8];         // 0 nobody's, 1 the other team's, 2 the own
-    bool flag_blinks[8];
+    uint8_t flag[16];         // 0 nobody's, 1 the other team's, 2 the own
+    bool flag_blinks[16];
     bool capture, capture_own;
     float capture_part;
     bool rush, attacking;    // the head has the attackers' tickets (their side's) and the crates
@@ -292,10 +294,31 @@ struct UiBridge {
     bool mission_done, mission_death;
     float mission_fade;
   };
+  // The world positions of the flags and of the local soldier, for the full map (bfbc2_game_hud.cpp reads them,
+  // bfbc2_hud_view.cpp draws them). Held under tactical_lock.
+  struct Tactical {
+    struct Flag {
+      float x, z;
+      int owner;
+      char letter;
+    };
+    struct Dot { float x, z; };
+    Dot allies[64], spotted[64];
+    int ally_count, spotted_count;
+    std::chrono::steady_clock::time_point sampled;
+    bool valid, player, rush;
+    int team, flags;
+    float x, z;   // the local soldier
+    float min_x, min_z, max_x, max_z;  // the bounds of everything shown, with room around it
+    Flag flag[16];
+  };
   std::atomic_flag hud_lock = ATOMIC_FLAG_INIT;
   Hud hud{};
   std::atomic<bool> hud_up{false};          // it is on the screen now
   std::atomic<bool> hud_on{false};          // the setting (bfbc2_hud): the game's own parts are hidden
+  std::atomic<bool> big_map{false};         // the full map is open (the big map key)
+  std::atomic_flag tactical_lock = ATOMIC_FLAG_INIT;
+  Tactical tactical{};
   std::atomic<bool> campaign{false};        // the match is a mission
   std::atomic<bool> conquest{false};        // the match is about flags (else bombs, or the campaign's objectives)
   std::atomic<float> icon_size{1};          // of the icons on the small map and in the world (bfbc2_icon_size)
@@ -461,6 +484,7 @@ struct UiBridge {
   // The match that is played is a player's: hosted here, or joined from the list of them. Never on PS Restored.
   std::atomic<bool> players_match{false};
   std::atomic<bool> admin_asked{false};  // with players_asked: for the host's page
+  std::atomic<bool> loadout_asked{false};  // the in-game menu asks for the kit page
 };
 
 // A click on a page: a prompt's button (its code), a row (list, row), a value's arrows (left or right, list, row), a

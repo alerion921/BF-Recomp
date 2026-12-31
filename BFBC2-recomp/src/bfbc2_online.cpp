@@ -326,7 +326,7 @@ std::string ModeName(const std::string& map) {
   }
   if (map.rfind("ONS_", 0) == 0) return "Onslaught";
   if (ends("SDM")) return "Squad%20Deathmatch";
-  if (ends("SR")) return "Squad%20Rush";
+  if (ends("SQR") || ends("SR")) return "Squad%20Rush";
   if (ends("CQ")) return "Conquest";
   if (ends("GR") || ends("R")) return "Rush";
   // Without a suffix it is the level's own mode.
@@ -872,7 +872,7 @@ std::vector<PrivateLevel> InstalledLevels(rex::kernel::TitleRuntime& runtime,
       {"NAM_MP_005", "Vietnam / Cao Son Temple"}, {"NAM_MP_006", "Vietnam / Phu Bai Valley"},
       {"NAM_MP_007", "Vietnam / Operation Hastings"}};
   for (const auto& [code, name] : maps) {
-    for (const char* suffix : {"", "GR", "R", "CQ", "SR", "SDM"}) {
+    for (const char* suffix : {"", "GR", "R", "CQ", "SR", "SQR", "SDM"}) {
       const std::string id = std::string(code) + suffix;
       auto mode = ModeName(id);
       if (mode.starts_with("Squad%20")) mode.replace(5, 3, " ");
@@ -1197,7 +1197,9 @@ int OnlineMode::DirectPort() const {
 
 bool OnlineMode::HostMatch(const host::Plan& plan) {
   if (!PrivateReady() || plan.maps.empty()) return false;
-  if ((host::PlayersOf(plan) > host::kStandardSlots) != host::LargeMatches()) return false;
+  const int slots = host::PlayersOf(plan);
+  if (slots > host::kMaxSlots) return false;
+  if (slots > host::kStandardSlots && !host::LargeMatches()) return false;
   const auto level = std::ranges::find(levels_, plan.maps.front(), &PrivateLevel::id);
   if (level == levels_.end()) return false;
   const bool direct = plan.where != host::Where::kThisPc;
@@ -1321,6 +1323,7 @@ void OnlineMode::StartServices(const host::Plan& plan) {
         if (!contents.empty()) reply += "|wc=" + contents;
         if (rate > 30) reply += "|hz=" + std::to_string(rate);
         if (g_on_internet) reply += "|on=1";
+        if (host::LargeMatches()) reply += "|lg=1";
         sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,
                reinterpret_cast<sockaddr*>(&from), from_size);
       }

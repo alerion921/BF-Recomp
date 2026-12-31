@@ -145,6 +145,7 @@ constexpr const char* kWeaponCameraNames[kWeaponCameras] = {
 struct WeaponTrack {
   uint32_t frame = 0;
   std::array<std::vector<float>, kWeaponCameras> places;  // bone places in each view, last frame
+  std::vector<float> local;  // unblended pose, before camera placement
   std::vector<float> written;                             // what was written in that frame
 };
 std::mutex g_weapon_mutex;
@@ -179,14 +180,15 @@ bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, co
     std::erase_if(g_weapon_tracks, [&f](const auto& entry) { return f.frame - entry.second.frame > 600; });
   }
   WeaponTrack& w = g_weapon_tracks[key];
-  // The same bones drawn again in this frame, and placed already.
-  if (w.frame == f.frame && w.written.size() == values.size() &&
-      std::memcmp(w.written.data(), values.data(), bytes) == 0) {
-    return false;
-  }
+  // A render pass can reuse our output without a new animation update.
+  // Never treat that already transformed palette as new world-space input.
+  const bool repeated = w.written.size() == values.size() &&
+                        std::memcmp(w.written.data(), values.data(), bytes) == 0;
+  if (repeated && w.frame == f.frame) return false;
+  const bool continuous = w.frame + 1 == f.frame && w.local.size() == values.size();
   const std::array<const Matrix*, kWeaponCameras> cameras = {&now.raw, &before.raw, &now.tick_raw, &now.shown,
                                                              &before.shown};
-  if (w.frame != f.frame) {
+  if (!repeated && w.frame != f.frame) {
     const bool next = w.frame + 1 == f.frame;
     std::array<float, kWeaponCameras> moved;
     moved.fill(std::numeric_limits<float>::quiet_NaN());
@@ -224,15 +226,45 @@ bool BlendWeapon(Kind kind, uint32_t owner, uint32_t address, uint32_t count, co
                     g_weapon_picker.score(2), g_weapon_picker.score(3), g_weapon_picker.score(4));
       }
     }
-    w.frame = f.frame;
   }
+  w.frame = f.frame;
 
   const size_t chosen = g_weapon_picker.chosen();
   ++g_weapon_camera[chosen];
-  for (size_t bone = 0; bone < count; ++bone) {
-    if (!hidden(bone)) bfbc2::BoneToView(*cameras[chosen], &values[bone * 12]);
+  if (repeated && continuous) {
+    values = w.local;
+  } else {
+    size_t visible = 0, near = 0;
+    for (size_t bone = 0; bone < count; ++bone) {
+      if (hidden(bone)) continue;
+      ++visible;
+      float* v = &values[bone * 12];
+      bfbc2::BoneToView(*cameras[chosen], v);
+      if (bfbc2::Length3(v[3], v[7], v[11]) < 3.f) ++near;
+    }
+    const bool finite = std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
+    // Preserve intentional hidden meshes. A complete first-person rig many
+    // metres away from the eye is a stale pose, e.g. after a camera cut.
+    if (!finite || (visible && !near)) {
+      static unsigned reports = 0;
+      if (reports++ < 12)
+        REXLOG_WARN("[SmoothObjects] invalid first-person pose owner={} bones={} finite={} previous={}",
+                    owner, count, finite, continuous);
+      if (!continuous) {
+        w.local.clear();
+        w.written.clear();
+        return false;
+      }
+      for (size_t i = 0; i < count; ++i) {
+        if (!hidden(i)) std::copy_n(w.local.data() + i * 12, 12, values.data() + i * 12);
+      }
+    } else {
+      w.local = values;
+    }
   }
   const bool blended = g_objects.Blend(key, f, values, Layout::kSkin, /*always=*/true);
+  if (!std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }))
+    values = w.local;
   for (size_t bone = 0; bone < count; ++bone) {
     if (!hidden(bone)) bfbc2::BoneFromView(now.shown, &values[bone * 12]);
   }

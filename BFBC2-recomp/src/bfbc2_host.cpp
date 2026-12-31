@@ -71,7 +71,7 @@ const char* RuleText(Rule rule) { return rule == Rule::kOn ? "on" : rule == Rule
 Rule RuleOf(std::string_view text) { return text == "on" ? Rule::kOn : text == "off" ? Rule::kOff : Rule::kGame; }
 
 bool GoodMap(std::string_view map) {
-  return !map.empty() && map.size() < 24 &&
+  return !map.empty() && map.size() <= 32 &&
          std::ranges::all_of(map, [](unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; });
 }
 
@@ -212,23 +212,19 @@ void SaveMasters(const std::vector<std::string>& masters) {
 bool Onslaught(const Plan& p) { return !p.maps.empty() && p.maps.front().starts_with("ONS_"); }
 int PlayersOf(const Plan& p) { return Onslaught(p) ? std::min(p.players, 4) : p.players; }
 
-// Replicated object numbering is fixed at boot. Select the larger layout for
-// this run only. Launching normally again always restores stock compatibility.
+// Replicated object numbering is fixed at boot. Our builds always boot with the
+// 64-slot layout so host settings and map picks never need a restart.
 bool LargeMatches() {
   static const bool large = [] {
-    if (ServerMode()) return PlayersOf(ServerPlan()) > kStandardSlots;
+    if (ServerMode()) return true;
 #ifdef _WIN32
     wchar_t slots[8]{};
     if (GetEnvironmentVariableW(L"BFBC2_MATCH_SLOTS", slots, 8) == 2)
       return std::wstring_view(slots) == L"64";
 #endif
-    if (rex::cvar::Query<int32_t>("online_max_players") <= kStandardSlots) return false;
-    if (!rex::cvar::GetFlagByName("online_host_map").empty())
-      return PlayersOf(PlanFromSettings()) > kStandardSlots;
-    std::string map = rex::cvar::GetFlagByName("online_join_map");
-    for (char& c : map) c = char(std::toupper(static_cast<unsigned char>(c)));
-    return !rex::cvar::GetFlagByName("online_join").empty() &&
-           !rex::cvar::Query<bool>("online_join_onslaught") && !map.starts_with("ONS_");
+    // Hosting and joining Remastered use one replication layout. The limit
+    // admitted by Network.MaxClientCount can change on every match.
+    return true;
   }();
   return large;
 }
@@ -280,6 +276,7 @@ Plan Load(const std::filesystem::path& file) {
     else if (key == "enemy_health") p.enemy_health = number;
     else if (key == "bots") p.bots = number;
     else if (key == "bot_skill") p.bot_skill = number;
+    else if (key == "infantry_only") p.infantry_only = number != 0;
   }
   Limit(p);
   return p;
@@ -306,7 +303,7 @@ bool Save(const std::filesystem::path& file, const Plan& plan) {
       << "\nsky=" << p.sky << "\nweapons=" << p.weapons << "\ndestruction=" << RuleText(p.destruction) << "\nspotting=" << RuleText(p.spotting)
       << "\nunlocks=" << RuleText(p.unlocks) << "\nkicks=" << p.kicks
       << "\ndifficulty=" << p.difficulty << "\nenemy_health=" << p.enemy_health
-      << "\nbots=" << p.bots << "\nbot_skill=" << p.bot_skill << '\n';
+      << "\nbots=" << p.bots << "\nbot_skill=" << p.bot_skill << "\ninfantry_only=" << int(p.infantry_only) << '\n';
   return bool(out.flush());
 }
 
@@ -359,7 +356,7 @@ void Publish(const Plan& p) {
       const auto size = std::filesystem::file_size(pack_map->folder / "level-00.fbrb", error);
       if (!error) mark = uint32_t(size);
     }
-    char(&to)[24] = hosting.maps[hosting.map_count++];
+    auto& to = hosting.maps[hosting.map_count++];
     std::snprintf(to, sizeof(to), "%s", map.c_str());
   }
   hosting.map = 0;
@@ -374,6 +371,7 @@ void Publish(const Plan& p) {
   hosting.roster_bots = hosting.roster_people = hosting.engine_slots = 0;
   hosting.bots = Onslaught(p) ? 0 : p.bots;
   hosting.bot_skill = p.bot_skill;
+  hosting.infantry_only = p.infantry_only;
   std::snprintf(hosting.folder, sizeof(hosting.folder), "%s", Utf8(install::GetLayout().root).c_str());
   const auto progress = ServerMode() ? ServerFolder() / "progression.txt" : install::GetLayout().root / "progression.txt";
   std::snprintf(hosting.progression, sizeof(hosting.progression), "%s", Utf8(progress).c_str());

@@ -206,11 +206,13 @@ void Map(const Pen& p, const Hud& hud) {
     return;
   }
   const auto of = [&](int team, int alpha) { return p.Of(team == 2 ? p.colors.flag_own : team == 1 ? p.colors.flag_enemy : p.colors.flag_free, alpha); };
-  constexpr float gap = 15;
+  // Leave room for a three-digit ticket count even on nine-flag layouts.
+  const float gap = std::min(15.f, 82.f / float(std::max(hud.flags, 1)));
+  const float radius = std::min(5.5f, gap * 0.38f);
   for (int i = 0; i < hud.flags; ++i) {
     const float cx = middle + (float(i) - float(hud.flags - 1) * 0.5f) * gap, cy = y + 22;
     const int alpha = hud.flag_blinks[i] ? 70 + int(185 * blink) : 255;
-    const ImVec2 a = s.At(cx, cy - 5.5f), b = s.At(cx + 5.5f, cy), c = s.At(cx, cy + 5.5f), d = s.At(cx - 5.5f, cy);
+    const ImVec2 a = s.At(cx, cy - radius), b = s.At(cx + radius, cy), c = s.At(cx, cy + radius), d = s.At(cx - radius, cy);
     if (hud.flag[i]) s.list->AddQuadFilled(a, b, c, d, of(hud.flag[i], alpha * 2 / 5));
     s.list->AddQuad(a, b, c, d, of(hud.flag[i], alpha), 1.5f * s.scale);
   }
@@ -881,6 +883,135 @@ void RewardCard(Stage s, UiBridge::Rewards& pending, float dt) {
   look::Fit(s, x + 96, y + 34, 225, card.title, 21, ink.white);
 }
 
+void TacticalViewport(const Pen& p, float vx, float vy, float vw, float vh, const UiBridge::Tactical& tac,
+                      int& own_flags, int& foe_flags, int& free_flags) {
+  const Stage& s = p.s;
+  s.Box(vx, vy, vw, vh, s.Color(16, 16, 16, 255));
+  s.list->AddRect(s.At(vx, vy), s.At(vx + vw, vy + vh), s.Color(255, 255, 255, 34), 0, 0, 1.2f * s.scale);
+  for (int i = 1; i < 10; ++i) {
+    const float gx = vx + vw * float(i) / 10.f, gy = vy + vh * float(i) / 10.f;
+    s.Box(gx, vy, 1, vh, s.Color(255, 255, 255, i == 5 ? 20 : 10));
+    s.Box(vx, gy, vw, 1, s.Color(255, 255, 255, i == 5 ? 20 : 10));
+  }
+  if (tac.valid) {
+    auto& bridge = GetUiBridge();
+    char level[sizeof(bridge.loading_level)]{};
+    while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
+    std::memcpy(level, bridge.loading_level, sizeof(level));
+    bridge.loading_lock.clear(std::memory_order_release);
+    const std::string id(level);
+    const auto* map = id.starts_with("bf2_") || id.starts_with("bf3_")
+        ? game_images::Find("levels/" + id + "/ui/minimaptexture", false) : nullptr;
+    // Converted overviews are 2048 metres wide. One pixel per metre, both
+    // axes reversed. Use the same projection for every overlay and direction.
+    const float cx = (tac.min_x + tac.max_x) * .5f, cz = (tac.min_z + tac.max_z) * .5f;
+    const float scale = std::min(vw / std::max(tac.max_x - tac.min_x, 600.f),
+                                 vh / std::max(tac.max_z - tac.min_z, 480.f));
+    const auto px = [&](float wx) { return vx + vw * .5f + (cx - wx) * scale; };
+    const auto py = [&](float wz) { return vy + vh * .5f + (cz - wz) * scale; };
+    s.list->PushClipRect(s.At(vx, vy), s.At(vx + vw, vy + vh), true);
+    if (map) s.list->AddImage(map->texture->GetTexRef(), s.At(px(1024), py(1024)), s.At(px(-1024), py(-1024)));
+    for (int i = 0; i < tac.ally_count; ++i) {
+      const auto& mate = tac.allies[i];
+      const auto pos = s.At(px(mate.x), py(mate.z));
+      s.list->AddCircleFilled(pos, 4.2f * s.scale, s.Color(5, 10, 14, 210));
+      s.list->AddCircleFilled(pos, 3.f * s.scale, p.own);
+    }
+    // A stopped HUD update (e.g. opening a menu) must not leave stale enemy markers.
+    const bool fresh = std::chrono::steady_clock::now() - tac.sampled < std::chrono::milliseconds(150);
+    for (int i = 0; fresh && i < tac.spotted_count; ++i) {
+      const auto& target = tac.spotted[i];
+      const float x = px(target.x), y = py(target.z);
+      s.Box(x - 4, y - 4, 8, 8, s.Color(22, 7, 5, 230));
+      s.Box(x - 3, y - 3, 6, 6, p.Of(p.colors.enemy));
+    }
+    const auto flag_color = [&](int owner, int alpha) {
+      if (tac.rush) return p.Of(owner == tac.team ? p.colors.bomb_defend : p.colors.bomb_attack, alpha);
+      if (!owner) return p.Of(p.colors.flag_free, alpha);
+      if (tac.team && owner == tac.team) return p.Of(p.colors.flag_own, alpha);
+      return p.Of(p.colors.flag_enemy, alpha);
+    };
+    for (int i = 0; i < tac.flags; ++i) {
+      const auto& flag = tac.flag[i];
+      if (!flag.owner) ++free_flags;
+      else if (tac.team && flag.owner == tac.team) ++own_flags;
+      else ++foe_flags;
+      const float fx = px(flag.x), fy = py(flag.z);
+      const ImVec2 a = s.At(fx, fy - 12), b = s.At(fx + 12, fy), c = s.At(fx, fy + 12), d = s.At(fx - 12, fy);
+      s.list->AddQuadFilled(a, b, c, d, s.Color(9, 12, 16, 220));
+      s.list->AddQuadFilled(a, b, c, d, flag_color(flag.owner, 78));
+      s.list->AddQuad(a, b, c, d, flag_color(flag.owner, 255), 2.0f * s.scale);
+      const std::string letter(1, flag.letter ? flag.letter : char('A' + i));
+      const float lw = s.Width(letter, 12);
+      s.Write(fx - lw * 0.5f, fy - 7.5f, letter, 12, s.Color(255, 255, 255, 245));
+    }
+    if (tac.player) {
+      const auto pos = s.At(px(tac.x), py(tac.z));
+      s.list->AddCircleFilled(pos, 4.2f * s.scale, s.Color(5, 10, 14, 210));
+      s.list->AddCircleFilled(pos, 3.f * s.scale, p.orange);
+    }
+    s.list->PopClipRect();
+  } else {
+    const std::string none = "WAITING FOR MAP DATA";
+    s.Write(vx + (vw - s.Width(none, 18)) * 0.5f, vy + vh * 0.5f - 10, none, 18, p.faint);
+  }
+}
+
+void BigMap(const Pen& p, const Hud& hud, const UiBridge::Tactical& tac) {
+  const Stage& s = p.s;
+  s.Box(0, 0, 1280, 720, s.Color(3, 3, 3, 112));
+  constexpr float x = 268, y = 100, w = 744, h = 520;
+  s.Box(x, y, w, h, s.Color(10, 10, 10, 238));
+  s.Box(x, y, w, 3, p.orange);
+  s.Box(x, y, 4, h, p.orange);
+  const std::string name = hud.map_name[0] ? FieldText(hud.map_name) : std::string("MAP");
+  const std::string_view mode(hud.mode_id);
+  std::string mode_name = mode == "squadrush"   ? FieldText("@MP_LOADING_GAME_MODE_SQGR")
+                          : mode == "goldrush"  ? FieldText("@MP_LOADING_GAME_MODE_GR")
+                          : mode == "tdm"       ? FieldText("@MP_LOADING_GAME_MODE_TDM")
+                          : mode == "conquest"  ? FieldText("@MP_LOADING_GAME_MODE_CQ")
+                          : mode == "onslaught" ? FieldText("@MAINMENU_COOP")
+                          : mode.empty()        ? std::string("CONQUEST")
+                                                : MenuText(mode);
+  s.Write(x + 26, y + 15, "TACTICAL MAP", 13, p.orange);
+  look::Fit(s, x + 26, y + 34, w - 280, Upper(name), 23, p.white);
+  look::Fit(s, x + w - 256, y + 18, 230, Upper(mode_name), 15, p.orange, 'r');
+  if (hud.conquest && !hud.rush) {
+    const std::string own = Upper(MenuText(hud.team[0])) + "  " + std::to_string(std::max(hud.tickets[0], 0));
+    const std::string foe = Upper(MenuText(hud.team[1])) + "  " + std::to_string(std::max(hud.tickets[1], 0));
+    const float foe_w = s.Width(foe, 15), own_w = s.Width(own, 15);
+    s.Write(x + w - 26 - foe_w, y + 42, foe, 15, p.foe);
+    s.Write(x + w - 26 - foe_w - 14 - own_w, y + 42, own, 15, p.own);
+  }
+  if (hud.rush) {
+    const int side = hud.attacking ? 0 : 1;
+    const auto text = "ATTACKER TICKETS   " + std::to_string(std::max(hud.tickets[side], 0));
+    look::Fit(s, x + w - 256, y + 42, 230, text, 14, hud.attacking ? p.own : p.foe, 'r');
+  }
+  const float vx = x + 18, vy = y + 70, vw = w - 36, vh = h - 126;
+  int own_flags = 0, foe_flags = 0, free_flags = 0;
+  TacticalViewport(p, vx, vy, vw, vh, tac, own_flags, foe_flags, free_flags);
+  const float fy = y + h - 43;
+  s.Box(x + 24, fy - 8, w - 48, 1, s.Color(255, 255, 255, 28));
+  const std::string key = Upper(keybinds::DisplayName(keybinds::FirstKey("bfbc2_fkey_bigmap")));
+  const float key_w = keybinds::FirstKey("bfbc2_fkey_bigmap").empty() ? 0.f : look::KeyWidth(s, key);
+  if (key_w > 0) look::KeyCap(s, x + 24, fy, key);
+  s.Write(x + 24 + key_w + (key_w > 0 ? 9 : 0), fy + 5, "CLOSE MAP", 14, p.grey);
+  const auto legend = [&](float right, const std::string& label, int count, ImU32 color) {
+    const std::string text = label + "  " + std::to_string(count);
+    const float tw = s.Width(text, 14);
+    s.Write(right - tw, fy + 5, text, 14, p.white);
+    s.Box(right - tw - 14, fy + 8, 7, 7, color);
+    return tw + 28;
+  };
+  if (tac.flags && hud.conquest && !hud.rush) {
+    float right = x + w - 24;
+    right -= legend(right, "NEUTRAL", free_flags, p.Of(p.colors.flag_free));
+    right -= legend(right, "ENEMY FLAGS", foe_flags, p.Of(p.colors.flag_enemy));
+    legend(right, "OUR FLAGS", own_flags, p.Of(p.colors.flag_own));
+  }
+}
+
 void SmoothFades(Hud& hud, float dt) {
   static Hud last;
   static Smooth notice, revived, order, mission, score;
@@ -908,6 +1039,41 @@ void SmoothFades(Hud& hud, float dt) {
 
 }  // namespace
 
+void DrawPauseOverview(const Stage& stage, std::string_view map_name, std::string_view mode_name,
+                       const UiBridge::Tactical& tactical) {
+  const Pen p(stage, icons::Colors());
+  const Stage& s = p.s;
+  // Cover the game's own map area on the right (its map starts at 524 in stage units), out to the window's edges.
+  const ImGuiIO& io = ImGui::GetIO();
+  s.list->AddRectFilled(ImVec2(s.At(520, 0).x, 0), io.DisplaySize, s.Color(8, 8, 8, 252));
+  constexpr float x = 544, y = 48, w = 696, h = 624;
+  s.Box(x, y, w, h, s.Color(10, 10, 10, 255));
+  s.Box(x, y, w, 3, p.orange);
+  s.Box(x, y, 4, h, p.orange);
+  s.Write(x + 24, y + 14, "OVERVIEW", 13, p.orange);
+  look::Fit(s, x + 24, y + 32, w - 240, Upper(std::string(map_name)), 25, p.white);
+  look::Fit(s, x + w - 24 - 200, y + 20, 200, Upper(std::string(mode_name)), 14, p.orange, 'r');
+  const float vx = x + 20, vy = y + 76, vw = w - 40, vh = h - 138;
+  int own_flags = 0, foe_flags = 0, free_flags = 0;
+  TacticalViewport(p, vx, vy, vw, vh, tactical, own_flags, foe_flags, free_flags);
+  const float fy = y + h - 44;
+  s.Box(x + 20, fy - 8, w - 40, 1, s.Color(255, 255, 255, 28));
+  s.Write(x + 24, fy + 5, "FULL MAP", 14, p.grey);
+  const auto legend = [&](float right, const std::string& label, int count, ImU32 color) {
+    const std::string text = label + "  " + std::to_string(count);
+    const float tw = s.Width(text, 14);
+    s.Write(right - tw, fy + 5, text, 14, p.white);
+    s.Box(right - tw - 14, fy + 8, 7, 7, color);
+    return tw + 28;
+  };
+  if (tactical.flags && !tactical.rush) {
+    float right = x + w - 24;
+    right -= legend(right, "NEUTRAL", free_flags, p.Of(p.colors.flag_free));
+    right -= legend(right, "ENEMY FLAGS", foe_flags, p.Of(p.colors.flag_enemy));
+    legend(right, "OUR FLAGS", own_flags, p.Of(p.colors.flag_own));
+  }
+}
+
 void DrawHud(ImGuiIO& io, bool menus) {
   UiBridge& bridge = GetUiBridge();
   bridge.hud_on = REXCVAR_GET(bfbc2_hud);
@@ -920,10 +1086,17 @@ void DrawHud(ImGuiIO& io, bool menus) {
   const bool match = bridge.hud_up.load() && !menus, more = bridge.extra_up.load();
   static Hud hud;
   static UiBridge::Extra extra;
+  UiBridge::Tactical tactical{};
+  const bool big_map = match && bridge.big_map.load(std::memory_order_relaxed);
   if (match) hud = bridge.hud;
   if (more) extra = bridge.extra;
   const UiBridge::Sight sight = bridge.sight;
   bridge.hud_lock.clear(std::memory_order_release);
+  if (big_map) {
+    while (bridge.tactical_lock.test_and_set(std::memory_order_acquire)) {}
+    tactical = bridge.tactical;
+    bridge.tactical_lock.clear(std::memory_order_release);
+  }
   game_font::Update(*io.Fonts);
   const Pen pen(StageOf(ImGui::GetBackgroundDrawList(), io.DisplaySize, 1), icons::Colors());
   if (!menus) crosshair::Draw(pen.s, sight, bridge.sight_hits, bridge.sight_kills, bridge.campaign);
@@ -943,6 +1116,7 @@ void DrawHud(ImGuiIO& io, bool menus) {
     if (hud.feed_count || hud.own_count) Kills(pen, hud, size);
     if (hud.score[0] && hud.score_fade > 0.02f) Points(pen, hud, size);
     if (hud.prompt[0] && hud.prompt_fade > 0.02f) Prompt(pen, hud, io.DeltaTime, size);
+    if (big_map) BigMap(pen, hud, tactical);
   }
   if (!more) return;
   if (!menus) {

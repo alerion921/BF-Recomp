@@ -250,14 +250,16 @@ void SetTickets(uint32_t counter) {
   if (!bridge || !bridge->hosting.on.load()) return;
   const int percent = bridge->hosting.tickets.load();
   const uint32_t data = Word(counter + 12);
+  if (!data) return;
   const int now = int32_t(Word(data + 148));
-  if (!data || now < 1 || now > 20000) return;
+  if (now < 1 || now > 20000) return;
   // The data keeps what is written, and the next round reads it again: the level's own count is remembered.
   static std::mutex mutex;
   static std::map<uint32_t, std::pair<int, int>> known;  // data: own, written
   std::lock_guard lock(mutex);
   auto& [own, written] = known[data];
   if (now != written) own = now;
+  // Rush uses LifeCounterEntityData instead of this Conquest counter.
   written = std::max(1, own * percent / 100);
   if (written == now && percent == 100) return;
   if (Store(data + 148, uint32_t(written)) && Store(counter + 128, std::bit_cast<uint32_t>(float(written)))) {

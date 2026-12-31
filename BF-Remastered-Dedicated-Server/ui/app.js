@@ -12,7 +12,7 @@ const LOG_CAP = 2000;
 
 const NUM_FIELDS = new Set([
   'where', 'players', 'start', 'tickets', 'rate', 'xp', 'destruction', 'spotting',
-  'unlocks', 'kicks', 'difficulty', 'enemy_health', 'bots', 'bot_skill', 'port', 'beacon',
+  'unlocks', 'kicks', 'difficulty', 'enemy_health', 'bots', 'bot_skill', 'infantry_only', 'port', 'beacon',
 ]);
 
 const S = {
@@ -33,7 +33,6 @@ const S = {
   constants: null,
   plan: null,
   levels: [],
-  kinds: [],
   weaponSets: [],
   diagnostics: null,
   masters: [],
@@ -53,7 +52,7 @@ const S = {
   wasRunning: false,
   page: 'host',
   hostTab: 'quick',
-  mapKind: 'all',
+  mapFilters: { mode: '', game: '', layout: '' },
   portText: '19567',
   beaconText: '19432',
   startError: '',
@@ -140,6 +139,7 @@ function rotationName(id) {
   if (short === 'Conquest') short = 'CQ';
   else if (short === 'Squad Rush') short = 'SQR';
   else if (short === 'Squad Deathmatch') short = 'SQDM';
+  if (layoutOf(level)) short += ' / ' + layoutOf(level);
   return `${level.game || ''} / ${level.name || ''}${short ? ` (${short})` : ''}`;
 }
 
@@ -309,7 +309,7 @@ function serversSignature(list) {
 }
 
 function resetServerUi() {
-  S.mapKind = 'all';
+  S.mapFilters = { mode: '', game: '', layout: '' };
   S.startError = '';
   S.wasRunning = false;
   S.progression = { loaded: false, loading: false, players: [], error: '', selected: '', search: '', note: null, busy: false };
@@ -335,7 +335,6 @@ function applyInfo(info, opts = {}) {
   S.dataFolder = info.dataFolder || '';
   S.constants = info.constants || {};
   S.levels = Array.isArray(info.levels) ? info.levels : [];
-  S.kinds = Array.isArray(info.kinds) ? info.kinds : [];
   S.weaponSets = Array.isArray(info.weaponSets) ? info.weaponSets : [];
   S.diagnostics = info.diagnostics || {};
   S.masters = Array.isArray(info.masters) ? info.masters : [];
@@ -707,15 +706,25 @@ function renderQuickTab() {
     <div class="setting${largeMatch ? ' col' : ''}">
       <div>
         <div class="s-label">${coop ? 'Player limit' : (p.bots > 0 ? 'Slots incl. bots' : 'Player limit')}</div>
-        ${largeMatch ? `<div class="s-help">Large matches over ${standardSlots} slots are experimental: this server starts in the ${maxSlots}-slot layout, and each PC joining must restart into it when the game asks.</div>` : ''}
+        ${largeMatch ? `<div class="s-help">Large matches over ${standardSlots} slots are experimental: all current Remastered builds use the same ${maxSlots}-slot layout.</div>` : ''}
       </div>
       <select class="ds-select" id="plan-players" data-plan-select="players">${numOptions(playerSteps, curPlayers, playerLabel)}</select>
     </div>
     <div class="ds-section-title">${coop ? 'Co-op' : 'Match'}</div>
     ${matchRows}
     <div class="setting">
-      <div><div class="s-label">Tickets</div></div>
+      <div><div class="s-label">${!p.maps.some(id => id.endsWith('SDM')) ? 'Tickets' : p.maps.every(id => id.endsWith('SDM')) ? 'Kills' : 'Tickets / kills'}</div></div>
       <select class="ds-select" id="plan-tickets" data-plan-select="tickets">${numOptions(C.ticketSteps || [25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000], p.tickets, (v) => `${v}%`)}</select>
+    </div>
+    <div class="setting col">
+      <div>
+        <div class="s-label">Infantry only</div>
+        <div class="s-help">Disables vehicles for everyone in this match; bots stay on foot. Shown to players while the map loads.</div>
+      </div>
+      <div class="seg">
+        <button data-set-plan="infantry_only" data-value="0" class="${p.infantry_only ? '' : 'on accent'}">Off</button>
+        <button data-set-plan="infantry_only" data-value="1" class="${p.infantry_only ? 'on accent' : ''}">On</button>
+      </div>
     </div>
     <div class="setting col">
       <div><div class="s-label">Weapons</div></div>
@@ -792,6 +801,16 @@ function renderRulesTab() {
         <div class="s-help">Spotted enemies stay visible to the whole team while a player aims at them.</div>
       </div>
       ${ruleSeg('spotting', p.spotting)}
+    </div>
+    <div class="setting">
+      <div>
+        <div class="s-label">Infantry only</div>
+        <div class="s-help">Disables vehicles for everyone in this match; bots stay on foot. Shown to players while the map loads.</div>
+      </div>
+      <div class="seg">
+        <button data-set-plan="infantry_only" data-value="0" class="${p.infantry_only ? '' : 'on accent'}">Off</button>
+        <button data-set-plan="infantry_only" data-value="1" class="${p.infantry_only ? 'on accent' : ''}">On</button>
+      </div>
     </div>
     <div class="setting">
       <div><div class="s-label">Kick after team kills</div></div>
@@ -996,19 +1015,30 @@ function renderHistoryTab() {
 
 // ---- Map rotation ----
 
-function labelParts(level) {
-  const label = String(level.label || '');
-  const at = label.indexOf(' - ');
-  if (at < 0) return { mode: '', map: label };
-  return { mode: label.slice(0, at), map: label.slice(at + 3) };
+function mapFilter(field, title, all, values) {
+  const options = [...new Set(values.filter(Boolean))];
+  if (!options.includes(S.mapFilters[field])) S.mapFilters[field] = '';
+  return `<label>${title}<select class="ds-select" id="map-filter-${field}" data-map-filter="${field}">
+    <option value="">${all}</option>
+    ${options.map((value) => `<option value="${esc(value)}" ${value === S.mapFilters[field] ? 'selected' : ''}>${esc(value)}</option>`).join('')}
+  </select></label>`;
 }
 
-function showsKind(kind, level) {
-  const { mode, map } = labelParts(level);
-  if (kind.mode && mode !== kind.mode) return false;
-  if (kind.ids && !(level.id.startsWith(kind.ids) || (kind.more && level.id.startsWith(kind.more)))) return false;
-  if (kind.map && !String(map || '').startsWith(kind.map)) return false;
-  return true;
+function matchesFilters(level) {
+  const { mode, game, layout } = S.mapFilters;
+  return (!mode || level.mode === mode) && (!game || level.game === game)
+    && (!layout || (layoutOf(level) || 'Default') === layout);
+}
+
+function layoutOf(level) {
+  const id = String(level.id || '');
+  const m = /_(16|32|64)(?:_(?:CQ|GR|SQR|SR|SDM|R))?$/.exec(id);
+  return m ? `${m[1]} players` : '';
+}
+
+function modeRank(mode) {
+  const order = { Conquest: 0, Rush: 1, 'Squad Rush': 2, 'Squad Deathmatch': 3, Onslaught: 4 };
+  return mode in order ? order[mode] : 5;
 }
 
 function renderMapCard() {
@@ -1018,28 +1048,28 @@ function renderMapCard() {
 
 function renderMapCardBody() {
   const runs = S.running;
-  const kinds = S.kinds.length ? S.kinds : [{ key: 'all', name: 'All maps', count: 0, mode: '', map: '', ids: '', more: '' }];
-  let kind = kinds.find((k) => k.key === S.mapKind);
-  if (!kind || (kind.count === 0 && kind.key !== 'all')) {
-    kind = kinds.find((k) => k.key === 'all') || kinds[0];
-    S.mapKind = kind.key;
-  }
-  const shown = S.levels.filter((level) => showsKind(kind, level));
+  const filters = [
+    mapFilter('mode', 'Game mode', 'All modes', S.levels.map(l => l.mode).sort((a,b) => modeRank(a) - modeRank(b))),
+    mapFilter('game', 'Source game', 'All games', S.levels.map(l => l.game).sort()),
+    mapFilter('layout', 'Map layout', 'All sizes', S.levels.map(l => layoutOf(l) || 'Default').sort()),
+  ].join('');
+  const variants = S.levels.filter(matchesFilters);
   let listHtml = '';
   if (S.levels.length === 0) {
     listHtml = `<div class="admin-empty" style="padding:12px">No maps can be hosted yet. Open Game &amp; files to unpack the game disc and add Multiplayer Update 3, Title Update 6 (game_03.xex) and map packs.</div>`;
-  } else if (shown.length === 0) {
-    listHtml = `<div class="admin-empty" style="padding:12px">No maps match this map type.</div>`;
+  } else if (variants.length === 0) {
+    listHtml = `<div class="admin-empty" style="padding:12px">No installed maps match these filters.</div>`;
   } else {
-    listHtml = shown.map((level) => {
+    listHtml = variants.map((level) => {
       const order = S.plan.maps.indexOf(level.id);
       const on = order >= 0;
-      return `<button class="map-row${on ? ' on' : ''}" data-map-id="${esc(level.id)}" ${runs ? 'disabled' : ''} title="${esc(level.label || level.id)}">
+      const label = [level.mode, layoutOf(level)].filter(Boolean).join(" / ");
+      return `<button type="button" aria-pressed="${on}" ${runs ? "disabled" : ""} class="map-row${on ? ' on' : ''}${runs ? ' disabled' : ''}" data-map-id="${esc(level.id)}" title="${esc(level.label || level.id)}">
         <span class="map-check">✓</span>
         <span class="map-order">${on ? order + 1 : ''}</span>
         <span class="map-game">${esc(level.game || '')}</span>
         <span class="map-name">${esc(level.name || level.id)}</span>
-        <span class="map-mode">${esc(level.mode || '')}</span>
+        <span class="map-mode">${esc(label)}</span>
       </button>`;
     }).join('');
   }
@@ -1098,10 +1128,7 @@ function renderMapCardBody() {
 
   return `
     <div class="map-kind-row">
-      <label for="map-kind-select">Map rotation</label>
-      <select class="ds-select" id="map-kind-select" data-map-kind ${runs ? 'disabled' : ''}>
-        ${kinds.map((k) => `<option value="${esc(k.key)}" ${k.key === S.mapKind ? 'selected' : ''} ${k.count === 0 ? 'disabled' : ''}>${esc(k.name)} (${k.count})</option>`).join('')}
-      </select>
+      ${filters}
     </div>
     <div class="map-list">${listHtml}</div>
     <div class="map-summary">${maps.length ? esc(turn) : '<span class="ds-muted">Choose at least one map.</span>'}</div>
@@ -1124,7 +1151,6 @@ function toggleMap(id) {
   if (at >= 0) {
     p.maps.splice(at, 1);
   } else {
-    if (!levelById(id)) return;
     if (p.maps.length && isOnslaught(p) !== String(id).startsWith('ONS_')) p.maps = [];
     if (p.maps.length >= 32) {
       toast('A rotation can hold up to 32 maps.', 'error');
@@ -1845,11 +1871,8 @@ async function cancelGameInstall() {
 function applyMapsInfo(m) {
   if (!m) return;
   S.levels = Array.isArray(m.levels) ? m.levels : [];
-  S.kinds = Array.isArray(m.kinds) ? m.kinds : [];
   S.diagnostics = m.diagnostics || S.diagnostics;
   S.weaponSets = Array.isArray(m.weaponSets) ? m.weaponSets : S.weaponSets;
-  const kind = S.kinds.find((k) => k.key === S.mapKind);
-  if (!kind || (kind.count === 0 && kind.key !== 'all')) S.mapKind = 'all';
   clampStart();
 }
 
@@ -2109,7 +2132,7 @@ function renderAdminHtml() {
       <select class="ds-select" id="admin-skill" data-order-field="skill" ${orderOff}>${strOptions((C.skills || ['Easy', 'Normal', 'Hard', 'Expert']).map((name, i) => ({ value: i, label: name })), skillVal)}</select>
     </div>
     <div class="setting">
-      <div><div class="s-label">Tickets, next round</div></div>
+      <div><div class="s-label">${count && maps[(at + 1) % count].endsWith('SDM') ? 'Kills' : 'Tickets'}, next round</div></div>
       <select class="ds-select" id="admin-tickets" data-order-field="tickets" ${orderOff}>${numOptions(C.ticketSteps || [25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000], ticketsVal, (v) => `${v}%`)}</select>
     </div>`;
   } else {
@@ -2664,6 +2687,7 @@ async function refreshMaps() {
 
 function wireEvents() {
   document.addEventListener('click', async (ev) => {
+    if (ev.target.closest('select')) return;
     const el = ev.target.closest('button, [data-map-id], [data-master-row], [data-player-chip], [data-hist-player], [data-htab], [data-goto-masters]');
     if (!el) return;
     if (el.disabled) return;
@@ -2920,8 +2944,8 @@ function wireEvents() {
       renderSidebar();
       return;
     }
-    if (el.dataset.mapKind !== undefined) {
-      S.mapKind = el.value;
+    if (el.dataset.mapFilter !== undefined) {
+      S.mapFilters[el.dataset.mapFilter] = el.value;
       renderMapCardOnly();
       return;
     }

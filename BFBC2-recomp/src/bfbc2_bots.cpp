@@ -84,6 +84,7 @@ REX_EXTERN(sub_82C2A668);  // out of it: (player, 0)
 REX_EXTERN(sub_82C6BEB0);  // the health of a vehicle: (armour), in f1
 REX_EXTERN(sub_82C6BF88);  // and its health when whole
 REX_EXTERN(sub_82CAE5D0);  // whether he may have a seat: (vehicle, player, seat)
+REX_EXTERN(__imp__sub_82CAE5D0);
 REX_EXTERN(sub_82CA09B8);  // the weapon in the hands: (weapon switching, place, only if it can be)
 REX_EXTERN(sub_82C454B0);  // the number of a thing of the game's files: (all of them, the thing)
 REX_EXTERN(sub_82C67878);  // the number of a spawn point: (spawn point)
@@ -212,6 +213,7 @@ struct Someone {
   bool ours = false, person = false;
   float health = 0;
   Vec at;
+  double revive_until = 0;
 };
 struct Goal {
   enum Kind { kFlag, kArm, kDisarm } kind = kFlag;
@@ -248,7 +250,7 @@ struct Match {
   bool carrier = false, logged_flags = false;
   int carrier_logs = 0;
   uint32_t context = 0, players = 0, level = 0, teams = 0, spawns = 0, rays = 0, step = 0;
-  std::vector<Someone> all;
+  std::vector<Someone> all, previous;
   std::vector<Goal> goals;
   std::vector<Vec> stations;                          // of the whole match, those of later bases too
   std::unordered_map<uint32_t, uint32_t> defuser;     // each live charge: the one who goes to it (a player)
@@ -1591,6 +1593,24 @@ bool ChooseKit(Bot& bot) {
     return name;
   };
   for (uint32_t place = 0; place < 8; ++place) {
+    // Keep the paddles on kits that carry them, including mixed-era kits
+    // where a launcher competes for the same gadget slot.
+    if (place == 2 || place == 5) {
+      auto& name = place == 2 ? second : fifth;
+      const auto own = carried(place);
+      if (ToolOf(own) == Tool::kDefibrillator) {
+        name = own;
+        continue;
+      }
+      const auto paddles = std::ranges::find_if(choices, [place](const Choice& c) {
+        return c.place == place && c.free && ToolOf(c.name) == Tool::kDefibrillator;
+      });
+      if (paddles != choices.end()) {
+        name = paddles->name;
+        take(*paddles);
+        continue;
+      }
+    }
     float all = 0;
     for (const Choice& c : choices) all += c.place == place && c.free ? c.weight : 0;
     if (all <= 0) continue;
@@ -1883,6 +1903,7 @@ void SetErrand(Bot& bot, Bot::Errand errand, uint32_t whom, const Vec& at, float
   NewWay(bot);
 }
 void EndErrand(Bot& bot) {
+  if (bot.errand == Bot::kRevive && bot.tool >= 0) PutAway(bot);
   bot.errand = Bot::kNothing;
   bot.goal_until = 0;
 }
@@ -1946,7 +1967,8 @@ bool GoesByWater(const Ride& ride, const Vec& goal) {
 
 // Something to drive to a goal that is far, a seat next to one of its side, or a gun that stands there.
 bool FindRide(Bot& bot, float left) {
-  if (g_now < bot.no_ride) return false;
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (g_now < bot.no_ride || (bridge && bridge->hosting.infantry_only.load())) return false;
   const Ride* best = nullptr;
   int seat = 0, drivers = 0, flying = 0, afloat = 0;
   float least = std::numeric_limits<float>::max();
@@ -2010,6 +2032,7 @@ Vec OnGround(const Vec& at) {
 }
 
 void NewGoal(Bot& bot) {
+  if (bot.errand == Bot::kRevive) EndErrand(bot);
   bot.guard_until = 0;
   bot.work_since = bot.reposition_until = 0;
   bot.has_goal = false;
@@ -2251,6 +2274,11 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
 bool Walk(Bot& bot, float& heading, float& left) {
   left = Flat(bot.at, bot.goal);
   bot.on_approach = false;
+  // Final approach must be closer than defibrillator reach.
+  if (bot.has_goal && bot.errand == Bot::kRevive && left < 2.5f && std::abs(bot.goal.y - bot.at.y) < 1.1f) {
+    heading = Heading(bot.at, bot.goal);
+    return left > 0.8f;
+  }
   if (!bot.has_goal || (left < (bot.work ? 1.1f : 1.5f) && std::abs(bot.goal.y - bot.at.y) < 2.2f)) return false;
   Vec to = bot.goal;
   if (Approach* a = bot.work && left < 400 ? ApproachTo(bot.goal) : nullptr) {
@@ -2307,7 +2335,8 @@ bool Walk(Bot& bot, float& heading, float& left) {
 }
 
 // What a kit is for: who is down, what is broken, who has nothing left. True while it stands and works.
-bool Help(Bot& bot, bool danger, float left) {
+bool Help(Bot& bot, bool danger, float left, bool holding_flag) {
+  const int defib = bot.second == Tool::kDefibrillator ? 2 : bot.fifth == Tool::kDefibrillator ? 5 : -1;
   // What it walks to
   if (bot.errand != Bot::kNothing) {
     if (g_now > bot.errand_until) {
@@ -2319,9 +2348,9 @@ bool Help(Bot& bot, bool danger, float left) {
     float reach = 0;
     if (bot.errand == Bot::kRevive) {
       const Someone* one = PlayerOf(bot.errand_for);
-      if (!one || one->soldier || !one->body || one->team != bot.team) return EndErrand(bot), false;
+      if (!one || one->soldier || one->revive_until <= g_now || one->team != bot.team || defib < 0) return EndErrand(bot), false;
       there = one->at;
-      reach = 1.4f;
+      reach = 1.15f;
     } else {
       const Ride* ride = RideOf(bot.errand_for);
       const bool blast = bot.errand == Bot::kBlast;
@@ -2331,11 +2360,11 @@ bool Help(Bot& bot, bool danger, float left) {
       there = ride->at;
       reach = bot.errand == Bot::kBoard ? Reach(*ride) : std::max(Reach(*ride) - 1, 3.5f);
     }
-    if (Flat(there, bot.goal) > 2) {
+    if (Flat(there, bot.goal) > (bot.errand == Bot::kRevive ? 0.25f : 2.f)) {
       bot.goal = there;
       if (!bot.asked) NewWay(bot);
     }
-    if (Flat(bot.at, there) > reach || std::abs(bot.at.y - there.y) > 4) return false;
+    if (Flat(bot.at, there) > reach || std::abs(bot.at.y - there.y) > (bot.errand == Bot::kRevive ? 1.1f : 4.f)) return false;
     if (bot.errand == Bot::kBoard) {
       const uint32_t vehicle = bot.errand_for;
       if (Call(&sub_82CAE5D0, {vehicle, bot.player, uint32_t(bot.errand_seat)}) & 0xFF) Call(&sub_82C2CEA8, {bot.player, vehicle, uint32_t(bot.errand_seat)});
@@ -2362,23 +2391,42 @@ bool Help(Bot& bot, bool danger, float left) {
       return true;
     }
     if (bot.errand == Bot::kRevive) {
-      if (bot.tool < 0 && g_now >= bot.second_again && UseTool(bot, 2, {there.x, there.y + 0.2f, there.z}, 0.7f)) bot.second_again = g_now + 1.5;
+      if (bot.tool < 0 && g_now >= bot.second_again) {
+        const Vec target{there.x, there.y + 0.3f, there.z};
+        if (Ray({bot.at.x, bot.at.y + 1.3f, bot.at.z}, target, 0x18, nullptr, nullptr, bot.soldier)) {
+          EndErrand(bot);
+          bot.errand_look = g_now + 0.6;
+          return false;
+        }
+        if (UseTool(bot, defib, target, 0.55f)) bot.second_again = g_now + 1.25;
+      }
       return true;
     }
     if (bot.tool < 0) UseTool(bot, 5, {there.x, there.y + 0.9f, there.z}, 4.f);
     return true;
   }
-  if (bot.tool >= 0 || bot.charge != Bot::kNoCharge || danger || g_now < bot.errand_look || (bot.work && left < 30)) return false;
-  bot.errand_look = g_now + Random(0.8f, 1.4f);
-
-  if (bot.second == Tool::kDefibrillator) {
+  if (bot.tool >= 0 || bot.charge != Bot::kNoCharge || g_now < bot.errand_look || (bot.work && left < 30)) return false;
+  if (defib >= 0) {
+    bot.errand_look = g_now + Random(0.18f, 0.35f);
+    const Someone* closest = nullptr;
+    float best = holding_flag ? 5.f : danger ? 7.f : 24.f;
     for (const Someone& one : g_match.all) {
-      if (one.soldier || !one.body || one.team != bot.team || one.player == bot.player || Far(bot.at, one.at) > 32) continue;
-      if (std::ranges::any_of(g_bots, [&](const Bot& other) { return other.errand == Bot::kRevive && other.errand_for == one.player; })) continue;
-      SetErrand(bot, Bot::kRevive, one.player, one.at, 12);
+      if (one.soldier || one.revive_until <= g_now || one.team != bot.team || one.player == bot.player) continue;
+      const float distance = Far(bot.at, one.at);
+      if (distance >= best || distance > (one.revive_until - g_now) * 5.f || std::abs(bot.at.y - one.at.y) > 3.f) continue;
+      if (std::ranges::any_of(g_bots, [&](const Bot& other) {
+            return other.state == Bot::kAlive && other.errand == Bot::kRevive && other.errand_for == one.player && other.errand_until > g_now;
+          })) continue;
+      best = distance;
+      closest = &one;
+    }
+    if (closest) {
+      SetErrand(bot, Bot::kRevive, closest->player, closest->at, float(closest->revive_until - g_now));
       return false;
     }
   }
+  if (danger || holding_flag) return false;
+  if (defib < 0) bot.errand_look = g_now + Random(0.8f, 1.4f);
   if (bot.fifth == Tool::kRepair) {
     for (const Ride& ride : g_match.rides) {
       if (ride.health <= 0 || ride.whole <= 0 || ride.health > ride.whole * 0.8f || ride.team != bot.team || Far(bot.at, ride.at) > 30) continue;
@@ -3106,7 +3154,7 @@ bool KeepCapture(Bot& bot) {
   if (it->owner != bot.team) {
     bot.defends = false;
     bot.guard_until = 0;
-    if (near_flag || (g_match.carrier && left + 12 < bot.flag_distance && bot.goal_until > 0)) {
+    if (near_flag || (left + 12 < bot.flag_distance && bot.goal_until > 0)) {
       bot.flag_distance = left;
       bot.goal_until = std::max(bot.goal_until, g_now + 24);
     }
@@ -3115,7 +3163,7 @@ bool KeepCapture(Bot& bot) {
   if (bot.vehicle) return false;
   if (!bot.defends && near_flag) {
     bot.defends = true;
-    bot.guard_until = g_now + Random(12, 20);
+    bot.guard_until = g_now + (Threatened(*it, bot.team) ? Random(8, 14) : Random(2, 5));
     bot.goal_until = bot.guard_until;
   }
   if (bot.defends && near_flag && Threatened(*it, bot.team))
@@ -3509,38 +3557,50 @@ bool SeekLadder(Bot& bot) {
   if (!planned && (g_now < bot.ladder_probe || bot.on_approach)) return false;
   const bool stalled = bot.stuck || g_now < bot.wall_until || bot.no_way ||
                        (bot.progress_at && g_now - bot.progress_at > 2.5);
-  if (!planned && !stalled && bot.goal.y < bot.at.y + 1.25f) return false;
+  const bool needs_up = bot.goal.y > bot.at.y + 1.25f;
+  const bool needs_down = bot.at.y > bot.goal.y + 1.25f;
+  if (!planned && !stalled && !needs_up && !needs_down) return false;
   bot.ladder_probe = g_now + Random(0.45f, 0.8f);
   const Crossing* best = nullptr;
+  bool best_down = false;
   float least = 1e6f;
   for (const auto& p : g_walk.passages) {
     const auto& c = p.route;
-    if (!c.ReachableFrom(bot.at) || (c.ladder.entity == bot.failed_ladder && g_now < bot.ladder_retry)) continue;
+    const bool up = c.UpFrom(bot.at), down = c.DownFrom(bot.at) && (!up || bot.goal.y < bot.at.y - 1.25f);
+    if ((!up && !down) || (c.ladder.entity == bot.failed_ladder && g_now < bot.ladder_retry)) continue;
+    const Vec& start = down ? c.exit : c.foot;
+    const Vec& end = down ? c.foot : c.exit;
     const bool chosen = planned && p.link == bot.ladder_link;
-    const float distance = Flat(bot.at, c.foot);
+    const float distance = Flat(bot.at, start);
     if (!chosen) {
       // Don't abandon a good ground route just to climb a nearby tower.
       if (!stalled && ((!planned && bot.on < bot.way.size()) || distance > 16)) continue;
-      if (c.exit.y > std::max(bot.goal.y + 1.5f, bot.at.y + (stalled ? 4.5f : 0.f))) continue;
-      if (!stalled && Flat(c.exit, bot.goal) > Flat(bot.at, bot.goal) + 2) continue;
+      if (!down) {
+        if (end.y > std::max(bot.goal.y + 1.5f, bot.at.y + (stalled ? 4.5f : 0.f))) continue;
+        if (!stalled && Flat(end, bot.goal) > Flat(bot.at, bot.goal) + 2) continue;
+      } else {
+        if (end.y < std::min(bot.goal.y - 1.5f, bot.at.y - (stalled ? 4.5f : 0.f))) continue;
+        if (!stalled && Flat(end, bot.goal) > Flat(bot.at, bot.goal) + 2) continue;
+      }
     }
     int using_it = 0;
     for (const auto& other : g_bots) {
       if (&other != &bot && other.state == Bot::kAlive && other.climb.phase != other.climb.kIdle &&
           other.climb.route.ladder.entity == c.ladder.entity) ++using_it;
     }
-    const float cost = distance + 0.35f * Flat(c.exit, bot.goal) + 14.f * using_it - (chosen ? 10.f : 0.f);
+    const float cost = distance + 0.35f * Flat(end, bot.goal) + 14.f * using_it - (chosen ? 10.f : 0.f);
     if (cost >= least || Word(c.ladder.entity) != kLadderFunctions) continue;
     const auto obstruction = [&](float y) {
-      return Ray({bot.at.x, bot.at.y + y, bot.at.z}, {c.foot.x, c.foot.y + y, c.foot.z}, 0x18, nullptr, nullptr, bot.soldier);
+      return Ray({bot.at.x, bot.at.y + y, bot.at.z}, {start.x, start.y + y, start.z}, 0x18, nullptr, nullptr, bot.soldier);
     };
     if (distance > 0.3f && (obstruction(0.55f) || obstruction(1.45f))) continue;
     if (distance > 4) {
-      const Vec mid{(bot.at.x + c.foot.x) / 2, (bot.at.y + c.foot.y) / 2, (bot.at.z + c.foot.z) / 2};
+      const Vec mid{(bot.at.x + start.x) / 2, (bot.at.y + start.y) / 2, (bot.at.z + start.z) / 2};
       if (!Ray({mid.x, mid.y + 0.6f, mid.z}, {mid.x, mid.y - 1, mid.z}, 0x18)) continue;
     }
     least = cost;
     best = &c;
+    best_down = down;
   }
   if (!best) {
     if (planned) {
@@ -3549,7 +3609,7 @@ bool SeekLadder(Bot& bot) {
     }
     return false;
   }
-  bot.climb.Begin(*best, g_now, false);
+  bot.climb.Begin(*best, g_now, false, best_down);
   return true;
 }
 
@@ -3588,9 +3648,12 @@ bool Climb(Bot& bot) {
   bot.breach = {};
   bot.cut = bot.jump = false;
   const bool approaching = phase == climb.kApproach;
-  const float distance = Flat(bot.at, c.foot);
-  const float heading = approaching ? Heading(bot.at, c.foot) : std::atan2(-l.x, -l.z);
-  const float face = approaching && distance > 1.4f ? heading : std::atan2(-l.x, -l.z);
+  const bool down = climb.down;
+  const Vec& start = down ? c.exit : c.foot;
+  const float distance = Flat(bot.at, start);
+  const float upright = down ? std::atan2(l.x, l.z) : std::atan2(-l.x, -l.z);
+  const float heading = approaching ? Heading(bot.at, start) : upright;
+  const float face = approaching && distance > 1.4f ? heading : upright;
   const float turn = TheSkill().turn * g_dt;
   const float pitch = phase == climb.kOff ? 0.f : approaching ? 0.1f : 0.55f;
   bot.yaw += std::clamp(Turn(-face - bot.yaw), -turn, turn);
@@ -3601,9 +3664,9 @@ bool Climb(Bot& bot) {
   if ((approaching || phase == climb.kMount) && distance < 1.6f) {
     for (const auto& other : g_bots) {
       if (&other == &bot || other.state != Bot::kAlive || other.climb.phase == climb.kIdle ||
-          other.climb.route.ladder.entity != l.entity || Flat(other.at, c.foot) > 1.6f ||
+          other.climb.route.ladder.entity != l.entity || Flat(other.at, start) > 1.6f ||
           other.at.y > bot.at.y + 1.9f) continue;
-      if (other.climb.phase == climb.kUp ||
+      if (other.climb.phase == climb.kUp || other.climb.phase == climb.kDown ||
           (other.climb.phase == phase && (other.climb.since < climb.since ||
            (other.climb.since == climb.since && IndexOf(other) < IndexOf(bot)))) ||
           (approaching && other.climb.phase == climb.kMount)) {
@@ -3622,7 +3685,7 @@ bool Climb(Bot& bot) {
     if (phase == climb.kMount) input.level[kStrafe] = std::clamp(l.Side(bot.at) * -2.f, -0.3f, 0.3f);
   }
   // A first rung above the floor or a lip at the top can need a jump.
-  if (!approaching && (phase == climb.kMount || c.exit.y - bot.at.y < 0.75f) &&
+  if (!approaching && !down && (phase == climb.kMount || c.exit.y - bot.at.y < 0.75f) &&
       g_now - climb.moved > 1.1 && g_now >= bot.jump_again && std::abs(to) < 0.3f) {
     input.Press(kJump);
     bot.jump_again = g_now + kNextJump;
@@ -3670,7 +3733,8 @@ void Live(Bot& bot, const Someone& self) {
   float heading = 0, left = 0;
   bool walks = Walk(bot, heading, left);
   const bool needs_height = bot.has_goal && bot.goal.y - bot.at.y > 2.2f;
-  if ((bot.climb.phase != bot.climb.kIdle || ((walks || needs_height) && SeekLadder(bot))) && Climb(bot)) return;
+  const bool needs_drop = bot.has_goal && bot.at.y - bot.goal.y > 2.2f;
+  if ((bot.climb.phase != bot.climb.kIdle || ((walks || needs_height || needs_drop) && SeekLadder(bot))) && Climb(bot)) return;
   // While a flag is taken, or a charge is watched, it goes here and there around it.
   if (!walks && bot.has_goal && bot.goal_entity && !bot.work && bot.errand == Bot::kNothing && !enemy && g_now >= bot.step_again) {
     bot.step_again = g_now + Random(2, 5);
@@ -3692,10 +3756,13 @@ void Live(Bot& bot, const Someone& self) {
   }
   const bool rush_priority = bot.goal_entity && bot.goal_kind != Goal::kFlag &&
       (bot.goal_kind == Goal::kDisarm || (bot.work && left < 30));
-  const bool helps = !holding_flag && !rush_priority && Help(bot, visible && enemy_far < 45, left);
+  const bool medic = bot.second == Tool::kDefibrillator || bot.fifth == Tool::kDefibrillator;
+  const bool helps = (!holding_flag || medic) && !rush_priority &&
+      Help(bot, visible && enemy_far < (medic ? 16.f : 45.f), left, holding_flag);
+  const bool reviving = bot.errand == Bot::kRevive;
   if (Word(bot.player + kVehicle)) return Push(bot, {});  // it sits now
   if (helps) walks = false;
-  if (!rush_priority) Hunt(bot, holding_flag);
+  if (!rush_priority && !reviving) Hunt(bot, holding_flag);
   Input input;
   float want_yaw = bot.yaw, want_pitch = 0;
   bool fire = false;
@@ -3758,19 +3825,25 @@ void Live(Bot& bot, const Someone& self) {
     want_yaw = -Heading(eye, bot.tool_at);
     want_pitch = std::atan2(bot.tool_at.y - eye.y, std::max(Flat(eye, bot.tool_at), 0.3f));
     const bool on_it = std::abs(Turn(want_yaw - bot.yaw)) < (ride_at ? 0.04f : rocket ? 0.02f : 0.25f) && std::abs(std::clamp(want_pitch, -1.4f, 1.4f) - bot.pitch) < (ride_at ? 0.04f : rocket ? 0.02f : 0.3f);
-    if (g_now - bot.tool_since > bot.tool_time + (rocket ? 5 : 3.5) || working || (visible && enemy_far < (!rocket ? 14.f : bot.second == Tool::kMortar ? 30.f : 0.f))) {
+    if (g_now - bot.tool_since > bot.tool_time + (rocket ? 5 : 3.5) || working || (visible && enemy_far < (reviving ? 3.f : !rocket ? 14.f : bot.second == Tool::kMortar ? 30.f : 0.f))) {
       PutAway(bot);
     } else if (Held(bot.soldier) != bot.tool) {
       if (g_now >= bot.tool_taken && !Take(bot.soldier, bot.tool)) bot.tool_taken = g_now + 0.4;
     } else if (!bot.tool_used) {
-      if (g_now - bot.tool_since > (rocket ? 1.3 : 0.9) && on_it) bot.tool_used = g_now;
+      if (g_now - bot.tool_since > (reviving ? 0.4 : rocket ? 1.3 : 0.9) && on_it) {
+        bot.tool_used = g_now;
+        if (reviving) {
+          static int attempts = 0;
+          if (attempts++ < 16) REXLOG_INFO("[Bots] team {} medic using defibrillator at {:.2f} m", bot.team, Flat(bot.at, bot.tool_at));
+        }
+      }
     } else if (g_now - bot.tool_used < bot.tool_time) {
       fire = true;
     } else if (g_now - bot.tool_used > bot.tool_time + 0.5) {
       PutAway(bot);
     }
     if (rocket || g_now - bot.tool_since > 0.5) walks = false;
-  } else if (!working && !runs && enemy && g_now - bot.enemy_seen < 2.5) {
+  } else if (!working && !runs && !reviving && enemy && g_now - bot.enemy_seen < 2.5) {
     // Never with a tool in its hands
     if (Held(bot.soldier) != 0 && g_now >= bot.hands) {
       Take(bot.soldier, 0);
@@ -3910,7 +3983,7 @@ void Live(Bot& bot, const Someone& self) {
     if ((!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
     bot.was_at = bot.progress_at = 0;
-    if (enemy && visible && !working && !blasts && bot.tool < 0) {
+    if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0) {
       // It does not stand still in front of him.
       if (g_now >= bot.aside_until) {
         bot.aside = Random(-1, 1);
@@ -4042,6 +4115,8 @@ bool See(uint32_t players) {
     m.began = g_now;
   }
   SeeRides();
+  if (other_level) m.all.clear();
+  m.previous.swap(m.all);
   m.all.clear();
   const uint32_t begin = Word(players + 0x58), end = Word(players + 0x5C);
   if (begin && end > begin && end - begin <= 4 * 64) {
@@ -4067,6 +4142,15 @@ bool See(uint32_t players) {
         }
         if (!Good(one.at)) one.body = 0;
         else if (one.health > 0) one.soldier = one.body;
+      }
+      // A detached corpse can outlive its player->soldier link. Keep only the last
+      // position for a short rescue window, never dereference the old soldier.
+      if (!one.soldier && !one.vehicle && one.team) {
+        const auto prev = std::ranges::find(m.previous, one.player, &Someone::player);
+        if (prev != m.previous.end() && prev->team == one.team && prev->number == one.number && !prev->vehicle) {
+          one.revive_until = prev->soldier ? g_now + 7.0 : prev->revive_until;
+          if (!one.body && one.revive_until > g_now) one.at = prev->at;
+        }
       }
       m.all.push_back(one);
     }
@@ -4504,7 +4588,8 @@ void Step(uint32_t players) {
         bot.charge = Bot::kNoCharge;
         bot.errand = Bot::kNothing;
         bot.grenade = g_now + Random(3, 15);
-        bot.second_again = g_now + Random(2, 6);
+        bot.second_again = bot.second == Tool::kDefibrillator || bot.fifth == Tool::kDefibrillator ? g_now : g_now + Random(2, 6);
+        bot.errand_look = 0;
         bot.fifth_again = g_now + Random(5, 20);
         bot.breach = {};
         bot.climb = {};
@@ -4745,6 +4830,15 @@ void Orders(uint32_t players) {
 }  // namespace
 
 // The server's players, once a step: (players), f1 its time.
+REX_HOOK_RAW(sub_82CAE5D0) {
+  const auto* bridge = bfbc2::GameUiBridge();
+  if (bridge && bridge->hosting.on.load() && bridge->hosting.infantry_only.load()) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_82CAE5D0(ctx, base);
+}
+
 REX_HOOK_RAW(sub_82C33A18) {
   const uint32_t players = ctx.r3.u32;
   const float dt = float(ctx.f1.f64);

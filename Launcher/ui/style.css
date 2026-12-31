@@ -316,6 +316,8 @@ input[type=text]:focus { border-color: var(--accent); }
 .sv-map i { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--line2); display: grid; place-items: center; font-style: normal; font-size: 10.5px; font-weight: 700; }
 .sv-map.on { color: var(--text); border-color: rgba(255,122,26,.5); background: rgba(255,122,26,.08); }
 .sv-map.on i { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.sv-map-group { display: inline-flex; align-items: center; gap: 4px; }
+.sv-map-mode { background: #171c25; border: 1px solid var(--line2); border-radius: 6px; color: var(--muted); font: inherit; font-size: 11px; padding: 3px 5px; max-width: 112px; }
 .sv-fact { justify-content: space-between; padding: 9px 2px; font-size: 13px; }
 .sv-fact span:last-child { text-align: right; }
 .sv-pempty { padding: 10px 2px; }

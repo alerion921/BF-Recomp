@@ -87,16 +87,48 @@ function buildServers(root, g) {
   const maxP = h('input', { type: 'range', min: 2, max: 64, step: 1, value: f.maxPlayers || 24, id: 'sv-maxp' });
   const maxPOut = h('output', { id: 'sv-maxp-out' }, String(f.maxPlayers || 24));
   maxP.addEventListener('input', () => { f.maxPlayers = Number(maxP.value); maxPOut.textContent = maxP.value; save(); });
-  const maps = h('div', { class: 'sv-maps', id: 'sv-maps' }, v.info.maps.map(([m, label]) => h('button', {
-    class: 'sv-map', 'data-m': m, onclick: () => {
+  v.mapMode ||= {};
+  const mapKey = (m) => String(m || '').toUpperCase().replace(/_?(CQ|GR|SQR|SR|SDM|R)$/, '').replace(/_(16|32|64)$/, '');
+  const mapTitle = (label) => String(label || '').replace(/ \([^)]*\)\s*$/, '');
+  const mapMode = (label) => { const x = /\(([^)]*)\)\s*$/.exec(String(label || '')); return x ? x[1] : ''; };
+  const mapLayout = (m) => { const x = /_(16|32|64)(?:_(?:CQ|GR|SQR|SR|SDM|R))?$/.exec(String(m || '').toUpperCase()); return x ? x[1] + ' players' : ''; };
+  const groups = [];
+  const byKey = new Map();
+  for (const pair of v.info.maps) {
+    const key = mapKey(pair[0]);
+    let grp = byKey.get(key);
+    if (!grp) { grp = { key, title: mapTitle(pair[1]), maps: [] }; byKey.set(key, grp); groups.push(grp); }
+    grp.maps.push(pair);
+  }
+  const activeMap = (grp) => grp.maps.find(([m]) => f.maps.includes(m))?.[0]
+    || grp.maps.find(([m]) => m === v.mapMode[grp.key])?.[0] || grp.maps[0][0];
+  const maps = h('div', { class: 'sv-maps', id: 'sv-maps' }, groups.map((grp) => {
+    let current = activeMap(grp);
+    const pick = h('button', { class: 'sv-map', 'data-m': current, 'data-map-key': grp.key, onclick: () => {
       if (listen) {
-        f.maps = [m];
-        if (/^ONS_/.test(m)) f.maxPlayers = Math.min(f.maxPlayers || 4, 4);
-      } else f.maps = f.maps.includes(m) ? f.maps.filter((x) => x !== m) : [...f.maps, m];
+        f.maps = [current];
+        if (/^ONS_/.test(current)) f.maxPlayers = Math.min(f.maxPlayers || 4, 4);
+      } else f.maps = f.maps.includes(current) ? f.maps.filter((x) => x !== current) : [...f.maps, current];
       save();
       updateServers(g);
-    },
-  }, h('i'), label)));
+    } }, h('i'), grp.title);
+    const mode = h('select', { class: 'sv-map-mode', 'data-map-key': grp.key, 'aria-label': `Game mode for ${grp.title}` },
+      grp.maps.map(([m, label]) => {
+        const bits = [mapMode(label), mapLayout(m)].filter(Boolean).join(' · ');
+        return h('option', { value: m, selected: m === current }, bits || m);
+      }));
+    mode.addEventListener('change', () => {
+      if (v.info && v.info.running) return;
+      const id = mode.value;
+      current = id;
+      pick.dataset.m = id;
+      v.mapMode[grp.key] = id;
+      if (f.maps.some((m) => mapKey(m) === grp.key)) f.maps = f.maps.map((m) => (mapKey(m) === grp.key ? id : m));
+      save();
+      updateServers(g);
+    });
+    return h('span', { class: 'sv-map-group' }, pick, grp.maps.length > 1 ? mode : null);
+  }));
   const form = h('fieldset', { class: 'sv-form', id: 'sv-form' },
     field('Server name', null, name),
     h('div', { class: 'setting sv-maps-row' }, h('div', {}, h('div', { class: 's-label' }, listen ? 'Map' : 'Maps'),
@@ -166,7 +198,7 @@ function updateServers(g) {
   const dj = $('sv-direct-join');
   dj.disabled = !g.status.installed || !!g.running;
   dj.title = !g.status.installed ? `Build ${g.title} to join.` : g.running ? `${g.title} is running already.` : '';
-  for (const b of $('sv-maps').children) {
+  for (const b of $('sv-maps').querySelectorAll('.sv-map')) {
     const i = f.maps.indexOf(b.dataset.m);
     b.classList.toggle('on', i >= 0);
     b.firstChild.textContent = i >= 0 ? String(i + 1) : '';

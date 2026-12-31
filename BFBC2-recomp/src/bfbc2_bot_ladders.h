@@ -42,10 +42,18 @@ struct Crossing {
     return false;
   }
 
-  bool ReachableFrom(Vec p) const {
+  bool UpFrom(Vec p) const {
     return std::abs(p.y - foot.y) < 1.25f && exit.y - p.y > 1.15f &&
            ladder.Front(p) > -0.35f && std::hypot(p.x - foot.x, p.z - foot.z) < 32;
   }
+
+  // From the deck above: the bot stands at the exit side of the rungs.
+  bool DownFrom(Vec p) const {
+    return std::abs(p.y - exit.y) < 1.25f && p.y - foot.y > 1.15f &&
+           ladder.Front(p) < 0.35f && std::hypot(p.x - exit.x, p.z - exit.z) < 32;
+  }
+
+  bool ReachableFrom(Vec p) const { return UpFrom(p) || DownFrom(p); }
 
   // The grid is coarser than a ladder. Phoenix can snap to a different floor
   // up to 3 m away. Move outward if the first cell is on the wrong side.
@@ -78,42 +86,52 @@ struct Crossing {
 
 struct Climb {
   Crossing route;
-  enum Phase { kIdle, kApproach, kMount, kUp, kOff, kDone, kFailed } phase = kIdle;
+  enum Phase { kIdle, kApproach, kMount, kUp, kDown, kOff, kDone, kFailed } phase = kIdle;
   double since = 0, moved = 0;
   float best = 0, high = 0;
-  bool rush = false;
+  bool rush = false, down = false;
 
-  void Begin(const Crossing& crossing, double now, bool station) {
+  void Begin(const Crossing& crossing, double now, bool station, bool descend = false) {
     route = crossing;
     phase = kApproach;
     since = moved = now;
     best = 100;
-    high = route.foot.y;
+    down = descend;
+    high = down ? route.exit.y : route.foot.y;
     rush = station;
   }
 
   Phase Step(Vec p, double now) {
     const auto& l = route.ladder;
     const float front = l.Front(p), side = std::abs(l.Side(p));
-    const float remaining = route.exit.y - p.y;
-    const float distance = std::hypot(p.x - route.foot.x, p.z - route.foot.z);
-    if (now - since > 18 + route.exit.y - route.foot.y || p.y < route.foot.y - 1.6f)
+    const Vec start = down ? route.exit : route.foot;
+    const Vec end = down ? route.foot : route.exit;
+    const float remaining = down ? p.y - end.y : end.y - p.y;
+    const float distance = std::hypot(p.x - start.x, p.z - start.z);
+    if (now - since > 18 + route.exit.y - route.foot.y ||
+        (!down && p.y < route.foot.y - 1.6f) || (down && p.y > route.exit.y + 1.6f))
       return phase = kFailed;
     if (phase == kApproach) {
       if (distance + 0.18f < best) best = distance, moved = now;
-      if (side < 0.18f && front >= 0 && front < 1.15f) {
+      const bool at_rungs = down ? (side < 0.18f && front <= 0.15f && front > -1.95f)
+                                 : (side < 0.18f && front >= 0 && front < 1.15f);
+      if (at_rungs) {
         phase = kMount;
         moved = now;
         high = p.y;
       } else if (now - moved > 2.8) return phase = kFailed;
     }
     if (phase != kApproach) {
-      if (remaining < 0.35f && front < -0.75f) return phase = kDone;
+      if (remaining < 0.35f && (down ? front > 0.75f : front < -0.75f)) return phase = kDone;
       if (side > 1.25f || front > 2.2f || front < -2.f) return phase = kFailed;
-      if (p.y > high + 0.12f) high = p.y, moved = now;
+      if (!down && p.y > high + 0.12f) high = p.y, moved = now;
+      if (down && p.y < high - 0.12f) high = p.y, moved = now;
       if (remaining < 0.35f && phase != kOff) phase = kOff, moved = now;
-      else if (phase == kMount && p.y > route.foot.y + 0.45f) phase = kUp;
-      if (now - moved > 3.5 || high - p.y > 1.1f) return phase = kFailed;
+      else if (phase == kMount && !down && p.y > route.foot.y + 0.45f) phase = kUp;
+      else if (phase == kMount && down && p.y < route.exit.y - 0.45f) phase = kDown;
+      if (now - moved > 3.5) return phase = kFailed;
+      if (!down && high - p.y > 1.1f) return phase = kFailed;
+      if (down && p.y - high > 1.1f) return phase = kFailed;
     }
     return phase;
   }

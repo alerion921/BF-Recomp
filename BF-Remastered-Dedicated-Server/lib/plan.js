@@ -69,6 +69,7 @@ function defaults() {
     kicks: 0,
     bots: 8,
     bot_skill: 1,
+    infantry_only: false,
     memory_mb: 0,
     cpu_cores: [],
   };
@@ -87,7 +88,7 @@ function cleanServerName(raw) {
 }
 
 function goodMap(map) {
-  return typeof map === 'string' && map.length > 0 && map.length < 24 && /^[A-Z0-9_]+$/.test(map);
+  return typeof map === 'string' && map.length > 0 && map.length <= 32 && /^[A-Z0-9_]+$/.test(map);
 }
 
 function onslaught(p) {
@@ -129,6 +130,7 @@ function limit(p) {
   out.enemy_health = clamp(out.enemy_health, 25, 500, 100);
   out.bots = clamp(out.bots, 0, MAX_FILL, 0);
   out.bot_skill = clamp(out.bot_skill, 0, 3, 1);
+  out.infantry_only = !!out.infantry_only;
   if (!WEAPON_SETS.some((w) => w.id === out.weapons)) out.weapons = 'maps';
   if (!SKIES.some((s) => s.id === out.sky)) out.sky = 'map';
   out.dedicated = !!out.dedicated;
@@ -181,6 +183,7 @@ function loadFile(file, opts = {}) {
       case 'enemy_health': p.enemy_health = atoi(value); break;
       case 'bots': p.bots = atoi(value); break;
       case 'bot_skill': p.bot_skill = atoi(value); break;
+      case 'infantry_only': p.infantry_only = atoi(value) !== 0; break;
       case 'memory_mb': p.memory_mb = atoi(value); break;
       case 'cpu_cores': p.cpu_cores = value; break;
       default: break;
@@ -216,6 +219,7 @@ function saveFile(file, plan) {
     `enemy_health=${p.enemy_health}`,
     `bots=${p.bots}`,
     `bot_skill=${p.bot_skill}`,
+    `infantry_only=${p.infantry_only ? 1 : 0}`,
     `memory_mb=${p.memory_mb}`,
     `cpu_cores=${p.cpu_cores.join(',')}`,
   );

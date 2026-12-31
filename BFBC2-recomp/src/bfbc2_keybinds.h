@@ -26,10 +26,11 @@ struct Action {
 // The pad has one button for each of these groups; a keyboard has a key for each of their actions (bfbc2_fkey_*, read
 // by bfbc2_vehicle_input.cpp alone). The pad's rows, keybind_back and keybind_y, get all keys of theirs (ShareKeys).
 // The PC version's keys: https://strategywiki.org/wiki/Battlefield:_Bad_Company_2/Controls
-inline constexpr std::array<Action, 24> kActions = {{
+inline constexpr std::array<Action, 25> kActions = {{
     {"keybind_start", "Pause / menu", "Escape"},
     {"bfbc2_fkey_spot", "Communicate / spot", "Q"},
     {"bfbc2_fkey_scoreboard", "Scoreboard", "Tab"},
+    {"bfbc2_fkey_bigmap", "Big map", "M"},
     {"keybind_b", "Interact / enter vehicle / back", "E,Backspace"},
     {"keybind_lstick_up", "Move forward", "W"},
     {"keybind_lstick_down", "Move backward", "S"},

@@ -784,14 +784,23 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   static int last_rank = -1;
   static TeamClock::time_point rank_check{};
   static bool had_level = false;
+  static bool end_pending = false;
+  static TeamClock::time_point end_since{};
   if (!level && had_level) {
     bridge.rewards.Clear();
     clips = {};
     bridge.earned_items.Clear();
     last_rank = -1;
   }
+  if (!level) {
+    end_pending = false;
+    while (bridge.tactical_lock.test_and_set(std::memory_order_acquire)) {}
+    bridge.tactical = {};
+    bridge.tactical_lock.clear(std::memory_order_release);
+  }
   had_level = level;
   if (layer == Layer::kOther) {
+    end_pending = false;
     bridge.hud_up = false;
     if (!level) hidden = false;  // the next level's movies are new
     return;
@@ -888,6 +897,10 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   }
 
   Hud now{};
+  if (const uint32_t info = apt.At(apt.Member(game, "mapInfo"), 0); apt.Defined(info)) {
+    Copy(now.map_name, sizeof(now.map_name), Text(apt, info, 0));
+    Copy(now.mode_id, sizeof(now.mode_id), apt.String(apt.Member(game, "gameModeID")));
+  }
   now.killed = layer == Layer::kKilled;
   now.hardcore = hardcore;
   now.item_kit = -1;
@@ -895,10 +908,29 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   now.place = int8_t(g_place.load(std::memory_order_relaxed));
   if (victory) {
     const uint32_t text = apt.Member(shared, "outcomeText"), more = apt.Member(shared, "onsMessage");
-    if (apt.Defined(text) && True(apt, text, "_visible")) apt.Set(text, "_visible", apt.Int(0));
-    apt.Hide(more, on);
-    now.outcome = True(apt, game, "eorWasWinning") ? 1 : 2;
+    // Read the game's actual result before hiding its movie. The victory
+    // layer is used for both results, and a previous win can persist briefly.
+    const auto caption = apt.Defined(text) ? apt.Caption(text) : std::string{};
     if (apt.Defined(more) && True(apt, more, "_visible")) Copy(now.outcome_text, sizeof(now.outcome_text), apt.Caption(more));
+    apt.Hide(text, on);
+    apt.Hide(more, on);
+    if (!end_pending) {
+      end_pending = true;
+      end_since = TeamClock::now();
+    }
+    if (TeamClock::now() - end_since >= std::chrono::milliseconds(450)) {
+      std::string result = caption;
+      for (char& ch : result) if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+      const auto win = apt.Number(game, "eorWasWinning", -1);
+      // Captions may be localization keys (possibly followed by arguments).
+      if (const auto sep = result.find('\x1f'); sep != std::string::npos) result.resize(sep);
+      const auto has = [&](std::string_view token) { return result.find(token) != std::string::npos; };
+      if (has("DEFEAT") || has("LOST") || has("LOSE") || has("LOSS")) now.outcome = 2;
+      else if (has("VICTORY") || has("WON") || has("_WIN")) now.outcome = 1;
+      else if (win == 0 || win == 1) now.outcome = win == 1 ? 1 : 2;
+    }
+  } else {
+    end_pending = false;
   }
   if (!now.killed && !victory) {
     InVehicle(apt, game, root, maps, now.vehicle);
@@ -1323,6 +1355,160 @@ KillWatch g_kills;
 // them by number at +0xB8. A player has his side at +0x30 (the soldier has a function for it, the player does not) and
 // gives his soldier, or none, by the function at 0x34; a soldier has his health's at +0x2C, function 8.
 REX_EXTERN(sub_82CED8F0);
+static void WatchTactical(PPCContext& from, uint8_t* base) {
+  using bfbc2::hud::Real;
+  using bfbc2::hud::Word;
+  // Client HUD classes from sub_82D93660 (flags) and sub_82D93D90
+  // (objective markers). Server capture entities live in a different world.
+  constexpr uint32_t kFlagClass = 0x83D15B48, kMarkerClass = 0x83D18C50;
+  auto* bridge = bfbc2::hud::g_bridge;
+  if (!bridge) return;
+  const auto now = std::chrono::steady_clock::now();
+  static auto looked = now - std::chrono::milliseconds(50);
+  if (now - looked < std::chrono::milliseconds(33)) return;
+  looked = now;
+  bfbc2::UiBridge::Tactical tac{};
+  tac.sampled = now;
+  uint32_t own = 0, lists = 0;
+  static int reported = -1;
+  const auto report = [&](int state) {
+    if (state == reported) return;
+    reported = state;
+    REXLOG_INFO("[Tactical] state={} player={} flags={} own=0x{:X} lists=0x{:X}",
+                state, tac.player ? 1 : 0, tac.flags, own, lists);
+  };
+  const auto clear = [&] {
+    report(0);
+    while (bridge->tactical_lock.test_and_set(std::memory_order_acquire)) {}
+    bridge->tactical = {};
+    bridge->tactical_lock.clear(std::memory_order_release);
+  };
+  PPCContext ctx = from;
+  ctx.r1.u64 = (from.r1.u32 - 512) & ~15u;
+  sub_82CED8F0(ctx, base);
+  const uint32_t client = ctx.r3.u32, players = client ? Word(base, client + 0x2C) : 0;
+  own = players ? Word(base, players + 0xB4) : 0;
+  const uint32_t world = client ? Word(base, client + 4) : 0, entities = world ? Word(base, world + 4) : 0;
+  lists = entities ? Word(base, entities + 0x30A4) : 0;
+  if (!own) return clear();
+  const auto call = [&](uint32_t object, uint32_t slot) -> uint32_t {
+    ctx.r3.u64 = object;
+    const uint32_t functions = Word(base, object), function = functions ? Word(base, functions + slot) : 0;
+    if (!function) return 0;
+    ctx.ctr.u64 = function;
+    REX_CALL_INDIRECT_FUNC(function);
+    return ctx.r3.u32;
+  };
+  const auto byte_at = [&](uint32_t address) { return base[address]; };
+  const auto half_at = [&](uint32_t address) {
+    return Word(base, address & ~3u) >> ((address & 2) ? 0 : 16) & 0xFFFF;
+  };
+  const auto matrix = [&](uint32_t entity) -> uint32_t {
+    const uint32_t at = Word(base, entity + 0x28);
+    return at && (half_at(entity + 0x26) & 0x100) ? at + uint32_t(byte_at(at + 0xE)) * 0x50 + 0x10 : at;
+  };
+  const auto place = [&](uint32_t entity, float& x, float& z) -> bool {
+    const uint32_t at = matrix(entity);
+    if (!at) return false;
+    x = Real(base, at + 0x30), z = Real(base, at + 0x38);
+    return std::isfinite(x + z) && std::abs(x) < 20000 && std::abs(z) < 20000;
+  };
+  tac.team = int(Word(base, own + 0x30));
+  if (const uint32_t me = call(own, 0x34); me) {
+    if (int(call(me + 0x3C, 4)) != tac.team) return clear();
+    if (place(me, tac.x, tac.z)) {
+      tac.player = true;
+    }
+  }
+  // The HUD iterates the packed active roster (sub_82CE6A78). Slot
+  // numbers can have holes after disconnects and bot replacements.
+  const uint32_t roster = Word(base, players + 0x94), last = Word(base, players + 0x98);
+  const uint32_t count = last >= roster && last - roster <= 64 * 4 ? (last - roster) / 4 : 0;
+  for (uint32_t i = 0; roster && tac.team >= 1 && tac.team <= 4 && i < count; ++i) {
+    const uint32_t player = Word(base, roster + i * 4);
+    if (!player || player == own) continue;
+    const int team = int(Word(base, player + 0x30));
+    if (team < 1 || team > 4) continue;
+    const uint32_t soldier = call(player, 0x34);
+    if (!soldier || int(call(soldier + 0x3C, 4)) != team) continue;
+    // TU6 HUD sub_82D92800, 82D92B04: only spotting state 2 admits an
+    // opposing infantry marker. Never use the crosshair target exception.
+    // Rebuild every snapshot, with no last-known position or enemy bounds.
+    const bool friendly = team == tac.team;
+    if (!friendly && (!tac.player || base[from.r3.u32 + 144] || Word(base, soldier + 0x44) != 2)) continue;
+    ctx.f1.f64 = 0;
+    (void)call(soldier + 0x2C, 8);
+    if (!(ctx.f1.f64 > 0)) continue;
+    auto& n = friendly ? tac.ally_count : tac.spotted_count;
+    auto& dot = friendly ? tac.allies[n] : tac.spotted[n];
+    if (place(soldier, dot.x, dot.z)) ++n;
+  }
+  while (bridge->hud_lock.test_and_set(std::memory_order_acquire)) {}
+  tac.rush = bridge->hud.rush;
+  const bool attacking = bridge->hud.attacking;
+  bridge->hud_lock.clear(std::memory_order_release);
+  if (lists && (bridge->conquest || tac.rush)) {
+    const uint32_t type = half_at((tac.rush ? kMarkerClass : kFlagClass) + 0x1C);
+    if (type >= half_at(entities + 104) && type <= half_at(entities + 106)) {
+      const uint32_t list = lists + 16 * type;
+      const uint32_t begin = Word(base, list), end = Word(base, list + 4);
+      if (begin && end >= begin && end - begin <= 4 * 512) {
+        for (uint32_t at = begin; at < end && tac.flags < 16; at += 4) {
+          const uint32_t entity = Word(base, at);
+          if (!entity) continue;
+          // The client flag's weak link (+100, sub_82CF9930) resolves
+          // to the visible HUD marker. Use its actual position and label.
+          uint32_t marker = entity;
+          if (!tac.rush) {
+            const auto link = Word(base, entity + 100);
+            const auto ref = link ? Word(base, link) : 0;
+            if (ref <= 4) continue;
+            marker = ref - 4;
+          }
+          if (!byte_at(marker + 184)) continue;
+          const auto data = Word(base, marker + 12);
+          if (!data) continue;
+          if (tac.rush) {
+            const int side = int(Word(base, marker + 176));
+            if ((side && side != tac.team) || Word(base, data + 132) != 0 || Real(base, data + 164) > 0) continue;
+          }
+          auto& flag = tac.flag[tac.flags];
+          if (!place(marker, flag.x, flag.z)) continue;
+          flag.owner = tac.rush ? (attacking ? -1 : tac.team) : int(Word(base, entity + 104));
+          const auto start = Word(base, data + 168);
+          if (start && Word(base, data + 172) == start + 1 && base[start] >= 'A' && base[start] <= 'Z')
+            flag.letter = char(base[start]);
+          ++tac.flags;
+        }
+      }
+    }
+  }
+  bool any = tac.player;
+  if (tac.player) tac.min_x = tac.max_x = tac.x, tac.min_z = tac.max_z = tac.z;
+  for (int i = 0; i < tac.flags; ++i) {
+    const auto& flag = tac.flag[i];
+    if (!any) tac.min_x = tac.max_x = flag.x, tac.min_z = tac.max_z = flag.z, any = true;
+    else tac.min_x = std::min(tac.min_x, flag.x), tac.max_x = std::max(tac.max_x, flag.x),
+         tac.min_z = std::min(tac.min_z, flag.z), tac.max_z = std::max(tac.max_z, flag.z);
+  }
+  for (int i = 0; i < tac.ally_count && any; ++i) {
+    const auto& dot = tac.allies[i];
+    tac.min_x = std::min(tac.min_x, dot.x);
+    tac.max_x = std::max(tac.max_x, dot.x);
+    tac.min_z = std::min(tac.min_z, dot.z);
+    tac.max_z = std::max(tac.max_z, dot.z);
+  }
+  if (!any) return clear();
+  const float span = std::max({tac.max_x - tac.min_x, tac.max_z - tac.min_z});
+  const float margin = std::max(span * 0.12f, 70.f);
+  tac.min_x -= margin, tac.max_x += margin, tac.min_z -= margin, tac.max_z += margin;
+  tac.valid = true;
+  report(1 + (tac.player ? 2 : 0) + (tac.flags ? 4 : 0));
+  while (bridge->tactical_lock.test_and_set(std::memory_order_acquire)) {}
+  bridge->tactical = tac;
+  bridge->tactical_lock.clear(std::memory_order_release);
+}
+
 static void WatchKills(PPCContext& from, uint8_t* base) {
   using bfbc2::hud::Word;
   auto& watch = bfbc2::hud::g_kills;
@@ -1565,6 +1751,7 @@ REX_HOOK_RAW(sub_82D98BA0) {
   if (bfbc2::hud::g_bridge) {
     // Whichever sees an enemy fall first takes the hit with it, so a kill is marked once.
     WatchSoldiers(ctx, base);
+    WatchTactical(ctx, base);
     if (!bfbc2::hud::g_bridge->campaign.load()) WatchKills(ctx, base);
   }
   if (const uint32_t hud = bfbc2::hud::Word(base, ctx.r3.u32)) bfbc2::hud::SizeIcons(base, bfbc2::hud::Word(base, hud + 0x275A4 + 4));

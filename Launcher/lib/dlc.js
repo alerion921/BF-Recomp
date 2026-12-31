@@ -256,7 +256,7 @@ function lookMaps(dir) {
   const maps = [];
   for (const name of fs.readdirSync(levels)) {
     const id = name.toUpperCase(), folder = path.join(levels, name);
-    if (!/^[A-Z0-9_]{1,23}$/.test(id) || /^(MP|MP1|MP2|SP|NAM|ONS|BC1)_/.test(id)) continue;
+    if (!/^[A-Z0-9_]{1,32}$/.test(id) || /^(MP|MP1|MP2|SP|NAM|ONS|BC1)_/.test(id)) continue;
     if (!isFile(path.join(folder, 'level-00.fbrb')) || !isFile(path.join(folder, 'loader-00.fbrb'))) continue;
     const say = (note.levels || {})[id] || (note.levels || {})[name] || {};
     maps.push({ id, folder, name: plain(say.display_name, 32) || mapName(id), mode: modeOf(say.game_mode), base: say.base === 'none' ? 'none' : 'common' });

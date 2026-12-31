@@ -22,7 +22,7 @@ const BASE_MAPS = [
   ['NAM_MP_007', 'Vietnam / Operation Hastings'],
 ];
 
-const SUFFIXES = ['', 'GR', 'R', 'CQ', 'SR', 'SDM'];
+const SUFFIXES = ['', 'GR', 'R', 'CQ', 'SR', 'SQR', 'SDM'];
 const TITLE_UPDATE_ENTRY = 0x83201AC8;
 
 const KINDS = [
@@ -173,7 +173,7 @@ function modeName(id, packById) {
   if (packById && packById.has(id)) return packById.get(id).mode.replace(/ /, '%20');
   if (id.startsWith('ONS_')) return 'Onslaught';
   if (id.endsWith('SDM')) return 'Squad%20Deathmatch';
-  if (id.endsWith('SR')) return 'Squad%20Rush';
+  if (id.endsWith('SQR') || id.endsWith('SR')) return 'Squad%20Rush';
   if (id.endsWith('CQ')) return 'Conquest';
   if (id.endsWith('GR') || id.endsWith('R')) return 'Rush';
   if (id === 'MP_001' || id === 'MP_003' || id === 'MP_005' || id === 'MP_007') return 'Conquest';
@@ -220,7 +220,7 @@ function modeOf(text) {
 }
 
 function goodPackId(id) {
-  return typeof id === 'string' && id.length > 0 && id.length < 24 && /^[A-Z0-9_]+$/.test(id);
+  return typeof id === 'string' && id.length > 0 && id.length <= 32 && /^[A-Z0-9_]+$/.test(id);
 }
 
 function ownLevel(id) {

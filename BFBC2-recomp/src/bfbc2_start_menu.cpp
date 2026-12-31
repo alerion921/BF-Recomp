@@ -25,6 +25,7 @@
 #include "bfbc2_bink.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_text.h"
+#include "bfbc2_hud_view.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_menu_stage.h"
 #include "bfbc2_settings_dialog.h"
@@ -670,7 +671,15 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
   pause = bridge.pause_info;
   bridge.pause_lock.clear(std::memory_order_release);
   if (pause.count < 1) return Choice::kNone;
-  // The host's own page, before the way out of the match.
+  // Loadouts while alive, and the host's own page, before the way out of the match.
+  if (!pause.campaign && pause.count < int(std::size(pause.rows))) {
+    UiBridge::PauseRow loadout{};
+    std::snprintf(loadout.text, sizeof(loadout.text), "LOADOUT");
+    loadout.action = UiBridge::PauseRow::kLoadout;
+    pause.rows[pause.count] = pause.rows[pause.count - 1];
+    pause.rows[pause.count - 1] = loadout;
+    ++pause.count;
+  }
   if (bridge.is_host.load() && !pause.campaign && pause.count < int(std::size(pause.rows))) {
     UiBridge::PauseRow admin{};
     std::snprintf(admin.text, sizeof(admin.text), "SERVER ADMIN");
@@ -725,6 +734,20 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
   constexpr float kLeft = look::kLeft, kWidth = look::kMenu;
   std::string map = game_text::Text(pause.map);
   if (map.empty()) map = pause.failed ? "MISSION FAILED" : "PAUSED";
+  if (!pause.campaign) {
+    char level[sizeof(bridge.loading_level)]{};
+    while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
+    std::memcpy(level, bridge.loading_level, sizeof(level));
+    bridge.loading_lock.clear(std::memory_order_release);
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
+    if (lower(level[0]) == 'b' && lower(level[1]) == 'f' && level[2] == '2' && level[3] == '_') {
+      UiBridge::Tactical tactical;
+      while (bridge.tactical_lock.test_and_set(std::memory_order_acquire)) {}
+      tactical = bridge.tactical;
+      bridge.tactical_lock.clear(std::memory_order_release);
+      DrawPauseOverview(s, map, MenuText(pause.mode), tactical);
+    }
+  }
   look::Title(s, MenuText(pause.mode), map, kLeft + kWidth, pause.failed);
 
   float y = look::kTop;
@@ -765,6 +788,8 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
       choice = Choice::kOptions;
     } else if (pause.rows[row_].action == UiBridge::PauseRow::kAdmin) {
       choice = Choice::kAdmin;
+    } else if (pause.rows[row_].action == UiBridge::PauseRow::kLoadout) {
+      choice = Choice::kLoadout;
     } else if (pause.rows[row_].action == UiBridge::PauseRow::kResume) {
       bridge.pause_back = back_ = true;
     } else {

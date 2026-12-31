@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -172,7 +173,7 @@ class PcPages {
   std::future<std::optional<armory::Selection>> preparing_match_;
   bool plan_read_ = false;
   std::string port_text_;
-  int map_row_ = 0, map_kind_ = 0;
+  int map_row_ = 0, map_kind_ = 0, map_game_ = 0, map_size_ = 0;
   enum class HostTab { kQuick, kRules, kProgress, kHistory };
   HostTab host_tab_ = HostTab::kQuick;
   bool history_dedicated_ = false;

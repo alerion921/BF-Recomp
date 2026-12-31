@@ -112,27 +112,10 @@ int StepOf(std::initializer_list<int> values, int now, int by) {
   return *(values.begin() + std::clamp(at + by, 0, int(values.size()) - 1));
 }
 
-// The modes of the host page's list, by the words the levels' labels start with.
-struct Kind {
-  const char *name, *mode, *map;
-  const char *ids = "", *more = "";  // or by the level's own name: maps that came from another game
-};
-constexpr Kind kKinds[] = {{"All", "", ""},
-                           {"Conquest", "Conquest", ""},
-                           {"Rush", "Rush", ""},
-                           {"Squad rush", "Squad Rush", ""},
-                           {"Squad deathmatch", "Squad Deathmatch", ""},
-                           {"Onslaught", "Onslaught", ""},
-                           {"Vietnam", "", "Vietnam"},
-                           {"Battlefield 1943", "", "", "BF1943_"},
-                           {"Bad Company 1", "", "", "BFBC1_", "BC1_"},  // the pack's, and the game's own two
-                           {"Battlefield 3", "", "", "BF3_"},
-                           {"Battlefield 2", "", "", "BF2_"}};
-bool Shows(const Kind& kind, const std::string& id, std::string_view mode, std::string_view map) {
-  if (*kind.mode && mode != kind.mode) return false;
-  if (*kind.ids && !id.starts_with(kind.ids) && !(*kind.more && id.starts_with(kind.more))) return false;
-  return map.starts_with(kind.map);
-}
+constexpr std::string_view kModes[] = {"All modes", "Conquest", "Rush", "Squad Rush", "Squad Deathmatch", "Onslaught"};
+constexpr const char* kGames[] = {"All games", "Bad Company 2", "Vietnam", "Bad Company 1", "Battlefield 1943", "Battlefield 2", "Battlefield 3", "Other packs"};
+constexpr std::string_view kSources[] = {"", "BC2", "NAM", "BC1", "1943", "BF2", "BF3", "PACK"};
+constexpr const char* kSizes[] = {"All sizes", "16", "32", "64", "Default"};
 
 // "Conquest - Vietnam / Hill 137": the mode and the map of a level's label.
 std::pair<std::string, std::string> Parts(const std::string& label) {
@@ -147,6 +130,22 @@ struct RotationMap {
   const char* game;
   std::string name, mode;
 };
+// The layout suffix ("16", "32", "64") of a level id, without its game mode suffix.
+std::string LayoutOf(std::string id, std::string_view mode) {
+  const bool stock = id.starts_with("MP_") || id.starts_with("NAM_") || id.starts_with("BC1_") || id.starts_with("ONS_");
+  const auto ends = [&id](std::string_view suffix) {
+    if (id.size() <= suffix.size() || id.compare(id.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+    id.resize(id.size() - suffix.size());
+    return true;
+  };
+  if (mode == "Squad Deathmatch") { if (!ends("_SDM") && stock) ends("SDM"); }
+  else if (mode == "Squad Rush") { if (!ends("_SQR")) { if (!ends("_SR") && stock) { if (!ends("SQR")) ends("SR"); } } }
+  else if (mode == "Rush") { if (!ends("_GR")) { if (!ends("_R") && stock) { if (!ends("GR")) ends("R"); } } }
+  else if (mode == "Conquest") { if (!ends("_CQ") && stock) ends("CQ"); }
+  if (id.ends_with("_16") || id.ends_with("_32") || id.ends_with("_64")) return id.substr(id.size() - 2);
+  return "";
+}
+
 RotationMap RotationEntry(const PrivateLevel& level) {
   const auto& id = level.id;
   auto [mode, name] = Parts(level.label);
@@ -277,6 +276,7 @@ void PcPages::OpenOnslaught() {
       plan_.maps = {first->id};
     }
   }
+  map_game_ = map_size_ = 0;
   map_kind_ = 5;
   map_row_ = 0;
 }
@@ -336,9 +336,11 @@ std::string PcPages::RotationName(const std::string& id) const {
   const auto level = std::ranges::find(levels, id, &PrivateLevel::id);
   if (level == levels.end()) return id;
   auto [game, name, mode] = RotationEntry(*level);
+  const auto size = LayoutOf(id, mode);
   if (mode == "Conquest") mode = "CQ";
   else if (mode == "Squad Rush") mode = "SQR";
   else if (mode == "Squad Deathmatch") mode = "SQDM";
+  if (!size.empty()) mode += " / " + size;
   return std::string(game) + " / " + name + (mode.empty() ? "" : " (" + mode + ")");
 }
 
@@ -367,9 +369,9 @@ std::vector<UiBridge::Server> PcPages::PsServers() {
 bool PcPages::CheckCapacity(int slots) {
   const bool large = slots > host::kStandardSlots;
   if (host::LargeMatches() == large) return true;
-  Question(large ? "Experimental large matches" : "Standard matches",
-           large ? "Restart the game for matches above 24 slots, then select this match again. Your dedicated server stays running."
-                 : "Restart the game for standard matches, then select this match again. Your dedicated server stays running.",
+  Question(large ? "Remastered multiplayer" : "PS Restored multiplayer",
+           large ? "Leave PS Restored compatibility mode and reopen for Remastered multiplayer?"
+                 : "PS Restored uses the original network protocol. Reopen in compatibility mode?",
            {"Restart", "Cancel"}, [this, large](int button) {
              if (!button && !host::RestartForCapacity(large))
                Note("Could not restart the game. Your server is still running.", true);
@@ -836,7 +838,7 @@ void PcPages::DrawLivePanel(const Shown& c, float x, float top, float w, const n
     float ty = y + float((team - 1) / 2) * room;
     const float end = ty + room;
     c.Fit(tx, ty, tw * 0.5f, "TEAM " + std::to_string(team), 14, team % 2 ? c.orange : c.s.Color(120, 170, 220));
-    if (size_t(team) <= s.tickets.size()) c.Fit(tx, ty, tw, std::to_string(s.tickets[size_t(team - 1)]) + (counts ? " tickets" : " points"), 14, c.white, 'r');
+    if (size_t(team) <= s.tickets.size()) c.Fit(tx, ty, tw, std::to_string(s.tickets[size_t(team - 1)]) + (counts ? " tickets" : s.mode == "Squad Deathmatch" ? " kills" : " points"), 14, c.white, 'r');
     c.s.Box(tx, ty + 19, tw, 1, c.s.Color(255, 255, 255, 60));
     ty += 23;
     int left = 0;
@@ -1210,7 +1212,8 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   if ((chosen >= 0 || key == 0) && !list.empty() && join_address_.empty()) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
     if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
-    else if (CheckCapacity(m.most)) JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
+    else if (CheckCapacity(host::kMaxSlots))
+      JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -1322,9 +1325,12 @@ void PcPages::DrawHost(const Shown& c) {
         p.enemy_health = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 500}, p.enemy_health, by);
       }
     }
-    if (const int by = value("tickets", "Tickets", std::to_string(p.tickets) + "%")) {
+    const auto deathmatches = std::ranges::count_if(p.maps, [](const auto& id) { return id.ends_with("SDM"); });
+    const char* limit = !deathmatches ? "Tickets" : deathmatches == int(p.maps.size()) ? "Kills" : "Tickets / kills";
+    if (const int by = value("tickets", limit, std::to_string(p.tickets) + "%")) {
       p.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, p.tickets, by);
     }
+    if (value("infantry_quick", "Infantry only", p.infantry_only ? "On" : "Off")) p.infantry_only = !p.infantry_only;
     if (const int by = value("weapons", "Weapons", [&] {
           for (const host::WeaponSet& ws : host::WeaponSets()) {
             if (p.weapons == ws.id) return ws.name;
@@ -1370,6 +1376,7 @@ void PcPages::DrawHost(const Shown& c) {
     };
     rule("destruction", "Destruction", p.destruction);
     rule("spotting", "Spotting while aiming", p.spotting);
+    if (value("infantry_rule", "Infantry only", p.infantry_only ? "On" : "Off")) p.infantry_only = !p.infantry_only;
     if (const int by = value("kicks", "Kick after team kills", p.kicks ? std::to_string(p.kicks) : "Game's own")) p.kicks = StepOf({0, 2, 3, 5, 10, 20}, p.kicks, by);
     y += 6;
     heading("NETWORK");
@@ -1410,53 +1417,72 @@ void PcPages::DrawHost(const Shown& c) {
   }
   p.start = std::min(p.start, host::PlayersOf(p));
 
-  // The maps, played in turn.
+  // Each map has one row for the variant that matches all three filters.
   constexpr float mx = 616, mw = kRight - mx;
+  const float half = (mw - 8) * 0.5f;
   const auto& levels = online_.private_levels();
-  if (const int by = form_.Value("kind", mx, 180, mw, "Map rotation", kKinds[map_kind_].name)) {
-    const int n = int(std::size(kKinds));
-    // Not to one that has nothing: no map pack, no Update 3.
-    for (int i = 0; i < n; ++i) {
-      map_kind_ = (map_kind_ + by + n) % n;
-      if (std::ranges::any_of(levels, [&](const PrivateLevel& level) {
-            const auto [mode, map] = Parts(level.label);
-            return Shows(kKinds[map_kind_], level.id, mode, map);
-          })) break;
-    }
-    map_row_ = 0;
-  }
-  std::vector<const PrivateLevel*> shown;
-  for (const PrivateLevel& level : levels) {
-    const auto [mode, map] = Parts(level.label);
-    if (Shows(kKinds[map_kind_], level.id, mode, map)) shown.push_back(&level);
-  }
   const bool running = server.running;
   const float maps_end = running ? 388.f : 524.f;
-  const int chosen = form_.Table("maps", mx, 218, mw - 10, maps_end - 218, int(shown.size()), map_row_, [&](int i, float rx, float ry, float rw, bool here, ImU32 ink) {
-    const PrivateLevel& level = *shown[size_t(i)];
-    const auto [game, map, mode] = RotationEntry(level);
-    const auto at = std::ranges::find(p.maps, level.id);
-    look::Tick(c.s, rx + 10, ry + 7, at != p.maps.end(), here);
-    if (at != p.maps.end()) look::Words(c.s, rx + 34, ry, 26, look::kPlate, std::to_string(at - p.maps.begin() + 1), here ? ink : c.orange, 'c', 15);
-    c.s.Box(rx + 66, ry + 5, 52, look::kPlate - 10, here ? c.dark : c.s.Color(0, 0, 0, 135));
-    look::Words(c.s, rx + 68, ry, 48, look::kPlate, game, c.white, 'c', 14);
-    look::Words(c.s, rx + 128, ry, rw - 298, look::kPlate, map, ink);
-    look::Words(c.s, rx + rw - 164, ry, 150, look::kPlate, mode, here ? ink : c.grey, 'r', 16);
-  }, true);
+  // Each installed mode and layout is independently queueable. Never substitute another
+  // size or edit the rotation merely because the user browsed a different filter.
+  const auto filter = [&](const char* id, const char* caption, float left, float width,
+                          const auto& choices, int& index) {
+    c.Fit(left + 2, 177, width - 4, caption, 14, c.orange);
+    if (const int by = form_.Value(id, left, 198, width, "", std::string(choices[index]), true, true, 34, 15)) {
+      const int count = int(std::size(choices));
+      index = (index + count + by) % count;
+      map_row_ = 0;
+      form_.ResetScroll("maps");
+    }
+  };
+  filter("mode", "GAME MODE", mx, 232, kModes, map_kind_);
+  filter("source", "SOURCE GAME", mx + 240, 210, kGames, map_game_);
+  filter("layout", "MAP LAYOUT", mx + 458, mw - 458, kSizes, map_size_);
+
+  struct Choice {
+    const PrivateLevel* level;
+    RotationMap info;
+    std::string size;
+    int rotation;
+  };
+  std::vector<Choice> rows;
+  for (const PrivateLevel& level : levels) {
+    auto info = RotationEntry(level);
+    if (map_kind_ && info.mode != kModes[map_kind_]) continue;
+    if (map_game_ && info.game != kSources[map_game_]) continue;
+    const auto size = LayoutOf(level.id, info.mode);
+    if (map_size_ && (size.empty() ? "Default" : size) != kSizes[map_size_]) continue;
+    const auto it = std::ranges::find(p.maps, level.id);
+    rows.push_back({&level, std::move(info), size, it == p.maps.end() ? -1 : int(it - p.maps.begin())});
+  }
+  const int chosen = form_.Table("maps", mx, 240, mw - 10, maps_end - 240, int(rows.size()), map_row_,
+    [&](int i, float rx, float ry, float rw, bool here, ImU32 ink) {
+      const auto& row = rows[i];
+      const bool in = row.rotation >= 0;
+      look::Tick(c.s, rx + 8, ry + 7, in, here);
+      if (row.rotation >= 0)
+        look::Words(c.s, rx + 29, ry, 27, look::kPlate, std::to_string(row.rotation + 1), here ? ink : c.orange, 'c', 14);
+      c.s.Box(rx + 62, ry + 5, 48, look::kPlate - 10, here ? c.dark : c.s.Color(0, 0, 0, 135));
+      look::Words(c.s, rx + 63, ry, 46, look::kPlate, row.info.game, c.white, 'c', 14);
+      look::Words(c.s, rx + 120, ry, rw - 328, look::kPlate, row.info.name, ink, 'l', 17);
+      look::Words(c.s, rx + rw - 202, ry, 156, look::kPlate, row.info.mode, here ? ink : c.grey, 'r', 15);
+      look::Words(c.s, rx + rw - 40, ry, 34, look::kPlate, row.size.empty() ? "-" : row.size, here ? ink : c.orange, 'c', 15);
+    }, true);
   if (chosen >= 0) {
-    const std::string& id = shown[size_t(chosen)]->id;
-    const auto coop = [](const std::string& map) { return map.starts_with("ONS_"); };
-    if (const auto at = std::ranges::find(p.maps, id); at != p.maps.end()) {
-      p.maps.erase(at);
+    const auto& row = rows[size_t(chosen)];
+    const auto& id = row.level->id;
+    if (row.rotation >= 0) {
+      p.maps.erase(p.maps.begin() + row.rotation);
     } else {
-      // Onslaught is a game of its own: it cannot take turns with the others.
-      if (!p.maps.empty() && coop(p.maps.front()) != coop(id)) p.maps.clear();
+      if (!p.maps.empty() && host::Onslaught(p) != id.starts_with("ONS_")) p.maps.clear();
       if (p.maps.size() < 32) p.maps.push_back(id);
+      else Note("The rotation already has 32 maps.", true);
     }
   }
   y = maps_end + 8;
-  if (levels.empty()) {
-    c.s.WriteWrapped(mx, 226, mw, "The maps are there when Multiplayer Update 3 is installed. The page \"Game files\" shows what is missing.", 18, c.white);
+  if (rows.empty()) {
+    c.s.WriteWrapped(mx, 254, mw, levels.empty() ? "Install Multiplayer Update 3 in Game files to add maps."
+        : "No installed maps match. Try All sizes or another game mode.", 17, c.white);
   }
   std::string turn = p.maps.empty() ? "Choose at least one map." : p.maps.size() == 1 ? "Repeat   /   " : std::to_string(p.maps.size()) + " maps   /   ";
   for (size_t i = 0; i < p.maps.size(); ++i) {
@@ -1491,10 +1517,10 @@ void PcPages::DrawHost(const Shown& c) {
   const bool ready = online_.PrivateReady();
   const bool port_good = std::atoi(port_text_.c_str()) == p.port;
   const bool can = !p.maps.empty() && port_good && !levels.empty() && (p.dedicated ? !running : ready);
-  constexpr float half = (mw - 8) * 0.5f;
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
-      if (CheckCapacity(host::PlayersOf(server.plan))) JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
+      if (CheckCapacity(host::kMaxSlots))
+        JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
     }
     if (form_.Button("stop", mx + half + 8, y, half, "Stop your server", false, 'c', 40)) {
       host::StopServer();
@@ -1507,7 +1533,7 @@ void PcPages::DrawHost(const Shown& c) {
       Note("Could not save the host settings.", true);
       return;
     }
-    if (!CheckCapacity(host::PlayersOf(p))) return;
+    if (!p.dedicated && !CheckCapacity(host::kMaxSlots)) return;
     if (p.where == host::Where::kThisPc) {
       StartHosting(false);
     } else {
@@ -1882,7 +1908,7 @@ void PcPages::DrawAdmin(const Shown& c) {
       admin_.skill = std::clamp(admin_.skill + by, 0, 3);
       Tell("skill " + std::to_string(admin_.skill));
     }
-    if (const int by = value("tickets", "Tickets, next round", std::to_string(admin_.tickets) + "%", admin_.tickets > 25, admin_.tickets < 1000)) {
+    if (const int by = value("tickets", count && at >= 0 && maps[(at + 1) % count].ends_with("SDM") ? "Kills, next round" : "Tickets, next round", std::to_string(admin_.tickets) + "%", admin_.tickets > 25, admin_.tickets < 1000)) {
       admin_.tickets = StepOf({25, 50, 75, 100, 125, 150, 200, 300, 400, 500, 1000}, admin_.tickets, by);
       Tell("tickets " + std::to_string(admin_.tickets));
     }

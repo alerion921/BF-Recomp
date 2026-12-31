@@ -57,7 +57,7 @@ std::string Clean(std::string_view text, size_t most) {
 
 std::string MapOf(std::string text) {
   for (char& c : text) c = c == ' ' ? '_' : char(std::toupper(static_cast<unsigned char>(c)));
-  return Clean(text, 31);
+  return Clean(text, 32);
 }
 
 bool SameText(std::string_view a, std::string_view b) {
@@ -94,6 +94,7 @@ bool ReadBeacon(std::string_view text, Match& m) {
     }
     if (more.starts_with("sky=")) m.sky = Clean(more.substr(4), 12);
     if (more == "on=1") m.online = true;
+    if (more == "lg=1") m.large = true;
     if (more.starts_with("hz=")) m.rate = RateOf(more.substr(3));
     if (more.starts_with("w=")) m.weapons = Clean(more.substr(2), 10);
     if (more.starts_with("wc=")) m.weapon_contents = Clean(more.substr(3), 16);
@@ -173,6 +174,7 @@ void AskBeacons(std::vector<Match>& list) {
     }
     m.listed = same->listed;
     m.online = m.online || same->online;
+    m.large = m.large || same->large;
     if (!m.rate) m.rate = same->rate;
     if (m.weapons.empty()) m.weapons = same->weapons, m.weapon_contents = same->weapon_contents;
     m.mode = same->mode;

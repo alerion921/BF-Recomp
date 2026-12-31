@@ -35,6 +35,7 @@ struct Plan {
   int kicks = 0;                   // team kills until a kick, 0: the game's
   int bots = 8;                    // computer players fill each side up to so many, 0: none; not in Onslaught
   int bot_skill = 1;               // easy, normal, hard, expert
+  bool infantry_only = false;      // no vehicles: nobody enters one, bots stay on foot
 };
 
 // The light that a match has for everybody with this program: the game itself has no setting for the time of day.

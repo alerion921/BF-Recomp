@@ -1400,8 +1400,9 @@ struct Builder {
       const auto rule = [](int v) { return v == 1 ? "ON" : v == 2 ? "OFF" : "DEFAULT"; };
       out.Line({"rules", "HARDCORE", hardcore, "FRIENDLY FIRE", friendly,
                 "DESTRUCTION", rule(bridge.host_destruction.load()), "AIM SPOTTING", rule(bridge.host_spotting.load()),
-                "TICKETS", std::to_string(h.tickets.load()) + "%", "XP RATE", std::to_string(h.xp_percent.load()) + "%",
-                "MAX PLAYERS", std::to_string(h.players.load()), "UNLOCK ALL", rule(h.unlock_rule.load())});
+                Mode() == "@MP_LOADING_GAME_MODE_TDM" ? "KILLS" : "TICKETS", std::to_string(h.tickets.load()) + "%", "XP RATE", std::to_string(h.xp_percent.load()) + "%",
+                "MAX PLAYERS", std::to_string(h.players.load()), "UNLOCK ALL", rule(h.unlock_rule.load()),
+                "INFANTRY ONLY", h.infantry_only.load() ? "ON" : "OFF"});
     } else {
       out.Line({"rules", "HARDCORE", hardcore, "FRIENDLY FIRE", friendly, "RANKED", ranked,
                 "GAME MODE", Mode(), "KILL CAM", setting("killCam"), "DESTRUCTION", setting("isDestructionEnabled"),

@@ -186,6 +186,7 @@ function parseBeacon(tag, buf) {
     ...(count >= 0 && count <= Math.min(64, +rest[1]) ? { bots: count } : {}),
     locked: rest.slice(numbers ? 2 : 0).includes('lock') || (!numbers && rest[0] === '1'),
     hardcore: rest.includes('hardcore'),
+    large: tag === 'BBC2' && rest.includes('lg=1'),
   };
 }
 
@@ -295,7 +296,7 @@ async function browse(id, master, opts = {}) {
   for (const m of listed) {
     const key = `${m.address}:${m.port}`;
     const a = servers.get(key);
-    if (a) servers.set(key, { ...m, ...a, max: a.max || m.max, locked: a.locked || m.locked, hardcore: a.hardcore || m.hardcore, internet: true });
+    if (a) servers.set(key, { ...m, ...a, max: a.max || m.max, locked: a.locked || m.locked, hardcore: a.hardcore || m.hardcore, large: a.large || m.large, internet: true });
     else servers.set(key, { ...m, ping: null, lan: false, internet: true });
   }
   const list = [...servers.values()];
@@ -319,9 +320,10 @@ function joinArgs(id, s) {
     // recognized map id to the renderer, never arbitrary server text.
     const map = String(s.map || '').trim().toUpperCase().replace(/\s+/g, '_');
     const slots = Number(s.max);
+    const large = s.large === true || (Number.isInteger(slots) && slots > 24 && slots <= 64);
     return [`--online_join=${address}:${port}`,
-      ...(Number.isInteger(slots) && slots > 24 && slots <= 64 && !/^ONS_/.test(map)
-        ? [`--online_max_players=${slots}`] : []),
+      ...(large && !/^ONS_/.test(map)
+        ? [`--online_max_players=${Number.isInteger(slots) && slots > 24 ? slots : 64}`] : []),
       ...(bc2Map(map) ? [`--online_join_map=${map}`] : []),
       ...(/^ONS_/.test(map) ? ['--online_join_onslaught=true'] : [])];
   }

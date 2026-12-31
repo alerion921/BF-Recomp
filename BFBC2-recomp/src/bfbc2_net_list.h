@@ -22,6 +22,7 @@ struct Match {
   int rate = 0;                                     // its own steps a second, 0: the game's
   bool lan = false, online = false;                 // in the own network; and for everybody on the internet
   bool listed = false;                              // on the master server's list
+  bool large = false;                               // boots the 64-slot layout
   std::string added;                                // as the player typed it: "1.2.3.4", "play.example.com:19567"
   int bots = -1;  // Older hosts only report human connections.
   std::string Population() const {
