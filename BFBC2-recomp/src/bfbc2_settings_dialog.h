@@ -7,6 +7,9 @@
 
 #include <rex/ui/ui_system.h>
 #include <string_view>
+#ifdef _WIN32
+#include "bfbc2_discord.h"
+#endif
 #include "bfbc2_fps_view.h"
 #include "bfbc2_online.h"
 #include "bfbc2_options_screen.h"
@@ -95,6 +98,9 @@ class RuntimeSettingsDialog final : public rex::ui::DialogBase {
   PageView pages_;
   PcPages pc_{online_};
   FpsView fps_;
+#ifdef _WIN32
+  discord::Presence presence_;
+#endif
   double report_key_at_ = -10;
   // A menu has closed and the key that did it is still down: the game does not get it.
   void HoldClosingKey();

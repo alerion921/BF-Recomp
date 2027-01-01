@@ -197,7 +197,7 @@ set(BFBC2_RECOMP_SOURCES
     src/main.cpp
 )
 if(WIN32)
-    list(APPEND BFBC2_RECOMP_SOURCES src/bfbc2_host_diagnostics.cpp)
+    list(APPEND BFBC2_RECOMP_SOURCES src/bfbc2_host_diagnostics.cpp src/bfbc2_discord.cpp)
 endif()
 
 if(WIN32)
@@ -408,6 +408,9 @@ target_include_directories(bfbc2_normal_menu_gate_test PRIVATE src)
 
 add_executable(bfbc2_game_tips_test EXCLUDE_FROM_ALL tests/bfbc2_game_tips_test.cpp)
 target_include_directories(bfbc2_game_tips_test PRIVATE src)
+
+add_executable(bfbc2_discord_test EXCLUDE_FROM_ALL tests/bfbc2_discord_test.cpp)
+target_include_directories(bfbc2_discord_test PRIVATE src)
 
 add_executable(bfbc2_match_hud_test EXCLUDE_FROM_ALL tests/bfbc2_match_hud_test.cpp)
 target_include_directories(bfbc2_match_hud_test PRIVATE src)

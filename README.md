@@ -70,6 +70,7 @@ This unofficial project uses ReXGlue to recompile the game on your PC from your 
 | --- | --- |
 | Controls | Rebind menus, infantry, ground vehicles, helicopters and UAVs. Tune aiming, gunner and vehicle sensitivity separately, and choose hold or toggle for aim and crouch. |
 | Menus and HUD | Use mouse-driven menus, a redesigned map and scoreboard, red text for dead players, and mode-specific tips. Change team colors, icon and prompt sizes, crosshairs and hit markers. |
+| Discord Rich Presence | Show your menu, campaign or match activity, mode, map and elapsed time in the Discord desktop app. On by default. Turn it off under **Options > Gameplay > Start and online** without restarting. No player names, server names or addresses are shared. |
 | Display and camera | Use ultrawide displays, windowed or fullscreen mode, unlocked frame rates, separate menu and match limits, V-Sync and an FPS display. Adjust infantry and vehicle FOV, head bob and camera shake. |
 | Graphics | Tune render scale, shadows, ambient occlusion, textures, sharpening, film grain, blur and weather. Choose SMAA, FXAA or DLAA. DLSS, FSR upscaling and FSR 3.1 frame generation are experimental and depend on hardware support. |
 

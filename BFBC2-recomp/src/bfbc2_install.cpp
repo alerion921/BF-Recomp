@@ -3,6 +3,7 @@
 // Xbox 360 package reader follows the public format description (Free60) as BF1943 Reborn's game_install.cpp does:
 // the file table, each file's chain of blocks through the hash tables, every block checked against its SHA1.
 #include "bfbc2_install.h"
+#include "bfbc2_json.h"
 #include "bfbc2_map_packs.h"
 
 #include <algorithm>
@@ -667,14 +668,6 @@ std::string JsonText(const std::string& json, std::string_view key) {
     out += json[i];
   }
   return out;
-}
-std::string JsonQuote(std::string_view text) {
-  std::string out = "\"";
-  for (char c : text) {
-    if (c == '"' || c == '\\') out += '\\';
-    if (static_cast<unsigned char>(c) >= 0x20) out += c;
-  }
-  return out + "\"";
 }
 
 struct PackLook {
