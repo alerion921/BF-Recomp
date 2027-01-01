@@ -5,6 +5,7 @@
 #include <limits>
 #include <optional>
 #include <queue>
+#include <utility>
 #include <vector>
 
 #include "bfbc2_bot_ladders.h"
@@ -37,6 +38,14 @@ inline bool AtStep(Vec at, Vec step) {
   return std::hypot(at.x - step.x, at.z - step.z) < .23f && std::abs(at.y - step.y) < .65f;
 }
 
+inline bool NearLeg(Vec p, Vec from, Vec to, float radius) {
+  const float dx = to.x - from.x, dz = to.z - from.z, length2 = dx * dx + dz * dz;
+  const float x = p.x - from.x, z = p.z - from.z;
+  const float t = length2 > 0 ? std::clamp((x * dx + z * dz) / length2, 0.f, 1.f) : 0.f;
+  const float sx = x - dx * t, sz = z - dz * t;
+  return std::abs(p.y - (from.y + t * (to.y - from.y))) <= 1.2f && sx * sx + sz * sz < radius * radius;
+}
+
 // Unlike a waypoint timer, this survives replanning and local detours.
 // Two excursions and returns distinguish pacing from a single U-turn.
 struct FootTrail {
@@ -51,7 +60,7 @@ struct FootTrail {
       const Vec prev = points.back();
       const float distance = std::hypot(prev.x - at.x, prev.z - at.z);
       if (distance > 3 || std::abs(prev.y - at.y) > 1) points.clear();
-      else if (distance < .6f) return false;
+      else if (distance < .45f) return false;
     }
     moved = now;
     if (points.size() == 48) points.erase(points.begin());
@@ -62,8 +71,8 @@ struct FootTrail {
       const Vec p = points[i];
       if (std::abs(p.y - at.y) > 1.2f) break;
       const float d = std::hypot(p.x - at.x, p.z - at.z);
-      if (d >= 1.6f) away = true;
-      if (!away || d > .8f) continue;
+      if (d >= 1.15f) away = true;
+      if (!away || d > .6f) continue;
       away = false;
       if (++returns == 2) {
         first = i;
@@ -78,14 +87,8 @@ struct FootTrail {
   // cross the doorway even when its destination is well outside.
   bool Crosses(Vec from, Vec to, float radius = 1.25f) const {
     if (!until) return false;
-    const float dx = to.x - from.x, dz = to.z - from.z, length2 = dx * dx + dz * dz;
-    for (size_t i = first; i < points.size(); ++i) {
-      const float x = points[i].x - from.x, z = points[i].z - from.z;
-      const float t = length2 > 0 ? std::clamp((x * dx + z * dz) / length2, 0.f, 1.f) : 0.f;
-      if (std::abs(points[i].y - (from.y + t * (to.y - from.y))) > 1.2f) continue;
-      const float sx = x - dx * t, sz = z - dz * t;
-      if (sx * sx + sz * sz < radius * radius) return true;
-    }
+    for (size_t i = first; i < points.size(); ++i)
+      if (NearLeg(points[i], from, to, radius)) return true;
     return false;
   }
 
@@ -178,16 +181,36 @@ struct Detour {
   std::vector<Vec> path;
   std::optional<Vec> continuation;
   std::vector<Vec> trail;
+  std::vector<Vec> passed;
   size_t checked = 0;
+  float spacing = kStep;
 
-  void Begin(Vec from, Vec to) {
+  void Begin(Vec from, Vec to, bool fine = false, std::vector<Vec> previous = {}) {
     *this = {};
     origin = from;
     target = to;
+    passed = std::move(previous);
+    spacing = fine ? kStep * .5f : kStep;
     cells.resize(kWidth * kWidth);
     constexpr int center = kWidth * kWidth / 2;
     cells[center] = {from, center, 0};
     open.push({center, 0});
+  }
+
+  // A wall can extend beyond the local grid. Advance the search window
+  // from actual footsteps, keeping the original destination and side.
+  bool Extend(Vec at) {
+    if (connected || path.empty() || passed.size() >= 4 ||
+        std::hypot(at.x - origin.x, at.z - origin.z) < 1.75f) return false;
+    passed.push_back(origin);
+    Begin(at, target, false, std::move(passed));
+    return true;
+  }
+
+  bool DoublesBack(Vec from, Vec to) const {
+    for (Vec p : passed)
+      if (NearLeg(p, from, to, 1.25f)) return true;
+    return false;
   }
 
   // The checked stretch beyond a doorway is part of this detour. Only
@@ -238,9 +261,9 @@ struct Detour {
           const int next = index + dx + dz * kWidth;
           Cell& cell = cells[next];
           if (cell.parent >= 0) continue;
-          Vec at{origin.x + (x + dx - kRadius) * kStep, here.at.y, origin.z + (z + dz - kRadius) * kStep};
-          if (!step(here.at, at)) continue;
-          const float cost = here.cost + (dx && dz ? 1.4142f : 1.f) * kStep * preference(at) + std::abs(at.y - here.at.y);
+          Vec at{origin.x + (x + dx - kRadius) * spacing, here.at.y, origin.z + (z + dz - kRadius) * spacing};
+          if (DoublesBack(here.at, at) || !step(here.at, at)) continue;
+          const float cost = here.cost + (dx && dz ? 1.4142f : 1.f) * spacing * preference(at) + std::abs(at.y - here.at.y);
           cell = {at, index, cost};
           const float left = std::hypot(at.x - target.x, at.z - target.z) + std::abs(at.y - target.y);
           open.push({next, escaping ? cost : cost + 1.4f * left});

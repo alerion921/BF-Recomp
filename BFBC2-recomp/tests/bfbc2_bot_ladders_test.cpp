@@ -157,6 +157,14 @@ static void CheckTraffic() {
   assert(open > 15 && CruiseSpeed(true, false, 0, 0, 0, 150) > 11);
   assert(CruiseSpeed(false, false, 0, 1.5f, 8, 150) < open / 2);
   assert(CruiseSpeed(false, true, 0, 0, 0, 150) < open);
+  assert(!ApproachesGoal(100, 3.1f - .65f, 9));
+  assert(!ApproachesGoal(10, 1.4f, 9));
+  assert(ApproachesGoal(100, 1.4f, 9));
+  assert(InPivotSweep(tank, car, -6, 0));
+  assert(!InPivotSweep(tank, car, -6, 6));
+  assert(TankExit(.2f, 1, [](float angle) { return angle < -3; }) < -3);
+  assert(TankExit(-2.4f, 1, [](float) { return true; }) == -2.4f);
+  assert(!TankExit(.2f, 1, [](float) { return false; }));
 }
 
 static void CheckDetour() {
@@ -201,6 +209,9 @@ static void CheckDetour() {
 }
 
 static void CheckRoomEscape() {
+  FootTrail shortLaps;
+  for (int i = 0; i < 5; ++i)
+    assert(shortLaps.Record({i % 2 ? 1.25f : 0.f, 0, 0}, i + 1) == (i == 4));
   FootTrail trail;
   double now = 0;
   // Enter from the west, then pace between the two ends of the room.
@@ -246,6 +257,37 @@ static void CheckRoomEscape() {
   assert(!trail.Reenters(outside, inside));
 }
 
+static void CheckLongWall() {
+  // A single lane leads along the wall, then turns beyond the first grid.
+  const auto floor = [](Vec, Vec& p) {
+    return (p.x == 0 && p.z >= 0 && p.z <= 16) || (p.z == 16 && p.x >= 0 && p.x <= 3);
+  };
+  const auto reached = [](Vec p) { return p.x == 3 && p.z == 16; };
+  const auto normal = [](Vec) { return 1.f; };
+  const auto along = [](Vec p) { return p.z; };
+  Detour route;
+  route.Begin({}, {3, 0, 0});
+  while (!route.open.empty()) route.Advance(floor, reached, along, normal);
+  assert(!route.connected && !route.path.empty());
+  const Vec corner = route.path.back();
+  const bool extended = route.Extend(corner);
+  assert(extended && route.DoublesBack(corner, {0, 0, -5}));
+  assert(!route.DoublesBack({0, 3, 5}, {0, 3, -5}));
+  while (!route.open.empty()) route.Advance(floor, reached, along, normal);
+  assert(route.connected && reached(route.path.back()) && !route.Extend(route.path.back()));
+
+  // The only opening in the jamb lies between coarse samples.
+  const auto doorway = [](Vec, Vec& p) {
+    return p.x >= 0 && p.x <= 2 && std::abs(p.z) <= .5f && (p.x != 1 || p.z == .25f);
+  };
+  const auto through = [](Vec p) { return p.x == 2; };
+  for (bool fine : {false, true}) {
+    route.Begin({}, {2, 0, 0}, fine);
+    while (!route.open.empty()) route.Advance(doorway, through, along, normal);
+    assert(route.connected == fine);
+  }
+}
+
 int main(int argc, char** argv) {
   CheckFenceRoute();
   CheckCrossingWaypoints();
@@ -253,6 +295,7 @@ int main(int argc, char** argv) {
   CheckTraffic();
   CheckDetour();
   CheckRoomEscape();
+  CheckLongWall();
   Crossing c{{{0, 0, 0}, 0, 1, 3.6f}};
   assert(!c.Measure([](Vec&, float, float) { return false; }));
   assert(c.Measure([](Vec& p, float, float) {

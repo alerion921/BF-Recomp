@@ -13,6 +13,30 @@ inline Hull Footprint(bool tank) {
   return tank ? Hull{3.8f, 1.85f} : Hull{2.6f, 1.2f};
 }
 
+// A clear lane alone is not a route. In particular, steering toward a
+// clamped angle with the objective behind us can keep selecting straight ahead.
+inline bool ApproachesGoal(float remaining, float angle, float range) {
+  return 2.f * remaining * std::cos(angle) > range;
+}
+
+template<class Clear>
+float TankExit(float toward, float side, Clear clear) {
+  if (std::abs(toward) > 1.f && clear(toward)) return toward;
+  for (float angle : {1.2f, 1.65f, 2.3f, 3.1f}) {
+    for (float sign : {side, -side})
+      if (clear(sign * angle)) return sign * angle;
+  }
+  return 0;
+}
+
+// Project the centre onto the other hull. During a pivot even a vehicle
+// beside or behind the driver can be hit by a swinging corner.
+inline bool InPivotSweep(Hull self, Hull other, float along, float side) {
+  const float x = std::max(0.f, std::abs(along) - other.length);
+  const float z = std::max(0.f, std::abs(side) - other.width);
+  return std::hypot(x, z) < std::hypot(self.length, self.width) + .35f;
+}
+
 inline float BrakingSpeed(float distance, float endSpeed = 0) {
   return std::sqrt(endSpeed * endSpeed + 10.f * std::max(0.f, distance));
 }

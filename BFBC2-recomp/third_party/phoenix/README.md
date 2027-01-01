@@ -18,4 +18,11 @@ diversions are per driver, not closures written to the map.
 
 Infantry keep a short, per-soldier trail across route changes. After two returns to the same patch they try to
 retrace the way in, checking each step again. If that fails, they search in all directions and avoid rejoining
-the loop for 12 seconds. This does not close the doorway for other bots or teach a retreat as a shortcut.
+the loop for 12 seconds after leaving. A failed search with no usable steps retries at 25 cm spacing. Along a
+long wall the soldier can advance the search window up to four times without losing the destination or routing
+back through earlier wall contacts. These exclusions are local to the detour, not shared map closures.
+
+Healthy tank drivers stay aboard in stalled traffic or when routing fails. They check behind, back up if possible,
+turn the hull toward a clear lane and pull out before replanning. Local driving rejects lanes that end farther
+from the objective. Ground drivers wait between Rush sectors and defend a flag rather than chasing into an enemy
+base when all flags are held. These are routing precautions, not a test against the game's combat-area polygons.
