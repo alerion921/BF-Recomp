@@ -24,7 +24,7 @@ void nav_set_probe_range(float top, float bottom) { if (top > bottom + 10) { g_p
 #define CHEST_HEIGHT     1.4f
 #define NAV_FILE_MAGIC   0x3556414e  // "NAV5" (NAV4 + water flags, fence crossings, top 2 + bottom 4 surfaces)
 #define NAV_FILE_MAGIC4  0x3456414e  // "NAV4" (still loads: no fences / water)
-#define FENCE_COST       8.0f        // m of walking a shot fence is worth: a short detour still wins, a yard does not
+#define FENCE_COST       30.0f       // prefer walking around a fence to relying on destruction
 #define WATER_COST_MUL   12.0f       // swimming (1.5.2: 4 sent Valparaiso's defenders across the bay - they could not climb out)
 #define L                NAV_LAYERS
 
@@ -198,6 +198,8 @@ static NavRayFn g_rayNoTerrain;   // same ray ignoring terrain: tells terrain hi
 void nav_set_terrain_test(NavRayFn rayIgnoringTerrain) { g_rayNoTerrain = rayIgnoringTerrain; }
 static NavHitClassFn g_classify;
 void nav_set_hit_classifier(NavHitClassFn fn) { g_classify = fn; }
+static NavFenceFilterFn g_fenceFilter;
+void nav_set_fence_filter(NavFenceFilterFn fn) { g_fenceFilter = fn; }
 
 // A cell with more walkable surfaces than layers (a bridge over a road over a basement) keeps the top 2 and the
 // bottom L-2: the deck you walk on and the ground under it matter more than the middle storeys. Water ends the probe:
@@ -616,12 +618,14 @@ static int straight_walkable(const NavGrid *g, int a, int b)
         int prevNode = node;
         node = step_node(g, node, d);
         if (node < 0 || (g_pathMask && !g_pathMask[node])) return 0;
+        if (!g_pathMask && !(d & 1) && (g->fences[prevNode] & (1 << (d + 1)))) return 0;
         if (g_pathMask && nav_link_bad(g, prevNode, node, d)) return 0;   // 1.6.6: no short cut over a kerb or divider
         if (g_pathMask && g_pathMask[node] == 5 && node != b) return 0;   // no short cut past a tree trunk
         if (keepHuman && g_pathMask[node] != 6 && node != b) return 0;
         if (keepRoad && g_pathMask[node] != 1 && g_pathMask[node] != 6 && g_pathMask[node] != 7 && node != b) return 0;
         if (nearRoad && g_pathMask[node] != 1 && g_pathMask[node] != 6 && g_pathMask[node] != 7 && ++offRoad > 3) return 0;
         if (!g_pathMask && TREE_DIST(g) && TREE_DIST(g)[node] <= TREE_NEAR_DM && node != b) return 0;
+        if (!g_pathMask && DANGER(g) && DANGER(g)[node] && node != b) return 0;
         x += mx;
         z += mz;
     }
@@ -851,6 +855,22 @@ static int link_between(const NavGrid *g, int a, int b)
 {
     for (int k = 0; k < g_linkCount; k++) if (g_links[k].g == g && g_links[k].from == a && g_links[k].to == b) return k;
     return -1;
+}
+
+// Keep both endpoints of a fence or offset door, including on the first leg.
+// The follower needs the exact crossing, not a point somewhere beyond it.
+static int shortcut_limit(const NavGrid *g, const int *nodes, int anchor, int limit)
+{
+    for (int j = anchor < 0 ? 0 : anchor; j < limit; ++j) {
+        int a = nodes[j], b = nodes[j+1];
+        if (j > anchor && link_between(g, a, b) >= 0) return j;
+        if (g_pathMask || !g->fences[a]) continue;
+        int dx = (b/L)%g->w - (a/L)%g->w, dz = (b/L)/g->w - (a/L)/g->w;
+        for (int d = 0; d < 8; d += 2)
+            if (dx == kDir[d][0] && dz == kDir[d][1] && (g->fences[a] & (3 << d)))
+                return j == anchor ? j+1 : j;
+    }
+    return limit;
 }
 const char *nav_last_error(void) { return g_lastError; }
 
@@ -1650,7 +1670,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
                 if (hn < heapCap) heap_push(heap, &hn, cost + heur * hw, nb);
             }
         }
-        for (int d = 0; d < 8; d += 2) {   // knifeable fences (even bits): crossable at a price (AltBotMod V8: vehicles drive through)
+        for (int d = 0; d < 8 && !g_pathMask; d += 2) {   // infantry fence crossings (even bits)
             if (!(g->fences[cur] & (1 << d))) continue;
             int c=cur/L,l=cur%L,nx=c%g->w+kDir[d][0],nz=c/g->w+kDir[d][1];
             if(nx<0 || nz<0 || nx>=g->w || nz>=g->h)continue;
@@ -1658,8 +1678,8 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             int nl = neighbour_layer(g, c, l, nc, 0);
             if (nl < 0) continue;
             int nb = nc * L + nl;
-            if (g_pathMask && !g_pathMask[nb]) continue;
-            float cost = gs[cur] + g->cell + (g_pathMask ? 2.0f : FENCE_COST);
+            if (g_fenceFilter && !g_fenceFilter(cur, nb)) continue;
+            float cost = gs[cur] + g->cell + FENCE_COST;
             if (CLOSED(nb)) continue;
             if (!SEEN(nb) || cost < gs[nb]) {
                 gs[nb] = cost;
@@ -1731,20 +1751,19 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
         while (anchor < len - 1 && count < maxPts) {
             int next = anchor + 1, limit = len - 1, link = -1;
             if (anchor >= 0) link = link_between(g, nodes[anchor], nodes[anchor + 1]);
-            if (link < 0)   // the next link start is as far as a straight run may go
-                for (int j = anchor + 1; j < len - 1; j++) if (link_between(g, nodes[j], nodes[j + 1]) >= 0) { limit = j; break; }
+            if (link < 0) limit = shortcut_limit(g, nodes, anchor, limit);
             if (link < 0)
                 for (int j = limit; j > next; j--) {
                     if (j - anchor > (g_pathMask && !g_longLegs ? 32 : g_longLegs ? 250 : 64)) continue;
                     // (from where it stands too: rays along a hillside are clear however steep it is)
-                    if ((anchor >= 0 || !g_pathMask) && !straight_walkable(g, nodes[anchor >= 0 ? anchor : 0], nodes[j])) continue;
+                    if ((anchor >= 0 || !g_longLegs) && !straight_walkable(g, nodes[anchor >= 0 ? anchor : 0], nodes[j])) continue;
                     float to[3];
                     node_pos(g, nodes[j], to);
                     if (ray && !nav_segment_clear(ray, from, to)) continue;
                     next = j;
                     break;
                 }
-            if (link < 0 && next == anchor + 1 && anchor >= 0 && count < maxPts - 1) {   // through a doorway: via its gap
+            if (!g_pathMask && link < 0 && next == anchor + 1 && anchor >= 0 && count < maxPts - 1) {   // through a doorway: via its gap
                 int a = nodes[anchor], b = nodes[next], ca = a / L, cb = b / L;
                 int ddx = cb % g->w - ca % g->w, ddz = cb / g->w - ca / g->w, dd = -1;
                 for (int k = 0; k < 8; k += 2) if (kDir[k][0] == ddx && kDir[k][1] == ddz) dd = k;
@@ -1765,7 +1784,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             }
             // A valid infantry grid edge is not proof that an armored hull
             // fits through it. Never output an unchecked adjacent fallback.
-            if(g_pathMask && ray){
+            if(g_pathMask && ray && next==anchor+1){
                 float to[3];node_pos(g,nodes[next],to);
                 if(!nav_segment_clear(ray,from,to)){
                     float progress=hypotf(from[0]-sx,from[2]-sz);

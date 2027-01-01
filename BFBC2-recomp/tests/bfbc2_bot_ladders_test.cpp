@@ -1,13 +1,211 @@
 // Standalone test. Link third_party/phoenix/nav.c as C. Optionally supply
 // a surveyed BF2_SHARQI_PENINSULA .nav to exercise real pool geometry.
 #include "../src/bfbc2_bot_ladders.h"
+#include "../src/bfbc2_bot_detour.h"
+#include "../src/bfbc2_bot_traffic.h"
 #include "../src/bfbc2_capacity.h"
 #include <cassert>
 #include <cstdio>
 
 using namespace bfbc2::bot_navigation;
 
+static void CheckFenceRoute() {
+  assert(FenceResponse(true, true, false, true, false) == FenceAction::kMelee);
+  assert(FenceResponse(true, true, false, true, true) == FenceAction::kFire);
+  assert(FenceResponse(true, false, true, true, true) == FenceAction::kMelee);
+  assert(FenceResponse(true, false, false, true, false) == FenceAction::kAvoid);
+  assert(FenceResponse(true, true, true, false, true) == FenceAction::kAvoid);
+  assert(FenceResponse(false, true, true, true, true) == FenceAction::kAvoid);
+  // The front row has a fence. The back row is a longer, open detour.
+  NavGrid* grid = nav_create("fence", 0, 0, 6, 6, 3);
+  assert(grid);
+  constexpr int a = 0, b = NAV_LAYERS, c = 2 * NAV_LAYERS, d = 3 * NAV_LAYERS;
+  for (int node : {a, b, c, d}) grid->flags[node] = NAV_WALKABLE;
+  grid->edges[a] = grid->edges[b] = 1 << 2;
+  grid->edges[c] = (1 << 6) | (1 << 0);
+  grid->edges[d] = (1 << 6) | (1 << 4);
+  grid->fences[a] = 1 << 1;
+  grid->fences[b] = 1 << 5;
+  assert(!MarkedFence(*grid, a, b));  // offset doorway
+  grid->fences[a] = 1 << 0;
+  assert(!MarkedFence(*grid, a, b));  // no matching return crossing
+  grid->fences[b] = 1 << 4;
+  assert(MarkedFence(*grid, a, b) && MarkedFence(*grid, b, a));
+  grid->flags[b + 1] = NAV_WALKABLE;
+  grid->height[b + 1] = 4;
+  grid->fences[b + 1] = 1 << 4;
+  assert(!MarkedFence(*grid, a, b + 1));  // wrong floor
+  assert(!MarkedFence(*grid, a, d));
+
+  const auto wall = [](const float* from, const float* to, float*, float*) -> int {
+    return (from[0] < 3) != (to[0] < 3) && std::min(from[2], to[2]) < 3;
+  };
+  unsigned char danger[4 * NAV_LAYERS]{};
+  danger[c] = danger[d] = 255;
+  for (int owner : {-1, 0}) {
+    nav_set_path_owner(owner);
+    // Prefer the short walk. When that route is costly, use the crossing
+    // unless a live failure or server rule vetoes it.
+    for (int scenario : {0, 1, 2}) {
+      if (scenario > 0) nav_set_danger(grid, danger);
+      if (scenario == 2) nav_set_fence_filter([](int, int) { return 0; });
+      float points[3 * 8];
+      int n = 0;
+      for (int i = 0; i < 100; ++i) {
+        n = nav_find_path(grid, wall, 1.5f, 0, 1.5f, 4.5f, 0, 1.5f, points, 8);
+        if (!nav_last_deferred()) break;
+        nav_process_paths(2);
+      }
+      assert(n > 0 && points[3 * n - 3] == 4.5f && points[3 * n - 1] == 1.5f);
+      bool went_around = false;
+      for (int i = 0; i < n; ++i) went_around |= points[3 * i + 2] > 3;
+      assert(went_around == (scenario != 1));
+      nav_set_fence_filter(nullptr);
+      nav_set_danger(nullptr, nullptr);
+    }
+  }
+  nav_free(grid);
+}
+
+static void CheckCrossingWaypoints() {
+  // Even with clear rays right now, smoothing must retain the actual
+  // approach and landing of a crossing in the middle of a straight route.
+  NavGrid* grid = nav_create("crossing", 0, 0, 12, 3, 3);
+  assert(grid && grid->w == 4);
+  for (int i = 0; i < 4; ++i) {
+    const int node = i * NAV_LAYERS;
+    grid->flags[node] = NAV_WALKABLE;
+    grid->edges[node] = 1 << (i % 2 ? 4 : 0);
+  }
+  constexpr int a = NAV_LAYERS, b = 2 * NAV_LAYERS;
+  const float start[]{1.5f, 0, 1.5f}, end[]{10.5f, 0, 1.5f};
+  float points[24];
+  const auto plan = [&](int owner, NavRayFn ray) {
+    nav_set_path_owner(owner);
+    for (int i = 0; i < 100; ++i) {
+      const int n = nav_find_path(grid, ray, start[0], start[1], start[2], end[0], end[1], end[2], points, 8);
+      if (!nav_last_deferred()) return n;
+      nav_process_paths(2);
+    }
+    return -1;
+  };
+  grid->fences[a] = 1;
+  grid->fences[b] = 1 << 4;
+  for (int owner : {-1, 1}) {
+    assert(plan(owner, nullptr) == 3);
+    assert(points[0] == 4.5f && points[3] == 7.5f && points[6] == 10.5f);
+  }
+  grid->edges[a] |= 1;
+  grid->edges[b] |= 1 << 4;
+  grid->fences[a] = 1 << 1;
+  grid->fences[b] = 1 << 5;
+  nav_set_fence_filter([](int, int) { return 0; });
+  assert(!nav_direct_route(grid, nullptr, start, end));
+  for (int owner : {-1, 1}) {
+    assert(plan(owner, [](const float* from, const float* to, float*, float*) -> int {
+      return (from[0] < 6) != (to[0] < 6) && std::abs(from[2] - 1.5f) < .25f;
+    }) == 4);
+    assert(points[0] == 4.5f && points[3] == 6.f && std::abs(points[5] - 1.5f) == .5f && points[6] == 7.5f);
+  }
+  nav_set_fence_filter(nullptr);
+
+  // A parked driver's first few metres are not a collision-free bubble.
+  grid->fences[a] = grid->fences[b] = 0;
+  unsigned char drive[4 * NAV_LAYERS]{};
+  for (int i = 0; i < 4; ++i) drive[i * NAV_LAYERS] = 1;
+  nav_set_path_mask(drive);
+  for (int owner : {-1, 64}) {
+    assert(plan(owner, [](const float* from, const float* to, float*, float*) -> int {
+      return (from[0] < 5.5f) != (to[0] < 5.5f);
+    }) == 0);
+  }
+  nav_set_path_mask(nullptr);
+  nav_set_path_owner(-1);
+  nav_free(grid);
+}
+
+static void CheckApproach() {
+  // Walk west through the door before turning north and then east again.
+  std::vector<ApproachNode> nodes{
+      {{0, 0, 0}, 0, 0, 1}, {{-.6f, 0, 0}, -1, 0, 2}, {{-1.2f, 0, 0}, -2, 0, 3},
+      {{-1.2f, 0, .6f}, -2, 1, 4}, {{-.6f, 0, .6f}, -1, 1, -1}};
+  const auto clear = [](Vec, Vec) { return true; };
+  assert(FollowApproach(nodes, 0, {}, clear) == 2);
+  assert(FollowApproach(nodes, 0, {}, [](Vec, Vec) { return false; }) == 1);
+  assert(FollowApproach(nodes, 2, {-.6f, 0, .35f}, clear) == 2);
+  assert(FollowApproach(nodes, 2, {-1.2f, 2, 0}, clear) == 2);
+  assert(FollowApproach(nodes, 2, nodes[2].at, clear) == 3);
+  nodes[1].climb = 0;
+  assert(FollowApproach(nodes, 0, {}, clear) == 1);
+  assert(FollowApproach(nodes, 1, nodes[1].at, clear) == 1);
+}
+
+static void CheckTraffic() {
+  const Hull tank = Footprint(true), car = Footprint(false);
+  assert(TrafficAhead(tank, tank, 12, 8, 0, 0, 0, 1).limit == 0);
+  const auto convoy = TrafficAhead(car, car, 15, 16, 0, 7, 0, 1);
+  assert(convoy.limit > 7 && convoy.limit < 15);
+  const auto pulling_away = TrafficAhead(car, car, 6, 10, 0, 9, 0, 1);
+  assert(pulling_away.gap > 0 && pulling_away.limit >= 9);
+  assert(TrafficAhead(car, car, 15, 16, 4, 7, 0, 1).limit > 22);
+  const auto opposing = TrafficAhead(tank, tank, 12, 30, 0, -12, 0, -1);
+  assert(opposing.oncoming && opposing.limit < 12);
+  assert(TrafficAhead(car, car, 10, 12, -12, 0, 10, 0).crossing);
+  assert(!TrafficAhead(car, car, 10, 12, 12, 0, 10, 0).crossing);
+  assert(TrafficAhead(car, tank, 8, -5, 0, 0, 0, -1).limit > 22);
+  const float open = CruiseSpeed(false, false, .05f, 0, 0, 150);
+  assert(open > 15 && CruiseSpeed(true, false, 0, 0, 0, 150) > 11);
+  assert(CruiseSpeed(false, false, 0, 1.5f, 8, 150) < open / 2);
+  assert(CruiseSpeed(false, true, 0, 0, 0, 150) < open);
+}
+
+static void CheckDetour() {
+  assert(!PassedThrough({}, {2, 0, 0}, {.1f, 0, 0}));
+  assert(PassedThrough({}, {2, 0, 0}, {2, 0, 2}));
+  assert(RouteScore(8, 1) == 8 && RouteScore(3, 1) == 3);
+  assert(RouteScore(-6, 1) < 0 && RouteScore(-6, 3) > 0);
+  // The objective is east. The only doorway is in the west wall.
+  const auto floor = [](Vec, Vec& p) {
+    if (p.x == -2 && p.z == 0) return true;
+    return std::max(std::abs(p.x), std::abs(p.z)) != 2;
+  };
+  const auto reached = [](Vec p) { return p.x == 3 && p.z == 0; };
+  const auto noFallback = [](Vec) { return -std::numeric_limits<float>::infinity(); };
+  const auto normal = [](Vec) { return 1.f; };
+  Detour route;
+  route.Begin({}, {3, 0, 0});
+  while (!route.open.empty()) route.Advance(floor, reached, noFallback, normal);
+  assert(route.connected && !route.path.empty() && reached(route.path.back()));
+  bool outside = false;
+  Vec previous{};
+  for (Vec p : route.path) {
+    assert(floor(previous, p));
+    assert(std::hypot(p.x - previous.x, p.z - previous.z) < .71f);
+    if (p.x < -2) outside = true;
+    previous = p;
+  }
+  assert(outside);
+
+  const auto trail = route.path;
+  route.Begin({}, {3, 0, 0});
+  route.trail = trail;
+  while (!route.open.empty()) route.Advance(floor, reached, noFallback, normal);
+  assert(route.connected && route.expanded == 0 && reached(route.path.back()));
+
+  // Closing that door must not turn a reachable corner into a complete route.
+  route.Begin({}, {3, 0, 0});
+  route.trail = trail;
+  const auto sealed = [](Vec, Vec& p) { return std::max(std::abs(p.x), std::abs(p.z)) < 2; };
+  while (!route.open.empty()) route.Advance(sealed, reached, [](Vec p) { return p.z; }, normal);
+  assert(!route.connected && !route.path.empty() && route.path.back().z == 1.5f);
+}
+
 int main(int argc, char** argv) {
+  CheckFenceRoute();
+  CheckCrossingWaypoints();
+  CheckApproach();
+  CheckTraffic();
+  CheckDetour();
   Crossing c{{{0, 0, 0}, 0, 1, 3.6f}};
   assert(!c.Measure([](Vec&, float, float) { return false; }));
   assert(c.Measure([](Vec& p, float, float) {

@@ -1703,17 +1703,6 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
     const auto& first = tac.ally_count ? tac.allies[0] : tac.rides[0];
     tac.min_x = tac.max_x = first.x, tac.min_z = tac.max_z = first.z, any = true;
   }
-  if (!any) {
-    char level[sizeof(bridge->loading_level)]{};
-    while (bridge->loading_lock.test_and_set(std::memory_order_acquire)) {}
-    std::memcpy(level, bridge->loading_level, sizeof(level));
-    bridge->loading_lock.clear(std::memory_order_release);
-    std::string id(level);
-    for (char& c : id) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    if (id.starts_with("bf2_") || id.starts_with("bf3_") || id.starts_with("bf1943_") || id.starts_with("bfbc1_")) {
-      tac.min_x = tac.min_z = -1024.f, tac.max_x = tac.max_z = 1024.f, any = true;
-    }
-  }
   if (!any) return clear();
   const float span = std::max({tac.max_x - tac.min_x, tac.max_z - tac.min_z});
   const float margin = std::max(span * 0.12f, 70.f);

@@ -713,14 +713,12 @@ rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title
       for (const auto& pack : bfbc2::map_packs::Installed(bfbc2::install::GetLayout().maps)) {
         pictures.insert(pictures.end(), pack.pictures.begin(), pack.pictures.end());
         for (const auto& map : pack.maps) {
-          if (map.id.starts_with("BF2_") || map.id.starts_with("BF3_"))
-            pictures.push_back(map.folder / "ingame-00.fbrb");
           const auto root = map.folder.parent_path().parent_path();
           if (std::find(movie_folders.begin(), movie_folders.end(), root) == movie_folders.end()) movie_folders.push_back(root);
         }
       }
-      bfbc2::game_images::Install(std::move(pictures));
       // What is installed over the disc comes first: its levels are the newer ones.
+      bfbc2::game_images::Install(std::move(pictures), {movie_folders.rbegin(), movie_folders.rend()});
       bfbc2::level_movie::Install({movie_folders.rbegin(), movie_folders.rend()});
       bfbc2::compass::Install({folders.rbegin(), folders.rend()});
       bfbc2::SetShaderArchiveRoots(std::move(folders));

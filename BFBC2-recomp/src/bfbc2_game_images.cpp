@@ -200,30 +200,75 @@ void Portraits(int resource, const char* family, int columns) {
 }
 #endif
 
-Pixels Read(const std::string& name) {
+std::vector<uint8_t> ReadMinimap(const std::string& name, const std::vector<std::filesystem::path>& roots) {
+  constexpr std::string_view prefix = "levels/";
+  const auto level = name.substr(prefix.size(), name.find('/', prefix.size()) - prefix.size());
+  if (level.empty() || level.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos)
+    return {};
+  const auto wanted = name + ".res";
+  for (const auto& root : roots) {
+    for (const char* bundle : {"ingame-00.fbrb", "level-00.fbrb", "loader-00.fbrb"}) {
+      const auto path = root / "levels" / level / bundle;
+      FbrbArchive archive;
+      std::string error;
+      if (!ReadFbrbArchiveIndex(path, archive, error)) continue;
+      // Mode variants can reference the base level's texture in their own bundle.
+      const FbrbEntry* match = nullptr;
+      int candidates = 0;
+      for (const auto& entry : archive.entries) {
+        if (!entry.active || !entry.payload_size) continue;
+        auto key = Lower(entry.path);
+        std::replace(key.begin(), key.end(), '\\', '/');
+        if (!key.ends_with("/ui/minimaptexture.res")) continue;
+        match = &entry;
+        if (key == wanted) {
+          candidates = 1;
+          break;
+        }
+        ++candidates;
+      }
+      if (!match || candidates != 1) continue;
+      if (!archive.payload_compressed) {
+        if (match->payload_offset > archive.stored_payload_size ||
+            match->payload_size > archive.stored_payload_size - match->payload_offset ||
+            match->payload_size > (size_t(32) << 20)) continue;
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> data(match->payload_size);
+        if (in.seekg(std::streamoff(archive.stored_payload_offset + match->payload_offset)) &&
+            in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) return data;
+        REXLOG_WARN("[GameImages] Cannot read {} from {}", name, path.string());
+        continue;
+      }
+      std::vector<uint8_t> payload;
+      if (!ReadFbrbPayload(archive, size_t(96) << 20, payload, error) ||
+          match->payload_offset > payload.size() || match->payload_size > payload.size() - match->payload_offset) {
+        REXLOG_WARN("[GameImages] Cannot read {} from {}: {}", name, path.string(), error);
+        continue;
+      }
+      const auto begin = payload.begin() + match->payload_offset;
+      return {begin, begin + match->payload_size};
+    }
+  }
+  REXLOG_WARN("[GameImages] No minimap texture found for {}", level);
+  return {};
+}
+
+bool IsMinimap(std::string_view name) {
+  return name.starts_with("levels/") && name.ends_with("/ui/minimaptexture");
+}
+
+Pixels Read(const std::string& name, const std::vector<std::filesystem::path>& roots) {
   if (auto portrait = g_portraits.extract(name); !portrait.empty()) return std::move(portrait.mapped());
   Pixels out;
-  const auto it = g_sources.find(name);
-  if (it == g_sources.end()) return out;
-  const Source& source = it->second;
   std::vector<uint8_t> data;
-  const bool minimap = name.ends_with("/ui/minimaptexture");
+  const bool minimap = IsMinimap(name);
   if (minimap) {
-    // The converted level's compressed archive is opened only on demand, on this worker.
-    FbrbArchive archive;
-    std::string error;
-    if (!ReadFbrbArchiveIndex(source.file, archive, error)) return {};
-    for (const auto& entry : archive.entries) {
-      if (!entry.active || Lower(entry.path) != name + ".res") continue;
-      std::vector<uint8_t> payload;
-      if (!ReadFbrbPayload(archive, size_t(64) << 20, payload, error) ||
-          entry.payload_offset > payload.size() || entry.payload_size > payload.size() - entry.payload_offset) return {};
-      const auto begin = payload.begin() + entry.payload_offset;
-      data.assign(begin, begin + entry.payload_size);
-      break;
-    }
+    data = ReadMinimap(name, roots);
     if (data.empty()) return {};
   } else {
+    const auto it = g_sources.find(name);
+    if (it == g_sources.end()) return out;
+    const Source& source = it->second;
     std::ifstream in(source.file, std::ios::binary);
     data.resize(source.size);
     if (!in.seekg(std::streamoff(source.offset)) || !in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) return out;
@@ -250,7 +295,7 @@ Pixels Read(const std::string& name) {
   return out;
 }
 
-void Work(const std::vector<std::filesystem::path>& archives) {
+void Work(const std::vector<std::filesystem::path>& archives, const std::vector<std::filesystem::path>& roots) {
 #ifdef _WIN32
   if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
     Portraits(201, "bc1", 5);
@@ -259,10 +304,6 @@ void Work(const std::vector<std::filesystem::path>& archives) {
   }
 #endif
   for (const auto& path : archives) {
-    if (path.filename() == "ingame-00.fbrb") {
-      g_sources["levels/" + Lower(path.parent_path().filename().string()) + "/ui/minimaptexture"] = {path};
-      continue;
-    }
     FbrbArchive archive;
     std::string error;
     if (!ReadFbrbArchiveIndex(path, archive, error) || archive.payload_compressed) {
@@ -284,7 +325,7 @@ void Work(const std::vector<std::filesystem::path>& archives) {
       name = std::move(g_wanted.back());  // the page that is up now comes first
       g_wanted.pop_back();
     }
-    Pixels pixels = Read(name);
+    Pixels pixels = Read(name, roots);
     std::lock_guard lock(g_mutex);
     g_done.emplace_back(std::move(name), std::move(pixels));
   }
@@ -292,9 +333,9 @@ void Work(const std::vector<std::filesystem::path>& archives) {
 
 }  // namespace
 
-void Install(std::vector<std::filesystem::path> archives) {
+void Install(std::vector<std::filesystem::path> archives, std::vector<std::filesystem::path> level_roots) {
   static std::atomic<bool> started{false};
-  if (!started.exchange(true)) std::thread([archives = std::move(archives)] { Work(archives); }).detach();
+  if (!started.exchange(true)) std::thread(Work, std::move(archives), std::move(level_roots)).detach();
 }
 
 const Picture* Find(std::string_view name, bool large) {
@@ -343,7 +384,7 @@ const Picture* Find(std::string_view name, bool large) {
       std::string big = "awards/images/big/" + found.substr(found.rfind('/') + 1);
       if (g_sources.contains(big)) found = std::move(big);
     }
-    const bool there = g_sources.contains(found);
+    const bool there = IsMinimap(found) || g_sources.contains(found);
     if (there && !pictures.contains(found)) {
       pictures[found] = {};
       std::lock_guard lock(g_mutex);

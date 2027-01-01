@@ -730,7 +730,8 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
     bridge.loading_lock.clear(std::memory_order_release);
     std::string id(level);
     for (char& c : id) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    if (id.starts_with("bf2_") || id.starts_with("bf3_") || id.starts_with("bf1943_") || id.starts_with("bfbc1_")) {
+    if (id.starts_with("bf2_") || id.starts_with("bf3_") || id.starts_with("bf1943_") ||
+        id.starts_with("bf2142_") || id.starts_with("bfbc1_")) {
       UiBridge::Tactical tactical;
       while (bridge.tactical_lock.test_and_set(std::memory_order_acquire)) {}
       tactical = bridge.tactical;

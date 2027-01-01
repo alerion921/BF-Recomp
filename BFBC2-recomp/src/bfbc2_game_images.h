@@ -11,7 +11,8 @@ namespace bfbc2::game_images {
 // Bad Company 2's own menu pictures (weapons, gadgets, kits, vehicles, awards, ranks, maps) for the PC menus, from the
 // player's game files (async/ondemand_awards-00.fbrb). Later archives go over earlier ones. Only what a page shows is
 // read, on a worker; nothing is stored or shipped.
-void Install(std::vector<std::filesystem::path> archives);
+// Level folders use the loading movie's search order (highest priority first).
+void Install(std::vector<std::filesystem::path> archives, std::vector<std::filesystem::path> level_roots);
 
 struct Picture {
   ImTextureData* texture = nullptr;
