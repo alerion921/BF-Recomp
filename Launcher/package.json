@@ -8,8 +8,8 @@
   "private": true,
   "scripts": {
     "start": "..\\Build-Launcher.bat run",
-    "check": "node lib/selftest.js",
-    "dist": "..\\Make-Release.bat nopause"
+    "check": "node lib/selftest.js && node --test publish-release.test.js",
+    "dist": "..\\Make-Release.bat local nopause"
   },
   "devDependencies": {
     "electron": "^38.0.0",
