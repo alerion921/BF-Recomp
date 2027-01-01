@@ -56,10 +56,11 @@ struct RoofExit {
   double probe_at = 0, until = 0;
   float heading = 0;
   unsigned direction = 0;
+  unsigned probes = 0, landings = 0, clearances = 0, jumps = 0;
   bool jumped = false, chute_requested = false;
 
-  template<class Landing, class Clear, class Step>
-  static Move Probe(Vec at, Vec goal, float angle, Landing landing, Clear clear, Step step) {
+  template<class Landing, class Clear, class Lip, class Step>
+  static Move Probe(Vec at, Vec goal, float angle, Landing landing, Clear clear, Lip lip, Step step) {
     if (at.y - goal.y < kMinDrop) return kNone;
     const auto ahead = [&](float d) {
       return Vec{at.x + d * std::sin(angle), at.y, at.z + d * std::cos(angle)};
@@ -71,7 +72,9 @@ struct RoofExit {
     const bool close = usable(ahead(5.f));
     if (!close && !usable(ahead(8.f))) return kNone;
     if (!clear(at, ahead(close ? 5.f : 8.f))) return kNone;
-    if (close && usable(ahead(2.25f))) return kJump;
+    // A parapet or sloped eave can fill the near sample. Jump over it;
+    // the landing is out past the facade, not directly under the lip.
+    if (lip(at, ahead(1.55f)) || (close && usable(ahead(2.25f)))) return kJump;
     // The lip is still ahead. Walk only on checked roof, then probe again
     // from the actual takeoff point, not from the predicted one.
     Vec mid = ahead(.75f), end = ahead(1.5f);

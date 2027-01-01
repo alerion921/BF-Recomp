@@ -15,9 +15,11 @@ when a thin panel stops both walking and bullets. The final shot may hit the int
 obstruction. They check the opening again and avoid failed crossings. These probes don't identify the material.
 Disabling destruction excludes breaches and fence crossings, not offset doorways.
 For a goal at least 18 metres below, infantry without a usable route can also look for a parachute exit.
-They check the takeoff, headroom and two dry landing samples at least 18 metres down. They can approach
-the edge on supported steps, then jump over a low parapet and use the normal in-flight parachute input.
-Short falls and missing terrain don't qualify. These exits aren't added to the walking grid.
+They check takeoff clearance and look for dry ground at least 18 metres down, five or eight metres out.
+A low wall within jumping distance or a steep roof lip can trigger the jump even when sloped eaves hide
+the street directly below. Otherwise they approach on supported steps until the drop is close. A planned
+route stops suppressing this check after two seconds without progress. They use the normal parachute
+input in flight. Short falls and missing landing terrain don't qualify. These exits aren't added to the walking grid.
 Successful passages and repeated obstructions affect the per-map `.nav.routes` scores in the `walking` directory.
 Escape paths are shared only for the current level. Nearby spawns facing the same wall can join a route another
 soldier walked, even with a different objective. They recheck the connection, every saved step and the way onward.

@@ -3036,11 +3036,17 @@ bool TryFence(Bot& bot, bool stalled) {
   return true;
 }
 
-bool JumpClear(const Bot& bot, Vec to) {
+bool ObstacleAt(const Bot& bot, Vec to, float height, Vec* hit = nullptr, Vec* face = nullptr) {
+  Vec surface;
+  Vec& normal = face ? *face : surface;
+  const Vec from{bot.at.x, bot.at.y + height, bot.at.z};
+  to.y = from.y;
+  return Ray(from, to, 0x18, hit, &normal, bot.soldier) && normal.y < kFlatEnough;
+}
+
+bool JumpHeadroom(const Bot& bot) {
   const Vec from = bot.at;
-  return !Ray({from.x, from.y + 1.6f, from.z}, {from.x, from.y + 2.55f, from.z}, 0x18, nullptr, nullptr, bot.soldier) &&
-         !Ray({from.x, from.y + 1.55f, from.z}, {to.x, from.y + 1.55f, to.z}, 0x18, nullptr, nullptr, bot.soldier) &&
-         BodyClear({from.x, from.y + .8f, from.z}, {to.x, from.y + .8f, to.z});
+  return !Ray({from.x, from.y + 1.6f, from.z}, {from.x, from.y + 2.55f, from.z}, 0x18, nullptr, nullptr, bot.soldier);
 }
 
 bool Vault(Bot& bot, float heading, Vec hit) {
@@ -3050,7 +3056,9 @@ bool Vault(Bot& bot, float heading, Vec hit) {
   const Vec over{bot.at.x + x * (distance + .85f), bot.at.y + 1.15f, bot.at.z + z * (distance + .85f)};
   Vec floor, normal;
   if (!Ray(over, {over.x, bot.at.y - 1.1f, over.z}, 0x1A, &floor, &normal, bot.soldier) ||
-      !Good(floor) || normal.y < kFlatEnough || floor.y > bot.at.y + .9f || !JumpClear(bot, over)) return false;
+      !Good(floor) || normal.y < kFlatEnough || floor.y > bot.at.y + .9f || !JumpHeadroom(bot) ||
+      Ray({bot.at.x, bot.at.y + 1.55f, bot.at.z}, {over.x, bot.at.y + 1.55f, over.z}, 0x18, nullptr, nullptr, bot.soldier) ||
+      !BodyClear({bot.at.x, bot.at.y + .8f, bot.at.z}, {over.x, bot.at.y + .8f, over.z})) return false;
   if (bot.on < bot.way.size() && Flat(bot.leg, hit) < 1.5f) {
     // Don't turn back to a waypoint under the jump.
     NewWay(bot);
@@ -3073,13 +3081,17 @@ bool LeaveRoof(Bot& bot, float& heading) {
     return true;
   }
   roof.jumped = false;
+  const bool stalled = bot.travel.since >= 0 && g_now - bot.travel.since > 2;
   if (!bot.has_goal || bot.at.y - bot.goal.y < RoofExit::kMinDrop || g_now < roof.probe_at ||
       g_now < bot.jump_again || std::abs(bot.fall) > 2 || bot.work_since || bot.recovery.reposition ||
       bot.charge != Bot::kNoCharge || bot.fence.until || bot.tool >= 0 || g_now < bot.grenade_until ||
-      bot.errand != Bot::kNothing || bot.ladder_exit >= 0 || bot.approach >= 0 ||
-      (!bot.recovery.active && !bot.stuck && !bot.partial && bot.on < bot.way.size())) return false;
+      bot.errand != Bot::kNothing) return false;
+  // A route to a distant ladder is not proof we can get past this wall.
+  if (!stalled && (bot.ladder_exit >= 0 || bot.approach >= 0 ||
+      (!bot.recovery.active && !bot.stuck && !bot.partial && bot.on < bot.way.size()))) return false;
 
   roof.probe_at = g_now + .18;
+  ++roof.probes;
   constexpr float angles[] = {0.f, .65f, -.65f, 1.25f, -1.25f, 1.9f, -1.9f, 2.5f, -2.5f, kPi};
   const float side = IndexOf(bot) % 2 ? 1.f : -1.f;
   const float angle = Heading(bot.at, bot.goal) + side * angles[roof.direction % std::size(angles)];
@@ -3094,10 +3106,21 @@ bool LeaveRoof(Bot& bot, float& heading) {
     return floor.y;
   };
   const auto clear = [&](Vec from, Vec to) {
-    return Ray({from.x, from.y + .3f, from.z}, {from.x, from.y - .5f, from.z}, 0x18, nullptr, nullptr, bot.soldier) &&
-           JumpClear(bot, to);
+    ++roof.landings;
+    // Check the jump at the wall, not a standing soldier's entire width
+    // suspended five to eight metres out over the street.
+    const Vec over{from.x + 1.8f * std::sin(angle), from.y, from.z + 1.8f * std::cos(angle)};
+    return Ray({from.x, from.y + .3f, from.z}, {from.x, from.y - .85f, from.z}, 0x18, nullptr, nullptr, bot.soldier) &&
+           JumpHeadroom(bot) && !ObstacleAt(bot, over, 1.15f) && !ObstacleAt(bot, to, 1.55f);
   };
-  const auto move = RoofExit::Probe(bot.at, bot.goal, angle, landing, clear, FloorStep);
+  const auto lip = [&](Vec from, Vec to) {
+    ++roof.clearances;
+    if (ObstacleAt(bot, to, .65f) || ObstacleAt(bot, to, .38f)) return true;
+    Vec normal;
+    return Ray({to.x, from.y + .65f, to.z}, {to.x, from.y - RoofExit::kMinDrop, to.z},
+               0x18, nullptr, &normal, bot.soldier) && normal.y < kFlatEnough;
+  };
+  const auto move = RoofExit::Probe(bot.at, bot.goal, angle, landing, clear, lip, FloorStep);
   if (move == RoofExit::kNone) {
     ++roof.direction;
     return false;
@@ -3109,14 +3132,12 @@ bool LeaveRoof(Bot& bot, float& heading) {
   roof.heading = heading = angle;
   roof.jumped = move == RoofExit::kJump;
   roof.until = g_now + (roof.jumped ? 1.25 : .18);
+  // A clear step on the mesh can still be blocked by the crowd at spawn.
+  // Don't keep picking the same approach while pinned in place.
+  if (roof.jumped || (stalled && Flat(bot.travel.anchor, bot.at) < .5f)) ++roof.direction;
   if (roof.jumped) {
-    ++roof.direction;
     roof.chute_requested = false;
     bot.jump = true;
-    if (g_walk.roof_logs < 32) {
-      ++g_walk.roof_logs;
-      REXLOG_INFO("[Bots] {} jumping off roof at {:.1f} {:.1f} {:.1f}", IndexOf(bot), bot.at.x, bot.at.y, bot.at.z);
-    }
   }
   return true;
 }
@@ -3136,29 +3157,23 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
   }
   if (g_now < bot.probe_at || left < .8f || std::abs(bot.fall) > 4) return;
   bot.probe_at = g_now + Random(.12f, .21f);
-  const auto clear = [&](float angle, float height, float length) {
-    const Vec p{bot.at.x, bot.at.y + height, bot.at.z};
-    Vec normal;
-    return !Ray(p, {p.x + std::sin(angle) * length, p.y, p.z + std::cos(angle) * length},
-                0x18, nullptr, &normal, bot.soldier) || normal.y > kFlatEnough;
+  const auto ahead = [&](float angle, float length) {
+    return Vec{bot.at.x + std::sin(angle) * length, bot.at.y, bot.at.z + std::cos(angle) * length};
   };
   // A solid wall needs sustained motion along its face. Keep the chosen
   // side until the route opens, even when the waypoint moves behind us.
   const bool following = g_now < bot.wall_until;
   Vec wall, hit;
-  const Vec start{bot.at.x, bot.at.y + 0.65f, bot.at.z};
   // A wall beyond a turn isn't blocking this leg. Probing past a doorway
   // used to send a soldier sideways just before he reached it.
   const float reach = std::min(Flat(bot.at, bot.leg), following ? 3.2f : 1.8f);
-  const bool blocked = Ray(start, {start.x + std::sin(heading) * reach, start.y, start.z + std::cos(heading) * reach},
-                           0x18, &hit, &wall, bot.soldier) && wall.y < kFlatEnough;
+  const Vec probe_end = ahead(heading, reach);
+  const bool blocked = ObstacleAt(bot, probe_end, .65f, &hit, &wall);
   // JumpHeight is 0.95. A tiny wall that stops the shin or chest and is open
   // above that is jumped. The fence probe used to shoot it first.
-  const Vec shin{bot.at.x, bot.at.y + 0.38f, bot.at.z};
-  Vec shin_hit, shin_n;
-  const bool shin_blocked = !blocked && Ray(shin, {shin.x + std::sin(heading) * reach, shin.y, shin.z + std::cos(heading) * reach},
-                                0x18, &shin_hit, &shin_n, bot.soldier) && shin_n.y < kFlatEnough;
-  const bool low = (blocked || shin_blocked) && clear(heading, 1.15f, reach) && clear(heading, 1.55f, reach);
+  Vec shin_hit;
+  const bool shin_blocked = !blocked && ObstacleAt(bot, probe_end, .38f, &shin_hit);
+  const bool low = (blocked || shin_blocked) && !ObstacleAt(bot, probe_end, 1.15f) && !ObstacleAt(bot, probe_end, 1.55f);
   // A clear chest ray can lead straight into a pool. Follow the rim in a
   // consistent direction, allowing deliberate descents to a lower waypoint.
   if (!blocked && !shin_blocked && bot.approach < 0 && bot.leg.y >= bot.at.y - 1.6f &&
@@ -3176,7 +3191,7 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
       for (float side : {bot.edge_side, -bot.edge_side}) {
         for (float offset : {0.75f, 1.2f, 1.65f, 2.1f}) {
           const float angle = Turn(heading + side * offset);
-          if (!supported(angle, 3.2f) || !supported(angle, 1.5f) || !clear(angle, 0.75f, 3.2f)) continue;
+          if (!supported(angle, 3.2f) || !supported(angle, 1.5f) || ObstacleAt(bot, ahead(angle, 3.2f), .75f)) continue;
           bot.edge_side = side;
           bot.edge_until = g_now + 1.6;
           bot.escape = heading = angle;
@@ -3248,7 +3263,7 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
   for (int i = 0; i < offset_count; ++i) {
     const float offset = offsets[i];
     const float angle = Turn(heading + offset * prefer);
-    if (!clear(angle, 0.85f, 2.4f)) continue;
+    if (ObstacleAt(bot, ahead(angle, 2.4f), .85f)) continue;
     const float x = bot.at.x + 2 * std::sin(angle), z = bot.at.z + 2 * std::cos(angle);
     Vec normal;
     if (!Ray({x, bot.at.y + 1, z}, {x, bot.at.y - 2, z}, 0x18, nullptr, &normal, bot.soldier) || normal.y < kFlatEnough) continue;
@@ -5641,8 +5656,10 @@ void Live(Bot& bot, const Someone& self) {
       input.Press(kSprint);
       recovery.tried_stand = true;
     }
-    if (!leaving_roof && !recovery.active && !fence.until && (!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) &&
-        Flat(bot.at, bot.leg) > 1.5f && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
+    if (leaving_roof) {
+      if (!enemy && (!bot.roof.jumped || bot.jump) && std::abs(to) < .4f) input.Press(kSprint);
+    } else if (!recovery.active && !fence.until && (!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) &&
+               Flat(bot.at, bot.leg) > 1.5f && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
     bot.was_at = bot.progress_at = 0;
     // A deliberate stop to fight or use a tool isn't a failed step.
@@ -5669,6 +5686,9 @@ void Live(Bot& bot, const Someone& self) {
       !Word(bot.player + kVehicle)) {
     REXLOG_INFO("[Bots] {} requesting respawn after {:.1f}s stuck at {:.1f} {:.1f} {:.1f}",
                 IndexOf(bot), g_now - bot.travel.since, bot.at.x, bot.at.y, bot.at.z);
+    if (bot.at.y - bot.goal.y >= RoofExit::kMinDrop)
+      REXLOG_INFO("[Bots] {} roof search: {} probes, {} dry landings, {} clear launches, {} jump inputs, goal height {:.1f}",
+                  IndexOf(bot), bot.roof.probes, bot.roof.landings, bot.roof.clearances, bot.roof.jumps, bot.goal.y);
     bot.redeploy_from = bot.at;
     bot.travel = {};
     NewWay(bot);
@@ -5678,6 +5698,13 @@ void Live(Bot& bot, const Someone& self) {
   if (bot.jump) {
     if (walks) {
       input.Press(kJump);
+      if (bot.roof.jumped) {
+        ++bot.roof.jumps;
+        if (g_walk.roof_logs < 32) {
+          ++g_walk.roof_logs;
+          REXLOG_INFO("[Bots] {} jumping off roof at {:.1f} {:.1f} {:.1f}", IndexOf(bot), bot.at.x, bot.at.y, bot.at.z);
+        }
+      }
       bot.jump_again = g_now + kNextJump;
     }
     bot.jump = false;

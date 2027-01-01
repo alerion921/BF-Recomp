@@ -255,22 +255,36 @@ static void CheckRoofExit() {
   const Vec roof{278, 178.4f, -78}, flag{103, 152.3f, -85};
   const auto clear = [](Vec, Vec) { return true; };
   const auto blocked = [](Vec, Vec) { return false; };
+  const auto no_lip = [](Vec, Vec) { return false; };
   const auto street = [](Vec) { return std::optional<float>{146.9f}; };
   const auto edge = [](Vec p) { return std::optional<float>{p.z < -75 ? 178.4f : 152.6f}; };
-  assert(RoofExit::Probe({278, 178.4f, -81}, flag, 0, edge, clear, clear) == RoofExit::kApproach);
-  assert(RoofExit::Probe(roof, flag, 0, edge, clear, clear) == RoofExit::kApproach);
+  assert(RoofExit::Probe({278, 178.4f, -81}, flag, 0, edge, clear, no_lip, clear) == RoofExit::kApproach);
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, no_lip, clear) == RoofExit::kApproach);
   // A thick parapet starts before the drop. Walk up to it, not through it.
   const auto before_wall = [](Vec, Vec to) { return to.z < -76.1f; };
-  assert(RoofExit::Probe(roof, flag, 0, edge, clear, before_wall) == RoofExit::kApproach);
-  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, before_wall) == RoofExit::kJump);
-  assert(RoofExit::Probe(roof, flag, 0, edge, clear, blocked) == RoofExit::kNone);
-  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, blocked) == RoofExit::kJump);
-  assert(RoofExit::Probe(roof, flag, 0, street, blocked, clear) == RoofExit::kNone);
-  assert(RoofExit::Probe(roof, {274, 178.4f, -70}, 0, street, clear, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, no_lip, before_wall) == RoofExit::kApproach);
+  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, no_lip, before_wall) == RoofExit::kJump);
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, no_lip, blocked) == RoofExit::kNone);
+  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, no_lip, blocked) == RoofExit::kJump);
+  // Sharqi: the sloping facade obscures the ground directly beyond the
+  // low wall. The bot cannot walk any closer, but can jump out over it.
+  const Vec corner{278.2f, 178.4f, -79.7f};
+  const auto facade = [](Vec p) -> std::optional<float> {
+    if (p.x > 274.f) return std::nullopt;
+    return 146.9f;
+  };
+  const auto parapet = [](Vec from, Vec to) { return to.x < from.x - 1.f; };
+  const float west = std::atan2(flag.x - corner.x, flag.z - corner.z);
+  assert(RoofExit::Probe(corner, flag, west, facade, clear, parapet, blocked) == RoofExit::kJump);
+  assert(RoofExit::Probe(corner, flag, west, facade, clear, no_lip, blocked) == RoofExit::kNone);
+  assert(RoofExit::Probe(corner, flag, west, facade, blocked, parapet, blocked) == RoofExit::kNone);
+  assert(RoofExit::Probe({280, 178.4f, -78}, flag, west, facade, clear, parapet, blocked) == RoofExit::kJump);
+  assert(RoofExit::Probe(roof, flag, 0, street, blocked, no_lip, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(roof, {274, 178.4f, -70}, 0, street, clear, no_lip, clear) == RoofExit::kNone);
   const auto ledge = [](Vec) { return std::optional<float>{170.f}; };
   const auto missing = [](Vec) { return std::optional<float>{}; };
-  assert(RoofExit::Probe(roof, flag, 0, ledge, clear, clear) == RoofExit::kNone);
-  assert(RoofExit::Probe(roof, flag, 0, missing, clear, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(corner, flag, west, ledge, clear, parapet, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(corner, flag, west, missing, clear, parapet, clear) == RoofExit::kNone);
 }
 
 static void CheckStalledTravel() {
