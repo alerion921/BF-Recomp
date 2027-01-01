@@ -74,7 +74,7 @@ struct RoofExit {
     if (close && usable(ahead(2.25f))) return kJump;
     // The lip is still ahead. Walk only on checked roof, then probe again
     // from the actual takeoff point, not from the predicted one.
-    Vec mid = ahead(1.f), end = ahead(2.f);
+    Vec mid = ahead(.75f), end = ahead(1.5f);
     return step(at, mid) && step(mid, end) ? kApproach : kNone;
   }
 };

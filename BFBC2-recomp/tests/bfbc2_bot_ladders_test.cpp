@@ -259,6 +259,10 @@ static void CheckRoofExit() {
   const auto edge = [](Vec p) { return std::optional<float>{p.z < -75 ? 178.4f : 152.6f}; };
   assert(RoofExit::Probe({278, 178.4f, -81}, flag, 0, edge, clear, clear) == RoofExit::kApproach);
   assert(RoofExit::Probe(roof, flag, 0, edge, clear, clear) == RoofExit::kApproach);
+  // A thick parapet starts before the drop. Walk up to it, not through it.
+  const auto before_wall = [](Vec, Vec to) { return to.z < -76.1f; };
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, before_wall) == RoofExit::kApproach);
+  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, before_wall) == RoofExit::kJump);
   assert(RoofExit::Probe(roof, flag, 0, edge, clear, blocked) == RoofExit::kNone);
   assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, blocked) == RoofExit::kJump);
   assert(RoofExit::Probe(roof, flag, 0, street, blocked, clear) == RoofExit::kNone);

@@ -942,6 +942,9 @@ void ForgetWalking() {
   for (Bot& bot : g_bots) {
     bot.approach = bot.entry = -1;
     bot.recovery = {};
+    bot.travel = {};
+    bot.redeploy_from.reset();
+    bot.roof = {};
     bot.trail = {};
     bot.fence = {};
     bot.fence_again = 0;
@@ -4766,6 +4769,8 @@ bool KeepCapture(Bot& bot, const Goal* goal) {
 }
 
 void Sit(Bot& bot, const Someone& self) {
+  bot.travel = {};
+  bot.roof = {};
   Input input;
   const Ride* found = RideOf(self.vehicle);
   if (!found) {
@@ -4776,8 +4781,6 @@ void Sit(Bot& bot, const Someone& self) {
   const int seat = self.seat;
   if (bot.vehicle != ride.entity) {
     bot.recovery = {};
-    bot.travel = {};
-    bot.roof = {};
     bot.trail = {};
     bot.dead_ends = {};
     bot.climb = {};
