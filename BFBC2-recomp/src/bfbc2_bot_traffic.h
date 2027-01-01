@@ -1,0 +1,72 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+
+namespace bfbc2::bot_navigation {
+
+struct Hull {
+  float length, width;  // from the centre to the bumper and side
+};
+
+inline Hull Footprint(bool tank) {
+  return tank ? Hull{3.8f, 1.85f} : Hull{2.6f, 1.2f};
+}
+
+inline float BrakingSpeed(float distance, float endSpeed = 0) {
+  return std::sqrt(endSpeed * endSpeed + 10.f * std::max(0.f, distance));
+}
+
+inline float CruiseSpeed(bool tracks, bool local, float turn, float corner, float toBend, float remaining) {
+  const float cruise = local ? (tracks ? 8.f : 10.f) : (tracks ? 15.f : 22.f);
+  const float steering = std::clamp((std::abs(turn) - .12f) / 1.25f, 0.f, 1.f);
+  float speed = cruise - (cruise - 2.5f) * steering;
+  if (corner > .35f) {
+    const float bend = std::max(3.f, (tracks ? 6.f : 8.f) / corner);
+    speed = std::min(speed, BrakingSpeed(toBend - 5.f, bend));
+  }
+  return std::min(speed, BrakingSpeed(remaining, 2.f));
+}
+
+struct Traffic {
+  float limit = 100;
+  float gap = 0;
+  bool oncoming = false, crossing = false;
+};
+
+// Coordinates and velocities in the driver's frame, reversed when backing
+// up. Project the other hull onto both axes, including a truck broadside.
+inline Traffic TrafficAhead(Hull self, Hull other, float speed, float ahead, float side,
+                            float forward, float lateral, float alignment) {
+  alignment = std::clamp(alignment, -1.f, 1.f);
+  const float across = std::sqrt(1.f - alignment * alignment);
+  const float length = self.length + other.length * std::abs(alignment) + other.width * across + 1.2f;
+  const float width = self.width + other.width * std::abs(alignment) + other.length * across + .55f;
+  if (ahead <= 0 || ahead > length + 6 + speed * .6f + speed * speed / 10.f + std::max(0.f, -forward) * 2)
+    return {};
+
+  // A crossing vehicle only matters if the two occupancy intervals overlap.
+  const float closing = std::max(3.f, speed) - forward;
+  const float gap = ahead - length;
+  const bool crossing = std::abs(lateral) > 1.f;
+  if (crossing) {
+    if (closing <= 0 && gap > 0) return {};
+    const float enter = std::max(0.f, gap / std::max(.1f, closing));
+    const float leave = (ahead + length) / std::max(.1f, closing);
+    const float closest = std::clamp(-side / lateral, enter, leave);
+    if (std::abs(side + lateral * closest) > width) return {};
+  } else if (std::abs(side) > width) {
+    return {};
+  }
+  const float lead = std::max(0.f, forward);
+  // Keep a faster convoy leader visible to the driver: the wall sweep
+  // must not treat its moving hull as a stationary obstacle.
+  if (!crossing && closing <= 0 && gap > 0) return {BrakingSpeed(gap, lead), gap, false, false};
+  const float following = std::max(0.f, gap * .85f + lead * .35f);
+  // Oncoming traffic needs room to stop too.
+  const float closingDistance = forward < 0 ? forward * forward / 10.f - forward * .35f : 0.f;
+  const float safe = BrakingSpeed(gap - speed * .35f - closingDistance, lead);
+  return {std::min(safe, following), gap, alignment < -.65f, crossing};
+}
+
+}  // namespace bfbc2::bot_navigation
