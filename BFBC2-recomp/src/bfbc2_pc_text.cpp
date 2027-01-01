@@ -122,6 +122,7 @@ void AddSplashReplacement(Replacements& replacements, const char* old_text,
 Replacements BuildReplacements() {
   const std::string start = BoundKeyText("keybind_start", "MENU");
   const std::string back = BoundKeyText("bfbc2_fkey_spot", "BACK");
+  const std::string binoculars = BoundKeyText("bfbc2_fkey_special", "SPECIAL");
   const std::string scoreboard = BoundKeyText("bfbc2_fkey_scoreboard", "TAB");
   const std::string use = BoundKeyText("keybind_b", "USE");
   const std::string zoom = BoundKeyText("keybind_left_trigger", "ZOOM");
@@ -187,7 +188,7 @@ Replacements BuildReplacements() {
       "You can always use your binoculars by pressing the back button.",
   };
   for (const char* old_text : binocular_olds) {
-    AddReplacement(r, old_text, "You can always use your binoculars by pressing " + back + ".");
+    AddReplacement(r, old_text, "Use your binoculars by pressing " + binoculars + ".");
   }
 
   const char* squad_menu_olds[] = {
