@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <queue>
@@ -39,12 +40,33 @@ inline bool SamePanel(Vec face, Vec hit) {
 }
 
 struct VaultAttempt {
+  static constexpr float kWalkDrop = 4.f;  // Phoenix MAX_DROP
+  static constexpr float kMaxDrop = 6.5f;
   Vec obstacle;
   double until = 0;
+  float heading = 0;
+  double follow_until = 0;
 
   bool FailedHere(Vec hit, double now) const {
     return now < until && std::hypot(hit.x - obstacle.x, hit.z - obstacle.z) < 1.25f &&
            std::abs(hit.y - obstacle.y) < .8f;
+  }
+
+  bool Following(double now, float fall) const {
+    return now < follow_until || (follow_until > 0 && now < follow_until + .9 && fall < -1);
+  }
+
+  // A low wall can border a lower street even when the flag is uphill.
+  // Check beyond the coping as well as immediately behind it.
+  template<class Floor>
+  static std::optional<float> LandingDrop(float height, float distance, bool wall, bool stranded, Floor floor) {
+    const float limit = stranded ? kMaxDrop : kWalkDrop;
+    const auto near_floor = floor(distance + .85f);
+    if (!near_floor || *near_floor > height + .9f || height - *near_floor > limit) return std::nullopt;
+    if (!wall && height - *near_floor < .35f) return std::nullopt;
+    const auto beyond = floor(distance + 2.4f);
+    if (!beyond || *beyond > std::min(height, *near_floor) + .9f || height - *beyond > limit) return std::nullopt;
+    return height - std::min(*near_floor, *beyond);
   }
 };
 
@@ -85,20 +107,41 @@ struct RoofExit {
 // Independent of waypoint, detour and order changes. A jump in place or
 // shuffling against a corner isn't progress, but a change of floor is.
 struct StalledTravel {
+  static constexpr double kRespawnAfter = 30;
   Vec anchor;
   double since = -1;
+  double probe_at = 0, sidestep_at = 0;
+  unsigned direction = 0;
+
+  bool Moved(Vec at) const {
+    return std::hypot(at.x - anchor.x, at.z - anchor.z) >= 2.5f || std::abs(at.y - anchor.y) >= 1.75f;
+  }
+
+  bool Stranded(double now) const { return since >= 0 && now - since >= 5; }
+
+  // Spread the live probes across ticks, even when replanning repeatedly
+  // changes the next waypoint or leaves us with no movement input.
+  std::optional<float> NextProbe(Vec at, double now) {
+    // Leave time to walk the last sidestep before the respawn deadline.
+    if (since < 0 || now < probe_at || now - since >= kRespawnAfter - 1 || Moved(at)) return std::nullopt;
+    probe_at = now + .3;
+    constexpr float offsets[] = {0.f, .55f, -.55f, 1.f, -1.f, 1.5f, -1.5f, 2.25f, -2.25f, 3.14f};
+    return offsets[direction++ % std::size(offsets)];
+  }
 
   bool Due(Vec at, double now, bool trying) {
     if (!trying) {
       since = -1;
       return false;
     }
-    if (since < 0 || std::hypot(at.x - anchor.x, at.z - anchor.z) >= 2.5f ||
-        std::abs(at.y - anchor.y) >= 1.75f) {
+    if (since < 0 || Moved(at)) {
       anchor = at;
       since = now;
+      probe_at = now + 1.5;
+      sidestep_at = now + 7;
+      direction = 0;
     }
-    return now - since > 30;
+    return now - since > kRespawnAfter;
   }
 
   static bool SameSpawn(Vec at, Vec spawn) {

@@ -8,9 +8,13 @@ Required Notice: Copyright 2026 sumemailadress-eng (https://github.com/sumemaila
 
 Used by src/bfbc2_bots.cpp (library bfbc2_walking in CMakeLists.txt). The routes folder is for vehicles and not used yet.
 
-The local planner keeps doorway and fence waypoints during smoothing. Infantry check headroom and the landing
-before jumping a low obstacle. A failed jump at the same spot sends them looking for a passage instead of
-jumping in place. They can shoot a surveyed or bullet-permeable thin panel, or try melee followed by a burst
+The local planner keeps doorway and fence waypoints during smoothing. Infantry check headroom and dry footing
+both just past a low wall and farther out, then keep moving through the jump even if a new route is pending.
+Ordinary vaults allow a drop of up to four metres. After 1.5 seconds without progress, soldiers also probe
+for nearby ledges, including edges without a wall, even during a detour. After five seconds they can try
+a measured drop of up to 6.5 metres, and after seven they can back out or sidestep for a different approach.
+These are local checks, not new links in the saved walking map. Failed jumps at the same spot are temporarily
+suppressed. They can shoot a surveyed or bullet-permeable thin panel, or try melee followed by a burst
 when a thin panel stops both walking and bullets. The final shot may hit the intended panel, not another
 obstruction. They check the opening again and avoid failed crossings. These probes don't identify the material.
 Disabling destruction excludes breaches and fence crossings, not offset doorways.

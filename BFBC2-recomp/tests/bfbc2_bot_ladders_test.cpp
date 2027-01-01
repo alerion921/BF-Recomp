@@ -251,6 +251,36 @@ static void CheckWalkingRoutes() {
   nav_free(grid);
 }
 
+static void CheckShortLedges() {
+  const auto level = [](float) { return std::optional<float>{10.f}; };
+  const auto curb = [](float) { return std::optional<float>{9.5f}; };
+  const auto lower = [](float) { return std::optional<float>{6.f}; };
+  assert(VaultAttempt::LandingDrop(10, 1, true, false, level) == 0.f);
+  assert(!VaultAttempt::LandingDrop(10, .7f, false, true, level));
+  assert(VaultAttempt::LandingDrop(10, .7f, false, false, curb) == .5f);
+  assert(VaultAttempt::LandingDrop(10, 1, true, false, lower) == 4.f);
+
+  // Sharqi terrace: the first ray can hit the top of the low wall;
+  // the street beyond it is six metres below the soldier.
+  const auto terrace = [](float d) { return std::optional<float>{d < 2 ? 147.7f : 141.1f}; };
+  assert(!VaultAttempt::LandingDrop(147.1f, 1, true, false, terrace));
+  const auto drop = VaultAttempt::LandingDrop(147.1f, 1, true, true, terrace);
+  assert(drop && std::abs(*drop - 6.f) < .01f);
+  const auto narrow = [](float d) -> std::optional<float> {
+    if (d > 2) return std::nullopt;
+    return 9.f;
+  };
+  const auto cliff = [](float d) { return std::optional<float>{d < 2 ? 10.f : 3.f}; };
+  assert(!VaultAttempt::LandingDrop(10, 1, true, true, narrow));
+  assert(!VaultAttempt::LandingDrop(10, 1, true, true, cliff));
+
+  const VaultAttempt jump{{1, 1, 1}, 4, 0, .65};
+  assert(jump.Following(.4, 0));
+  assert(jump.Following(1, -6));
+  assert(!jump.Following(1, 0));
+  assert(!jump.Following(2, -6));
+}
+
 static void CheckRoofExit() {
   const Vec roof{278, 178.4f, -78}, flag{103, 152.3f, -85};
   const auto clear = [](Vec, Vec) { return true; };
@@ -291,9 +321,18 @@ static void CheckStalledTravel() {
   StalledTravel travel;
   const Vec roof{278, 178.4f, -78};
   assert(!travel.Due(roof, 0, true));
+  assert(!travel.NextProbe(roof, 1));
+  assert(travel.NextProbe(roof, 1.5) == 0.f);
+  assert(!travel.NextProbe(roof, 1.6));
+  const auto left = travel.NextProbe(roof, 2), right = travel.NextProbe(roof, 2.5);
+  assert(left && right && *left * *right < 0);
+  assert(!travel.Stranded(2.5) && travel.Stranded(5));
+  assert(!travel.NextProbe({278, 172.4f, -78}, 6));
   assert(!travel.Due({279, 179.3f, -78}, 30, true));
+  assert(!travel.NextProbe(roof, 30));
   assert(travel.Due(roof, 30.1, true));
   assert(!travel.Due(roof, 31, false));
+  assert(!travel.NextProbe(roof, 40) && !travel.Stranded(40));
   assert(!travel.Due(roof, 55, true));
   assert(!travel.Due({281, 178.4f, -78}, 84, true));
   assert(!travel.Due({281, 178.4f, -78}, 86, true));
@@ -769,6 +808,7 @@ int main(int argc, char** argv) {
   CheckConquestPush();
   CheckObjectiveDuties();
   CheckWalkingRoutes();
+  CheckShortLedges();
   CheckRoofExit();
   CheckStalledTravel();
   CheckFenceRoute();
