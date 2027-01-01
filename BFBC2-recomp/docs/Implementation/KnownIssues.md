@@ -40,6 +40,21 @@ goal rejection, trace-line fallback, and search radii did not restore movement.
 The `Order.` category for some of those settings was not verified, so those
 commands may have been ignored.
 
+## Campaign timing at high frame rates
+
+Title Update 6 runs the unlocked campaign in whole simulation ticks. The
+client and local server both pass a second time interval to physics on the
+last tick of a frame. Previously only the client corrected this interval:
+at 300 FPS the server could pass about 3.3 ms for a 33.3 ms tick. Both now
+use the simulated duration when the render interval is shorter, including
+frames with multiple ticks. This does not cap rendering or change multiplayer
+server timing.
+
+`[MatchPhysics] campaign server delta` logs the first correction. The
+Operation Aurora weapon handoff and cliff sequence still need confirmation
+from a checkpoint before each interaction. This timing change does not
+force squad movement or advance objectives.
+
 ## Intermittent mission 2 rendering defects
 
 Mission 2 still has intermittent black viewport regions, a missing first-person

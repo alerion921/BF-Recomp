@@ -38,13 +38,25 @@ struct TickTime {
   double seconds = 0;
 };
 thread_local TickTime match_time;
+
+void ApplyPhysicsTime(PPCRegister& elapsed, const TickTime& time, bool campaign_server) {
+  if (!(time.seconds > 0.0 && time.seconds <= 0.25 && elapsed.f64 > 0.0 && elapsed.f64 < time.seconds * 0.98)) return;
+  if (!bfbc2::ReadSetting<bool>("bfbc2.bfbc2_match_physics_time", true)) return;
+  static thread_local bool client_reported = false, server_reported = false;
+  bool& reported = campaign_server ? server_reported : client_reported;
+  if (!reported) {
+    reported = true;
+    REXLOG_INFO("[MatchPhysics] {} delta {:.3f} ms -> {:.3f} ms for {} ticks",
+                campaign_server ? "campaign server" : "client", elapsed.f64 * 1000.0, time.seconds * 1000.0, time.ticks);
+  }
+  elapsed.f64 = static_cast<float>(time.seconds);
+}
 }  // namespace
 
-// TU6 82C098A8, the match loop only. The game already uses the tick interval
+// TU6 82C098A8, the fixed-step client loop. The game already uses the tick interval
 // (sub_82CC9568) for f1. Its second delta is a moving average of *render*
 // intervals (sub_82CCCD20). sub_82BF6BA8 forwards it only on the last tick,
-// via 82CEDBE8 -> 82CCA460 -> client physics vtable +80. Leave the ordinary
-// tick, campaign, zero-time pauses and the independent server clock alone.
+// via 82CEDBE8 -> 82CCA460 -> client physics vtable +80.
 void Bfbc2MatchPhysicsTime(PPCRegister& step, PPCRegister& elapsed,
                           PPCRegister& count, PPCRegister& index) {
   if (!index.u32) match_time = {};
@@ -52,16 +64,21 @@ void Bfbc2MatchPhysicsTime(PPCRegister& step, PPCRegister& elapsed,
       !(step.f64 > 0.0 && step.f64 <= 0.25)) return;
   match_time.seconds += step.f64;
   if (++match_time.ticks != count.u32) return;
-  const double simulated = match_time.seconds;
-  if (!(simulated <= 0.25 && elapsed.f64 > 0.0 && elapsed.f64 < simulated * 0.98)) return;
-  if (!bfbc2::ReadSetting<bool>("bfbc2.bfbc2_match_physics_time", true)) return;
-  static thread_local bool reported = false;
-  if (!reported) {
-    reported = true;
-    REXLOG_INFO("[MatchPhysics] client delta {:.3f} ms -> {:.3f} ms for {} ticks",
-                elapsed.f64 * 1000.0, simulated * 1000.0, count.u32);
-  }
-  elapsed.f64 = static_cast<float>(simulated);
+  ApplyPhysicsTime(elapsed, match_time, false);
+}
+
+// TU6 82D7050C. Only Bfbc2StepPath sends a single-player server through this
+// loop. It reuses the same step (f28) for every tick; only the last forwards
+// f2 through 82D6A628 -> 82C11418 -> 82CCA460. Keep the client's particle
+// accumulator separate, even when both loops run on the same thread.
+void Bfbc2CampaignServerPhysicsTime(PPCContext& ctx) {
+  const uint32_t count = ctx.r6.u32;
+  if (!count || count > 3 || ctx.r7.u32 != count - 1) return;
+  auto* memory = REX_GUEST_MEMORY();
+  if (!memory || !ctx.r3.u32) return;
+  const auto single = memory->Load<uint8_t>(ctx.r3.u32 + 0x1E);
+  if (!single || !*single) return;
+  ApplyPhysicsTime(ctx.f2, {count, ctx.f1.f64 * count}, true);
 }
 
 // TU6 82CE93D8. True jumps to the store of the returned job handle.
