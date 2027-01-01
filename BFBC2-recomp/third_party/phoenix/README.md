@@ -10,7 +10,13 @@ Used by src/bfbc2_bots.cpp (library bfbc2_walking in CMakeLists.txt). The routes
 
 The local planner keeps doorway and fence waypoints during smoothing. Infantry check headroom and dry footing
 both just past a low wall and farther out, then keep moving through the jump even if a new route is pending.
-Ordinary vaults allow a drop of up to four metres. After 1.5 seconds without progress, soldiers also probe
+Ordinary vaults allow a drop of up to four metres. At a low parapet between them and the objective, soldiers
+can jump to a connected street up to 6.5 metres below without waiting for a stall. They check two dry landing
+points beyond the wall against the survey, back up if there's room, face the wall squarely and sprint into
+the jump. The approach and landing are checked again at takeoff. The log reports rejected landings or
+clearance checks and whether the soldier crossed the wall after jumping.
+
+After 1.5 seconds without progress, soldiers also probe
 for nearby ledges, including edges without a wall, even during a detour. After five seconds they can try
 a measured drop of up to 6.5 metres, and after seven they can back out or sidestep for a different approach.
 These are local checks, not new links in the saved walking map. Failed jumps at the same spot are temporarily
