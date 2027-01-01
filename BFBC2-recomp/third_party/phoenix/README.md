@@ -67,6 +67,10 @@ when clear, and replan around reported obstructions. Drivers leave steering room
 If a driver trying to travel hasn't moved four metres in four seconds, it checks for a way out at low speed.
 Changing routes or queue leaders doesn't restart the timer. Drivers try a checked local lane, a wider pass,
 a tank turn or a reverse manoeuvre. Boarding, holding a point and waiting for a new objective do not count.
+For tanks, rocking a few metres back and forth no longer clears a stall. After repeated turns in the same
+area they check longer lanes toward the objective before reversing, including straight and shallow exits.
+They recheck clearance during the 12-metre pull-out, then exclude the old position from their own next
+route. A failed exit steers the next search away from that heading.
 With destruction enabled they may try a slow push through a thin, bullet-permeable panel after checking
 the exit across the hull. Ground drivers wait between Rush sectors and screen the approaches when all
 flags are held. These are routing precautions, not a test against the game's combat-area polygons.

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 
 #include "bfbc2_bot_ladders.h"
 
@@ -16,15 +17,18 @@ inline Hull Footprint(bool tank) {
   return tank ? Hull{3.8f, 1.85f} : Hull{2.6f, 1.2f};
 }
 
-// Track the hull, not the current route or blocker. Rocking back and forth
-// in a queue must not keep buying another four seconds.
+inline constexpr float kTankRun = 12.f;
+
+// A tank can reverse and pull forward more than four metres without
+// leaving the same obstacle. Keep the original stall until it clears it.
 struct DriveProgress {
   Vec anchor;
   double since = -1, retry_at = 0;
   int attempts = 0;
 
-  bool Track(Vec at, double now) {
-    if (since >= 0 && std::hypot(at.x - anchor.x, at.z - anchor.z) < 4.f) return false;
+  bool Track(Vec at, double now, bool tank = false) {
+    const float distance = tank && attempts ? kTankRun : 4.f;
+    if (since >= 0 && std::hypot(at.x - anchor.x, at.z - anchor.z) < distance) return false;
     const bool recovered = attempts != 0;
     anchor = at;
     since = now;
@@ -106,6 +110,24 @@ float TankExit(float toward, float side, Clear clear) {
       if (clear(sign * angle)) return sign * angle;
   }
   return 0;
+}
+
+// After repeated turns in one patch, look for a longer lane toward the
+// objective, including straight ahead and shallow bends. A zero heading is valid.
+template<class Clear>
+std::optional<float> TankRunHeading(float heading, float toward, float side, std::optional<float> failed, Clear clear) {
+  const auto usable = [&](float course) {
+    return (!failed || std::cos(course - *failed) < .85f) && clear(course);
+  };
+  if (usable(toward)) return toward;
+  for (float offset : {.35f, .7f, 1.05f, 1.4f, 1.75f, 2.1f, 2.45f, 2.8f, 3.14f}) {
+    for (float sign : {side, -side}) {
+      const float course = toward + sign * offset;
+      if (usable(course)) return course;
+    }
+  }
+  if (usable(heading)) return heading;
+  return std::nullopt;
 }
 
 // Project the centre onto the other hull. During a pivot even a vehicle

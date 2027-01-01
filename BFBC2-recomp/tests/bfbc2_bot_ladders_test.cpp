@@ -633,6 +633,29 @@ static void CheckDriveProgress() {
   assert(!drive.Track(start, 60) && !drive.Due(60, 0));
 }
 
+static void CheckTankRun() {
+  // Sharqi: the tank crossed the old four-metre threshold repeatedly,
+  // but each turnaround was still beside the same spawn fence.
+  DriveProgress drive;
+  const Vec spawn{246.2f, 147, -29.1f};
+  drive.Track(spawn, 0, true);
+  drive.Retry(spawn, 4);
+  assert(!drive.Track({244.2f, 147, -34.4f}, 19, true));
+  assert(drive.Due(19, 0));
+  drive.Retry({244.2f, 147, -34.4f}, 19);
+  assert(!drive.Track({249, 147, -34}, 29, true));
+  assert(!drive.Track({245.2f, 146.9f, -32}, 44, true));
+  assert(drive.Track({234, 147, -40}, 50, true));
+
+  const auto straight = TankRunHeading(0, 0, 1, {}, [](float angle) { return angle == 0; });
+  assert(straight && *straight == 0);
+  const auto bend = TankRunHeading(0, 0, 1, {}, [](float angle) { return angle < -.3f && angle > -.5f; });
+  assert(bend && *bend == -.35f);
+  const auto alternate = TankRunHeading(0, -3.1f, 1, 3.1f, [](float) { return true; });
+  assert(alternate && std::cos(*alternate - 3.1f) < .85f);
+  assert(!TankRunHeading(1, 2, 1, {}, [](float) { return false; }));
+}
+
 static void CheckDetour() {
   assert(!PassedThrough({}, {2, 0, 0}, {.1f, 0, 0}));
   assert(PassedThrough({}, {2, 0, 0}, {2, 0, 2}));
@@ -876,6 +899,7 @@ int main(int argc, char** argv) {
   CheckApproach();
   CheckTraffic();
   CheckDriveProgress();
+  CheckTankRun();
   CheckDetour();
   CheckRoomEscape();
   CheckWallEscape();

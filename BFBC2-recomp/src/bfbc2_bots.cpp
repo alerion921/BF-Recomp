@@ -426,11 +426,13 @@ struct Bot {
   int troubles = 0, no_way = 0;
   double no_route_since = 0;
   bfbc2::bot_navigation::DriveProgress drive;
+  std::optional<float> failed_tank_exit;
   struct TankTurn {
     enum Phase { kOff, kBack, kPivot, kPullOut } phase = kOff;
     Vec from;
     float heading = 0;
     double until = 0, check = 0;
+    bool escaping = false;
   } tank;
   uint32_t target = 0;                // a player or a vehicle
   Vec target_at, target_speed;
@@ -686,7 +688,7 @@ struct Walking {
   std::vector<uint32_t> survey;
   int ladder_logs = 0;
   int exit_logs = 0, fence_logs = 0, traffic_logs = 0, roof_logs = 0, vault_logs = 0;
-  int parapet_logs = 0, parapet_rejections = 0, drive_logs = 0;
+  int parapet_logs = 0, parapet_rejections = 0, drive_logs = 0, tank_logs = 0;
   int ladder_count = 0;
   std::array<int, 3> last_survey{-1, -1, -1};
   bool survey_changed = false;
@@ -4160,24 +4162,72 @@ bool CanPivot(const Ride& ride, float turn) {
   return true;
 }
 
+bool BeginTankRun(Bot& bot, const Ride& ride) {
+  using namespace bfbc2::bot_navigation;
+  // troubles survives goal changes and short pull-outs until we leave the
+  // area. Don't automatically reverse back into the same corner again.
+  if (bot.troubles < 2 || std::abs(bot.speed) > .5f || Flat(ride.at, bot.goal) < kTankRun + 8) return false;
+  const float toward = Heading(ride.at, bot.goal);
+  const float side = bot.detour_side ? -bot.detour_side : (Turn(toward - ride.heading) < 0 ? -1.f : 1.f);
+  const auto exit = TankRunHeading(ride.heading, toward, side, bot.failed_tank_exit, [&](float course) {
+    const float turn = Turn(course - ride.heading);
+    if (std::abs(turn) < .18f) course = ride.heading;
+    const Vec end{ride.at.x + std::sin(course) * kTankRun, ride.at.y, ride.at.z + std::cos(course) * kTankRun};
+    if (g_walk.drive && RouteNode(end, true) < 0) return false;
+    return TankLane(ride, course, kTankRun + Footprint(true).length + 2) &&
+           (std::abs(turn) < .18f || CanPivot(ride, turn));
+  });
+  // A passing vehicle may have blocked the only exit. Try alternatives
+  // first, but let a later scan reconsider it after repositioning.
+  if (!exit) {
+    bot.failed_tank_exit.reset();
+    return false;
+  }
+  bot.back_until = 0;
+  const float heading = std::abs(Turn(*exit - ride.heading)) < .18f ? ride.heading : Turn(*exit);
+  bot.tank = {Bot::TankTurn::kPivot, ride.at, heading, g_now + 6, g_now + .12, true};
+  return true;
+}
+
 void StartTankTurn(Bot& bot, const Ride& ride, Input& input) {
   NewWay(bot);
   ++bot.troubles;
   bot.tank = {Bot::TankTurn::kBack, ride.at};
   bot.bypass = false;
-  bot.back_until = g_now + 1.15;
+  bot.back_until = g_now + (bot.troubles >= 2 ? 1.8 : 1.15);
   bot.back_yaw = bot.steering = 0;
   bot.detour_until = bot.blocked_since = bot.local_drive_at = bot.ahead_at = bot.rear_at = 0;
   bot.yield_since = g_now;
   bot.no_route_since = 0;
   input.level[kYaw] = input.level[kThrottle] = input.level[kBrake] = 0;
+  BeginTankRun(bot, ride);
 }
 
 void TurnTank(Bot& bot, const Ride& ride, Input& input) {
   using TurnState = Bot::TankTurn;
   auto& t = bot.tank;
   const auto finish = [&](bool moved) {
+    if (t.escaping) {
+      if (g_walk.tank_logs < 32) {
+        ++g_walk.tank_logs;
+        REXLOG_INFO("[Bots] driver {} tank exit {} at {:.1f} {:.1f} {:.1f}, heading {:.2f}, goal {:.0f}m",
+                    IndexOf(bot), moved ? "cleared" : "blocked", ride.at.x, ride.at.y, ride.at.z,
+                    t.heading, Flat(ride.at, bot.goal));
+      }
+      if (moved) {
+        // Keep the next route out of the loop without closing a road for everyone.
+        bot.avoid_ride = t.from;
+        bot.avoid_until = g_now + 10;
+        bot.back_from = ride.at;
+        bot.troubles = 0;
+        bot.drive = {};
+        bot.failed_tank_exit.reset();
+      } else {
+        bot.failed_tank_exit = t.heading;
+      }
+    }
     t = {};
+    bot.ahead = false;
     bot.local_drive_at = bot.ahead_at = 0;
     bot.moved_at = bot.yield_since = g_now;
     bot.moved_from = ride.at;
@@ -4190,6 +4240,12 @@ void TurnTank(Bot& bot, const Ride& ride, Input& input) {
       input.level[bot.speed < 0 ? kThrottle : kBrake] = 1;
       return;
     }
+    if (Flat(ride.at, t.from) > 1 && BeginTankRun(bot, ride)) return;
+    if (bot.troubles >= 2 && g_walk.tank_logs < 32) {
+      ++g_walk.tank_logs;
+      REXLOG_INFO("[Bots] driver {} tank exit unavailable at {:.1f} {:.1f} {:.1f}, trying short turn",
+                  IndexOf(bot), ride.at.x, ride.at.y, ride.at.z);
+    }
     const float toward = Turn(Heading(ride.at, bot.goal) - ride.heading);
     const float side = bot.detour_side ? -bot.detour_side : (toward < 0 ? -1.f : 1.f);
     const float angle = bfbc2::bot_navigation::TankExit(toward, side, [&](float delta) {
@@ -4201,12 +4257,14 @@ void TurnTank(Bot& bot, const Ride& ride, Input& input) {
   }
   const float turn = Turn(t.heading - ride.heading);
   if (t.phase == TurnState::kPivot && std::abs(turn) < .18f) {
-    t = {TurnState::kPullOut, ride.at, t.heading, g_now + 3, 0};
+    t = {TurnState::kPullOut, ride.at, t.heading, g_now + (t.escaping ? 6 : 3), 0, t.escaping};
   }
   const bool pivot = t.phase == TurnState::kPivot;
-  const float moved = Flat(ride.at, t.from);
-  if (!pivot && moved >= 5) return finish(true);
-  if (g_now >= t.until || (pivot && moved > 2)) return finish(false);
+  if (!pivot) {
+    const float forward = (ride.at.x - t.from.x) * std::sin(t.heading) + (ride.at.z - t.from.z) * std::cos(t.heading);
+    if (forward >= (t.escaping ? bfbc2::bot_navigation::kTankRun : 5.f)) return finish(true);
+  }
+  if (g_now >= t.until || (pivot && Flat(ride.at, t.from) > 2)) return finish(false);
   if (g_now >= t.check) {
     t.check = g_now + .12;
     if (pivot ? !CanPivot(ride, turn) : !TankLane(ride, ride.heading, 9)) return finish(false);
@@ -4284,6 +4342,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
   if (Flat(ride.at, bot.back_from) > 14.f) {
     bot.troubles = 0;
     bot.back_from = ride.at;
+    bot.failed_tank_exit.reset();
   }
   // People who run to it are taken along.
   if (g_now - bot.in_since < 4 && std::ranges::any_of(g_match.all, [&](const Someone& one) {
@@ -4315,9 +4374,10 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     return;
   }
   bot.idle_since = 0;
-  if (bot.drive.Track(ride.at, g_now) && g_walk.drive_logs < 80) {
+  if (bot.drive.Track(ride.at, g_now, tracks) && g_walk.drive_logs < 80) {
     ++g_walk.drive_logs;
-    REXLOG_INFO("[Bots] driver {} moved 4m after stall at {:.1f} {:.1f} {:.1f}", IndexOf(bot), ride.at.x, ride.at.y, ride.at.z);
+    REXLOG_INFO("[Bots] driver {} moved {:.0f}m after stall at {:.1f} {:.1f} {:.1f}", IndexOf(bot),
+                tracks ? bfbc2::bot_navigation::kTankRun : 4.f, ride.at.x, ride.at.y, ride.at.z);
   }
   if (bot.bypass && (g_now >= bot.detour_until || Flat(ride.at, bot.detour_from) >= 9)) {
     bot.bypass = false;
@@ -4325,7 +4385,8 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     NewWay(bot);
   }
   if (bot.tank.phase != Bot::TankTurn::kOff) {
-    if (bot.tank.phase == Bot::TankTurn::kBack && Flat(ride.at, bot.tank.from) >= 2.5f) bot.back_until = 0;
+    if (bot.tank.phase == Bot::TankTurn::kBack &&
+        Flat(ride.at, bot.tank.from) >= (bot.troubles >= 2 ? 6.f : 2.5f)) bot.back_until = 0;
     if (g_now >= bot.back_until) return TurnTank(bot, ride, input);
   }
   // Yield to infantry without counting the wait as a failed route.
@@ -5006,6 +5067,7 @@ void Sit(Bot& bot, const Someone& self) {
     bot.speed = 0;
     bot.troubles = bot.no_way = 0;
     bot.drive = {};
+    bot.failed_tank_exit.reset();
     bot.tank = {};
     bot.no_route_since = 0;
     bot.local_drive_at = bot.detour_until = bot.blocked_since = bot.ahead_at = 0;
