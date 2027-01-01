@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <vector>
 
@@ -35,6 +36,75 @@ inline FenceAction FenceResponse(bool destruction, bool marked, bool stalled, bo
 inline bool AtStep(Vec at, Vec step) {
   return std::hypot(at.x - step.x, at.z - step.z) < .23f && std::abs(at.y - step.y) < .65f;
 }
+
+// Unlike a waypoint timer, this survives replanning and local detours.
+// Two excursions and returns distinguish pacing from a single U-turn.
+struct FootTrail {
+  std::vector<Vec> points;
+  size_t first = 0;
+  double moved = 0, until = 0;
+
+  bool Record(Vec at, double now) {
+    if (now < until) return false;
+    if (until || now - moved > 6) *this = {};
+    if (!points.empty()) {
+      const Vec prev = points.back();
+      const float distance = std::hypot(prev.x - at.x, prev.z - at.z);
+      if (distance > 3 || std::abs(prev.y - at.y) > 1) points.clear();
+      else if (distance < .6f) return false;
+    }
+    moved = now;
+    if (points.size() == 48) points.erase(points.begin());
+    points.push_back(at);
+    bool away = false;
+    int returns = 0;
+    for (size_t i = points.size(); i-- > 0;) {
+      const Vec p = points[i];
+      if (std::abs(p.y - at.y) > 1.2f) break;
+      const float d = std::hypot(p.x - at.x, p.z - at.z);
+      if (d >= 1.6f) away = true;
+      if (!away || d > .8f) continue;
+      away = false;
+      if (++returns == 2) {
+        first = i;
+        until = now + 12;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Check the whole leg, not just its endpoint: a long shortcut can
+  // cross the doorway even when its destination is well outside.
+  bool Crosses(Vec from, Vec to, float radius = 1.25f) const {
+    if (!until) return false;
+    const float dx = to.x - from.x, dz = to.z - from.z, length2 = dx * dx + dz * dz;
+    for (size_t i = first; i < points.size(); ++i) {
+      const float x = points[i].x - from.x, z = points[i].z - from.z;
+      const float t = length2 > 0 ? std::clamp((x * dx + z * dz) / length2, 0.f, 1.f) : 0.f;
+      if (std::abs(points[i].y - (from.y + t * (to.y - from.y))) > 1.2f) continue;
+      const float sx = x - dx * t, sz = z - dz * t;
+      if (sx * sx + sz * sz < radius * radius) return true;
+    }
+    return false;
+  }
+
+  bool Reenters(Vec from, Vec to) const {
+    return !Crosses(from, from) && Crosses(from, to);
+  }
+
+  // Try retracing the way in, without replaying the laps. Detour::Advance
+  // still checks each step and the connection at the far end.
+  std::vector<Vec> WayOut() const {
+    std::vector<Vec> path;
+    if (!until) return path;
+    for (size_t i = first + 1; i-- > 0;) {
+      path.push_back(points[i]);
+      if (!Crosses(points[i], points[i], 3.f)) return path;
+    }
+    return {};
+  }
+};
 
 // Don't teach a turn just because somebody crossed a grid boundary. Wait
 // for another sample beyond it, and reject immediate reversals.
@@ -106,6 +176,7 @@ struct Detour {
   float bestScore = -std::numeric_limits<float>::infinity();
   bool connected = false;
   std::vector<Vec> path;
+  std::optional<Vec> continuation;
   std::vector<Vec> trail;
   size_t checked = 0;
 
@@ -119,10 +190,18 @@ struct Detour {
     open.push({center, 0});
   }
 
+  // The checked stretch beyond a doorway is part of this detour. Only
+  // hand control back to the map or objective survey after walking it.
+  const Vec* Next(Vec at, size_t& on) const {
+    while (on < path.size() && AtStep(at, path[on])) ++on;
+    if (on < path.size()) return &path[on];
+    return continuation && !AtStep(at, *continuation) ? &*continuation : nullptr;
+  }
+
   // One expansion per call so the server can share the ray budget. Only
   // mark a cell reached after checking the edge from this particular side.
   template<class Step, class Connect, class Score, class Preference>
-  void Advance(Step step, Connect connect, Score score, Preference preference) {
+  void Advance(Step step, Connect connect, Score score, Preference preference, bool escaping = false) {
     // Replay a proven doorway one step per budget slice. If the world
     // changed, fall back to the untouched search at the actual origin.
     if (checked < trail.size()) {
@@ -131,9 +210,11 @@ struct Detour {
       if (std::hypot(next.x - from.x, next.z - from.z) < 1.1f && step(from, next)) {
         ++checked;
         if (checked < trail.size()) return;
-        if (connect(next)) {
+        connected = connect(next);
+        // A checked retreat ends outside the loop. Replan from there
+        // even without a through route, but don't teach it as one.
+        if (connected || escaping) {
           path.swap(trail);
-          connected = true;
           open = {};
           cells.clear();
           return;
@@ -162,7 +243,7 @@ struct Detour {
           const float cost = here.cost + (dx && dz ? 1.4142f : 1.f) * kStep * preference(at) + std::abs(at.y - here.at.y);
           cell = {at, index, cost};
           const float left = std::hypot(at.x - target.x, at.z - target.z) + std::abs(at.y - target.y);
-          open.push({next, cost + 1.4f * left});
+          open.push({next, escaping ? cost : cost + 1.4f * left});
         }
       }
       if (++expanded < 480 && !open.empty()) return;

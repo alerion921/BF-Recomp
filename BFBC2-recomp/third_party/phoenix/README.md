@@ -15,3 +15,7 @@ Disabling destruction excludes fence crossings, not offset doorways.
 Successful passages and repeated obstructions affect the per-map `.nav.routes` scores in the `walking` directory.
 Exact escape paths are shared only for the current level and rechecked against live geometry. Temporary traffic
 diversions are per driver, not closures written to the map.
+
+Infantry keep a short, per-soldier trail across route changes. After two returns to the same patch they try to
+retrace the way in, checking each step again. If that fails, they search in all directions and avoid rejoining
+the loop for 12 seconds. This does not close the doorway for other bots or teach a retreat as a shortcut.

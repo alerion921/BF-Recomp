@@ -37,7 +37,6 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
-#include <optional>
 #include <queue>
 #include <random>
 #include <set>
@@ -332,14 +331,14 @@ struct Bot {
   double was_at = 0, aside_until = 0;
   float aside = 0;
   int stuck = 0;
+  bfbc2::bot_navigation::FootTrail trail;
   struct Recovery {
     bfbc2::bot_navigation::Detour route;
-    std::optional<Vec> continuation;
     size_t on = 0, resume = 0;
     int retries = 0, join = -1;
     double moved = 0;
     float closest = 0;
-    bool active = false, reposition = false;
+    bool active = false, reposition = false, escaping = false, tried_stand = false;
   } recovery;
   struct DeadEnd { Vec at, blocked; double until = 0; };
   std::array<DeadEnd, 4> dead_ends{};
@@ -920,6 +919,7 @@ void ForgetWalking() {
   for (Bot& bot : g_bots) {
     bot.approach = bot.entry = -1;
     bot.recovery = {};
+    bot.trail = {};
     bot.fence = {};
     bot.fence_again = 0;
     bot.climb = {};
@@ -1055,7 +1055,8 @@ void LearnPassages() {
       const auto bot = std::ranges::find(g_bots, one.player, &Bot::player);
       if (bot == g_bots.end() || !bot->has_goal || bot->stuck || bot->recovery.active ||
           (driver ? g_now < bot->recover_at || bot->ahead || bot->yielding_to :
-                    g_now < bot->escape_until || Flat(one.at, bot->leg) >= Flat(prev.at, bot->leg) - .4f)) continue;
+                    g_now < bot->escape_until || g_now < bot->trail.until ||
+                    Flat(one.at, bot->leg) >= Flat(prev.at, bot->leg) - .4f)) continue;
     }
     track.before = prev.at;
     track.pending = nav_cell_index(w.grid, prev.at.x, prev.at.z) != nav_cell_index(w.grid, one.at.x, one.at.z);
@@ -2030,6 +2031,7 @@ float Over(float far, float speed, float falls) { return 0.5f * 9.81f * falls * 
 // ---- Where to
 
 void SetErrand(Bot& bot, Bot::Errand errand, uint32_t whom, const Vec& at, float time, int seat = 0) {
+  bot.trail = {};
   bot.errand = errand;
   bot.revive_attempt = 0;
   bot.errand_for = whom;
@@ -2190,6 +2192,7 @@ void NewGoal(Bot& bot) {
     EndErrand(bot);
   }
   bot.guard_until = 0;
+  bot.trail = {};
   bot.work_since = bot.retry_work = 0;
   bot.has_goal = false;
   bot.work = bot.defends = false;
@@ -2369,11 +2372,11 @@ void BeginDetour(Bot& bot, bool reposition = false) {
     target = r.resume < bot.way.size() ? bot.way[r.resume] : (bot.approach >= 0 || reposition ? bot.goal : bot.leg);
   }
   r.join = -1;
-  r.continuation.reset();
+  r.escaping = !r.reposition && g_now < bot.trail.until && bot.trail.Crosses(bot.at, bot.leg, 3.f);
   r.on = 0;
   r.moved = 0;
   r.route.Begin(bot.at, target);
-  if (!r.retries && !r.reposition) {
+  if (!r.retries && !r.reposition && !r.escaping) {
     for (auto it = g_walk.exits.rbegin(); it != g_walk.exits.rend(); ++it) {
       if (Far(it->origin, bot.at) < .4f && Far(it->target, target) < 3) {
         r.route.trail = it->path;
@@ -2387,7 +2390,9 @@ void BeginDetour(Bot& bot, bool reposition = false) {
 
 void SearchExit(Bot& bot) {
   auto& route = bot.recovery.route;
+  const bool escaping = bot.recovery.escaping;
   const auto step = [&](const Vec& from, Vec& to) {
+    if (escaping && !bot.recovery.retries) return FloorStep(from, to);
     for (const auto& dead : bot.dead_ends) {
       if (g_now < dead.until && Far(dead.blocked, dead.at) < 1 && Far(to, dead.blocked) < .35f &&
           Far(from, dead.at) < .75f) return false;
@@ -2400,6 +2405,12 @@ void SearchExit(Bot& bot) {
     if (bot.recovery.reposition)
       return !FailedWorkSpot(bot, at) && Flat(at, bot.goal) < 1.45f && Far(at, bot.goal) < 1.8f &&
              ObjectiveInReach(at, bot.goal, false);
+    // Stepping through the old ground is legal (it can include the only
+    // door). Joining a route before getting clear of it is not.
+    if (escaping && bot.trail.Crosses(at, at, 2.f)) {
+      return Far(at, bot.goal) < 1.45f && (!bot.goal_entity ||
+             ObjectiveInReach(at, bot.goal, bot.goal_kind == Goal::kFlag));
+    }
     const Approach* a = bot.goal_entity && (bot.work || bot.goal_kind == Goal::kFlag) &&
                             Flat(at, bot.goal) < Approach::kFar && g_now >= bot.approach_off ?
                             ApproachTo(bot.goal) : nullptr;
@@ -2409,6 +2420,17 @@ void SearchExit(Bot& bot) {
         const auto& node = a->nodes[size_t(here)];
         if (bot.approach < 0 || size_t(bot.approach) >= a->nodes.size() ||
             here == bot.approach || node.cost < a->nodes[size_t(bot.approach)].cost) {
+          if (escaping) {
+            Vec from = at;
+            int i = here;
+            for (int n = 0; n < 8 && i >= 0; ++n) {
+              const auto& next = a->nodes[size_t(i)];
+              if (bot.trail.Crosses(from, next.at)) return false;
+              if (next.climb >= 0) break;
+              from = next.at;
+              i = next.next;
+            }
+          }
           bot.recovery.join = here;
           return true;
         }
@@ -2423,7 +2445,7 @@ void SearchExit(Bot& bot) {
     // supported ground ahead to pass the obstruction before replanning.
     if (bot.recovery.resume >= bot.way.size()) {
       if (a && a->ready && !a->nodes.empty()) return false;
-      if (left < 5 || left > Flat(route.origin, route.target) + 2) return false;
+      if (left < 5 || (!escaping && left > Flat(route.origin, route.target) + 2)) return false;
       Vec from = at;
       for (int i = 1; i <= 7; ++i) {
         const float t = .7f * float(i) / left;
@@ -2433,12 +2455,13 @@ void SearchExit(Bot& bot) {
       }
       // Commit to the checked stretch outside the exit. Snapping back
       // to the grid at the threshold can send us straight back inside.
-      bot.recovery.continuation = from;
+      if (escaping && bot.trail.Crosses(at, from)) return false;
+      route.continuation = from;
       return true;
     }
     // Rejoin a saved leg only where the grid AND live geometry agree.
     // A clear view over a pit or through a window is not a route.
-    if (!g_walk.ready) return false;
+    if (!g_walk.ready || (escaping && bot.trail.Crosses(at, route.target))) return false;
     const float from[] = {at.x, at.y, at.z}, to[] = {route.target.x, route.target.y, route.target.z};
     return nav_direct_route(g_walk.grid, &MapRay, from, to) != 0;
   };
@@ -2451,8 +2474,9 @@ void SearchExit(Bot& bot) {
         return -std::numeric_limits<float>::infinity();
       return moved - Far(at, bot.goal);
     }
-    if (moved < 2) return -std::numeric_limits<float>::infinity();
-    float value = moved - .65f * Far(at, route.target);
+    if (moved < 2 || (escaping && bot.trail.Crosses(at, at, 1.5f)))
+      return -std::numeric_limits<float>::infinity();
+    float value = escaping ? moved : moved - .65f * Far(at, route.target);
     if (Wall({route.origin.x, route.origin.y + 1, route.origin.z}, {at.x, at.y + 1, at.z})) value += 5;
     const int node = RouteNode(at, false);
     if (node >= 0) value += .5f * float(std::popcount(g_walk.grid->edges[node]));
@@ -2460,7 +2484,13 @@ void SearchExit(Bot& bot) {
       if (g_now < dead.until) value -= 2 * std::max(0.f, 4.f - Far(at, dead.at));
     return value;
   };
-  route.Advance(step, connect, score, WalkingCost);
+  // Once outside, prefer going around the room, not through it to a
+  // perfectly valid endpoint on the other side. Never close the door.
+  const bool outside = escaping && !bot.trail.Crosses(route.origin, route.origin);
+  const auto cost = [&](const Vec& at) {
+    return WalkingCost(at) + (outside && bot.trail.Crosses(at, at) ? 3.f : 0.f);
+  };
+  route.Advance(step, connect, score, cost, escaping);
 }
 
 void KeepDetours() {
@@ -2493,26 +2523,28 @@ bool RecoverWalk(Bot& bot, float& heading) {
   if (!route.open.empty()) return false;
   // A breach is a last resort. Only try one if the local search couldn't
   // reconnect on foot, before starting its exploratory fallback.
-  if (!route.connected && !r.reposition && !r.retries && !r.on && !r.moved && TryFence(bot)) {
+  const bool leaving_loop = r.escaping && !route.path.empty();
+  if (!route.connected && !leaving_loop &&
+      !r.reposition && !r.retries && !r.on && !r.moved && TryFence(bot)) {
     r = {};
     heading = Heading(bot.at, bot.fence.at);
     return true;
   }
-  while (r.on < route.path.size() && bfbc2::bot_navigation::AtStep(bot.at, route.path[r.on])) {
-    ++r.on;
-    r.moved = 0;
-  }
-  if (r.on == route.path.size()) {
+  const size_t previous = r.on;
+  const Vec* next = route.Next(bot.at, r.on);
+  if (r.on != previous) r.moved = 0;
+  if (!next) {
     if (g_walk.exit_logs < 24) {
       ++g_walk.exit_logs;
       REXLOG_INFO("[Bots] {} detour at {:.1f} {:.1f} {:.1f}: {} steps, {}",
                   IndexOf(bot), route.origin.x, route.origin.y, route.origin.z, route.path.size(),
+                  leaving_loop ? "leaving loop" :
                   !route.connected ? "no connection" : r.reposition ? "new interaction spot" :
                   r.join >= 0 ? "joined objective approach" : "resumed route");
     }
     // Credit an escape only once the soldier actually walked it. A partial
     // search, an abandoned path or an interaction retry isn't a shortcut.
-    if (route.connected && !r.reposition && Flat(route.origin, bot.at) >= 2) {
+    if (route.connected && !r.reposition && !r.escaping && Flat(route.origin, bot.at) >= 2) {
       if (route.best >= 0) {
         if (g_walk.exits.size() == 64) g_walk.exits.erase(g_walk.exits.begin());
         g_walk.exits.push_back({route.origin, route.target, route.path});
@@ -2524,12 +2556,11 @@ bool RecoverWalk(Bot& bot, float& heading) {
         last = cell;
       }
     }
-    bot.retry_exit = g_now + (route.connected ? .4 : 1.5);
+    bot.retry_exit = g_now + (leaving_loop ? 0 : route.connected ? .4 : 1.5);
     if (!route.connected && bot.approach >= 0) {
       if (Approach* a = ApproachTo(bot.goal)) ++a->trouble;
       bot.approach_off = g_now + 3;
     }
-    if (route.connected && r.continuation) bot.way.push_back(*r.continuation);
     if (route.connected && r.join >= 0) {
       const int join = r.join;
       NewWay(bot);
@@ -2545,12 +2576,12 @@ bool RecoverWalk(Bot& bot, float& heading) {
     }
     return false;
   }
-  bot.leg = route.path[r.on];
+  bot.leg = *next;
   const float left = Flat(bot.at, bot.leg);
   if (!r.moved || left < r.closest - .08f) {
     r.closest = left;
     r.moved = g_now;
-  } else if (g_now - r.moved > .65 || left > 1.5f) {
+  } else if (g_now - r.moved > .65 || (r.on < route.path.size() && left > 1.5f)) {
     if (++r.retries < 4) {
       BeginDetour(bot);
     } else {
@@ -2632,6 +2663,10 @@ bool TryFence(Bot& bot) {
 // even if a replacement path arrives while the bot is moving sideways.
 void AvoidObstacle(Bot& bot, float& heading, float left) {
   if (bot.fence.until) return;
+  if (g_now < bot.trail.until && bot.trail.Reenters(bot.at, bot.leg) && CanDetour(bot)) {
+    BeginDetour(bot);
+    return;
+  }
   if (g_now < bot.escape_until) {
     heading = bot.escape;
     return;
@@ -2774,7 +2809,18 @@ bool Walk(Bot& bot, float& heading, float& left) {
       std::abs(bot.goal.y - bot.at.y) < (bot.work ? 1.5f : 2.2f) &&
       (!bot.goal_entity || bot.work_since || ObjectiveInReach(bot.at, bot.goal, bot.goal_kind == Goal::kFlag)))) {
     bot.recovery = {};
+    bot.trail = {};
     bot.approach = -1;
+    return false;
+  }
+  if (bot.errand == Bot::kNothing && !bot.work_since && !bot.recovery.reposition &&
+      !bot.fence.until && bot.charge == Bot::kNoCharge && std::abs(bot.fall) < 3 &&
+      int(bot.on) != bot.ladder_exit && bot.trail.Record(bot.at, g_now)) {
+    NewWay(bot);
+    bot.entry = -1;
+    bot.leg = bot.goal;
+    BeginDetour(bot);
+    bot.recovery.route.trail = bot.trail.WayOut();
     return false;
   }
   if (bot.recovery.active) {
@@ -3965,6 +4011,7 @@ void Sit(Bot& bot, const Someone& self) {
   const int seat = self.seat;
   if (bot.vehicle != ride.entity) {
     bot.recovery = {};
+    bot.trail = {};
     bot.dead_ends = {};
     bot.climb = {};
     bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
@@ -4304,6 +4351,7 @@ bool Climb(Bot& bot) {
                   bot.at.y - c.foot.y, c.exit.y - c.foot.y);
     climb = {};
     NewWay(bot);
+    bot.trail = {};
     bot.was_at = bot.fall_at = bot.probe_at = 0;
     bot.fall = 0;
     bot.no_way = 0;
@@ -4769,7 +4817,18 @@ void Live(Bot& bot, const Someone& self) {
     const float to = Turn(heading + bot.yaw);
     throttle = std::cos(to);
     strafe = -std::sin(to);
-    if (!bot.recovery.active && !fence.until && (!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) &&
+    auto& recovery = bot.recovery;
+    // ChangePose toggles either way. A forward sprint requests standing
+    // without crouching an upright soldier or sprinting through the turn.
+    if (recovery.active && recovery.moved && !recovery.reposition && !recovery.tried_stand &&
+        (recovery.escaping || recovery.retries || bot.stuck || g_now - recovery.moved > .25) &&
+        !enemy && !bot.jump && !blasts && bot.tool < 0 && g_now >= bot.reload && g_now >= bot.grenade_until &&
+        std::abs(to) < .25f && !Ray({bot.at.x, bot.at.y + .35f, bot.at.z},
+                                   {bot.at.x, bot.at.y + 1.8f, bot.at.z}, 0x18, nullptr, nullptr, bot.soldier)) {
+      input.Press(kSprint);
+      recovery.tried_stand = true;
+    }
+    if (!recovery.active && !fence.until && (!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) &&
         Flat(bot.at, bot.leg) > 1.5f && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
     bot.was_at = bot.progress_at = 0;
@@ -5383,6 +5442,7 @@ void Step(uint32_t players) {
         bot.goal_until = 0;
         bot.was_at = bot.fired = bot.work_since = 0;
         bot.recovery = {};
+        bot.trail = {};
         bot.dead_ends = {};
         bot.escape_until = bot.probe_at = bot.jump_again = 0;
         bot.jump = false;

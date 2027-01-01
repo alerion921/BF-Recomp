@@ -200,12 +200,59 @@ static void CheckDetour() {
   assert(!route.connected && !route.path.empty() && route.path.back().z == 1.5f);
 }
 
+static void CheckRoomEscape() {
+  FootTrail trail;
+  double now = 0;
+  // Enter from the west, then pace between the two ends of the room.
+  for (int x : {-5, -4, -3, -2, -1, 0, 1, 0, -1, 0, 1, 0}) {
+    now += .25;
+    assert(!trail.Record({float(x), 0, 0}, now));
+  }
+  const Vec inside{-1, 0, 0}, outside{-4, 0, 0};
+  assert(trail.Record(inside, now + .25));
+  assert(!trail.Reenters(inside, outside));
+  assert(trail.Reenters(outside, {5, 0, 0}));
+  assert(!trail.Reenters({-4, 3, 0}, {5, 3, 0}));
+
+  const auto normal = [](Vec) { return 1.f; };
+  const auto noFallback = [](Vec) { return -std::numeric_limits<float>::infinity(); };
+  Detour route;
+  route.Begin(inside, {30, 0, 0});
+  route.trail = trail.WayOut();
+  while (!route.open.empty()) {
+    route.Advance([](Vec, Vec& p) { return p.z == 0; }, [](Vec) { return false; }, noFallback, normal, true);
+  }
+  // No through route yet: leave via the entrance, without replaying the
+  // laps or recording this retreat as a successful shortcut.
+  assert(!route.connected && !route.path.empty() && AtStep(route.path.back(), outside));
+  for (Vec p : route.path) assert(p.x <= inside.x);
+
+  // A newly blocked entrance invalidates the trail. Search the other way.
+  route.Begin(inside, {30, 0, 0});
+  route.trail = trail.WayOut();
+  const auto floor = [](Vec, Vec& p) { return p.x == -1 && p.z >= 0; };
+  while (!route.open.empty()) {
+    route.Advance(floor, [](Vec p) { return p.z >= 3; }, noFallback, normal, true);
+  }
+  assert(route.connected && !route.path.empty() && route.path.back().z == 3);
+  route.continuation = Vec{-1, 0, 7.9f};
+  size_t on = 0;
+  for (Vec p : route.path) {
+    const Vec* next = route.Next(p, on);
+    assert(next && next->z > p.z);
+  }
+  assert(route.Next({-1, 0, 5}, on) && !route.Next(*route.continuation, on));
+  assert(!trail.Record(outside, now + 15));
+  assert(!trail.Reenters(outside, inside));
+}
+
 int main(int argc, char** argv) {
   CheckFenceRoute();
   CheckCrossingWaypoints();
   CheckApproach();
   CheckTraffic();
   CheckDetour();
+  CheckRoomEscape();
   Crossing c{{{0, 0, 0}, 0, 1, 3.6f}};
   assert(!c.Measure([](Vec&, float, float) { return false; }));
   assert(c.Measure([](Vec& p, float, float) {
