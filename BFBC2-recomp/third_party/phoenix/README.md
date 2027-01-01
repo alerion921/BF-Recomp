@@ -14,6 +14,10 @@ jumping in place. They can shoot a surveyed or bullet-permeable thin panel, or t
 when a thin panel stops both walking and bullets. The final shot may hit the intended panel, not another
 obstruction. They check the opening again and avoid failed crossings. These probes don't identify the material.
 Disabling destruction excludes breaches and fence crossings, not offset doorways.
+For a goal at least 18 metres below, infantry without a usable route can also look for a parachute exit.
+They check the takeoff, headroom and two dry landing samples at least 18 metres down. They can approach
+the edge on supported steps, then jump over a low parapet and use the normal in-flight parachute input.
+Short falls and missing terrain don't qualify. These exits aren't added to the walking grid.
 Successful passages and repeated obstructions affect the per-map `.nav.routes` scores in the `walking` directory.
 Escape paths are shared only for the current level. Nearby spawns facing the same wall can join a route another
 soldier walked, even with a different objective. They recheck the connection, every saved step and the way onward.
@@ -27,8 +31,9 @@ Once the search starts, its starting point stays fixed. Ground vehicles plan tow
 point and check their final approach locally.
 
 If a spawn's nearest walking-map node is across a wall, infantry try a reachable starting node instead. At a
-blocking wall they trace both directions within the local search budget. After a second of searching they
-can walk a checked stretch of at least three metres and resume from there without recording an exit. The exit
+blocking wall they trace both directions within the local search budget. After 0.4 seconds of searching they
+can walk a checked stretch of at least three metres and resume from there without recording an exit, even
+if a closer cell scored higher. An escape from a loop must reach outside it before taking this shortcut. The exit
 can lead away from the objective first. A few clear metres toward the target on the original side of the wall
 no longer count as getting around it. The local doorway search remains available if neither trace finds an exit.
 Infantry keep a short, per-soldier trail across route changes. After two returns to the same patch they try to
@@ -40,8 +45,14 @@ If a soldier steps past a turn onto its clear outgoing leg, the follower advance
 Detours can rejoin up to two waypoints farther along the route when the walking map and live clearance agree,
 without skipping ladder mounts. New side errands wait until the detour finishes.
 
+As a last resort, a hosted infantry bot trying to travel for more than 30 seconds without moving 2.5 metres
+horizontally or 1.75 metres vertically requests a normal respawn. Replanning doesn't reset this timer.
+Combat, capturing a flag, working on a station, climbing and vehicle use don't count. The first spawn
+attempt prefers another location or floor if available. This isn't a free teleport or a player replacement.
+
 Healthy ground drivers stay aboard in stalled traffic or when routing fails. They check alternate lanes, back up
-when clear, and replan around reported obstructions. With destruction enabled they may try a slow push through
+when clear, and replan around reported obstructions. After four seconds yielding to the same stopped vehicle,
+wheeled drivers try a wider pass or back up for another approach. With destruction enabled they may try a slow push through
 a thin, bullet-permeable panel after checking the exit across the hull. Ground drivers wait between Rush sectors
 and screen the approaches when all flags are held. These are routing precautions, not a test against the game's
 combat-area polygons.

@@ -48,6 +48,61 @@ struct VaultAttempt {
   }
 };
 
+// A parachute needs room both to accelerate and to open. Never treat a
+// missing floor or a short, damaging fall as a way off the roof.
+struct RoofExit {
+  static constexpr float kMinDrop = 18.f;
+  enum Move { kNone, kApproach, kJump };
+  double probe_at = 0, until = 0;
+  float heading = 0;
+  unsigned direction = 0;
+  bool jumped = false, chute_requested = false;
+
+  template<class Landing, class Clear, class Step>
+  static Move Probe(Vec at, Vec goal, float angle, Landing landing, Clear clear, Step step) {
+    if (at.y - goal.y < kMinDrop) return kNone;
+    const auto ahead = [&](float d) {
+      return Vec{at.x + d * std::sin(angle), at.y, at.z + d * std::cos(angle)};
+    };
+    const auto usable = [&](Vec p) {
+      const auto floor = landing(p);
+      return floor && at.y - *floor >= kMinDrop && std::abs(*floor - goal.y) < at.y - goal.y;
+    };
+    const bool close = usable(ahead(5.f));
+    if (!close && !usable(ahead(8.f))) return kNone;
+    if (!clear(at, ahead(close ? 5.f : 8.f))) return kNone;
+    if (close && usable(ahead(2.25f))) return kJump;
+    // The lip is still ahead. Walk only on checked roof, then probe again
+    // from the actual takeoff point, not from the predicted one.
+    Vec mid = ahead(1.f), end = ahead(2.f);
+    return step(at, mid) && step(mid, end) ? kApproach : kNone;
+  }
+};
+
+// Independent of waypoint, detour and order changes. A jump in place or
+// shuffling against a corner isn't progress, but a change of floor is.
+struct StalledTravel {
+  Vec anchor;
+  double since = -1;
+
+  bool Due(Vec at, double now, bool trying) {
+    if (!trying) {
+      since = -1;
+      return false;
+    }
+    if (since < 0 || std::hypot(at.x - anchor.x, at.z - anchor.z) >= 2.5f ||
+        std::abs(at.y - anchor.y) >= 1.75f) {
+      anchor = at;
+      since = now;
+    }
+    return now - since > 30;
+  }
+
+  static bool SameSpawn(Vec at, Vec spawn) {
+    return std::abs(at.y - spawn.y) < 4 && std::hypot(at.x - spawn.x, at.z - spawn.z) < 20;
+  }
+};
+
 inline bool AtStep(Vec at, Vec step) {
   return std::hypot(at.x - step.x, at.z - step.z) < .23f && std::abs(at.y - step.y) < .65f;
 }
@@ -306,8 +361,9 @@ struct Detour {
   Vec origin, target;
   std::vector<Cell> cells;
   std::priority_queue<Visit> open;
-  int expanded = 0, best = -1;
+  int expanded = 0, best = -1, progress = -1;
   float bestScore = -std::numeric_limits<float>::infinity();
+  float progressScore = -std::numeric_limits<float>::infinity();
   bool connected = false;
   std::vector<Vec> path;
   std::optional<Vec> continuation;
@@ -363,9 +419,11 @@ struct Detour {
 
   // Under load, walk a measured stretch instead of waiting for every
   // probe. It's not a connection: Extend must search again from the end.
-  bool TakeProgress() {
+  bool TakeProgress(const FootTrail* loop = nullptr) {
     if (open.empty() || passed.size() >= 4 || checked < trail.size()) return false;
-    const auto useful = [&](Vec p) { return std::hypot(p.x - origin.x, p.z - origin.z) >= 3.f; };
+    const auto useful = [&](Vec p) {
+      return std::hypot(p.x - origin.x, p.z - origin.z) >= 3.f && (!loop || !loop->Crosses(p, p, 1.5f));
+    };
     if (wall && !wall->Finished()) {
       WallSearch::Probe* choice = nullptr;
       float least = std::numeric_limits<float>::infinity();
@@ -382,7 +440,8 @@ struct Detour {
       open = {};
       cells.clear();
     } else {
-      if (best < 0 || !useful(cells[best].at)) return false;
+      if (progress < 0 || !useful(cells[progress].at)) return false;
+      best = progress;
       FinishSearch();
     }
     return true;
@@ -466,6 +525,9 @@ struct Detour {
     } else {
       const float value = score(here.at) - .25f * here.cost;
       if (value > bestScore) bestScore = value, best = index;
+      // A better-scoring nearby cell must not hide a usable longer stride.
+      if (value > progressScore && std::hypot(here.at.x - origin.x, here.at.z - origin.z) >= 3.f)
+        progressScore = value, progress = index;
       const int x = index % kWidth, z = index / kWidth;
       for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {

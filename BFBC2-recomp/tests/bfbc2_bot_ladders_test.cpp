@@ -251,6 +251,40 @@ static void CheckWalkingRoutes() {
   nav_free(grid);
 }
 
+static void CheckRoofExit() {
+  const Vec roof{278, 178.4f, -78}, flag{103, 152.3f, -85};
+  const auto clear = [](Vec, Vec) { return true; };
+  const auto blocked = [](Vec, Vec) { return false; };
+  const auto street = [](Vec) { return std::optional<float>{146.9f}; };
+  const auto edge = [](Vec p) { return std::optional<float>{p.z < -75 ? 178.4f : 152.6f}; };
+  assert(RoofExit::Probe({278, 178.4f, -81}, flag, 0, edge, clear, clear) == RoofExit::kApproach);
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, clear) == RoofExit::kApproach);
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, blocked) == RoofExit::kNone);
+  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, blocked) == RoofExit::kJump);
+  assert(RoofExit::Probe(roof, flag, 0, street, blocked, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(roof, {274, 178.4f, -70}, 0, street, clear, clear) == RoofExit::kNone);
+  const auto ledge = [](Vec) { return std::optional<float>{170.f}; };
+  const auto missing = [](Vec) { return std::optional<float>{}; };
+  assert(RoofExit::Probe(roof, flag, 0, ledge, clear, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(roof, flag, 0, missing, clear, clear) == RoofExit::kNone);
+}
+
+static void CheckStalledTravel() {
+  StalledTravel travel;
+  const Vec roof{278, 178.4f, -78};
+  assert(!travel.Due(roof, 0, true));
+  assert(!travel.Due({279, 179.3f, -78}, 30, true));
+  assert(travel.Due(roof, 30.1, true));
+  assert(!travel.Due(roof, 31, false));
+  assert(!travel.Due(roof, 55, true));
+  assert(!travel.Due({281, 178.4f, -78}, 84, true));
+  assert(!travel.Due({281, 178.4f, -78}, 86, true));
+  assert(!travel.Due({281, 152.6f, -78}, 115, true));
+  assert(StalledTravel::SameSpawn(roof, {290, 179, -75}));
+  assert(!StalledTravel::SameSpawn(roof, {278, 147, -78}));
+  assert(!StalledTravel::SameSpawn(roof, {230, 179, -78}));
+}
+
 static void CheckFenceRoute() {
   assert(FenceResponse(true, true, false, true, false) == FenceAction::kFire);
   assert(FenceResponse(true, true, false, true, true) == FenceAction::kFire);
@@ -661,6 +695,18 @@ static void CheckLongWall() {
   const auto normal = [](Vec) { return 1.f; };
   const auto along = [](Vec p) { return p.z; };
   Detour route;
+  // The best-scoring cell is right beside the soldier. Release a lower
+  // scoring stride only if its endpoint is outside the previous loop.
+  route.Begin({}, {3, 0, 0});
+  for (int i = 0; i < 7; ++i)
+    route.Advance(floor, reached, [](Vec p) { return -p.z; }, normal);
+  FootTrail loop;
+  loop.until = 12;
+  loop.points.push_back({0, 0, 3});
+  assert(!route.TakeProgress(&loop));
+  loop.points.front() = {};
+  assert(route.TakeProgress(&loop) && !route.connected && route.path.back().z == 3);
+
   // A busy search can release a checked stretch, but not report it as
   // a completed escape. Continue from the walked end, not the old origin.
   for (bool wall : {false, true}) {
@@ -705,6 +751,8 @@ int main(int argc, char** argv) {
   CheckConquestPush();
   CheckObjectiveDuties();
   CheckWalkingRoutes();
+  CheckRoofExit();
+  CheckStalledTravel();
   CheckFenceRoute();
   CheckBlockedSpawn();
   CheckCrossingWaypoints();
