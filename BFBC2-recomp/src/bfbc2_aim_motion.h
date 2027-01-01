@@ -15,6 +15,7 @@ struct AimMotion {
   std::atomic<double> yaw_scale{0}, pitch_scale{0};
   // The player drives or fires a vehicle's gun: the mouse is not the soldier's (bfbc2_vehicle_input.cpp).
   std::atomic<bool> mounted{false};
+  std::atomic<bool> enclosed_sight{false};  // Modeled viewport, including passenger seats.
   // Latest on-foot input snapshot for first-person animation only.
   std::atomic<bool> weapon_action{false}, firing{false};
   // The camera's field of view in degrees as the game itself has it, without the setting's share (bfbc2_fov.cpp).

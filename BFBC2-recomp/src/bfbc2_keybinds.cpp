@@ -9,6 +9,28 @@
 #include <rex/input_keys.h>
 #include <rex/logging.h>
 
+REXCVAR_DEFINE_STRING(bfbc2_menu_up, bfbc2::menukeys::kActions[bfbc2::menukeys::Up].keys, "BFBC2", "Menu: Move up");
+REXCVAR_DEFINE_STRING(bfbc2_menu_down, bfbc2::menukeys::kActions[bfbc2::menukeys::Down].keys, "BFBC2", "Menu: Move down");
+REXCVAR_DEFINE_STRING(bfbc2_menu_left, bfbc2::menukeys::kActions[bfbc2::menukeys::Left].keys, "BFBC2", "Menu: Move left / decrease");
+REXCVAR_DEFINE_STRING(bfbc2_menu_right, bfbc2::menukeys::kActions[bfbc2::menukeys::Right].keys, "BFBC2", "Menu: Move right / increase");
+REXCVAR_DEFINE_STRING(bfbc2_menu_confirm, bfbc2::menukeys::kActions[bfbc2::menukeys::Confirm].keys, "BFBC2", "Menu: Confirm / select");
+REXCVAR_DEFINE_STRING(bfbc2_menu_back, bfbc2::menukeys::kActions[bfbc2::menukeys::Back].keys, "BFBC2", "Menu: Back / cancel");
+REXCVAR_DEFINE_STRING(bfbc2_menu_primary, bfbc2::menukeys::kActions[bfbc2::menukeys::Primary].keys, "BFBC2", "Menu: Refresh / reset / primary action");
+REXCVAR_DEFINE_STRING(bfbc2_menu_secondary, bfbc2::menukeys::kActions[bfbc2::menukeys::Secondary].keys, "BFBC2", "Menu: Secondary action");
+REXCVAR_DEFINE_STRING(bfbc2_menu_previous, bfbc2::menukeys::kActions[bfbc2::menukeys::Previous].keys, "BFBC2", "Menu: Previous tab");
+REXCVAR_DEFINE_STRING(bfbc2_menu_next, bfbc2::menukeys::kActions[bfbc2::menukeys::Next].keys, "BFBC2", "Menu: Next tab / edit");
+REXCVAR_DEFINE_STRING(bfbc2_menu_first, bfbc2::menukeys::kActions[bfbc2::menukeys::First].keys, "BFBC2", "Menu: First item");
+REXCVAR_DEFINE_STRING(bfbc2_menu_last, bfbc2::menukeys::kActions[bfbc2::menukeys::Last].keys, "BFBC2", "Menu: Last item");
+REXCVAR_DEFINE_STRING(bfbc2_menu_filter, bfbc2::menukeys::kActions[bfbc2::menukeys::Filter].keys, "BFBC2", "Menu: Filter / friends");
+REXCVAR_DEFINE_STRING(bfbc2_menu_focus, bfbc2::menukeys::kActions[bfbc2::menukeys::Focus].keys, "BFBC2", "Menu: Change focus / match menu");
+REXCVAR_DEFINE_STRING(bfbc2_menu_pageup, bfbc2::menukeys::kActions[bfbc2::menukeys::PageUp].keys, "BFBC2", "Menu: Page up");
+REXCVAR_DEFINE_STRING(bfbc2_menu_pagedown, bfbc2::menukeys::kActions[bfbc2::menukeys::PageDown].keys, "BFBC2", "Menu: Page down");
+REXCVAR_DEFINE_STRING(bfbc2_menu_delete, bfbc2::menukeys::kActions[bfbc2::menukeys::Delete].keys, "BFBC2", "Menu: Delete / remove binding");
+REXCVAR_DEFINE_STRING(bfbc2_menu_host, bfbc2::menukeys::kActions[bfbc2::menukeys::Host].keys, "BFBC2", "Menu: Host game");
+REXCVAR_DEFINE_STRING(bfbc2_menu_clear, bfbc2::menukeys::kActions[bfbc2::menukeys::Clear].keys, "BFBC2", "Menu: Clear map queue");
+REXCVAR_DEFINE_STRING(bfbc2_menu_yes, bfbc2::menukeys::kActions[bfbc2::menukeys::Yes].keys, "BFBC2", "Menu: Confirm quit");
+REXCVAR_DEFINE_STRING(bfbc2_menu_no, bfbc2::menukeys::kActions[bfbc2::menukeys::No].keys, "BFBC2", "Menu: Cancel quit");
+
 REXCVAR_DEFINE_STRING(bfbc2_key_options, "F1", "BFBC2", "Key: the options");
 REXCVAR_DEFINE_STRING(bfbc2_key_all_settings, "", "BFBC2", "Key: the window with every setting");
 REXCVAR_DEFINE_STRING(bfbc2_key_fps, "F2", "BFBC2", "Key: the frame rate on the screen on or off");

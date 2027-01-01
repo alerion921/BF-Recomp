@@ -26,6 +26,8 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cwctype>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -47,12 +49,19 @@
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_text.h"
 #include "bfbc2_menu_stage.h"
+#include "bfbc2_menu_pointer.h"
 #include "bfbc2_ui_bridge.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 // What the menus' drawing asks of the game's side, which is not here: a letter of Windows' and no texts of the game's.
 namespace bfbc2 {
+// Setup also runs on a fresh machine with no installed game or profile.
+std::string menukeys::BindingText(Id id) { return kActions[id].keys; }
+std::string menukeys::Label(Id id) {
+  const auto text = BindingText(id);
+  return Upper(text.substr(0, text.find(',')));
+}
 UiBridge& GetUiBridge() {
   static UiBridge bridge;
   return bridge;
@@ -108,19 +117,51 @@ fs::path ProgramFolder() {
 
 struct Folders {
   bool workspace = false;
-  fs::path setup() const { return data / (workspace ? "Launcher" : "Setup") / "setup.js"; }
-  fs::path node() const { return workspace ? data / "Tools" / "node" / "node.exe" : data / "Setup" / "node.exe"; }
+  fs::path setup() const { return given / (workspace ? "Launcher" : "Setup") / "setup.js"; }
+  fs::path node() const { return workspace ? data / "Tools" / "node" / "node.exe" : given / "Setup" / "node.exe"; }
   fs::path given;  // "data" as it came
   fs::path data;   // the one that is worked in: the same, or a short one on the same drive
   fs::path game() const { return data / "Games" / "bfbc2" / "app" / "bfbc2_recomp.exe"; }
 };
 
-// The tools that build the game take neither long paths nor letters outside of ASCII, and OneDrive would send all of it
-// away.
+// Build tools need a short local path. Keep release copies independent,
+// even when two launchers on the same drive need a shorter working folder.
 bool GoodPlace(const fs::path& path) {
-  const std::wstring text = path.wstring();
-  return text.size() <= 32 && std::ranges::all_of(text, [](wchar_t c) { return c > L' ' && c < 127; }) &&
-         text.find(L"OneDrive") == std::wstring::npos;
+  const auto& text = path.native();
+  const auto oneDrive = std::ranges::search(text, std::wstring_view(L"OneDrive"),
+      [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
+  return text.size() <= 32 && path.root_name().native().size() == 2 &&
+         std::ranges::all_of(text, [](wchar_t c) {
+           return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                  (c >= L'0' && c <= L'9') || std::wstring_view(L":\\._-").find(c) != std::wstring_view::npos;
+         }) && oneDrive.empty();
+}
+
+bool WritableFolder(const fs::path& path) {
+  std::error_code ec;
+  fs::create_directories(path, ec);
+  if (ec) return false;
+  const auto probe = path / (L".bfr-write-" + std::to_wstring(GetCurrentProcessId()));
+  HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(h);
+  return true;
+}
+
+std::wstring InstallId(const fs::path& dir) {
+  // Directory identity survives renaming the extracted folder on NTFS.
+  BY_HANDLE_FILE_INFORMATION info{};
+  HANDLE h = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  bool known = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &info);
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  uint64_t id = (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+  if (known && id) id ^= uint64_t(info.dwVolumeSerialNumber) << 16;
+  else for (wchar_t c : dir.native()) id = (id ^ uint64_t(c)) * 1099511628211ULL;
+  std::wostringstream name;
+  name << std::hex << id;
+  return name.str();
 }
 
 Folders FindFolders() {
@@ -133,28 +174,52 @@ Folders FindFolders() {
   }
   f.given = root / "data";
   f.data = f.given;
-  if (!GoodPlace(f.given)) f.data = f.given.root_path() / "BFBC2-Remastered";
+  if (!Exists(f.setup()) || !Exists(f.node())) return f;
+  const auto id = InstallId(root);
+  const auto local = f.given.root_path() / "BFR" / id;
+  wchar_t user[MAX_PATH]{};
+  const auto personal = SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, user))
+                            ? fs::path(user) / "BFR" / id : fs::path{};
+  const auto installed = [](const fs::path& dir) { return !dir.empty() && Exists(dir / "Games" / "bfbc2"); };
+  const bool drive = f.given.root_name().native().size() == 2;
+  if (installed(f.given)) return f;
+  if (drive && installed(local)) f.data = local;
+  else if (installed(personal)) f.data = personal;
+  else if (GoodPlace(f.given) && WritableFolder(f.given)) return f;
+  else if (drive && WritableFolder(local)) f.data = local;
+  else if (!personal.empty()) f.data = personal;
   return f;
 }
 
-// The source and the recipe in the folder that is worked in: copied when it is another one, or an older one.
-bool BringSource(const Folders& f, std::string& why) {
-  if (f.data == f.given) return true;
-  const fs::path mark = fs::path("Setup") / "version.txt";
-  if (Exists(f.data / mark) && ReadText(f.data / mark) == ReadText(f.given / mark)) return true;
-  std::error_code error;
-  fs::create_directories(f.data, error);
-  for (const char* name : {"BFBC2-recomp", "Setup"}) {  // Setup last: its version says that all is there
-    if (!error) fs::copy(f.given / name, f.data / name, fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
-  }
-  if (!error) return true;
-  why = "The files could not be copied to " + Narrow(f.data.wstring()) + ": " + error.message();
-  return false;
+fs::path DiscFolder(const Folders& f) {
+  const auto game = f.data / "Games" / "bfbc2";
+  const auto complete = [](const fs::path& dir) {
+    return !dir.empty() && Exists(dir / "default.xex") && Exists(dir / "Game.xex") && Exists(dir / "Splash.xex");
+  };
+  const auto state = JsonReader{ReadText(game / "state.json")}.Read();
+  const fs::path recorded(Wide(state["data"].text));
+  const auto local = game / "files";
+  // An extracted disc belongs to this installation, even if the old
+  // copy still exists. Keep explicitly selected external folders.
+  const bool managed = _wcsicmp(recorded.filename().c_str(), L"files") == 0 &&
+                       _wcsicmp(recorded.parent_path().filename().c_str(), L"bfbc2") == 0 &&
+                       _wcsicmp(recorded.parent_path().parent_path().filename().c_str(), L"Games") == 0;
+  if (!managed && recorded.is_absolute() && complete(recorded)) return recorded;
+  return complete(local) ? local : fs::path{};
 }
 
 // Made from this version of the source.
 bool Ready(const Folders& f) {
+  if (!f.workspace && (!Exists(f.node()) || !Exists(f.setup()) || DiscFolder(f).empty())) return false;
   if (f.workspace) return Exists(f.game()) && !Exists(f.data / "Games" / "bfbc2" / "build.pending");
+  std::istringstream runtime(ReadText(f.game().parent_path() / "runtime.txt"));
+  bool listed = false;
+  for (std::string name; std::getline(runtime, name);) {
+    const fs::path file(Wide(Trimmed(name)));
+    if (file.empty() || file.has_parent_path() || !Exists(f.game().parent_path() / file)) return false;
+    if (file == f.game().filename()) listed = true;
+  }
+  if (!listed) return false;
   const std::string made = Trimmed(ReadText(f.data / "Games" / "bfbc2" / "app" / "version.txt"));
   return Exists(f.game()) && !made.empty() && made == Trimmed(ReadText(f.given / "Setup" / "version.txt"));
 }
@@ -183,6 +248,11 @@ bool StartGame(const Folders& f) {
   SetEnvironmentVariableW(kStarterVariable, self.c_str());
   const fs::path game = f.game(), folder = game.parent_path();
   std::wstring line = L"\"" + game.wstring() + L"\"";
+  if (!f.workspace) {
+    const auto disc = DiscFolder(f);
+    if (disc.empty()) return false;
+    line += L" \"--title.game_root=" + disc.wstring() + L"\"";
+  }
   // What this program was started with goes on to the game.
   int count = 0;
   if (LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &count)) {
@@ -258,7 +328,7 @@ class Recipe {
 
   void Run(const Folders& f, const std::string& iso, const std::vector<std::string>& packages, const std::vector<std::string>& maps) {
     StopServer();
-    if (std::string why; !BringSource(f, why)) return Fail(why);
+    if (!WritableFolder(f.data)) return Fail("Setup needs a writable folder: " + Narrow(f.data.wstring()));
     const fs::path node = f.node(), script = f.setup();
     if (stop_) return Fail(kStopped);
     if (!Exists(node) || !Exists(script)) return Fail(f.workspace ? "Run Build-Launcher.bat to restore the build tools." : "Files are missing. Unpack the whole zip again and start this program from there.");
@@ -424,22 +494,6 @@ bool MakeShortcut() {
   return made;
 }
 
-// This program was called bfbc2_recomp.exe before. Who unpacks a new version over an old one has both: the old one goes,
-// and the shortcut on the desktop leads to this one.
-void DropOldProgram() {
-  const fs::path old = ProgramFolder() / "bfbc2_recomp.exe";
-  std::error_code error;
-  if (!fs::is_regular_file(old, error) || fs::file_size(old, error) > 8 * 1024 * 1024 || !Exists(ProgramFolder() / "data" / "Setup") ||
-      !fs::remove(old, error)) {
-    return;
-  }
-  PWSTR desktop = nullptr;
-  if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop))) return;
-  const fs::path link = fs::path(desktop) / "BFBC2 Remastered.lnk";
-  CoTaskMemFree(desktop);
-  if (Exists(link)) (void)MakeShortcut();
-}
-
 std::string NameOf(const std::string& path) {
   const size_t slash = path.find_last_of("\\/");
   return slash == std::string::npos ? path : path.substr(slash + 1);
@@ -453,21 +507,10 @@ struct Installed {
   bool Online() const { return update3 && title_update && plugin; }
 };
 
-// A value of a small JSON file that Node wrote ("key": value), without its quotes.
-std::string JsonValue(const std::string& text, const std::string& key) {
-  size_t at = text.find("\"" + key + "\":");
-  if (at == std::string::npos) return {};
-  at = text.find_first_not_of(" ", at + key.size() + 3);
-  if (at == std::string::npos) return {};
-  if (text[at] != '"') return text.substr(at, text.find_first_of(",\r\n}", at) - at);
-  const size_t end = text.find('"', at + 1);
-  return end == std::string::npos ? std::string() : text.substr(at + 1, end - at - 1);
-}
-
 Installed LookAt(const Folders& f) {
   Installed out;
   const fs::path game = f.data / "Games" / "bfbc2";
-  out.disc = (f.workspace && Exists(game / "files" / "default.xex")) || !JsonValue(ReadText(game / "state.json"), "data").empty();
+  out.disc = !DiscFolder(f).empty();
   out.plugin = Exists(game / "userdata" / "plugins" / "454108A8" / "psrestored-bfbc2.xex");
   std::error_code error;
   for (fs::directory_iterator it(game / "title-update", error), end; !error && it != end; it.increment(error)) {
@@ -636,7 +679,7 @@ class FilesPage {
         Words(s, kLeft, 320, kRight - kLeft, 60, dlc ? "No additional DLC installed." :
               maps ? "No extra maps in enabled packs." : "No extra weapons in enabled packs.", muted);
       }
-      if (form_.Button("back", kLeft, 616, 190, "Back", false, 'c', 46) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      if (form_.Button("back", kLeft, 616, 190, "Back", false, 'c', 46) || menukeys::Pressed(menukeys::Back)) {
         view_ = View::Home;
         nextFocus = dlc ? "showDlc" : maps ? "showMaps" : "showWeapons";
       }
@@ -983,7 +1026,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     return 0;
   }
   (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  if (!folders.workspace) DropOldProgram();
   ImGui_ImplWin32_EnableDpiAwareness();
   const float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
   WNDCLASSEXW c{};
@@ -1048,6 +1090,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       ImGui_ImplWin32_NewFrame();
       ImGui::NewFrame();
       page.Draw(io, window);
+      // The Win32 backend handles non-client resize cursors and native dialogs.
+      if (GetForegroundWindow() == window && ImGui::IsMousePosValid(&io.MousePos)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        bfbc2::DrawMenuPointer(io);
+      }
       ImGui::Render();
       constexpr float black[4] = {0, 0, 0, 1};
       g_screen.context->OMSetRenderTargets(1, &g_screen.target, nullptr);

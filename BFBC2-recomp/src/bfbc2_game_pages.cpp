@@ -1384,21 +1384,44 @@ struct Builder {
       const double flag = apt.Number(value, -1);
       return flag == 1 ? "ON" : flag == 0 ? "OFF" : "NOT REPORTED";
     };
-    // Read the loading movie only. Pending local host options must never leak
-    // into another server's briefing, even while its rules are arriving.
+    // Prefer live rules over browser metadata. Hosted options from a
+    // previous match must never leak into a remote server's briefing.
     const auto rules = apt.Member(place.root, "serverSettings");
+    const auto external = Game("serverSettings");
     const auto setting = [&](const char* key) {
-      const auto value = apt.Member(rules, key);
-      return toggle(apt.Defined(value) ? value : apt.Member(place.root, key));
+      for (const auto object : {rules, external, place.root, game}) {
+        if (!apt.Defined(object)) continue;
+        const auto value = apt.Member(object, key);
+        const double flag = apt.Number(value, -1);
+        if (flag == 1 || flag == 0) return flag == 1 ? "ON" : "OFF";
+        if (apt.Defined(value)) {
+          const auto text = kits::Lower(apt.String(value));
+          if (text == "yes" || text == "on" || text == "true") return "ON";
+          if (text == "no" || text == "off" || text == "false") return "OFF";
+        }
+      }
+      return "NOT REPORTED";
     };
-    const auto hardcore = toggle(Game("hardcore"));
-    const auto friendly = setting("friendlyFire");
+    const auto binary = [&](const char* key, const char* alternate, int advertised) {
+      std::string_view value = setting(key);
+      if (value == "NOT REPORTED") value = setting(alternate);
+      if (value == "ON" || value == "OFF") return value == "ON" ? "YES" : "NO";
+      return advertised == 1 ? "YES" : advertised == 0 ? "NO" : "NOT REPORTED";
+    };
+    const auto* joined = Hosted() ? nullptr : GameUiBridge();
+    const auto hardcore = binary("hardcore", "isHardcore", joined ? joined->joined_hardcore.load() : -1);
+    // An explicit server damage override supersedes the level's own flag.
+    const int damage = joined ? joined->joined_friendly_fire.load() : -1;
+    const auto friendly = damage >= 0 ? (damage ? "YES" : "NO")
+                                      : binary("friendlyFire", "isFriendlyFireEnabled", -1);
     const auto ranked = toggle(Game("isRanked"));
     if (Hosted()) {
       auto& bridge = *GameUiBridge();
       const auto& h = bridge.hosting;
       const auto rule = [](int v) { return v == 1 ? "ON" : v == 2 ? "OFF" : "DEFAULT"; };
-      out.Line({"rules", "HARDCORE", hardcore, "FRIENDLY FIRE", friendly,
+      const int fire = h.friendly_fire.load();
+      out.Line({"rules", "HARDCORE", h.hardcore.load() ? "YES" : "NO",
+                "FRIENDLY FIRE", fire == 1 ? "YES" : fire == 2 ? "NO" : friendly,
                 "DESTRUCTION", rule(bridge.host_destruction.load()), "AIM SPOTTING", rule(bridge.host_spotting.load()),
                 Mode() == "@MP_LOADING_GAME_MODE_TDM" ? "KILLS" : "TICKETS", std::to_string(h.tickets.load()) + "%", "XP RATE", std::to_string(h.xp_percent.load()) + "%",
                 "MAX PLAYERS", std::to_string(h.players.load()), "UNLOCK ALL", rule(h.unlock_rule.load()),

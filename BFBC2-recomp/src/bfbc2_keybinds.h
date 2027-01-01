@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-// The keys of the keyboard pad: which action each setting is, the PC layout, and
+// Gameplay bindings: which action each setting is, the PC layout, and
 // the names of keys. The input system knows every key by one name and keeps the
 // old keys of an action when it finds another name in its setting. So all that
 // is set or shown goes through here.
@@ -22,7 +22,7 @@ struct Action {
   unsigned contexts = kAllVehicles;
 };
 
-// The same bindings also drive the keyboard pad in menus and the HUD prompts.
+// The HUD uses these bindings. Menu navigation has dedicated keys.
 // The pad has one button for each of these groups; a keyboard has a key for each of their actions (bfbc2_fkey_*, read
 // by bfbc2_vehicle_input.cpp alone). The pad's rows, keybind_back and keybind_y, get all keys of theirs (ShareKeys).
 // The PC version's keys: https://strategywiki.org/wiki/Battlefield:_Bad_Company_2/Controls
@@ -31,14 +31,14 @@ inline constexpr std::array<Action, 25> kActions = {{
     {"bfbc2_fkey_spot", "Communicate / spot", "Q"},
     {"bfbc2_fkey_scoreboard", "Scoreboard", "Tab"},
     {"bfbc2_fkey_bigmap", "Big map", "M"},
-    {"keybind_b", "Interact / enter vehicle / back", "E,Backspace"},
+    {"keybind_b", "Interact / enter vehicle", "E,Backspace"},
     {"keybind_lstick_up", "Move forward", "W"},
     {"keybind_lstick_down", "Move backward", "S"},
     {"keybind_lstick_left", "Move left", "A"},
     {"keybind_lstick_right", "Move right", "D"},
     {"keybind_lstick_press", "Sprint", "Shift"},
     {"keybind_rstick_press", "Crouch", "Control,C"},
-    {"keybind_a", "Jump / parachute / confirm", "Space,Return"},
+    {"keybind_a", "Jump / parachute", "Space,Return"},
     {"keybind_right_trigger", "Fire", "LMB"},
     {"keybind_left_trigger", "Aim / detonate explosives", "RMB"},
     {"keybind_x", "Reload", "R"},
@@ -47,11 +47,11 @@ inline constexpr std::array<Action, 25> kActions = {{
     {"bfbc2_fkey_next_weapon", "Switch weapons", "WheelUp,WheelDown"},
     {"keybind_left_shoulder", "Throw grenade", "F"},
     {"keybind_right_shoulder", "Melee attack", "MMB"},
-    {"keybind_dpad_left", "Primary gadget / menu left", "3,Left"},
-    {"keybind_dpad_right", "Secondary gadget / menu right", "4,Right"},
-    {"keybind_dpad_down", "Third gadget / menu down", "6,Down"},
+    {"keybind_dpad_left", "Primary gadget", "3,Left"},
+    {"keybind_dpad_right", "Secondary gadget", "4,Right"},
+    {"keybind_dpad_down", "Third gadget", "6,Down"},
     {"bfbc2_fkey_special", "Binoculars / special equipment", "5"},
-    {"keybind_dpad_up", "Change camera / menu up", "Up,T"},
+    {"keybind_dpad_up", "Change camera", "Up,T"},
 }};
 
 // The input system's name of a key written in any common way ("enter", "Esc",
@@ -142,3 +142,60 @@ void ShareKeys();
 void ApplyDefaults();
 
 }  // namespace bfbc2::keybinds
+
+// Shared between the PC interface and the game module. Bindings are independent of gameplay.
+namespace bfbc2::menukeys {
+enum Id {
+  Up,
+  Down,
+  Left,
+  Right,
+  Confirm,
+  Back,
+  Primary,
+  Secondary,
+  Previous,
+  Next,
+  First,
+  Last,
+  Filter,
+  Focus,
+  PageUp,
+  PageDown,
+  Delete,
+  Host,
+  Clear,
+  Yes,
+  No,
+  Count
+};
+
+inline constexpr std::array<keybinds::Action, Count> kActions = {{
+    {"bfbc2_menu_up", "Move up", "Up,W"},
+    {"bfbc2_menu_down", "Move down", "Down,S"},
+    {"bfbc2_menu_left", "Move left / decrease", "Left,A"},
+    {"bfbc2_menu_right", "Move right / increase", "Right,D"},
+    {"bfbc2_menu_confirm", "Confirm / select", "Return,Space"},
+    {"bfbc2_menu_back", "Back / cancel", "Escape,Backspace"},
+    {"bfbc2_menu_primary", "Refresh / reset / primary action", "R"},
+    // Secondary and quit confirmation can share Y because the quit dialog is modal.
+    {"bfbc2_menu_secondary", "Secondary action", "Y", 1u},
+    {"bfbc2_menu_previous", "Previous tab", "Q"},
+    {"bfbc2_menu_next", "Next tab / edit", "E"},
+    {"bfbc2_menu_first", "First item", "Home"},
+    {"bfbc2_menu_last", "Last item", "End"},
+    {"bfbc2_menu_filter", "Filter / friends", "F"},
+    {"bfbc2_menu_focus", "Change focus / match menu", "Tab"},
+    {"bfbc2_menu_pageup", "Page up", "PageUp"},
+    {"bfbc2_menu_pagedown", "Page down", "PageDown"},
+    {"bfbc2_menu_delete", "Delete / remove binding", "Delete"},
+    {"bfbc2_menu_host", "Host game", "H"},
+    {"bfbc2_menu_clear", "Clear map queue", "C"},
+    {"bfbc2_menu_yes", "Confirm quit", "Y,J", 2u},
+    {"bfbc2_menu_no", "Cancel quit", "N"},
+}};
+
+std::string Label(Id id);
+bool Pressed(Id id, bool repeat = false, bool typing = false);
+bool Held(Id id);
+}  // namespace bfbc2::menukeys

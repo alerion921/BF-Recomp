@@ -79,6 +79,7 @@ struct UiBridge {
   // The server answered: the level's page or the level is there. give_up: go back to the menu instead of waiting on.
   std::atomic<bool> options_asked{false};  // the options, from a page of the match
   std::atomic<bool> level_known{false}, give_up{false};
+  std::atomic<bool> enter_battle{false};
   // The level that loads, as its folder is called; empty: not known yet.
   std::atomic_flag loading_lock = ATOMIC_FLAG_INIT;
   char loading_level[64]{};
@@ -108,6 +109,7 @@ struct UiBridge {
   Pause pause_info{};
   std::atomic<bool> pause{false};       // it is up
   std::atomic<int> pause_choose{0};     // choose one: PauseRow::choose
+  std::atomic<bool> pause_asked{false};  // gameplay's Pause / menu binding
   std::atomic<bool> pause_back{false};  // go back to the game
 
   // A page of the game's as text, for bfbc2_page_view.cpp (its fields: bfbc2_game_pages.h). version 0: none.
@@ -165,6 +167,8 @@ struct UiBridge {
     std::atomic<int> roster_bots{0}, roster_people{0}, engine_slots{0};
     std::atomic<int> bots{0};               // computer players fill each side up to so many (bfbc2_bots.cpp)
     std::atomic<int> bot_skill{1};          // 0 to 3
+    std::atomic<bool> hardcore{false};
+    std::atomic<int> friendly_fire{0};  // host::Rule
     std::atomic<bool> infantry_only{false}; // no vehicles in this match
     char folder[1024]{};                    // Games\bfbc2, UTF-8: their walking maps are kept there
     char progression[1024]{};               // where hosted rank and XP are kept, UTF-8
@@ -491,6 +495,8 @@ struct UiBridge {
   std::atomic<bool> is_host{false};      // can open admin UI. Ownership is checked separately.
   // The match that is played is a player's: hosted here, or joined from the list of them. Never on PS Restored.
   std::atomic<bool> players_match{false};
+  // Browser rules for this join only. The loading movie may omit either.
+  std::atomic<int> joined_hardcore{-1}, joined_friendly_fire{-1};
   std::atomic<bool> admin_asked{false};  // with players_asked: for the host's page
   std::atomic<bool> loadout_asked{false};  // the in-game menu asks for the kit page
 };

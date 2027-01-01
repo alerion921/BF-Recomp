@@ -25,6 +25,7 @@
 #endif
 
 #include <rex/cvar.h>
+#include <rex/hid/input_system.h>
 #include <rex/logging.h>
 #include <rex/path_settings.h>
 #include <rex/settings_registry.h>
@@ -142,12 +143,14 @@ REXCVAR_DEFINE_STRING(bfbc2_precipitation, "on", "BFBC2",
                       "Ambient rain and snow emitters (Off stops them; existing particles fade)");
 REXCVAR_DEFINE_BOOL(bfbc2_hold_to_aim, true, "BFBC2", "Hold to aim with a personal weapon. Off toggles aim on each press.");
 REXCVAR_DEFINE_BOOL(bfbc2_hold_to_crouch, true, "BFBC2", "Hold to crouch on foot. Off toggles crouch on each press.");
-REXCVAR_DEFINE_BOOL(bfbc2_native_keys, true, "BFBC2",
-                    "On foot the keys press the game's own actions, not a pretend controller (false: as a controller)");
-REXCVAR_DEFINE_BOOL(bfbc2_vehicle_mnk, true, "BFBC2",
-                    "Keyboard and mouse drive vehicles natively (W/S throttle, the mouse turns turrets and flies)");
 REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_mouse_sensitivity, 1.0, "BFBC2",
-                      "Mouse speed for aircraft, UAVs and free cameras")
+                      "Legacy starting sensitivity for aircraft, UAVs and vehicle cameras")
+    .range(0.1, 5.0);
+REXCVAR_DEFINE_DOUBLE(bfbc2_helicopter_sensitivity, 1.0, "BFBC2", "Pilot pitch and roll. Also applies to aircraft with the same flight controls.")
+    .range(0.1, 5.0);
+REXCVAR_DEFINE_DOUBLE(bfbc2_uav_sensitivity, 1.0, "BFBC2", "Mouse aim while operating a UAV.")
+    .range(0.1, 5.0);
+REXCVAR_DEFINE_DOUBLE(bfbc2_vehicle_camera_sensitivity, 1.0, "BFBC2", "Free look in vehicles without a turret.")
     .range(0.1, 5.0);
 REXCVAR_DEFINE_DOUBLE(bfbc2_turret_sensitivity, 1.0, "BFBC2", "Ground and boat driver turret mouse sensitivity")
     .range(0.1, 5.0);
@@ -184,7 +187,7 @@ REXCVAR_DEFINE_BOOL(mnk_ads_linked, true, "BFBC2/Input", "The mouse turns as far
 REXCVAR_DEFINE_DOUBLE(mnk_ads_sensitivity, 1.0, "BFBC2/Input", "Mouse sensitivity while aiming, counted as mnk_sensitivity is, when mnk_ads_linked is off")
     .range(0.0, 5.0);
 REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "BFBC2/Input", "Invert mouse pitch");
-REXCVAR_DEFINE_BOOL(mnk_raw_aim, true, "BFBC2/Input", "Use raw infantry mouse aim");
+
 
 REXCVAR_DEFINE_BOOL(bfbc2_engine_d3d_path, true, "BFBC2/Graphics",
                     "Make the engine set shaders and constants through the XDK Direct3D calls while "
@@ -465,6 +468,24 @@ void SettleInstallation() {
   install::SetLayout(layout);
   if (bfbc2::host::ServerMode()) return;
   bfbc2::standard::Apply();
+  // Seed only unset controls from the old shared slider. Keep the legacy
+  // value separate so adjusting one new slider never moves the others.
+  if (LayerOf("bfbc2.bfbc2_vehicle_mouse_sensitivity") > rex::SettingLayer::kTitle) {
+    const auto previous = std::to_string(REXCVAR_GET(bfbc2_vehicle_mouse_sensitivity));
+    for (const char* name : {"bfbc2.bfbc2_helicopter_sensitivity", "bfbc2.bfbc2_uav_sensitivity",
+                             "bfbc2.bfbc2_vehicle_camera_sensitivity"}) {
+      if (LayerOf(name) == rex::SettingLayer::kDefault)
+        (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, name, previous);
+    }
+  }
+  // Older controller-only profiles also switched off mouse capture.
+  // Restore that pair together, preserving intentional free-pointer settings.
+  if (!rex::cvar::Query<bool>("mnk_mode")) {
+    (void)REX_SETTINGS().SetText(rex::SettingLayer::kRuntime, "bfbc2.mnk_capture_mouse", "true");
+  }
+  Lock("hid.mnk_mode", "true");
+  Lock("hid.mnk_mouse", "false");
+  Lock("hid.vibration", "false");
   if (REXCVAR_GET(bfbc2_reflections) == "fine") rex::cvar::SetFlagByName("bfbc2_reflections", "game");  // there for one day
 
   const std::string name = REXCVAR_GET(user_profile_name);
@@ -523,7 +544,12 @@ rex::AppSysRequirements Bfbc2RecompApp::GetRequirements() const {
   std::erase(driver, '"');
   if (driver != "null") (void)REX_SETTINGS().SetText(rex::SettingLayer::kLock, "gpu.driver", "native");
 #endif
-  return rex::app::TitleApp::GetRequirements();
+  // The SDK always registers window keyboard/mouse input. Only its
+  // optional external device drivers require a nonempty driver list.
+  Lock("hid.drivers", "");
+  auto needs = rex::app::TitleApp::GetRequirements();
+  needs.input = false;
+  return needs;
 }
 
 void Bfbc2RecompApp::OnRegisterModules(std::vector<rex::IModule*>& modules) {
@@ -613,6 +639,8 @@ rex::Result<void> Bfbc2RecompApp::OnInit() {
 }
 
 rex::Result<void> Bfbc2RecompApp::OnTitleLaunch(rex::kernel::TitleRuntime& title) {
+  // Keep the guest's local user slot neutral, including during loading.
+  if (auto* input = REX_INPUT()) input->SetKeyboardPadFeed(false);
   REX_TRY_VOID(client_phase.Set(rex::SettingLayer::kRuntime, 0));
   auto& files = title.GetFileSystem();
   const auto game_root = title.GetTitlePaths().game_root.Get();

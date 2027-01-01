@@ -256,7 +256,6 @@ void OptionsScreen::Fixed(const char* label, const char* hint, std::vector<std::
 
 void OptionsScreen::BuildControls() {
   Header("Mouse");
-  Toggle("mnk_mode", "Keyboard and mouse", "Off: the game is played with a controller only.");
   Slider("mnk_sensitivity", "Mouse sensitivity", "How far the soldier turns for a movement of the mouse.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
   Toggle("mnk_ads_linked", "Same sensitivity when aiming",
@@ -270,17 +269,18 @@ void OptionsScreen::BuildControls() {
          0.1, 5.0, 0.05, "%.2f");
   Slider("bfbc2_gunner_sensitivity", "Gunner sensitivity", "At 1.00 as fast as on foot. Mounted weapons, including heavy machine guns.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
-  Slider("bfbc2_vehicle_mouse_sensitivity", "Aircraft / camera sensitivity", "Helicopters, planes, UAVs and vehicle cameras.", Save::kLive,
+  Slider("bfbc2_helicopter_sensitivity", "Helicopter sensitivity", "Pilot pitch and roll. Also applies to aircraft with the same flight controls.", Save::kLive,
+         0.1, 5.0, 0.05, "%.2f");
+  Slider("bfbc2_uav_sensitivity", "UAV sensitivity", "Mouse aim while operating a UAV.", Save::kLive,
+         0.1, 5.0, 0.05, "%.2f");
+  Slider("bfbc2_vehicle_camera_sensitivity", "Vehicle camera sensitivity", "Free look in vehicles without a turret.", Save::kLive,
          0.1, 5.0, 0.05, "%.2f");
   Toggle("bfbc2_vehicle_invert_y", "Invert mouse in vehicles", "Moving the mouse forward looks or flies down.");
   Toggle("mnk_capture_mouse", "Keep the mouse in the game", "The pointer stays in the window during play.");
   Toggle("bfbc2_hold_to_aim", "Hold to aim",
-         "Hold Aim to use the sights. Turn off to aim with one click and lower the weapon with the next. Requires native keys and direct mouse aim.");
+         "Hold Aim to use the sights. Turn off to aim with one click and lower the weapon with the next.");
   Toggle("bfbc2_hold_to_crouch", "Hold to crouch",
-         "Hold Crouch to stay low and release to stand. Turn off to toggle crouch with each press. Requires native keys and direct mouse aim.");
-  Toggle("bfbc2_native_keys", "Own keys on foot", "The keys press the game's own actions. Off: they press a pretended controller's buttons.");
-  Toggle("bfbc2_vehicle_mnk", "Own keys in vehicles", "W and S are the throttle, the mouse turns turrets and flies. Off: as a controller.");
-  Toggle("mnk_raw_aim", "Direct mouse aim", "The mouse turns the soldier itself. Off: it moves a pretended controller stick.");
+         "Hold Crouch to stay low and release to stand. Turn off to toggle crouch with each press.");
 
   Header("Camera");
   Slider("bfbc2_camera_shake", "Camera shake", "From blasts and hits. 1.00 is the game's own.", Save::kLive, 0, 2, 0.05,
@@ -294,11 +294,24 @@ void OptionsScreen::BuildControls() {
     row.kind = Kind::kKeys;
     row.key = action.cvar;
     row.label = action.label;
-    row.hint = "Click a key to change it, + for another one. The cross behind a key, or Delete, removes it.";
+    row.hint = "Click a key to change it, + for another one. Click the cross to remove a key.";
     row.action = int(index);
     row.vehicle = vehicle;
     rows_.push_back(std::move(row));
   };
+  Header("Menu shortcuts");
+  for (size_t i = 0; i < menukeys::kActions.size(); ++i) {
+    const auto& action = menukeys::kActions[i];
+    Row row;
+    row.action = int(i);
+    row.kind = Kind::kKeys;
+    row.key = action.cvar;
+    row.label = action.label;
+    row.hint = "Click to rebind, + to add another key. Prompts show the first key. Gameplay bindings are separate.";
+    row.menu = true;
+    rows_.push_back(std::move(row));
+  }
+  Action("reset_menu", "Reset menu shortcuts", "Restore only the menu shortcuts.");
   Header("Keys on foot");
   Fixed("Look around", "The mouse turns the soldier.", {"Mouse"});
   for (size_t i = 0; i < keybinds::kActions.size(); ++i) keys(i, false);
@@ -337,18 +350,13 @@ void OptionsScreen::BuildControls() {
                    ? "Watches for 20 seconds where the time of each frame goes and writes it into the log."
                : std::string_view(action.cvar) == "bfbc2_key_report"
                    ? "Writes what every part of the program does into the log, for a game that hangs."
-                   : "Enter or click to change. Ctrl, Shift and Alt combinations are supported.";
+                   : "Click to change. Ctrl, Shift and Alt combinations are supported.";
     row.action = int(i);
     row.program = true;
     rows_.push_back(std::move(row));
   }
   Action("reset_program", "Reset the program's keys", "Gives all of these their default key again.");
 
-  Header("Controller");
-  GameSlider(kOptSensitivity, "Controller sensitivity", "The game's own setting for the sticks.");
-  GameToggle(kOptInvertSoldier, "Invert look", "Pushing the stick forward looks down.");
-  GameToggle(kOptInvertFlight, "Invert flight", "For helicopters flown with the controller.");
-  Toggle("hid_rumble_enabled", "Vibration", "The controller shakes with hits and explosions.");
 }
 
 void OptionsScreen::BuildGameplay() {
@@ -363,7 +371,7 @@ void OptionsScreen::BuildGameplay() {
          Save::kLive, 0, 55, 1, "%.0f");
   rows_.back().shown_from = 55;
   Slider("bfbc2_vehicle_fov", "Field of view in vehicles",
-         "While driving or at a vehicle's gun. A tank's sight fills the screen at the game's own view; wider makes it smaller.",
+         "Widens open vehicle views. Enclosed sights keep the game's field of view.",
          Save::kLive, 0, 55, 1, "%.0f");
   rows_.back().shown_from = 55;
   Toggle("bfbc2_turn_tilt", "Tilt when turning", "The view leans over when you turn fast.");
@@ -671,10 +679,6 @@ void OptionsScreen::Set(const Row& row, const std::string& value) {
         options[option].changed = true;
       };
       put(row.option);
-      if (row.option == kOptInvertSoldier) {  // the game's page sets these three together
-        put(kOptInvertVehicle);
-        put(kOptInvertUav);
-      }
       break;
     }
   }
@@ -682,8 +686,6 @@ void OptionsScreen::Set(const Row& row, const std::string& value) {
   if (key == "mnk_ads_linked" && value == "false") {
     store_.Apply("mnk_ads_sensitivity", Format("%.4f", rex::cvar::Query<double>("mnk_sensitivity")));
   }
-  if (key == "mnk_mode" && value == "false") store_.Apply("mnk_capture_mouse", "false");
-  if (key == "mnk_mode" && value == "true") store_.Apply("mnk_capture_mouse", "true");
   stale_ = true;
 }
 
@@ -731,6 +733,11 @@ void OptionsScreen::Accept(const Row& row) {
       return;
     }
     Sound(kSoundSelect);
+    if (row.key == "reset_menu") {
+      for (const auto& action : menukeys::kActions) store_.Apply(action.cvar, action.keys);
+      store_.SetStatus("Menu shortcuts restored.");
+      return;
+    }
     if (row.key == "reset_program") {
       for (const keybinds::Action& action : keybinds::kProgramActions) store_.Apply(action.cvar, action.keys);
       return;
@@ -758,7 +765,7 @@ void OptionsScreen::ResetPage() {
     // Keys that were chosen one by one do not go with a single press.
     Sound(kSoundMove);
     sure_until_ = ImGui::GetTime() + 5;
-    store_.SetStatus("Every key and setting on this page goes back to its default. Press R or the button once more.");
+    store_.SetStatus("Every key and setting on this page goes back to its default. Select the reset button again to confirm.");
     return;
   }
   sure_until_ = 0;
@@ -766,6 +773,7 @@ void OptionsScreen::ResetPage() {
   if (tab_ == 0) {
     store_.ResetKeys(false);
     store_.ResetKeys(true);
+    for (const auto& action : menukeys::kActions) store_.Apply(action.cvar, action.keys);
     for (const keybinds::Action& action : keybinds::kProgramActions) store_.Apply(action.cvar, action.keys);
   }
   // Some rows are only there with another one's value: again for those that come.
@@ -792,13 +800,14 @@ void OptionsScreen::ResetPage() {
 
 void OptionsScreen::SetKeys(const Row& row, std::vector<std::string> keys) {
   if (!row.program) {
-    row.vehicle ? store_.SetVehicleKeys(size_t(row.action), keys) : store_.SetKeys(size_t(row.action), keys);
+    if (row.vehicle || row.menu) store_.SetContextKeys(size_t(row.action), keys, row.menu);
+    else store_.SetKeys(size_t(row.action), keys);
     return;
   }
   // A key does one of these things: the others lose it.
   if (!store_.Apply(row.key, keybinds::JoinKeys(keys))) return;
   std::string message = row.label + ": " + (keys.empty() ? "no key" : keybinds::JoinKeys(keys)) + ".";
-  for (const keybinds::Action& other : keybinds::kProgramActions) {
+  for (const auto& other : keybinds::kProgramActions) {
     if (row.key == other.cvar) continue;
     auto rest = keybinds::BoundKeys(other.cvar);
     if (!std::erase_if(rest, [&](const std::string& key) { return std::ranges::find(keys, key) != keys.end(); })) continue;
@@ -1024,11 +1033,11 @@ void OptionsScreen::DrawCapture() {
   Box(0, 0, 1280, 720, Color(0, 0, 0, 150));
   Box(340, 270, 600, 170, Color(18, 18, 18, 250));
   Box(340, 270, 600, 4, Color(236, 140, 22));
-  const std::string label = Upper(row.label), ask = "PRESS A KEY, A MOUSE BUTTON OR TURN THE WHEEL";
+  const std::string label = Upper(row.label), ask = row.menu || row.program ? "PRESS A KEY" : "PRESS A KEY, A MOUSE BUTTON OR TURN THE WHEEL";
   Write(640 - Width(label, 26) * 0.5f, 298, label, 26, Color(236, 140, 22));
   Write(640 - Width(ask, kText) * 0.5f, 346, ask, kText, Color(232, 232, 228));
-  const bool takes_escape = row.key == "keybind_start" || row.key == "keybind_b" || row.key == "bfbc2_vkey_menu";
-  const std::string cancel = takes_escape ? "F1 CANCELS" : "ESCAPE CANCELS";
+  const bool takes_escape = row.key == "keybind_start" || row.key == "keybind_b" || row.key == "bfbc2_vkey_menu" || row.menu;
+  const std::string cancel = row.menu ? "RIGHT-CLICK TO CANCEL" : takes_escape ? "F1 CANCELS" : "ESCAPE CANCELS";
   Write(640 - Width(cancel, kSmall) * 0.5f, 394, cancel, kSmall, Color(150, 150, 146));
 }
 
@@ -1101,7 +1110,7 @@ void OptionsScreen::Capture(ImGuiIO& io) {
     }
     return;
   }
-  const bool takes_escape = row.key == "keybind_start" || row.key == "keybind_b" || row.key == "bfbc2_vkey_menu";
+  const bool takes_escape = row.key == "keybind_start" || row.key == "keybind_b" || row.key == "bfbc2_vkey_menu" || row.menu;
   std::string key = PressedKeyName(false);
   if (row.program && (key == "Control" || key == "Shift" || key == "Alt")) return;  // held with the one that follows
   if (key.empty() && io.MouseClicked[0]) key = "LMB";
@@ -1111,12 +1120,14 @@ void OptionsScreen::Capture(ImGuiIO& io) {
   if (key.empty() && io.MouseWheel != 0.0f) key = io.MouseWheel > 0.0f ? "WheelUp" : "WheelDown";
   if (key.empty()) return;
   capture_done_ = true;
-  if ((key == "F1" && takes_escape) || (key == "Escape" && !takes_escape)) return;
-  if (row.program) {
+  if (row.menu ? key == "RMB" : key == (takes_escape ? "F1" : "Escape")) return;
+  if (row.program || row.menu) {
     if (key.size() > 2 && (key == "LMB" || key == "RMB" || key == "MMB" || key.starts_with("Mouse") || key.starts_with("Wheel"))) {
       store_.SetStatus("Choose a key of the keyboard for this.");
       return;
     }
+  }
+  if (row.program) {
     const auto taken = [&](const auto& actions) -> const char* {
       for (const keybinds::Action& action : actions) {
         const auto bound = keybinds::BoundKeys(action.cvar);
@@ -1126,6 +1137,7 @@ void OptionsScreen::Capture(ImGuiIO& io) {
     };
     const char* other = taken(keybinds::kActions);
     if (!other) other = taken(keybinds::kVehicleActions);
+    if (!other) other = taken(menukeys::kActions);
     if (other && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) {
       store_.SetStatus(keybinds::DisplayName(key) + " is \"" + other + "\" in the game. Choose another key.");
       return;
@@ -1155,31 +1167,25 @@ void OptionsScreen::Input(ImGuiIO& io) {
     Capture(io);
     return;
   }
-  const auto pressed = [](std::initializer_list<ImGuiKey> keys, bool repeat) {
-    for (ImGuiKey key : keys) {
-      if (ImGui::IsKeyPressed(key, repeat)) return true;
-    }
-    return false;
-  };
-  if (pressed({ImGuiKey_Escape, ImGuiKey_Backspace}, false)) {
+  if (menukeys::Pressed(menukeys::Back)) {
     Close();
     return;
   }
-  if (pressed({ImGuiKey_Q, ImGuiKey_PageUp}, false)) Tab(tab_ - 1);
-  if (pressed({ImGuiKey_E, ImGuiKey_PageDown, ImGuiKey_Tab}, false)) Tab(tab_ + 1);
-  if (pressed({ImGuiKey_UpArrow, ImGuiKey_W}, true)) Move(-1);
-  if (pressed({ImGuiKey_DownArrow, ImGuiKey_S}, true)) Move(1);
+  if (menukeys::Pressed(menukeys::Previous) || menukeys::Pressed(menukeys::PageUp)) Tab(tab_ - 1);
+  if (menukeys::Pressed(menukeys::Next) || menukeys::Pressed(menukeys::PageDown) || menukeys::Pressed(menukeys::Focus)) Tab(tab_ + 1);
+  if (menukeys::Pressed(menukeys::Up, true)) Move(-1);
+  if (menukeys::Pressed(menukeys::Down, true)) Move(1);
   if (io.MouseWheel != 0.0f) {
     const float most = std::max(0.0f, float(int(rows_.size()) - RowsShown()));
     scroll_ = std::clamp(scroll_ - std::round(io.MouseWheel * 3), 0.0f, most);
   }
   if (rows_.empty()) return;
   const Row row = rows_[size_t(selected_)];
-  if (pressed({ImGuiKey_LeftArrow, ImGuiKey_A}, true)) Step(row, -1);
-  if (pressed({ImGuiKey_RightArrow, ImGuiKey_D}, true)) Step(row, 1);
-  if (pressed({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space}, false)) Accept(rows_[size_t(selected_)]);
-  if (pressed({ImGuiKey_R}, false)) ResetPage();
-  if (row.kind == Kind::kKeys && pressed({ImGuiKey_Delete}, false)) {
+  if (menukeys::Pressed(menukeys::Left, true)) Step(row, -1);
+  if (menukeys::Pressed(menukeys::Right, true)) Step(row, 1);
+  if (menukeys::Pressed(menukeys::Confirm, false)) Accept(rows_[size_t(selected_)]);
+  if (menukeys::Pressed(menukeys::Primary, false)) ResetPage();
+  if (row.kind == Kind::kKeys && menukeys::Pressed(menukeys::Delete, false)) {
     const auto keys = keybinds::BoundKeys(row.key.c_str());
     if (!keys.empty()) Unbind(row, keys.size() - 1);
   }
@@ -1239,7 +1245,7 @@ void OptionsScreen::Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop) 
   const bool pressed = interactive && capture_ < 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
   int clicked_tab = -1;
   float x = kLeft;
-  x += KeyCap(x, kTabsY + 4, "Q", false) + 8;
+  x += KeyCap(x, kTabsY + 4, menukeys::Label(menukeys::Previous), false) + 8;
   for (int i = 0; i < int(kTabs.size()); ++i) {
     const float w = Width(kTabs[size_t(i)], kText) + 32;
     const bool over = interactive && Over(x, kTabsY, w, 30);
@@ -1248,7 +1254,7 @@ void OptionsScreen::Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop) 
     if (over && pressed) clicked_tab = i;
     x += w + 4;
   }
-  KeyCap(x + 4, kTabsY + 4, "E", false);
+  KeyCap(x + 4, kTabsY + 4, menukeys::Label(menukeys::Next), false);
 
   // The rows: the list glides to where it was scrolled.
   const float most = std::max(0.0f, float(int(rows_.size()) - RowsShown()));
@@ -1277,7 +1283,7 @@ void OptionsScreen::Draw(ImGuiIO& io, bool interactive, MenuBackdrop* backdrop) 
 
   // The prompts, which can be clicked too.
   const bool hears = interactive && capture_ < 0;
-  const int on = look::Prompts(OnStage(), kRight, {{"ESC", "BACK"}, {"ENTER", "CHANGE"}, {"R", sure_until_ > ImGui::GetTime() ? "PRESS AGAIN" : "DEFAULT (THIS PAGE)"}}, hears ? mouse_x_ : -1,
+  const int on = look::Prompts(OnStage(), kRight, {{menukeys::Label(menukeys::Back), "BACK"}, {menukeys::Label(menukeys::Confirm), "CHANGE"}, {menukeys::Label(menukeys::Primary), sure_until_ > ImGui::GetTime() ? "PRESS AGAIN" : "DEFAULT (THIS PAGE)"}}, hears ? mouse_x_ : -1,
                                hears ? mouse_y_ : -1);
   // What the row does, or what became of a change.
   if (!rows_.empty()) {

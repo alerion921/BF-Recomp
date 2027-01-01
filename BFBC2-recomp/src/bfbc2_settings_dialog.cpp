@@ -21,6 +21,8 @@
 #include "bfbc2_host_diagnostics.h"
 #include "bfbc2_hud_view.h"
 #include "bfbc2_keybinds.h"
+#include "bfbc2_form.h"
+#include "bfbc2_menu_pointer.h"
 #include "bfbc2_live_settings.h"
 #include "bfbc2_pc_text.h"
 #include "bfbc2_pc_ui.h"
@@ -104,49 +106,25 @@ const char* ExtraMouseButtonDown() {
   return nullptr;
 }
 
-// The key for which the test holds, by the input system's name.
 template <typename Test>
 std::string FindKey(Test&& test) {
-  for (int i = 0; i < 26; ++i) {
-    if (test(static_cast<ImGuiKey>(ImGuiKey_A + i))) return std::string(1, char('A' + i));
-  }
-  for (int i = 0; i < 10; ++i) {
-    if (test(static_cast<ImGuiKey>(ImGuiKey_0 + i))) return std::string(1, char('0' + i));
-    if (test(static_cast<ImGuiKey>(ImGuiKey_Keypad0 + i))) return "Numpad" + std::to_string(i);
-  }
-  for (int i = 0; i < 12; ++i) {
-    if (test(static_cast<ImGuiKey>(ImGuiKey_F1 + i))) return "F" + std::to_string(i + 1);
-  }
-  constexpr std::pair<ImGuiKey, const char*> kKeys[] = {
-      {ImGuiKey_Space, "Space"},          {ImGuiKey_Enter, "Return"},
-      {ImGuiKey_KeypadEnter, "Return"},   {ImGuiKey_Escape, "Escape"},
-      {ImGuiKey_Tab, "Tab"},              {ImGuiKey_Backspace, "Backspace"},
-      {ImGuiKey_LeftShift, "Shift"},      {ImGuiKey_RightShift, "Shift"},
-      {ImGuiKey_LeftCtrl, "Control"},     {ImGuiKey_RightCtrl, "Control"},
-      {ImGuiKey_LeftAlt, "Alt"},          {ImGuiKey_RightAlt, "Alt"},
-      {ImGuiKey_UpArrow, "Up"},           {ImGuiKey_DownArrow, "Down"},
-      {ImGuiKey_LeftArrow, "Left"},       {ImGuiKey_RightArrow, "Right"},
-      {ImGuiKey_Insert, "Insert"},        {ImGuiKey_Delete, "Delete"},
-      {ImGuiKey_Home, "Home"},            {ImGuiKey_End, "End"},
-      {ImGuiKey_PageUp, "PageUp"},        {ImGuiKey_PageDown, "PageDown"},
-      {ImGuiKey_CapsLock, "CapsLock"},    {ImGuiKey_NumLock, "NumLock"},
-      {ImGuiKey_ScrollLock, "ScrollLock"}, {ImGuiKey_Pause, "Pause"},
-      {ImGuiKey_GraveAccent, "Backtick"}, {ImGuiKey_Minus, "Minus"},
-      {ImGuiKey_Equal, "Plus"},           {ImGuiKey_LeftBracket, "LBracket"},
-      {ImGuiKey_RightBracket, "RBracket"}, {ImGuiKey_Backslash, "Backslash"},
-      {ImGuiKey_Semicolon, "Semicolon"},  {ImGuiKey_Apostrophe, "Quote"},
-      {ImGuiKey_Comma, "Comma"},          {ImGuiKey_Period, "Period"},
-      {ImGuiKey_Slash, "Slash"},          {ImGuiKey_KeypadAdd, "NumpadPlus"},
-      {ImGuiKey_KeypadSubtract, "NumpadMinus"}, {ImGuiKey_KeypadMultiply, "NumpadStar"},
-      {ImGuiKey_KeypadDivide, "NumpadSlash"},
-  };
-  for (const auto& [key, name] : kKeys) {
+  for (const auto& [key, name] : menukeys::KeyboardKeys()) {
     if (test(key)) return name;
   }
   return {};
 }
 
 }  // namespace
+
+std::string menukeys::Label(Id id) {
+  const auto key = keybinds::FirstKey(kActions[id].cvar);
+  if (key.empty()) return "UNBOUND";
+  if (key == "Escape") return "ESC";
+  if (key == "Delete") return "DEL";
+  return Upper(keybinds::DisplayName(key));
+}
+
+std::string menukeys::BindingText(Id id) { return rex::cvar::Query<std::string>(kActions[id].cvar); }
 
 std::string PressedKeyName(bool down) {
   return FindKey([down](ImGuiKey key) { return down ? ImGui::IsKeyDown(key) : ImGui::IsKeyPressed(key, false); });
@@ -407,24 +385,13 @@ void RuntimeSettingsDialog::DrawFrameRate(ImGuiIO& io) {
   fps_.Draw(io, detail, gpu->GetFrameStats().frame_count);
 }
 
-// kHidden still supplies absolute coordinates. Leave the system cursor to
-// the OS and SDK overlays whenever they take the pointer back.
-static void DrawMenuPointer(const ImGuiIO& io, bool exclusive) {
-  auto* input = REX_INPUT();
-  if (!input || (!exclusive && input->GetPointerModeToApply() != rex::PointerMode::kHidden) ||
-      !ImGui::IsMousePosValid(&io.MousePos)) return;
-  const float scale = .5f * std::clamp(std::min(io.DisplaySize.x / 1280.f, io.DisplaySize.y / 720.f), 0.85f, 3.f);
-  auto* draw = ImGui::GetForegroundDrawList();
-  const auto p = [&](float x, float y) {
-    return ImVec2(io.MousePos.x + x * scale, io.MousePos.y + y * scale);
-  };
-  const ImVec2 arrow[]{p(0,0), p(15,13), p(8,13), p(12,21), p(8,23), p(4,15), p(0,20)};
-  draw->AddPolyline(arrow, 7, IM_COL32(12, 10, 8, 235), ImDrawFlags_Closed, 3.2f * scale);
-  draw->AddConcavePolyFilled(arrow, 7, IM_COL32(255, 144, 12, 255));
-  draw->AddTriangleFilled(p(1,2), p(11,11), p(4,10), IM_COL32(255, 212, 112, 255));
-}
-
 bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
+  const bool raw = GetUiBridge().raw.load();
+  static bool raw_prompts = false;
+  if (raw != raw_prompts) {
+    pc_ui::SetMenuPrompts(raw);
+    raw_prompts = raw;
+  }
   const bool keys_free = !view_.capturing() && !screen_.capturing();
   if (const std::string key = keys_free ? PressedKeyName(false) : std::string(); !key.empty()) {
     // Keep letters available to text fields and the console.
@@ -441,7 +408,15 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
   DrawStart(io);
   if (view_.visible()) view_.Draw(io, true);
   DrawScreen(io);
-  if (ui_.IsFocused() && !ui_.IsAnyOverlayVisible()) DrawMenuPointer(io, visible());
+  // Exclusive dialogs block game input, so the requested pointer mode
+  // alone cannot distinguish them from free-pointer gameplay.
+  if (auto* input = REX_INPUT(); input && ui_.IsFocused()) {
+    const auto mode = input->GetPointerModeToApply();
+    if (visible() || ui_.IsExclusiveInputActive() || mode == rex::PointerMode::kHidden ||
+        (mode == rex::PointerMode::kFree && ui_.IsAnyOverlayVisible())) {
+      DrawMenuPointer(io);
+    }
+  }
   HoldClosingKey();
   return true;
 }
@@ -460,9 +435,7 @@ void RuntimeSettingsDialog::HoldClosingKey() {
   }
   if (!closing_) return;
   bool held = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right);
-  for (const ImGuiKey key : {ImGuiKey_Escape, ImGuiKey_Backspace, ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space}) {
-    held = held || ImGui::IsKeyDown(key);
-  }
+  held = held || menukeys::Held(menukeys::Back) || menukeys::Held(menukeys::Confirm);
   if (const std::string down = held ? std::string() : PressedKeyName(true); !down.empty()) {
     for (const char* row : {"keybind_start", "bfbc2_vkey_menu"}) {
       const auto keys = keybinds::BoundKeys(row);
@@ -528,10 +501,11 @@ void RuntimeSettingsView::SetKeys(size_t action, const std::vector<std::string>&
   status_ = message;
 }
 
-void RuntimeSettingsView::DrawKeybinds(unsigned vehicle_context) {
+void RuntimeSettingsView::DrawKeybinds(unsigned vehicle_context, bool menu) {
   const bool vehicle = vehicle_context != 0;
   const unsigned mask = vehicle ? vehicle_context : keybinds::kAllVehicles;
-  const std::span<const keybinds::Action> actions = vehicle
+  const std::span<const keybinds::Action> actions = menu
+      ? std::span<const keybinds::Action>(menukeys::kActions) : vehicle
       ? std::span<const keybinds::Action>(keybinds::kVehicleActions)
       : std::span<const keybinds::Action>(keybinds::kActions);
   ImGui::TextWrapped("Click to change a key, right-click to remove it or use + to add another.");
@@ -569,7 +543,7 @@ void RuntimeSettingsView::DrawKeybinds(unsigned vehicle_context) {
         ImGui::PushID(static_cast<int>(k));
         const bool one_more = k == keys.size();
         if (ImGui::Button(one_more ? "+" : keybinds::DisplayName(keys[k]).c_str())) {
-          capture_action_ = (vehicle ? kVehicleCapture : 0) + static_cast<int>(i);
+          capture_action_ = (menu ? kMenuCapture : vehicle ? kVehicleCapture : 0) + static_cast<int>(i);
           capture_slot_ = k;
           capture_ready_ = capture_done_ = false;
         }
@@ -593,9 +567,14 @@ void RuntimeSettingsView::DrawKeybinds(unsigned vehicle_context) {
     }
     ImGui::EndTable();
   }
-  if (ImGui::Button(vehicle ? "Reset all vehicle and flight keys" : "Reset on-foot keys")) ResetKeys(vehicle);
+  if (menu) {
+    if (ImGui::Button("Reset menu shortcuts")) {
+      for (const auto& action : menukeys::kActions) if (!Apply(action.cvar, action.keys)) return;
+      status_ = "Menu shortcuts restored.";
+    }
+  } else if (ImGui::Button(vehicle ? "Reset all vehicle and flight keys" : "Reset on-foot keys")) ResetKeys(vehicle);
   if (change >= 0) {
-    if (vehicle) SetVehicleKeys(static_cast<size_t>(change), new_keys);
+    if (menu || vehicle) SetContextKeys(static_cast<size_t>(change), new_keys, menu);
     else SetKeys(static_cast<size_t>(change), new_keys);
   }
 }
@@ -611,14 +590,16 @@ void RuntimeSettingsView::ResetKeys(bool vehicle) {
   status_ = vehicle ? "Vehicle and flight keys reset." : "On-foot keys reset.";
 }
 
-// A vehicle action's keys. A key does one thing in a seat, so other vehicle actions lose it.
-void RuntimeSettingsView::SetVehicleKeys(size_t action, const std::vector<std::string>& keys) {
-  const auto& target = keybinds::kVehicleActions[action];
+// A shortcut belongs to one action within its context, independently of gameplay.
+void RuntimeSettingsView::SetContextKeys(size_t action, const std::vector<std::string>& keys, bool menu) {
+  const auto actions = menu ? std::span<const keybinds::Action>(menukeys::kActions)
+                            : std::span<const keybinds::Action>(keybinds::kVehicleActions);
+  const auto& target = actions[action];
   if (!Apply(target.cvar, keybinds::JoinKeys(keys))) return;
   std::string message = std::string(target.label) + ": " + (keys.empty() ? "no key" : keybinds::JoinKeys(keys)) + ".";
-  for (size_t i = 0; i < keybinds::kVehicleActions.size(); ++i) {
+  for (size_t i = 0; i < actions.size(); ++i) {
     if (i == action) continue;
-    const auto& other = keybinds::kVehicleActions[i];
+    const auto& other = actions[i];
     if (!(target.contexts & other.contexts)) continue;
     auto rest = keybinds::BoundKeys(other.cvar);
     const size_t before = rest.size();
@@ -642,16 +623,16 @@ void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
                                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
     return;
   }
-  const bool vehicle = capture_action_ >= kVehicleCapture;
-  const size_t index = static_cast<size_t>(vehicle ? capture_action_ - kVehicleCapture : capture_action_);
-  const auto& action = vehicle ? keybinds::kVehicleActions[index] : keybinds::kActions[index];
-  // Allow Escape for pause and back. F1 always cancels capture.
+  const bool menu = capture_action_ >= kMenuCapture;
+  const bool vehicle = !menu && capture_action_ >= kVehicleCapture;
+  const size_t index = size_t(capture_action_ - (menu ? kMenuCapture : vehicle ? kVehicleCapture : 0));
+  const auto& action = menu ? menukeys::kActions[index] : vehicle ? keybinds::kVehicleActions[index] : keybinds::kActions[index];
   const std::string_view cvar = action.cvar;
   const bool takes_escape = cvar == "keybind_start" || cvar == "keybind_b" || cvar == "bfbc2_vkey_menu";
   ImGui::TextUnformatted(action.label);
   ImGui::Spacing();
-  ImGui::TextUnformatted("Press a key, a mouse button or turn the wheel.");
-  ImGui::TextDisabled(takes_escape ? "F1 cancels." : "Escape cancels.");
+  ImGui::TextUnformatted(menu ? "Press a keyboard key." : "Press a key, a mouse button or turn the wheel.");
+  ImGui::TextDisabled(menu ? "Right-click to cancel." : takes_escape ? "F1 cancels." : "Escape cancels.");
 
   auto down = [](ImGuiKey key) { return ImGui::IsKeyDown(key); };
   const char* extra = ExtraMouseButtonDown();
@@ -671,12 +652,19 @@ void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
   }
 
   std::string key = FindKey([](ImGuiKey k) { return ImGui::IsKeyPressed(k, false); });
-  if (key.empty() && io.MouseClicked[0]) key = "LMB";
-  if (key.empty() && io.MouseClicked[1]) key = "RMB";
-  if (key.empty() && io.MouseClicked[2]) key = "MMB";
-  if (key.empty() && extra) key = extra;
-  if (key.empty() && io.MouseWheel != 0.0f) key = io.MouseWheel > 0.0f ? "WheelUp" : "WheelDown";
-  if (key == "F1" || (key == "Escape" && !takes_escape)) {
+  if (menu && io.MouseClicked[1]) {
+    capture_done_ = true;
+    ImGui::EndPopup();
+    return;
+  }
+  if (!menu && key.empty()) {
+    if (io.MouseClicked[0]) key = "LMB";
+    else if (io.MouseClicked[1]) key = "RMB";
+    else if (io.MouseClicked[2]) key = "MMB";
+    else if (extra) key = extra;
+    else if (io.MouseWheel != 0.0f) key = io.MouseWheel > 0.0f ? "WheelUp" : "WheelDown";
+  }
+  if (!menu && (key == "F1" || (key == "Escape" && !takes_escape))) {
     capture_done_ = true;
   } else if (keybinds::ProgramAction(key, false, false, false)) {
     status_ = key + " already belongs to the recomp. Choose another key.";
@@ -690,7 +678,7 @@ void RuntimeSettingsView::DrawCapture(ImGuiIO& io) {
     for (size_t i = keys.size(); i-- > 0;) {
       if (i != slot && keys[i] == key) keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(i));
     }
-    if (vehicle) SetVehicleKeys(index, keys);
+    if (menu || vehicle) SetContextKeys(index, keys, menu);
     else SetKeys(index, keys);
     capture_done_ = true;
   }
@@ -705,6 +693,7 @@ bool RuntimeSettingsView::Apply(std::string_view name,
     return false;
   }
   status_ = "Saved " + std::string(name) + ".";
+  if (name.starts_with("bfbc2_menu_")) pc_ui::OnBindingsChanged();
   if (name.starts_with("keybind_")) {
     bfbc2::pc_ui::OnBindingsChanged();
     bfbc2::pc_text::OnBindingsChanged();
@@ -841,7 +830,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
 
   if (just_shown_) {
     just_shown_ = false;
-  } else if (!capturing() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+  } else if (!capturing() && menukeys::Pressed(menukeys::Back, false, ImGui::GetIO().WantTextInput)) {
     Hide();
     return;
   }
@@ -1134,7 +1123,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
                              ImGuiSliderFlags_AlwaysClamp)) {
         Apply("bfbc2_vehicle_fov", std::to_string(std::round(seat_fov)));
       }
-      ImGui::TextDisabled("While driving or at a vehicle's gun. A tank's sight fills the screen at the game's own.");
+      ImGui::TextDisabled("Widens open vehicle views. Enclosed sights keep the game's field of view.");
       const auto* picture_driver = REX_GRAPHICS();
       if (picture_driver && picture_driver->GetDriverName() == "native") {
         ImGui::Separator();
@@ -1401,19 +1390,7 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
     }
 
     if (ImGui::BeginTabItem("Controls")) {
-      bool mnk_enabled = rex::cvar::Query<bool>("mnk_mode");
-      if (IsLiveSetting("mnk_mode") &&
-          ImGui::Checkbox("Enable mouse and keyboard", &mnk_enabled)) {
-        if (Apply("mnk_mode", mnk_enabled ? "true" : "false") &&
-            !mnk_enabled && IsLiveSetting("mnk_capture_mouse")) {
-          Apply("mnk_capture_mouse", "false");
-        }
-      }
-
-      ImGui::BeginDisabled(!mnk_enabled);
       DrawBool("mnk_capture_mouse", "Capture mouse while playing");
-      DrawBool("mnk_raw_aim", "1:1 infantry mouse aim",
-               "Turn a fixed angle per count on foot. Enable capture for raw input.");
       if (IsLiveSetting("mnk_sensitivity")) {
         float sensitivity = static_cast<float>(
             rex::cvar::Query<double>("mnk_sensitivity"));
@@ -1423,10 +1400,8 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
           Apply("mnk_sensitivity", std::to_string(sensitivity));
         }
       }
-      const bool direct = IsLiveSetting("mnk_raw_aim") &&
-                          rex::cvar::Query<bool>("mnk_raw_aim");
-      if (direct) DrawBool("mnk_ads_linked", "Same sensitivity when aiming");
-      if (direct && !rex::cvar::Query<bool>("mnk_ads_linked") && IsLiveSetting("mnk_ads_sensitivity")) {
+      DrawBool("mnk_ads_linked", "Same sensitivity when aiming");
+      if (!rex::cvar::Query<bool>("mnk_ads_linked") && IsLiveSetting("mnk_ads_sensitivity")) {
         float ads = static_cast<float>(rex::cvar::Query<double>("mnk_ads_sensitivity"));
         if (ImGui::SliderFloat("Mouse sensitivity when aiming", &ads, 0.1f, 5.0f,
                                "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
@@ -1436,74 +1411,41 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
           ImGui::SetTooltip("The same scale as the mouse sensitivity.");
         }
       }
-      if (!direct && IsLiveSetting("mnk_aim_deadzone")) {
-        float deadzone = static_cast<float>(
-            rex::cvar::Query<double>("mnk_aim_deadzone"));
-        if (ImGui::SliderFloat("Aim deadzone compensation", &deadzone, 0.0f,
-                               0.6f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-          Apply("mnk_aim_deadzone", std::to_string(deadzone));
-        }
-        if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip(
-              "Skips the game's stick deadzone so small mouse movements "
-              "turn the camera. Raise it if slow movements are ignored.");
-        }
-      }
-      if (!direct && IsLiveSetting("mnk_aim_curve")) {
-        float curve =
-            static_cast<float>(rex::cvar::Query<double>("mnk_aim_curve"));
-        if (ImGui::SliderFloat("Aim response curve", &curve, 0.25f, 4.0f,
-                               "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-          Apply("mnk_aim_curve", std::to_string(curve));
-        }
-        if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip(
-              "Cancels the game's stick acceleration curve. Raise it if "
-              "slow aiming feels too fast.");
-        }
-      }
       DrawBool("mnk_invert_y", "Invert mouse Y");
-      ImGui::EndDisabled();
-
-      DrawBool("hid_rumble_enabled", "Controller vibration");
 
       ImGui::Separator();
       if (ImGui::BeginTabBar("##PC controls")) {
         if (ImGui::BeginTabItem("On foot")) {
-          if (direct) {
-            DrawBool("bfbc2_native_keys", "Native infantry keys",
-                     "Read keys directly during play. Menus still use the keyboard pad.");
-            DrawBool("bfbc2_hold_to_aim", "Hold to aim", "With native keys, turn off to toggle sights with each click.");
-            DrawBool("bfbc2_hold_to_crouch", "Hold to crouch", "With native keys, turn off to toggle crouch with each press.");
-          } else {
-            ImGui::TextDisabled("Stick emulation uses the keyboard pad. Enable 1:1 aim for native infantry keys.");
-          }
+          DrawBool("bfbc2_hold_to_aim", "Hold to aim", "Turn off to toggle sights with each click.");
+          DrawBool("bfbc2_hold_to_crouch", "Hold to crouch", "Turn off to toggle crouch with each press.");
           ImGui::TextWrapped("Mouse to look. Tap the spot key for orders or hold it for scores. "
                              "In campaign the same button activates binoculars. "
                              "All switch weapon keys cycle the console weapon pair.");
           DrawKeybinds();
           ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Menu shortcuts")) {
+          DrawKeybinds(0, true);
+          ImGui::EndTabItem();
+        }
         for (auto [name, context] : {std::pair{"Vehicles", keybinds::kGround},
                                     std::pair{"Helicopter", keybinds::kPilot},
                                     std::pair{"UAV", keybinds::kUav}}) {
           if (!ImGui::BeginTabItem(name)) continue;
-          DrawBool("bfbc2_vehicle_mnk", "Native vehicle controls",
-                   "Use the vehicle bindings in all seats. Disable for keyboard pad controls.");
+          const auto aim_slider = [&](const char* id, const char* label) {
+            if (!IsLiveSetting(id)) return;
+            float value = float(rex::cvar::Query<double>(id));
+            if (ImGui::SliderFloat(label, &value, 0.1f, 5.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+              Apply(id, std::to_string(value));
+          };
           if (context == keybinds::kGround) {
-            const auto aim_slider = [&](const char* id, const char* label) {
-              if (!IsLiveSetting(id)) return;
-              float value = float(rex::cvar::Query<double>(id));
-              if (ImGui::SliderFloat(label, &value, 0.1f, 5.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
-                Apply(id, std::to_string(value));
-            };
             aim_slider("bfbc2_turret_sensitivity", "Tank / turret sensitivity");
             aim_slider("bfbc2_gunner_sensitivity", "Gunner sensitivity");
-          }
-          if (IsLiveSetting("bfbc2_vehicle_mouse_sensitivity")) {
-            float sens = static_cast<float>(rex::cvar::Query<double>("bfbc2_vehicle_mouse_sensitivity"));
-            if (ImGui::SliderFloat("Aircraft / camera sensitivity", &sens, 0.1f, 5.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
-              Apply("bfbc2_vehicle_mouse_sensitivity", std::to_string(sens));
+            aim_slider("bfbc2_vehicle_camera_sensitivity", "Vehicle camera sensitivity");
+          } else if (context == keybinds::kPilot) {
+            aim_slider("bfbc2_helicopter_sensitivity", "Helicopter sensitivity");
+          } else if (context == keybinds::kUav) {
+            aim_slider("bfbc2_uav_sensitivity", "UAV sensitivity");
           }
           DrawBool("bfbc2_vehicle_invert_y", "Invert vehicle mouse Y");
           if (context == keybinds::kPilot)

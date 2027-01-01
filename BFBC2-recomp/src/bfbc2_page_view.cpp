@@ -75,31 +75,22 @@ bool Has(const std::string& flags, char flag) { return flags.find(flag) != std::
 
 // The key that a prompt's button has in the menus (kKeys in bfbc2_game_ui.cpp).
 std::string KeyOf(uint32_t code) {
-  const char* row = nullptr;
   switch (code) {
     case apt::kCancelDeploy:
-    case apt::kA: return "ENTER";
-    case apt::kB: return "ESC";
-    case apt::kLB: return "Q";
-    case apt::kRB: return "E";
-    case apt::kLT: return "HOME";
-    case apt::kRT: return "END";
+    case apt::kA: return menukeys::Label(menukeys::Confirm);
+    case apt::kB: return menukeys::Label(menukeys::Back);
+    case apt::kLB: return menukeys::Label(menukeys::Previous);
+    case apt::kRB: return menukeys::Label(menukeys::Next);
+    case apt::kLT: return menukeys::Label(menukeys::First);
+    case apt::kRT: return menukeys::Label(menukeys::Last);
     case apt::kStart:
-    case apt::kMatchMenu: return "TAB";
+    case apt::kMatchMenu: return menukeys::Label(menukeys::Focus);
     case apt::kOptionsPage: return Upper(keybinds::DisplayName(keybinds::FirstKey("bfbc2_key_options")));
-    case apt::kX: row = "keybind_x"; break;
-    case apt::kY: row = "keybind_y"; break;
-    case apt::kSelect: row = "keybind_back"; break;
+    case apt::kX: return menukeys::Label(menukeys::Primary);
+    case apt::kY: return menukeys::Label(menukeys::Secondary);
+    case apt::kSelect: return menukeys::Label(menukeys::Filter);
     default: return {};
   }
-  constexpr std::string_view kTaken[] = {"Up",     "W",      "Down",   "S",        "Left",   "A",    "Right", "D",
-                                         "Return", "Space",  "Escape", "Backspace", "PageUp", "PageDown", "Home", "End",
-                                         "LMB",    "RMB",    "MMB",    "Mouse4",   "Mouse5", "WheelUp", "WheelDown", "Tab",
-                                         "Q",      "E"};
-  for (const std::string& key : keybinds::BoundKeys(row)) {
-    if (std::ranges::find(kTaken, std::string_view(key)) == std::end(kTaken)) return Upper(keybinds::DisplayName(key));
-  }
-  return {};
 }
 
 const char* PartOf(const std::string& section) {
@@ -599,6 +590,15 @@ void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool
   if (loads && covers) {
     if (cover_.version != page_.version) cover_ = page_;
     cover_at_ = now;
+    if (!menus_up && !raw && !dialog_up() && !bridge.screen_open.load() &&
+        menukeys::Pressed(menukeys::Confirm)) {
+      for (const Line& line : page_.lines) {
+        if (line[0] == "button" && Int(Field(line, 1)) == int(apt::kA)) {
+          bridge.enter_battle = true;
+          break;
+        }
+      }
+    }
   }
   const bool keep = loads && !page_up() && !cover_.lines.empty() && now - cover_at_ < 1.5;
   const bool server = bridge.joining.load() || bridge.online_page.load();
@@ -614,8 +614,8 @@ void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool
     const bool asks = server && !bridge.level_known.load() && now - loads_since_ > 4;
     kPlain.lines = {{"cover", level[0] ? "/awards/images/levels/" + std::string(level) : std::string(), level},
                     {"page", "", "@PC_LOADING"}, {"half"},
-                    {"wait", "-1", asks ? "Waiting for the server ... ESC goes back" : "@PC_LOADING_MAP"}};
-    if (asks && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) bridge.give_up = true;
+                    {"wait", "-1", asks ? "Waiting for the server ... " + menukeys::Label(menukeys::Back) + " goes back" : "@PC_LOADING_MAP"}};
+    if (asks && menukeys::Pressed(menukeys::Back)) bridge.give_up = true;
     cover_at_ = now;
     bridge.hidden = false;
     DrawSheet(io, backdrop, kPlain, true, false);
@@ -859,11 +859,14 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
       s.Box(left, row, 306, 25, s.Color(255, 255, 255, 14));
       c.Fit(left + 7, row + 4, 152, Field(*rules, 1 + i * 2), 15, c.grey);
       auto value = Field(*rules, 2 + i * 2);
-      if (i == 1 && value == "NOT REPORTED" && cover && Field(*rules, 2) != "NOT REPORTED") {
-        const auto fallback = level_movie::FriendlyFire(Field(*cover, 2), Field(*rules, 2) == "ON");
-        if (!fallback.empty()) value = fallback;
+      if (i == 0 && value == "NOT REPORTED") value = "NO (DEFAULT)";
+      if (i == 1 && value == "NOT REPORTED") {
+        const bool hardcore = Field(*rules, 2) == "YES";
+        if (cover) value = level_movie::FriendlyFire(Field(*cover, 2), hardcore);
+        if (value.empty() || value == "NOT REPORTED") value = hardcore ? "YES (DEFAULT)" : "NO (DEFAULT)";
       }
-      c.Fit(left + 162, row + 4, 136, Upper(FieldText(value)), 15, value == "ON" ? c.orange : c.white, 'r');
+      const bool enabled = value == "ON" || value == "YES" || value.starts_with("YES (");
+      c.Fit(left + 162, row + 4, 136, Upper(FieldText(value)), 15, enabled ? c.orange : c.white, 'r');
     }
   }
   if (!unlocks.empty()) {
@@ -1024,12 +1027,12 @@ void PageView::DrawForm(ImGuiIO& io, const Canvas& c) {
     // The long text, with the wheel, the arrows and the pages' keys.
     const float room = h - 64 - 74;
     const std::string words = text ? FieldText(Field(*text, 1)) : std::string();
-    if (Pressed({ImGuiKey_UpArrow, ImGuiKey_W}, true)) form_scroll_ -= 40;
-    if (Pressed({ImGuiKey_DownArrow, ImGuiKey_S}, true)) form_scroll_ += 40;
-    if (Pressed({ImGuiKey_PageUp}, true)) form_scroll_ -= room - 40;
-    if (Pressed({ImGuiKey_PageDown}, true)) form_scroll_ += room - 40;
-    if (Pressed({ImGuiKey_Home}, false)) form_scroll_ = 0;
-    if (Pressed({ImGuiKey_End}, false)) form_scroll_ = form_height_;
+    if (menukeys::Pressed(menukeys::Up, true)) form_scroll_ -= 40;
+    if (menukeys::Pressed(menukeys::Down, true)) form_scroll_ += 40;
+    if (menukeys::Pressed(menukeys::PageUp, true)) form_scroll_ -= room - 40;
+    if (menukeys::Pressed(menukeys::PageDown, true)) form_scroll_ += room - 40;
+    if (menukeys::Pressed(menukeys::First, false)) form_scroll_ = 0;
+    if (menukeys::Pressed(menukeys::Last, false)) form_scroll_ = form_height_;
     form_scroll_ = std::clamp(form_scroll_ - form_.wheel() * 80, 0.0f, std::max(0.0f, form_height_ - room));
     s.Box(in - 10, y - 6, iw + 20, room + 6, s.Color(255, 255, 255, 12));
     s.list->PushClipRect(s.At(in, y), s.At(in + iw, y + room), true);

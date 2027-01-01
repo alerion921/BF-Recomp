@@ -55,7 +55,7 @@
 
 #include "bfbc2_settings_access.h"
 #include "bfbc2_bot_ladders.h"
-#include "bfbc2_capacity.h"
+#include "bfbc2_host.h"
 #include "bfbc2_progression.h"
 #include "bfbc2_ui_bridge.h"
 
@@ -212,7 +212,7 @@ struct Someone {
   int team = 0, seat = 0;
   bool ours = false, person = false;
   float health = 0;
-  Vec at;
+  Vec at, motion;  // metres per second, sampled once for the whole team
   double revive_until = 0;
 };
 struct Goal {
@@ -243,6 +243,8 @@ struct SquadOrder {
   bool held = false;
 };
 struct Match {
+  bool protect_team = true;
+  double sample_at = 0;
   std::array<SquadOrder, kNoSquad> orders{};
   double squads_at = 0;
   int rush_logs = 0;
@@ -337,6 +339,7 @@ struct Bot {
   Vec smash_at;
   double smash_until = 0, smash_again = 0, panel_probe = 0;
   int smash_tries = 0;
+  bool smash_fired = false;
   uint32_t waiting_player = 0;
   double waiting_since = 0;
   float escape = 0, wall_side = 0;
@@ -364,6 +367,7 @@ struct Bot {
   float tool_time = 0;                // how long it is used
   double tool_since = 0, tool_used = 0, tool_taken = 0, hands = 0;
   double second_again = 0, fifth_again = 0;
+  double revive_again = 0, revive_attempt = 0;
   // Its C4
   enum Charge { kNoCharge, kPlace, kAway, kBlow } charge = kNoCharge;
   uint32_t charge_on = 0;             // a vehicle
@@ -381,6 +385,7 @@ struct Bot {
   bool ahead = false, wall_ahead = false;
   Vec speed_from, moved_from, back_from;
   int troubles = 0, no_way = 0;
+  double no_route_since = 0;
   uint32_t target = 0;                // a player or a vehicle
   Vec target_at, target_speed;
   double target_seen = -100;
@@ -1896,19 +1901,54 @@ bool Sees(const Bot& bot, const Someone& other) {
   return !Ray(eye, {other.at.x, other.at.y + 1.2f, other.at.z}, 0xA, nullptr, nullptr, mine, his) ||
          !Ray(eye, {other.at.x, other.at.y + 1.6f, other.at.z}, 0xA, nullptr, nullptr, mine, his);
 }
-// One of its own side stands in the way of its shots.
+// Clip the shot to the teammate's height first. Check the whole remaining
+// segment, including the muzzle and target, even for near-vertical shots.
 bool FriendBetween(const Bot& bot, const Vec& from, const Vec& to) {
-  const float far = Flat(from, to);
-  if (far < 1) return false;
-  const float x = (to.x - from.x) / far, z = (to.z - from.z) / far;
+  const float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+  const float flat2 = dx * dx + dz * dz;
+  const float inv = flat2 > .0001f ? 1.f / flat2 : 0.f;
   for (const Someone& one : g_match.all) {
-    if (!one.soldier || one.team != bot.team || one.player == bot.player) continue;
-    const float dx = one.at.x - from.x, dz = one.at.z - from.z, along = dx * x + dz * z;
-    if (along < 0.5f || along > far - 1) continue;
-    const float height = from.y + (to.y - from.y) * along / far - one.at.y;
-    if (std::abs(dx * z - dz * x) < 0.7f && height > -0.5f && height < 2.2f) return true;
+    if (!one.soldier || one.team != bot.team || one.player == bot.player ||
+        (bot.vehicle && one.vehicle == bot.vehicle)) continue;
+    const float radius = one.vehicle ? 2.3f : (g_match.protect_team ? .85f : .7f);
+    const auto blocks = [&](float lead) {
+      const float x = one.at.x + lead * one.motion.x - from.x;
+      const float z = one.at.z + lead * one.motion.z - from.z;
+      if (!one.vehicle && x * dx + z * dz < 0 && flat2 > .01f) return false;
+      const float y = one.at.y + lead * one.motion.y - from.y;
+      const float low = y - (one.vehicle ? 1.5f : .35f), high = y + (one.vehicle ? 3.f : 2.2f);
+      float first = 0, last = 1;
+      if (std::abs(dy) > .001f) {
+        first = std::max(0.f, (dy > 0 ? low : high) / dy);
+        last = std::min(1.f, (dy > 0 ? high : low) / dy);
+        if (first > last) return false;
+      } else if (low > 0 || high < 0) return false;
+      const float t = std::clamp((x * dx + z * dz) * inv, first, last);
+      const float a = x - t * dx, b = z - t * dz;
+      return a * a + b * b < radius * radius;
+    };
+    if (blocks(0) || (g_match.protect_team && blocks(.14f))) return true;
   }
   return false;
+}
+
+bool ClearOfTeam(const Bot& bot, const Vec& impact, float radius) {
+  for (const Someone& one : g_match.all) {
+    if (!one.soldier || one.player == bot.player || one.team != bot.team) continue;
+    const float x = impact.x - one.at.x, y = impact.y - one.at.y - 1.f, z = impact.z - one.at.z;
+    const float reach = radius + (one.vehicle ? 2.f : 0.f);
+    const auto& v = one.motion;
+    const float speed2 = v.x * v.x + v.y * v.y + v.z * v.z;
+    const float t = speed2 > .01f ? std::clamp((x*v.x + y*v.y + z*v.z) / speed2, 0.f, .5f) : 0.f;
+    const float a = x - t*v.x, b = y - t*v.y, c = z - t*v.z;
+    if (a*a + b*b + c*c < reach * reach) return false;
+  }
+  return true;
+}
+
+Vec AimEnd(const Bot& bot, const Vec& eye, float distance) {
+  const float flat = distance * std::cos(bot.pitch);
+  return {eye.x - flat * std::sin(bot.yaw), eye.y + distance * std::sin(bot.pitch), eye.z + flat * std::cos(bot.yaw)};
 }
 
 void Look(Bot& bot) {
@@ -2008,6 +2048,7 @@ float Over(float far, float speed, float falls) { return 0.5f * 9.81f * falls * 
 
 void SetErrand(Bot& bot, Bot::Errand errand, uint32_t whom, const Vec& at, float time, int seat = 0) {
   bot.errand = errand;
+  bot.revive_attempt = 0;
   bot.errand_for = whom;
   bot.errand_seat = seat;
   bot.errand_until = g_now + time;
@@ -2281,6 +2322,10 @@ void KeepWay(Bot& bot, bool wheels, float left, const Vec& goal) {
 // even if a replacement path arrives while the bot is moving sideways.
 void AvoidObstacle(Bot& bot, float& heading, float left) {
   if (g_now < bot.smash_until) return;
+  if (bot.smash_until && !bot.smash_fired) {
+    bot.smash_again = std::max(bot.smash_again, g_now + .8);
+    bot.smash_until = 0;
+  }
   if (g_now < bot.escape_until) {
     heading = bot.escape;
     return;
@@ -2359,7 +2404,9 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
       Vec face, n;
       if (Ray(a, b, 0x18, &face, &n, bot.soldier) && Good(face) &&
           !NearRide(face) && PanelWithClearBack(face, n, bot.soldier)) {
+        if (Flat(face, bot.smash_at) > 1.8f) bot.smash_tries = 0;
         bot.smash_at = face;
+        bot.smash_fired = false;
         bot.smash_until = g_now + 1.65;
         bot.smash_again = bot.smash_until + 6;
         return;
@@ -2382,7 +2429,7 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
       if (Flat(face, bot.smash_at) > 1.8f) bot.smash_tries = 0;
       if (bot.smash_tries < 2) {
         bot.smash_at = face;
-        ++bot.smash_tries;
+        bot.smash_fired = false;
         bot.smash_until = g_now + 1.65;
         bot.smash_again = bot.smash_until;
         return;
@@ -2454,7 +2501,7 @@ bool Walk(Bot& bot, float& heading, float& left) {
   // Final approach must be closer than defibrillator reach.
   if (bot.has_goal && bot.errand == Bot::kRevive && left < 2.5f && std::abs(bot.goal.y - bot.at.y) < 1.1f) {
     heading = Heading(bot.at, bot.goal);
-    return left > 0.8f;
+    return left > (bot.revive_attempt ? .55f : .8f);
   }
   if (!bot.has_goal || (left < (bot.work ? 1.1f : 1.5f) && std::abs(bot.goal.y - bot.at.y) < 2.2f)) return false;
   Vec to = bot.goal;
@@ -2522,12 +2569,29 @@ bool Help(Bot& bot, bool danger, float left, bool holding_flag) {
       return false;
     }
     Vec there;
+    uint32_t body = 0;
     float reach = 0;
     if (bot.errand == Bot::kRevive) {
       const Someone* one = PlayerOf(bot.errand_for);
+      if (one && one->soldier && one->team == bot.team && bot.revive_attempt &&
+          g_now - bot.revive_attempt < 2 && Far(one->at, bot.goal) < 3) {
+        static int observed = 0;
+        if (observed++ < 16) REXLOG_INFO("[Bots] team {} player {} alive near defib site after {:.2f}s",
+                                         bot.team, bot.errand_for, g_now - bot.revive_attempt);
+      }
       if (!one || one->soldier || one->revive_until <= g_now || one->team != bot.team || defib < 0) return EndErrand(bot), false;
       there = one->at;
-      reach = 1.15f;
+      body = one->body;
+      // Let the first shock finish. Step closer for the retry, but do
+      // not lose the whole rescue window if debris blocks the approach.
+      const double since = g_now - bot.revive_attempt;
+      reach = bot.revive_attempt && since > 1.05 && since < 1.85 ? .8f : 1.15f;
+      if (bot.tool == defib) {
+        if (Flat(bot.at, there) > reach || std::abs(bot.at.y - there.y) > 1.1f)
+          PutAway(bot);
+        else
+          bot.tool_at = {there.x, there.y + .3f, there.z};
+      }
     } else {
       const Ride* ride = RideOf(bot.errand_for);
       const bool blast = bot.errand == Bot::kBlast;
@@ -2568,14 +2632,14 @@ bool Help(Bot& bot, bool danger, float left, bool holding_flag) {
       return true;
     }
     if (bot.errand == Bot::kRevive) {
-      if (bot.tool < 0 && g_now >= bot.second_again) {
+      if (bot.tool < 0 && g_now >= bot.revive_again) {
         const Vec target{there.x, there.y + 0.3f, there.z};
-        if (Ray({bot.at.x, bot.at.y + 1.3f, bot.at.z}, target, 0x18, nullptr, nullptr, bot.soldier)) {
+        if (Ray({bot.at.x, bot.at.y + 1.3f, bot.at.z}, target, 0x18, nullptr, nullptr, bot.soldier, body)) {
           EndErrand(bot);
           bot.errand_look = g_now + 0.6;
           return false;
         }
-        if (UseTool(bot, defib, target, 0.55f)) bot.second_again = g_now + 1.25;
+        if (UseTool(bot, defib, target, 0.55f)) bot.revive_again = g_now + 1.25;
       }
       return true;
     }
@@ -2590,7 +2654,7 @@ bool Help(Bot& bot, bool danger, float left, bool holding_flag) {
     for (const Someone& one : g_match.all) {
       if (one.soldier || one.revive_until <= g_now || one.team != bot.team || one.player == bot.player) continue;
       const float distance = Far(bot.at, one.at);
-      if (distance >= best || distance > (one.revive_until - g_now) * 5.f || std::abs(bot.at.y - one.at.y) > 3.f) continue;
+      if (distance >= best || std::max(g_now + distance / 5.f, bot.revive_again) + .45 >= one.revive_until || std::abs(bot.at.y - one.at.y) > 3.f) continue;
       if (std::ranges::any_of(g_bots, [&](const Bot& other) {
             return other.state == Bot::kAlive && other.errand == Bot::kRevive && other.errand_for == one.player && other.errand_until > g_now;
           })) continue;
@@ -2699,7 +2763,7 @@ void Hunt(Bot& bot, bool stays) {
     // What the ray meets close to it is a part of it or of who sits in it.
     Vec hit;
     if (Ray(eye, at, 0xA, &hit, nullptr, bot.soldier, ride.entity) && Far(hit, at) > 4.5f) continue;
-    if (FriendBetween(bot, eye, at)) continue;
+    if (FriendBetween(bot, eye, at) || (g_match.protect_team && !ClearOfTeam(bot, at, 8.f))) continue;
     if (UseTool(bot, 2, Ahead(bot, ride), 0.2f)) {
       bot.tool_on = ride.entity;
       bot.second_again = g_now + Random(6, 10);
@@ -2716,6 +2780,16 @@ struct Gun {
   Vec at, front;
   bool there = false;
 };
+// Check the barrel itself, including while a turret is turning or an
+// aircraft is partway through a salvo. Aim error can put a teammate in
+// the shot even when the line to the selected enemy is clear.
+bool SafeMountedShot(const Bot& bot, const Gun& gun, float range, const Vec& impact, float blast) {
+  if (!g_match.protect_team) return true;
+  const Vec end{gun.at.x + gun.front.x * range, gun.at.y + gun.front.y * range, gun.at.z + gun.front.z * range};
+  if (FriendBetween(bot, gun.at, end)) return false;
+  return !blast || (ClearOfTeam(bot, impact, blast) && ClearOfTeam(bot, end, blast));
+}
+
 // The weapon that a seat fires (its places +0xFC, which one +0xF4) as it stands in the world: a part's own axes come
 // after those of its thing, 64 bytes each.
 Gun GunOf(const Ride& ride, int seat) {
@@ -2786,7 +2860,7 @@ void Spot(Bot& bot, const Ride& ride, const Vec& eye, bool big) {
 bool TargetNow(Bot& bot) {
   Vec at;
   if (const Someone* one = PlayerOf(bot.target)) {
-    if (!one->soldier) return false;
+    if (!one->soldier || !one->team || one->team == bot.team) return false;
     at = {one->at.x, one->at.y + 1.1f, one->at.z};
   } else if (const Ride* ride = RideOf(bot.target)) {
     if (!ride->team || ride->team == bot.team || ride->health <= 0) return false;
@@ -2815,10 +2889,12 @@ void Shoot(Bot& bot, const Ride& ride, int seat, Input& input) {
   const float heading = std::atan2(gun.front.x, gun.front.z), raised = std::asin(std::clamp(gun.front.y, -1.f, 1.f));
   float to = ride.heading, up = 0;
   float far = 100;
+  Vec impact = bot.target_at;
   if (has) {
     far = std::max(Far(gun.at, bot.target_at), 1.f);
     const float speed = ride.kind == Ride::kRocketGun ? 90.f : big ? 300.f : 600.f, time = far / speed;
     Vec at{bot.target_at.x + bot.target_speed.x * time, bot.target_at.y + bot.target_speed.y * time, bot.target_at.z + bot.target_speed.z * time};
+    impact = at;
     if (big && ride.kind == Ride::kTank && far > 100) at.y += Over(far - 100, 300, 0.5f);
     if (g_now >= bot.miss_until) {
       const float settled = std::clamp(1.f - float(g_now - bot.enemy_since) * 0.2f, 0.3f, 1.f);
@@ -2842,6 +2918,7 @@ void Shoot(Bot& bot, const Ride& ride, int seat, Input& input) {
   bot.pitch = std::clamp(up, -1.2f, 1.2f);
   if (!has || g_now - bot.target_seen > 0.7 || g_now - bot.enemy_since < TheSkill().react) return;
   if (std::hypot(turn * std::cos(up), raise) > std::min(0.09f, 1.3f / far + 0.006f) || FriendBetween(bot, gun.at, bot.target_at)) return;
+  if (!SafeMountedShot(bot, gun, far, impact, big ? 8.f : 0.f)) return;
   // A wall between the gun and the target is driven around, not shot.
   Vec wall_hit, wall_n;
   if (Ray(eye, bot.target_at, 0x18, &wall_hit, &wall_n, ride.entity) && Good(wall_hit) &&
@@ -2888,7 +2965,7 @@ bool LocalDrive(Bot& bot, const Ride& ride) {
   for (const float offset : {toward, 0.f, side_hint * .68f, -side_hint * .68f, side_hint * 1.15f, -side_hint * 1.15f}) {
     const float x = std::sin(ride.heading + offset), z = std::cos(ride.heading + offset);
     bool ok = true;
-    for (const float side : {-half, half}) {
+    for (const float side : {-half, 0.f, half}) {
       const Vec p{ride.at.x + side * z, ride.at.y + 1, ride.at.z - side * x};
       const Vec q{p.x + 8 * x, p.y, p.z + 8 * z};
       Vec floor, normal;
@@ -2911,19 +2988,13 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
   Move(bot, ride);
   const auto stop = [&] {
     if (bot.speed > 1.5f) input.level[kBrake] = 1;
+    else if (bot.speed < -1.5f) input.level[kThrottle] = 1;
     bot.moved_at = g_now;
     bot.moved_from = ride.at;
   };
   if (Flat(ride.at, bot.back_from) > 14.f) {
     bot.troubles = 0;
     bot.back_from = ride.at;
-  }
-  if (g_now < bot.back_until) {
-    input.level[kBrake] = 1;
-    input.level[kYaw] = bot.back_yaw;
-    bot.moved_at = g_now;
-    bot.moved_from = ride.at;
-    return;
   }
   // People who run to it are taken along.
   if (g_now - bot.in_since < 6 && std::ranges::any_of(g_match.all, [&](const Someone& one) {
@@ -2932,20 +3003,43 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     return stop();
   }
   const float left = Flat(ride.at, bot.goal);
+  const bool busy = bot.target && g_now - bot.target_seen < 4;
   // There
   const float near = tracks ? (bot.goal_kind == Goal::kFlag ? 9.f : 30.f) : 20.f;
   if (!bot.has_goal || left < near) {
     stop();
     if (!bot.idle_since) bot.idle_since = g_now;
-    const bool busy = bot.target && g_now - bot.target_seen < 4;
+    bot.no_route_since = 0;
     if (bot.has_goal && !tracks && ride.speed < 1 && g_now - bot.idle_since > 1.5 && !busy) return GetOut(bot, "it is there");
     if (tracks && !busy && g_now - bot.idle_since > 22) bot.idle_since = 0, bot.goal_until = 0;  // on to the next
     return;
   }
   bot.idle_since = 0;
+  // Yield to infantry without counting the wait as a failed route.
+  const bool reversing = g_now < bot.back_until;
+  const float fx = std::sin(ride.heading), fz = std::cos(ride.heading);
+  for (const Someone& one : g_match.all) {
+    if (!one.soldier || one.vehicle || one.player == bot.player || one.team != bot.team ||
+        std::abs(one.at.y - ride.at.y) >= 3) continue;
+    const float dx = one.at.x - ride.at.x, dz = one.at.z - ride.at.z;
+    const float along = (dx * fx + dz * fz) * (reversing ? -1.f : 1.f);
+    if (along > 0 && along < 5 + std::abs(bot.speed) * .8f &&
+        std::abs(dx * fz - dz * fx) < (tracks ? 2.5f : 1.9f)) {
+      bot.no_route_since = 0;
+      return stop();
+    }
+  }
+  if (reversing) {
+    input.level[kBrake] = 1;
+    input.level[kYaw] = bot.back_yaw;
+    bot.moved_at = g_now;
+    bot.moved_from = ride.at;
+    return;
+  }
   KeepWay(bot, true, left, bot.goal);
   const bool local = bot.way.empty() || bot.on >= bot.way.size();
   if (local && g_now >= bot.detour_until && ((g_walk.drive && !bot.no_way) || !LocalDrive(bot, ride))) {
+    if (!bot.no_route_since || busy || ride.speed >= 1) bot.no_route_since = g_now;
     if (!bot.asked && g_now >= bot.recover_at && (bot.no_way || !g_walk.drive) && bot.troubles < 3) {
       // Make room for a different heading before giving up a disconnected route.
       ++bot.troubles;
@@ -2956,15 +3050,18 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
       bot.local_drive_at = 0;
       return stop();
     }
-    if (bot.no_way >= 5 || (!g_walk.drive && g_now - bot.in_since > 25)) {
+    const bool stalled = !bot.asked && !busy && ride.speed < 1 && g_now >= bot.recover_at;
+    if (stalled && bot.troubles >= 3 && g_now - bot.no_route_since > 12 &&
+        (bot.no_way >= 5 || !g_walk.drive)) {
       Ban(ride.entity, 45);
       return GetOut(bot, "no way to the goal");
     }
     // The end of the way: the rest is on foot.
-    if (!bot.way.empty() && bot.no_way >= 2 && left < 35 && !tracks && ride.speed < 1) return GetOut(bot, "the way ends");
+    if (stalled && !bot.way.empty() && bot.no_way >= 2 && left < 35 && !tracks) return GetOut(bot, "the way ends");
     if (!bot.way.empty() && bot.no_way >= 1 && left < 75) bot.goal_until = 0;
     return stop();
   }
+  bot.no_route_since = 0;
   // Where it is on its way, and the place some metres on
   while (bot.on + 1 < bot.way.size()) {
     const Vec &a = bot.way[bot.on], &b = bot.way[bot.on + 1];
@@ -3031,7 +3128,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
         const float angle = ride.heading + side * .92f;
         const float dx = std::sin(angle), dz = std::cos(angle);
         bool open = true;
-        for (const float edge : {-half, half}) {
+        for (const float edge : {-half, 0.f, half}) {
           const Vec a{ride.at.x + dz * edge, ride.at.y + 1, ride.at.z - dx * edge};
           const Vec b{a.x + 7 * dx, a.y, a.z + 7 * dz};
           Vec n;
@@ -3048,12 +3145,6 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
         break;
       }
     }
-    // Its own people are not run over.
-    for (const Someone& one : g_match.all) {
-      if (!one.soldier || one.vehicle || one.team != bot.team) continue;
-      const float dx = one.at.x - ride.at.x, dz = one.at.z - ride.at.z, along = dx * x + dz * z;
-      if (along > 0 && along < 5 + std::abs(bot.speed) * 0.8f && std::abs(dx * z - dz * x) < half + 0.8f && std::abs(one.at.y - ride.at.y) < 3) bot.ahead = true;
-    }
   }
   if (bot.ahead) want = std::min(want, 2.5f);
   if (bot.speed > want + 2.5f) input.level[kBrake] = std::clamp((bot.speed - want) * 0.15f, 0.2f, 1.f);
@@ -3064,7 +3155,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     bot.moved_from = ride.at;
     bot.moved_at = g_now;
   } else if (g_now - bot.moved_at > 2.6) {
-    if (++bot.troubles > 5) {
+    if (++bot.troubles > 5 && !busy && ride.speed < 1 && !bot.asked) {
       Ban(ride.entity, 90);
       return GetOut(bot, "it does not get on");
     }
@@ -3331,13 +3422,18 @@ void Fly(Bot& bot, const Ride& ride, Input& input) {
         want_heading = Turn(ride.heading + turn);
         want_pitch = std::abs(turn) > 0.5f ? 0.f : std::clamp(pitch + raise, -0.5f, 0.05f);
         const bool on_it = std::hypot(turn, raise) < 0.02f + 0.025f * (TheSkill().miss / 3.4f);
+        const auto safe = [&] {
+          Vec impact = aim;
+          impact.y -= .5f * 9.81f * time * time;
+          return SafeMountedShot(bot, gun, far, impact, 9.f);
+        };
         if (g_now < bot.fire_until) {
-          input.level[kFire] = 1;
+          if (safe()) input.level[kFire] = 1;
         } else if (bot.fire_until > 0 && g_now - bot.fire_until < 4) {
           bot.break_until = g_now + 5;
           bot.break_heading = Turn(ride.heading + (Chance(0.5f) ? 0.8f : -0.8f));
           bot.fire_until = 0;
-        } else if (on_it && g_now - bot.enemy_since > TheSkill().react && !FriendBetween(bot, gun.at, bot.target_at)) {
+        } else if (on_it && g_now - bot.enemy_since > TheSkill().react && !FriendBetween(bot, gun.at, bot.target_at) && safe()) {
           input.level[kFire] = 1;
           bot.fire_until = g_now + 1;
         }
@@ -3440,6 +3536,7 @@ void Sit(Bot& bot, const Someone& self) {
     bot.speed_at = g_now;
     bot.speed = 0;
     bot.troubles = bot.no_way = 0;
+    bot.no_route_since = 0;
     bot.local_drive_at = bot.detour_until = bot.blocked_since = bot.ahead_at = 0;
     bot.detour_side = bot.steering = bot.turn_rate = 0;
     bot.was_heading = ride.heading;
@@ -3581,7 +3678,7 @@ void Sit(Bot& bot, const Someone& self) {
     // Its own weapon out of the side
     Look(bot);
     const Someone* enemy = PlayerOf(bot.enemy);
-    if (enemy && enemy->soldier && g_now - bot.enemy_seen < 0.7) {
+    if (enemy && enemy->soldier && enemy->team && enemy->team != bot.team && g_now - bot.enemy_seen < 0.7) {
       const Vec at{enemy->at.x, enemy->at.y + 1.1f, enemy->at.z};
       bot.yaw = -Heading(self.at, at);
       bot.pitch = std::atan2(at.y - (self.at.y + 1.3f), std::max(Flat(self.at, at), 0.5f));
@@ -3599,12 +3696,6 @@ void Sit(Bot& bot, const Someone& self) {
 }
 
 // ---- On foot
-
-bool ClearOfTeam(const Bot& bot, const Vec& wall, float radius) {
-  return std::ranges::none_of(g_match.all, [&](const Someone& one) {
-    return one.soldier && one.player != bot.player && one.team == bot.team && Far(one.at, wall) < radius;
-  });
-}
 
 // Probe only after prolonged failed travel. A roof and a steep obstruction
 // towards the objective exclude ordinary delays in the open.
@@ -3733,7 +3824,8 @@ bool Blast(Bot& bot, const Vec& eye, Input& input, float& want_yaw, float& want_
   walks = false;
   want_yaw = -Heading(eye, bot.charge_at);
   want_pitch = 0;
-  if (held && idle && detonator && !bot.charge_fired) fire = true;
+  if (held && idle && detonator && !bot.charge_fired &&
+      (!g_match.protect_team || ClearOfTeam(bot, bot.charge_at, 10.f))) fire = true;
   if (held && !idle && !bot.charge_fired && g_now - bot.charge_step > 0.1) {
     bot.charge_fired = true;
     bot.charge_step = g_now;
@@ -3980,7 +4072,7 @@ void Live(Bot& bot, const Someone& self) {
   if (Climb(bot)) return;
   Look(bot);
   const Someone* enemy = PlayerOf(bot.enemy);
-  if (enemy && (!enemy->soldier || enemy->team == bot.team)) enemy = nullptr;
+  if (enemy && (!enemy->soldier || !enemy->team || enemy->team == bot.team)) enemy = nullptr;
   if (!enemy) bot.enemy = 0;
   const bool visible = enemy && g_now - bot.enemy_seen < 0.6;
   if (visible) bot.enemy_at = enemy->at;
@@ -4045,6 +4137,7 @@ void Live(Bot& bot, const Someone& self) {
   Input input;
   float want_yaw = bot.yaw, want_pitch = 0;
   bool fire = false;
+  float shot_range = 0;
   const Vec eye{bot.at.x, bot.at.y + 1.6f, bot.at.z};
 
   // It falls, out of a helicopter mostly: its parachute.
@@ -4112,12 +4205,25 @@ void Live(Bot& bot, const Someone& self) {
       if (g_now - bot.tool_since > (reviving ? 0.4 : rocket ? 1.3 : 0.9) && on_it) {
         bot.tool_used = g_now;
         if (reviving) {
+          bot.revive_attempt = g_now;
           static int attempts = 0;
-          if (attempts++ < 16) REXLOG_INFO("[Bots] team {} medic using defibrillator at {:.2f} m", bot.team, Flat(bot.at, bot.tool_at));
+          if (attempts++ < 16) REXLOG_INFO("[Bots] team {} medic using defibrillator on player {} at {:.2f} m",
+                                           bot.team, bot.errand_for, Flat(bot.at, bot.tool_at));
         }
       }
     } else if (g_now - bot.tool_used < bot.tool_time) {
+      // Tools may have spent seconds equipping or marking a target.
+      // Only gate offensive tools: medics and repair tools aim at allies.
       fire = true;
+      if (rocket && g_match.protect_team) {
+        const bool mortar = bot.second == Tool::kMortar;
+        Vec impact = bot.tool_at;
+        if (!ride_at && !mortar) impact.y -= Over(Flat(eye, impact), 75.f, 1.f);
+        fire = on_it && (!bot.tool_on || (ride_at && ride_at->team && ride_at->team != bot.team &&
+                                          ClearOfTeam(bot, ride_at->at, 8.f))) &&
+               ClearOfTeam(bot, impact, mortar ? 15.f : 8.f);
+        if (fire && !mortar) shot_range = Far(eye, bot.tool_at);
+      }
     } else if (g_now - bot.tool_used > bot.tool_time + 0.5) {
       PutAway(bot);
     }
@@ -4146,13 +4252,18 @@ void Live(Bot& bot, const Someone& self) {
       // Its hand is held back, then it flies: over him, the more the farther.
       want_yaw = -Heading(eye, bot.enemy_at);
       want_pitch = std::atan2(bot.enemy_at.y - eye.y, far) + std::clamp(far * 0.017f, 0.12f, 0.6f);
-      if (g_now < bot.grenade_until - 0.5) input.Press(kThrowGrenade);
-    } else if (ready && far < 2.6f && g_now >= bot.knife) {
+      if (g_now < bot.grenade_until - 0.5) {
+        if (!g_match.protect_team || (ClearOfTeam(bot, aim, 10.f) && !FriendBetween(bot, eye, aim)))
+          input.Press(kThrowGrenade);
+        else bot.grenade_until = 0;
+      }
+    } else if (ready && far < 2.6f && g_now >= bot.knife && !FriendBetween(bot, eye, aim)) {
       input.Press(kMelee);
       bot.knife = g_now + 1.1;
     } else if (ready && on_him && (g_now < bot.fire_until || g_now >= bot.pause_until) &&
                !FriendBetween(bot, eye, aim) &&
                !Ray(eye, aim, 0x1A, nullptr, nullptr, bot.soldier, enemy->vehicle ? enemy->vehicle : enemy->soldier)) {
+      shot_range = Far(eye, aim) + 2.f;
       if (g_now < bot.fire_until) {
         fire = true;
       } else if (g_now >= bot.pause_until) {
@@ -4162,7 +4273,8 @@ void Live(Bot& bot, const Someone& self) {
         bot.pause_until = bot.fire_until + (bot.slow ? Random(1.0f, 1.8f) : bot.close ? Random(0.45f, 0.8f) : far > 45 ? Random(0.35f, 0.7f) : Random(0.15f, 0.4f));
       }
     }
-    if (ready && !working && far > 9 && far < 34 && g_now >= bot.grenade && g_now - bot.enemy_since > 1.2 && !FriendBetween(bot, eye, aim)) {
+    if (ready && !working && far > 9 && far < 34 && g_now >= bot.grenade && g_now - bot.enemy_since > 1.2 && !FriendBetween(bot, eye, aim) &&
+        (!g_match.protect_team || ClearOfTeam(bot, aim, 10.f))) {
       bot.grenade = g_now + Random(16, 40);
       if (Chance(0.35f + 0.12f * float(Level()))) {
         bot.grenade_until = g_now + 1.1;
@@ -4171,8 +4283,9 @@ void Live(Bot& bot, const Someone& self) {
       }
     }
     // Its other weapons, now and then
-    if (ready && g_now >= bot.grenade_until && !FriendBetween(bot, eye, aim)) {
-      if (bot.second == Tool::kLauncher && far > 18 && far < 75 && g_now >= bot.second_again && Chance(0.25f * g_dt)) {
+    if (ready && !fire && g_now >= bot.grenade_until && !FriendBetween(bot, eye, aim)) {
+      if (bot.second == Tool::kLauncher && far > 18 && far < 75 && g_now >= bot.second_again && Chance(0.25f * g_dt) &&
+          (!g_match.protect_team || ClearOfTeam(bot, aim, 8.f))) {
         if (UseTool(bot, 2, {bot.enemy_at.x, bot.enemy_at.y + 0.3f + Over(far, 75, 1), bot.enemy_at.z}, 0.2f)) bot.second_again = g_now + Random(16, 30);
       } else if (bot.fifth == Tool::kSensor && far > 12 && far < 35 && g_now >= bot.fifth_again && Chance(0.3f * g_dt)) {
         if (UseTool(bot, 5, {bot.enemy_at.x, bot.enemy_at.y + 1 + far * 0.25f, bot.enemy_at.z}, 0.25f)) bot.fifth_again = g_now + Random(30, 60);
@@ -4185,9 +4298,11 @@ void Live(Bot& bot, const Someone& self) {
   } else if (!working && walks) {
     want_yaw = -heading;
   }
+  bool firing_at_fence = false;
   // Shoot the breakable fence on the direct way. A few hits open it; a wall
   // that stays is walked around after two bursts.
-  if ((!visible || enemy_far > 14) && !working && !helps && !blasts && bot.tool < 0 && g_now < bot.smash_until) {
+  if ((!visible || enemy_far > 14) && !working && !helps && !blasts && bot.tool < 0 &&
+      g_now >= bot.grenade_until && g_now < bot.smash_until) {
     Vec hit, normal;
     // Cast through the surface, not exactly to it. An endpoint hit can
     // disappear on the next frame even though the sheet is still there.
@@ -4202,10 +4317,12 @@ void Live(Bot& bot, const Someone& self) {
       want_yaw = -Heading(eye, bot.smash_at);
       want_pitch = std::atan2(bot.smash_at.y - eye.y, std::max(Flat(eye, bot.smash_at), 0.4f));
       walks = false;
-      // A teammate past the fence is not in the shot. Only one between the muzzle and the fence stops it.
-      if (std::abs(Turn(want_yaw - bot.yaw)) < 0.18f && std::abs(want_pitch - bot.pitch) < 0.22f &&
+      shot_range = Far(eye, hit) + (g_match.protect_team ? 2.f : 0.f);
+      const int held = Held(bot.soldier);
+      if ((held == 0 || held == 1) && g_now >= bot.reload &&
+          std::abs(Turn(want_yaw - bot.yaw)) < 0.18f && std::abs(want_pitch - bot.pitch) < 0.22f &&
           !FriendBetween(bot, eye, hit))
-        fire = true;
+        fire = firing_at_fence = true;
     }
   } else if (g_now >= bot.smash_until) {
     bot.smash_until = 0;
@@ -4215,7 +4332,6 @@ void Live(Bot& bot, const Someone& self) {
     bot.hands = g_now + 0.6;
     if (Held(bot.soldier) > 0) Take(bot.soldier, 0);
   }
-  if (fire && bot.tool < 0 && !blasts) bot.fired += g_dt;
   if (!enemy && g_now >= bot.smash_until && bot.fired > (bot.slow ? 0.2 : 1.0)) {
     bot.fired = 0;
     bot.reload = g_now + 0.2;
@@ -4234,6 +4350,17 @@ void Live(Bot& bot, const Someone& self) {
   want_pitch = std::clamp(want_pitch, -1.4f, 1.4f);
   bot.yaw += std::clamp(Turn(want_yaw - bot.yaw), -turn, turn);
   bot.pitch += std::clamp(want_pitch - bot.pitch, -turn * 0.8f, turn * 0.8f);
+
+  // Test the final aim after turn limits and intentional misses, every
+  // tick of a burst. A blocked trigger stays released until clear.
+  if (fire && shot_range > 0 && g_match.protect_team && FriendBetween(bot, eye, AimEnd(bot, eye, shot_range)))
+    fire = false;
+  // Count one burst only after both friendly-fire checks allow the trigger.
+  if (fire && firing_at_fence && !bot.smash_fired) {
+    bot.smash_fired = true;
+    ++bot.smash_tries;
+  }
+  if (fire && bot.tool < 0 && !blasts) bot.fired += g_dt;
 
   float throttle = 0, strafe = 0;
   if (walks) {
@@ -4289,7 +4416,7 @@ void Live(Bot& bot, const Someone& self) {
     if ((!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
     bot.was_at = bot.progress_at = 0;
-    if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0) {
+    if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0 && g_now >= bot.smash_until) {
       // It does not stand still in front of him.
       if (g_now >= bot.aside_until) {
         bot.aside = Random(-1, 1);
@@ -4299,7 +4426,8 @@ void Live(Bot& bot, const Someone& self) {
     }
   }
   if (bot.cut) {
-    if (walks && !working && !helps && !blasts && !fire && !enemy) input.Press(kMelee);
+    if (walks && !working && !helps && !blasts && !fire && !enemy &&
+        !FriendBetween(bot, eye, AimEnd(bot, eye, 2.6f))) input.Press(kMelee);
     bot.cut = false;
   }
   if (bot.jump) {
@@ -4422,6 +4550,8 @@ bool See(uint32_t players) {
   }
   SeeRides();
   if (other_level) m.all.clear();
+  const float elapsed = float(g_now - m.sample_at);
+  m.sample_at = g_now;
   m.previous.swap(m.all);
   m.all.clear();
   const uint32_t begin = Word(players + 0x58), end = Word(players + 0x5C);
@@ -4443,11 +4573,19 @@ bool See(uint32_t players) {
           one.vehicle = vehicle;
           one.seat = int(Word(one.player + kSeat));
           one.at = ride->at;
+          if (ride->speed < 90.f) one.motion = ride->moves;
         } else {
           one.at = Place(one.body);
         }
         if (!Good(one.at)) one.body = 0;
         else if (one.health > 0) one.soldier = one.body;
+      }
+      if (one.soldier && !one.vehicle && elapsed > .001f && elapsed < .25f) {
+        const auto prev = std::ranges::find(m.previous, one.soldier, &Someone::soldier);
+        if (prev != m.previous.end() && !prev->vehicle && prev->player == one.player) {
+          const float vx = (one.at.x - prev->at.x) / elapsed, vz = (one.at.z - prev->at.z) / elapsed;
+          if (vx * vx + vz * vz < 144.f) one.motion = {vx, 0, vz};
+        }
       }
       // A detached corpse can outlive its player->soldier link. Keep only the last
       // position for a short rescue window, never dereference the old soldier.
@@ -4793,6 +4931,8 @@ void Step(uint32_t players) {
   }
   if (expanded) ExpandTeams(players, TeamsInPlay(), bridge->hosting.players.load());
   if (!some && !wanted) return;
+  // Game defaults vary by map. Treat them as live unless explicitly off.
+  g_match.protect_team = bridge->hosting.friendly_fire.load() != int(bfbc2::host::Rule::kOff);
   FindGoals();
   const int teams = TeamsInPlay();
   if (hosted && teams == 2) {
@@ -4893,9 +5033,11 @@ void Step(uint32_t players) {
         bot.tool = -1;
         bot.charge = Bot::kNoCharge;
         bot.errand = Bot::kNothing;
+        bot.grenade_until = bot.fire_until = 0;
         bot.grenade = g_now + Random(3, 15);
         bot.second_again = bot.second == Tool::kDefibrillator || bot.fifth == Tool::kDefibrillator ? g_now : g_now + Random(2, 6);
         bot.errand_look = 0;
+        bot.revive_again = g_now;
         bot.fifth_again = g_now + Random(5, 20);
         bot.breach = {};
         bot.climb = {};

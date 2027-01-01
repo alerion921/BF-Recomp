@@ -182,7 +182,7 @@ void PcPages::ReadPlan() {
 
 void PcPages::Open(Page page) {
   if (page == page_) return;
-  if (page == Page::kHost) host_tab_ = page_ == Page::kMasters ? HostTab::kRules : HostTab::kQuick;
+  if (page == Page::kHost) host_tab_ = page_ == Page::kMasters ? HostTab::kNetwork : HostTab::kQuick;
   pending_match_.reset();
   page_ = page;
   leaving_ = 0;
@@ -213,7 +213,7 @@ void PcPages::Open(Page page) {
       port_text_ = std::to_string(plan_.port);
       // A DLC that is gone takes its weapons with it.
       if (!preparing_match_.valid() && !armory::Available(plan_.weapons)) plan_.weapons = "maps";
-      form_.Reset(host_tab_ == HostTab::kRules ? "master" : "where_runs");
+      form_.Reset(host_tab_ == HostTab::kNetwork ? "master" : "where_runs");
       break;
     case Page::kPlayers:
       form_.Reset("roster");
@@ -380,7 +380,7 @@ bool PcPages::CheckCapacity(int slots) {
 }
 
 void PcPages::JoinMatch(const std::string& address, int port, const std::string& map, const std::string& sky, const std::string& name, int rate, const std::string& weapons,
-                        const std::string& weapon_contents) {
+                        const std::string& weapon_contents, int hardcore, int friendly_fire) {
   // A map of a pack that is not installed here: the game would wait for files that do not come.
   const auto& levels = online_.private_levels();
   const bool own = map.starts_with("MP_") || map.starts_with("NAM_") || map.starts_with("ONS_") || map.starts_with("BC1_") || map.find('_') == std::string::npos;
@@ -397,6 +397,8 @@ void PcPages::JoinMatch(const std::string& address, int port, const std::string&
   admin::Leave();
   join_server_.clear();
   join_rate_ = rate;
+  join_hardcore_ = hardcore;
+  join_friendly_fire_ = friendly_fire;
   join_address_ = address + ":" + std::to_string(port);
   join_map_ = map;
   join_sky_ = sky;
@@ -430,6 +432,11 @@ void PcPages::Update(bool in_menu, bool dialog) {
   if (!friends_read_) {
     friends_.Load(install::GetLayout().root / "friends.txt");
     friends_read_ = true;
+  }
+  if (phase == 2) rules_entered_ = true;
+  if (in_menu && phase != 2 && (rules_entered_ || now - joined_at_ > 30)) {
+    bridge.joined_hardcore = bridge.joined_friendly_fire = -1;
+    rules_entered_ = false;
   }
   host::UpdateSky(phase == 2, in_menu);
   host::UpdateRate(phase == 2, in_menu);
@@ -610,6 +617,8 @@ void PcPages::Update(bool in_menu, bool dialog) {
       }
       host::WantSky(join_sky_);
       host::WantRate(join_rate_);
+      bridge.joined_hardcore = join_hardcore_;
+      bridge.joined_friendly_fire = join_friendly_fire_;
       playing_on_.clear();
       join_address_.clear();
       joined_at_ = now;
@@ -635,6 +644,9 @@ void PcPages::Update(bool in_menu, bool dialog) {
     }
     return;
   }
+  const auto* live = live_.Find(join_server_);
+  bridge.joined_hardcore = live ? live->hardcore : -1;
+  bridge.joined_friendly_fire = live ? live->friendly_fire : -1;
   bridge.browse_join = int(found - servers.begin()) + 1;
   playing_on_ = found->name;
   joined_at_ = now;
@@ -800,7 +812,7 @@ void PcPages::DrawServers(const Shown& c) {
       if (form_.Button(i ? "tab1" : "tab0", x, 124, w, name) || false) tab_ = i;
       if (tab_ == i) c.s.Box(x, 124 + look::kPlate + 2, w, 3, c.orange);
     }
-    if (form_.on() && !form_.typing() && Pressed({ImGuiKey_Q, ImGuiKey_E}, false)) tab_ = 1 - tab_, bridge.sound = kSoundTab;
+    if (form_.on() && !form_.typing() && (menukeys::Pressed(menukeys::Previous) || menukeys::Pressed(menukeys::Next))) tab_ = 1 - tab_, bridge.sound = kSoundTab;
   }
   const float top = switches ? 174.f : 130.f;
   if (tab_) DrawMatches(c, top);
@@ -816,7 +828,7 @@ void PcPages::DrawLivePanel(const Shown& c, float x, float top, float w, const n
   (void)c.Picture(Picture(s.map), in, y, kPicture, 116);
   const float rx = in + kPicture + 14, rw = iw - kPicture - 14;
   c.Fit(rx, y - 2, rw, Upper(s.map_name), 22, c.orange);
-  c.Fit(rx, y + 26, rw, s.mode + (s.hardcore ? ", hardcore" : "") + (s.map.starts_with("NAM_") ? ", Vietnam" : ""), 17, c.white);
+  c.Fit(rx, y + 26, rw, s.mode + (s.hardcore == 1 ? ", hardcore" : "") + (s.map.starts_with("NAM_") ? ", Vietnam" : ""), 17, c.white);
   std::string round = s.rounds > 1 ? "Round " + std::to_string(s.round) + " of " + std::to_string(s.rounds) : s.rounds == 1 ? "One round" : "";
   if (s.seconds >= 0) round += (round.empty() ? "" : ", ") + Clock(s.seconds) + " played";
   c.Fit(rx, y + 49, rw, round, 15, c.grey);
@@ -953,10 +965,10 @@ void PcPages::DrawPsRestored(const Shown& c, float top) {
     if (r.live) DrawLivePanel(c, px, top, kRight - px, *r.live);
     else DrawServerPanel(c, top, r.name, r.map, Picture(LevelOf(r.map, r.mode)), r.mode, r.players, r.most, {});
   }
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "JOIN", !all.empty()},
-                              {ImGuiKey_R, "R", "REFRESH"},
-                              {ImGuiKey_F, "F", hide_empty_ ? "SHOW EMPTY ONES" : "HIDE EMPTY ONES"},
-                              {ImGuiKey_Escape, "ESC", "BACK"}});
+  const int key = form_.Keys({{menukeys::Confirm, "JOIN", !all.empty()},
+                              {menukeys::Primary, "REFRESH"},
+                              {menukeys::Filter, hide_empty_ ? "SHOW EMPTY ONES" : "HIDE EMPTY ONES"},
+                              {menukeys::Back, "BACK"}});
   c.Fit(px, 130, kRight - px, std::to_string(total) + " SERVERS   " + std::to_string(players) + " PLAYERS", 17, c.grey, 'r');
   if (key == 1) bridge.browse_refresh = true, feed_.Refresh(0);
   if (key == 2) hide_empty_ = !hide_empty_;
@@ -1093,11 +1105,11 @@ void PcPages::DrawMasters(const Shown& c) {
   }
   c.s.WriteWrapped(sx, 420, sw, "A master server lists the matches that players host. The one with the tick lists yours and fills Players' matches. PS Restored's own servers are not part of it.", 16, c.grey);
 
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "USE", row != nullptr},
-                              {ImGuiKey_E, "E", "EDIT", row != nullptr},
-                              {ImGuiKey_Delete, "DEL", "DELETE", row != nullptr},
-                              {ImGuiKey_R, "R", master_check_.busy() ? "ASKING ..." : "REFRESH"},
-                              {ImGuiKey_Escape, "ESC", "BACK"}});
+  const int key = form_.Keys({{menukeys::Confirm, "USE", row != nullptr},
+                              {menukeys::Next, "EDIT", row != nullptr},
+                              {menukeys::Delete, "DELETE", row != nullptr},
+                              {menukeys::Primary, master_check_.busy() ? "ASKING ..." : "REFRESH"},
+                              {menukeys::Back, "BACK"}});
   edit = edit || key == 1;
   remove = remove || key == 2;
   if (key == 3) masters_at_ = -100;
@@ -1197,11 +1209,11 @@ void PcPages::DrawMatches(const Shown& c, float top) {
   }
   MasterField(c, kLeft + kOwn + kAdd + 24, kBottom - 58, w - kOwn - kAdd - 24);
   if (page_ != Page::kServers) return;
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "JOIN", !list.empty()},
-                              {ImGuiKey_R, "R", "REFRESH"},
-                              {ImGuiKey_H, "H", "HOST GAME"},
-                              {ImGuiKey_Escape, "ESC", "BACK"},
-                              {ImGuiKey_Delete, "DEL", "REMOVE", !list.empty() && !list[size_t(match_row_)].added.empty()}});
+  const int key = form_.Keys({{menukeys::Confirm, "JOIN", !list.empty()},
+                              {menukeys::Primary, "REFRESH"},
+                              {menukeys::Host, "HOST GAME"},
+                              {menukeys::Back, "BACK"},
+                              {menukeys::Delete, "REMOVE", !list.empty() && !list[size_t(match_row_)].added.empty()}});
   if (key == 1) AskMatches();
   if (key == 4) {
     std::erase(added_, list[size_t(match_row_)].added);
@@ -1213,7 +1225,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
     const net::Match& m = list[size_t(chosen >= 0 ? chosen : match_row_)];
     if (m.address.empty()) Note("The name " + m.added + " leads to no address.", true);
     else if (CheckCapacity(host::kMaxSlots))
-      JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents);
+      JoinMatch(m.address, m.port, m.map, m.sky, m.name.empty() ? m.address : m.name, m.rate, m.weapons, m.weapon_contents, m.hardcore, m.friendly_fire);
   }
   if (key == 2) {
     if (GetUiBridge().browser_up.load()) GetUiBridge().browse_back = true;
@@ -1263,14 +1275,14 @@ void PcPages::DrawHost(const Shown& c) {
     c.Fit(kLeft + 18, 140, 484, pending_match_ ? "PREPARING WEAPONS" : "FINISHING WEAPON CACHE", 20, c.orange);
     if (pending_match_) c.Fit(kLeft + 18, 172, 484, RotationName(pending_match_->maps.front()), 17, c.white);
     look::Progress(c.s, kLeft + 18, 214, 484, -1);
-    if (form_.Keys({{ImGuiKey_Escape, "ESC", pending_match_ ? "CANCEL MATCH" : "BACK"}}) == 0) Back();
+    if (form_.Keys({{menukeys::Back, pending_match_ ? "CANCEL MATCH" : "BACK"}}) == 0) Back();
     return;
   }
   constexpr float x = kLeft, w = 520, kRow = 38, kPlate = 35, kText = 16;
   const host::ServerState& server = host::Server();
-  constexpr const char* tabs[] = {"Quick setup", "Rules & server", "Progression", "Player history"};
-  constexpr float tab_width = (kFull - 18) / 4;
-  for (int i = 0; i < 4; ++i) {
+  constexpr const char* tabs[] = {"Quick setup", "Rules", "Network", "Progression", "Player history"};
+  constexpr float tab_width = (kFull - 24) / 5;
+  for (int i = 0; i < 5; ++i) {
     const float tx = x + i * (tab_width + 6);
     if (form_.Button("hosttab" + std::to_string(i), tx, 122, tab_width, tabs[i], false, 'c', 36)) {
       host_tab_ = HostTab(i);
@@ -1377,11 +1389,20 @@ void PcPages::DrawHost(const Shown& c) {
       constexpr const char* kRules[] = {"Game's own", "On", "Off"};
       if (const int by = value(id, name, kRules[int(r)])) r = static_cast<host::Rule>((int(r) + by + 3) % 3);
     };
+    if (value("hardcore", "Hardcore", p.hardcore ? "On" : "Off")) p.hardcore = !p.hardcore;
+    rule("friendly_fire", "Friendly fire", p.friendly_fire);
     rule("destruction", "Destruction", p.destruction);
     rule("spotting", "Spotting while aiming", p.spotting);
     if (value("infantry_rule", "Infantry only", p.infantry_only ? "On" : "Off")) p.infantry_only = !p.infantry_only;
     if (const int by = value("kicks", "Kick after team kills", p.kicks ? std::to_string(p.kicks) : "Game's own")) p.kicks = StepOf({0, 2, 3, 5, 10, 20}, p.kicks, by);
-    y += 6;
+    c.s.WriteWrapped(x, y + 12, w,
+                     p.friendly_fire == host::Rule::kGame
+                         ? "Friendly fire follows each map's setting for normal or Hardcore play."
+                         : p.friendly_fire == host::Rule::kOn
+                               ? "Teammates take full friendly fire damage on every map."
+                               : "Friendly fire is disabled on every map, including in Hardcore.",
+                     16, c.grey);
+  } else if (host_tab_ == HostTab::kNetwork) {
     heading("NETWORK");
     if (const int by = value("rate", "Updates a second", p.rate > 30 ? "60 (experimental)" : p.rate ? std::to_string(p.rate) : "Game's own")) p.rate = StepOf({0, 10, 15, 20, 30, 60}, p.rate, by);
     if (form_.Text("port", x, y + 6, w, "UDP port", port_text_, 5, "19567", Digit)) {
@@ -1523,7 +1544,8 @@ void PcPages::DrawHost(const Shown& c) {
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
       if (CheckCapacity(host::kMaxSlots))
-        JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons);
+        JoinMatch("127.0.0.1", server.plan.port, server.map, server.plan.sky, server.plan.name, server.plan.rate, server.plan.weapons, {},
+                  int(server.plan.hardcore), server.plan.friendly_fire == host::Rule::kGame ? -1 : int(server.plan.friendly_fire == host::Rule::kOn));
     }
     if (form_.Button("stop", mx + half + 8, y, half, "Stop your server", false, 'c', 40)) {
       host::StopServer();
@@ -1542,14 +1564,14 @@ void PcPages::DrawHost(const Shown& c) {
     } else {
       const std::string master = host::MasterUrl();
       Question("Add it to the master server?",
-               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Choose a master server in Rules & server before listing.")
+               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Choose a master server in Network before listing.")
                                                                              : "Yes: everybody who uses " + host::MasterName(master) + " sees yours.") +
                    " No: others add your address to their list.",
                {"Yes", "No", "Cancel"}, [this, master](int button) {
                  if (button == 2) return;
                  if (button == 0 && master.empty()) {
                    Note("Choose a master server first, or add one with Edit.", true);
-                   host_tab_ = HostTab::kRules;
+                   host_tab_ = HostTab::kNetwork;
                    form_.Choose(masters_.empty() ? "masters" : "master");
                    return;
                  }
@@ -1557,9 +1579,9 @@ void PcPages::DrawHost(const Shown& c) {
                });
     }
   }
-  if (!port_good) c.Fit(mx, y + 41, mw, "Set a UDP port from 1024 to 65535 in Rules & server.", 14, c.red);
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_C, "C", "CLEAR MAPS", !p.maps.empty()},
-                              {ImGuiKey_Escape, "ESC", "BACK"}});
+  if (!port_good) c.Fit(mx, y + 41, mw, "Set a UDP port from 1024 to 65535 in Network.", 14, c.red);
+  const int key = form_.Keys({{menukeys::Confirm, "SELECT"}, {menukeys::Clear, "CLEAR MAPS", !p.maps.empty()},
+                              {menukeys::Back, "BACK"}});
   if (key == 1) p.maps.clear();
   if (key == 2) Back();
 }
@@ -1636,7 +1658,7 @@ void PcPages::DrawHistory(const Shown& c) {
     c.s.WriteWrapped(x, 540, detail, busy ? "Stop this host before editing ranks. Refresh to load its latest saved XP." :
         "Changes apply to this host only. Players are identified by saved name. A deleted player starts fresh when they return.", 16, busy ? c.note : c.grey);
   }
-  if (form_.Keys({{ImGuiKey_Escape, "ESC", "BACK"}}) == 0) Back();
+  if (form_.Keys({{menukeys::Back, "BACK"}}) == 0) Back();
 }
 
 // ---- Friends
@@ -1747,7 +1769,7 @@ void PcPages::DrawPlayers(const Shown& c) {
     if (!rex::cvar::SetFlagByName("apu.mute", muted ? "false" : "true")) Note("Audio setting unavailable.", true);
   }
   c.Fit(sx, 556, sw, "Affects all game sounds on this PC.", 16, c.grey);
-  if (form_.Keys({{ImGuiKey_Escape, "ESC", "BACK"}}) == 0) Back();
+  if (form_.Keys({{menukeys::Back, "BACK"}}) == 0) Back();
 }
 
 // ---- The host's own match
@@ -1920,7 +1942,7 @@ void PcPages::DrawAdmin(const Shown& c) {
     admin_.locked = !admin_.locked;
     Tell(admin_.locked ? "lock 1" : "lock 0");
   }
-  if (form_.Keys({{ImGuiKey_Escape, "ESC", "BACK"}}) == 0) Back();
+  if (form_.Keys({{menukeys::Back, "BACK"}}) == 0) Back();
 }
 
 // ---- Playing together
@@ -1978,7 +2000,7 @@ void PcPages::DrawTogether(const Shown& c) {
   if (open.empty()) c.s.WriteWrapped(sx, 354, sw, busy ? "Asking PS Restored for its servers ..." : "No server answers now.", 17, c.grey);
   else place_ = open[size_t(std::clamp(at, 0, int(open.size()) - 1))]->name;
 
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "JOIN"}, {ImGuiKey_R, "R", busy ? "ASKING ..." : "REFRESH"}, {ImGuiKey_Escape, "ESC", "BACK"}});
+  const int key = form_.Keys({{menukeys::Confirm, "JOIN"}, {menukeys::Primary, busy ? "ASKING ..." : "REFRESH"}, {menukeys::Back, "BACK"}});
   if (key == 1) feed_.Refresh(0), friends_.Refresh(true);
   if (key == 2) {
     Back();
@@ -2069,11 +2091,11 @@ void PcPages::DrawCompare(const Shown& c) {
   }
   c.Fit(kLeft, kBottom - 24, kFull, busy ? "Asking PS Restored for the records ..." : "The records are from PS Restored's site.", 15, c.grey);
   const bool in_level = rex::cvar::Query<int32_t>("client_phase") == 2;
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", compare_on_ ? "LIST" : "COMPARE", !list.empty()},
-                              {ImGuiKey_Escape, "ESC", "BACK"},
-                              {ImGuiKey_R, "R", "REFRESH"},
-                              {ImGuiKey_F, "F", "MY FRIENDS", !in_level},
-                              {ImGuiKey_Tab, "TAB", "GLOBAL"}});
+  const int key = form_.Keys({{menukeys::Confirm, compare_on_ ? "LIST" : "COMPARE", !list.empty()},
+                              {menukeys::Back, "BACK"},
+                              {menukeys::Primary, "REFRESH"},
+                              {menukeys::Filter, "MY FRIENDS", !in_level},
+                              {menukeys::Focus, "GLOBAL"}});
   if (key == 0 || chosen >= 0) compare_on_ = !compare_on_;
   if (key == 2) friends_.Refresh(true), me_.Refresh(true);
   if (key == 1 && compare_on_) compare_on_ = false;
@@ -2139,10 +2161,10 @@ void PcPages::DrawFriends(const Shown& c) {
     Open(Page::kTogether);
     return;
   }
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "JOIN", can},
-                              {ImGuiKey_Delete, "DEL", "REMOVE", f != nullptr},
-                              {ImGuiKey_R, "R", busy ? "ASKING ..." : "REFRESH"},
-                              {ImGuiKey_Escape, "ESC", "BACK"}});
+  const int key = form_.Keys({{menukeys::Confirm, "JOIN", can},
+                              {menukeys::Delete, "REMOVE", f != nullptr},
+                              {menukeys::Primary, busy ? "ASKING ..." : "REFRESH"},
+                              {menukeys::Back, "BACK"}});
   if (key == 2) feed_.Refresh(0), friends_.Refresh(true);
   if (key == 3) Back();
   if ((join || key == 0 || chosen >= 0) && can && join_server_.empty()) JoinPsRestored(f->server);
@@ -2192,7 +2214,7 @@ void PcPages::DrawCredits(const Shown& c) {
     y += h + 12;
   }
   c.s.WriteWrapped(kLeft, y + 2, 660, "The game itself is by DICE and Electronic Arts. Its own credits are under Extras as well.", 15, c.grey);
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "OPEN ITS PAGE"}, {ImGuiKey_Escape, "ESC", "BACK"}});
+  const int key = form_.Keys({{menukeys::Confirm, "OPEN ITS PAGE"}, {menukeys::Back, "BACK"}});
   if (key == 1) Back();
 }
 
@@ -2388,7 +2410,7 @@ void PcPages::DrawProfile(const Shown& c) {
   const auto folder = install::GetLayout().user.u8string();
   c.Fit(in + 90, 578, iw - 90, std::string(folder.begin(), folder.end()), 15, c.white);
   c.s.WriteWrapped(in, 600, iw, "A new name that is set in the launcher takes over from this one.", 14, c.grey);
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_Escape, "ESC", "BACK"}});
+  const int key = form_.Keys({{menukeys::Confirm, "SELECT"}, {menukeys::Back, "BACK"}});
   if (key == 1) Back();
 }
 
@@ -2484,7 +2506,7 @@ void PcPages::DrawFiles(const Shown& c) {
       }
     }
   }
-  const int key = form_.Keys({{ImGuiKey_Enter, "ENTER", "SELECT"}, {ImGuiKey_Escape, "ESC", only_files_ ? "QUIT" : "BACK"}});
+  const int key = form_.Keys({{menukeys::Confirm, "SELECT"}, {menukeys::Back, only_files_ ? "QUIT" : "BACK"}});
   if (key == 1) Back();
 }
 
@@ -2503,10 +2525,10 @@ void PcPages::DrawQuit(ImGuiIO& io, const Shown& c) {
     by += 34;
   }
   const float half = (w - 60) * 0.5f;
-  if (form_.Button("yes", x + 26, by, half, "Yes", false, 'c', 42)) rex::app::RequestShutdown(0);
-  if (form_.Button("no", x + 34 + half, by, half, "No", false, 'c', 42)) Close();
-  if (form_.on() && Pressed({ImGuiKey_Y, ImGuiKey_J}, false)) rex::app::RequestShutdown(0);
-  if (form_.on() && Pressed({ImGuiKey_N}, false)) Close();
+  if (form_.Button("yes", x + 26, by, half, "Yes  [" + menukeys::Label(menukeys::Yes) + "]", false, 'c', 42)) rex::app::RequestShutdown(0);
+  if (form_.Button("no", x + 34 + half, by, half, "No  [" + menukeys::Label(menukeys::No) + "]", false, 'c', 42)) Close();
+  if (form_.on() && menukeys::Pressed(menukeys::Yes)) rex::app::RequestShutdown(0);
+  if (form_.on() && menukeys::Pressed(menukeys::No)) Close();
 }
 
 }  // namespace bfbc2

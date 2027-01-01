@@ -46,6 +46,7 @@ class OptionsScreen {
     size_t option = 0;                   // the game's option (UiBridge)
     int action = -1;                     // a key binding (keybinds::kActions)
     bool vehicle = false;                // of keybinds::kVehicleActions
+    bool menu = false;
     bool program = false;                // of keybinds::kProgramActions
   };
 

@@ -68,17 +68,6 @@ float GraphicsProgress() {
   return 1.0f;
 }
 
-// The key that opens the in-game menu, on foot or in a vehicle.
-bool MenuKeyPressed() {
-  const std::string pressed = PressedKeyName(false);
-  if (pressed.empty()) return false;
-  for (const char* row : {"keybind_start", "bfbc2_vkey_menu"}) {
-    const auto keys = keybinds::BoundKeys(row);
-    if (std::ranges::find(keys, pressed) != keys.end()) return true;
-  }
-  return false;
-}
-
 }  // namespace
 
 // ---- The backgrounds
@@ -514,10 +503,10 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
   const bool ours = interactive && !(waiting && sent_ != 0);
   if (!ours) mx = my = -1;
   if (ours) {
-    if (Pressed({ImGuiKey_UpArrow, ImGuiKey_W}, true) || io.MouseWheel > 0) Move(-1);
-    if (Pressed({ImGuiKey_DownArrow, ImGuiKey_S}, true) || io.MouseWheel < 0) Move(1);
-    if (Pressed({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_RightArrow, ImGuiKey_D}, false)) choice = Accept();
-    if (Pressed({ImGuiKey_Escape, ImGuiKey_Backspace, ImGuiKey_LeftArrow, ImGuiKey_A}, false) ||
+    if (menukeys::Pressed(menukeys::Up, true) || io.MouseWheel > 0) Move(-1);
+    if (menukeys::Pressed(menukeys::Down, true) || io.MouseWheel < 0) Move(1);
+    if (menukeys::Pressed(menukeys::Confirm) || menukeys::Pressed(menukeys::Right)) choice = Accept();
+    if (menukeys::Pressed(menukeys::Back) || menukeys::Pressed(menukeys::Left) ||
         ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
       Back();
     }
@@ -617,14 +606,14 @@ StartMenu::Choice StartMenu::Draw(ImGuiIO& io, bool interactive, bool dialog, bo
     if (waiting) s.Write(look::kLeft, 674, Upper(MenuText(wait_name_)) + " STARTS WHEN THE GAME IS READY", 17, ink.note);
   } else if (waiting && compiling_ && !play_anyway_) {
     s.Write(look::kLeft, 620, Upper(MenuText(wait_name_)) + " STARTS WHEN THE SHADERS ARE READY", 17, ink.note);
-    const int on = look::Prompts(s, look::kRight, {{"ENTER", "PLAY NOW ANYWAY"}, {"ESC", "CANCEL"}}, mx, my);
+    const int on = look::Prompts(s, look::kRight, {{menukeys::Label(menukeys::Confirm), "PLAY NOW ANYWAY"}, {menukeys::Label(menukeys::Back), "CANCEL"}}, mx, my);
     if (click && on == 0) play_anyway_ = true;
     if (click && on == 1) Back();
   } else if (waiting) {
     if (sent_ && Seconds() - sent_ > 0.15) loads = MenuText(wait_name_);
   } else {
-    std::vector<look::Prompt> prompts = {{"ENTER", "SELECT"}};
-    if (entry_ >= 0) prompts.push_back({"ESC", "BACK"});
+    std::vector<look::Prompt> prompts = {{menukeys::Label(menukeys::Confirm), "SELECT"}};
+    if (entry_ >= 0) prompts.push_back({menukeys::Label(menukeys::Back), "BACK"});
     const int on = look::Prompts(s, look::kRight, prompts, mx, my);
     if (click && go_heading < 0 && on == 0) choice = Accept();
     if (click && go_heading < 0 && on == 1) Back();
@@ -715,11 +704,11 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
       row_ = row;
       bridge.sound = kSoundMove;
     };
-    if (Pressed({ImGuiKey_UpArrow, ImGuiKey_W}, true) || io.MouseWheel > 0) move(-1);
-    if (Pressed({ImGuiKey_DownArrow, ImGuiKey_S}, true) || io.MouseWheel < 0) move(1);
-    accept = Pressed({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space}, false);
+    if (menukeys::Pressed(menukeys::Up, true) || io.MouseWheel > 0) move(-1);
+    if (menukeys::Pressed(menukeys::Down, true) || io.MouseWheel < 0) move(1);
+    accept = menukeys::Pressed(menukeys::Confirm);
     // Out by Escape or by the key that opens it. A failed mission has nothing to go back to.
-    if (free_row(0) && (Pressed({ImGuiKey_Escape, ImGuiKey_Backspace}, false) || MenuKeyPressed() ||
+    if (free_row(0) && (menukeys::Pressed(menukeys::Back) ||
                         ImGui::IsMouseClicked(ImGuiMouseButton_Right))) {
       bridge.pause_back = back_ = true;
       accept = false;
@@ -789,8 +778,8 @@ PauseMenu::Choice PauseMenu::Draw(ImGuiIO& io, bool interactive, bool dialog) {
     y += look::kRow;
   }
   y += 16;
-  std::vector<look::Prompt> prompts = {{"ENTER", "SELECT"}};
-  if (free_row(0)) prompts.push_back({"ESC", "BACK TO THE GAME"});
+  std::vector<look::Prompt> prompts = {{menukeys::Label(menukeys::Confirm), "SELECT"}};
+  if (free_row(0)) prompts.push_back({menukeys::Label(menukeys::Back), "BACK TO THE GAME"});
   const int on = look::Prompts(s, look::kRight, prompts, mx, my);
   {
     const auto& row = pause.rows[row_];

@@ -21,6 +21,10 @@ Run **Make-Release.bat** directly. It updates the native launcher as needed and 
 
 A friend extracts the ZIP and opens **BFBC2Remastered.exe** beside the data folder. They install from their own disc once. For updates, extract over the same installation to reuse files and build caches.
 
+Use a separate folder for each installation. Keep the launcher and its entire data folder together. Setup needs internet access and about 30 GB of writable local storage. Check the working folder on the Game files page. For long paths, spaces, non-ASCII names, OneDrive or restricted folders, a new install uses `\BFR\<id>` on the drive or `%LOCALAPPDATA%\BFR\<id>`. Copying the launcher to a different folder or drive can create a new installation. Older shared fallback folders at `\BFBC2-Remastered` are left untouched. Back up `Games\bfbc2\userdata` before moving or replacing an installation.
+
+Send only the ZIP from a successful **Make-Release.bat** run. A failed run leaves the previous ZIP in place. The packager checks each archived file against its staged copy. These checks detect packaging errors and do not authenticate the publisher.
+
 ## Source
 
 - `Launcher\starter` and `BFBC2-recomp\src\bfbc2_starter.cpp` define the native Windows launcher.

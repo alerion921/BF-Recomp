@@ -32,7 +32,7 @@ class RuntimeSettingsView {
 
   // Writing the settings, for the options screen as well (bfbc2_options_screen.cpp).
   void SetKeys(size_t action, const std::vector<std::string>& keys);
-  void SetVehicleKeys(size_t action, const std::vector<std::string>& keys);
+  void SetContextKeys(size_t action, const std::vector<std::string>& keys, bool menu);
   void ResetKeys(bool vehicle);
   void SaveRestart(std::string_view name, std::string_view value);
   void SaveNativeRestart(std::string_view name, std::string_view value);
@@ -42,7 +42,8 @@ class RuntimeSettingsView {
   void ClearStatus() { status_.clear(); }
 
  private:
-  void DrawKeybinds(unsigned vehicle_context = 0);
+  void DrawKeybinds(unsigned vehicle_context = 0, bool menu = false);
+  static constexpr int kMenuCapture = 2000;
   void DrawCapture(ImGuiIO& io);
   static constexpr int kVehicleCapture = 1000;  // capture_action_ from here: a vehicle action
   void ReGpuGraphics();

@@ -29,6 +29,8 @@ struct Plan {
   std::string sky = "map";         // kSkies
   std::string weapons = "maps";    // WeaponSets: who the kits and their weapons come from
   std::string master;              // the master server that lists it, as it was typed; empty: the usual one
+  bool hardcore = false;
+  Rule friendly_fire = Rule::kGame;
   Rule destruction = Rule::kGame, spotting = Rule::kGame, unlocks = Rule::kOff;
   int difficulty = 1;              // Onslaught's: casual, normal, hard, hardcore
   int enemy_health = 100;          // Onslaught's enemies', in percent of the difficulty's

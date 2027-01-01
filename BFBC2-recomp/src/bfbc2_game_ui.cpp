@@ -13,7 +13,7 @@
 //    there with the page's own steps, then presses A.
 //  - the options pages: with the keyboard or mouse they open bfbc2_options_screen.cpp, which goes over them.
 // A menu is up while menuCommon.currentMenu is set, and in a level only while the in-game menu has a page
-// (_root._page_menu or _page_hud). Everything else (videos, loading, the first screen) keeps the pad's keys.
+// (_root._page_menu or _page_hud). The title screen accepts a direct Start event.
 #include "bfbc2_recomp_init.h"
 
 #include <algorithm>
@@ -34,6 +34,7 @@
 
 #include <rex/hid/input_system.h>
 #include <rex/input_keys.h>
+#include "bfbc2_keybinds.h"
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
@@ -117,6 +118,7 @@ struct Target {
 struct Page {
   enum Kind { kNone, kDialog, kMenu, kList, kSlots, kMain } kind = kNone;
   std::vector<Target> targets;
+  uint32_t row_owner = 0;  // current Apt visit only, never retained in g.goal
   int column = 0, columns = 1;     // the kit page's column or the main menu's heading
   std::vector<int> selected;       // the selected row of each column
   std::vector<std::vector<bool>> disabled;  // rows the steps skip
@@ -181,6 +183,7 @@ bool ReadMenu(Apt& apt, Page& page, uint32_t menu) {
   // are as far apart as the page has them.
   const bool normal = apt.Defined(apt.Member(menu, "_disp"));
   page.kind = Page::kMenu;
+  page.row_owner = menu;
   page.selected = {int(apt.Number(menu, "_cur_sel", 0))};
   page.disabled.assign(1, std::vector<bool>(size_t(count), false));
   std::vector<Target> rows;
@@ -213,6 +216,7 @@ bool ReadList(Apt& apt, Page& page, uint32_t list) {
   const int scrolled = int(std::floor(apt.Number(list, "_scroll_ofs", 0)));
   const float height = float(std::clamp(apt.Number(list, "_row_spacing", 24), 10.0, 120.0));
   page.kind = Page::kList;
+  page.row_owner = list;
   page.selected = {int(apt.Number(list, "_cur_sel", 0))};
   page.disabled.assign(1, {});
   for (int i = 0; i < rows && scrolled + i < count; ++i) {
@@ -237,6 +241,7 @@ bool ReadSlots(Apt& apt, Page& page, uint32_t owner) {
   for (int c = 0; c < columns; ++c) {
     const uint32_t slot = apt.At(slots, c), entries = apt.Member(slot, "_entries");
     const int count = std::min(apt.Length(entries), apt.Length(apt.Member(slot, "_data")));
+    if (c == page.column) page.row_owner = slot;
     page.selected.push_back(int(apt.Number(slot, "_cur_sel", 0)));
     for (int i = 0; i < count; ++i) {
       const uint32_t entry = apt.At(entries, i), clip = apt.Member(entry, "clip");
@@ -316,64 +321,49 @@ void ReadPage(Apt& apt, Page& page, uint32_t common) {
   }
 }
 
+namespace mk = bfbc2::menukeys;
 struct KeyBind {
   uint32_t code;
-  std::array<rex::VirtualKey, 5> keys;
-  const char* row;  // the keybind_* row whose key the game's prompt shows
-  bool repeats;
+  mk::Id id;
+  bool repeats = false;
 };
-constexpr rex::VirtualKey kNoKey = static_cast<rex::VirtualKey>(0);
 constexpr KeyBind kKeys[] = {
-    {kUp, {rex::VirtualKey::kUp, rex::VirtualKey::kW, kNoKey}, nullptr, true},
-    {kDown, {rex::VirtualKey::kDown, rex::VirtualKey::kS, kNoKey}, nullptr, true},
-    {kLeft, {rex::VirtualKey::kLeft, rex::VirtualKey::kA, kNoKey}, nullptr, true},
-    {kRight, {rex::VirtualKey::kRight, rex::VirtualKey::kD, kNoKey}, nullptr, true},
-    {kA, {rex::VirtualKey::kReturn, rex::VirtualKey::kSpace, kNoKey}, "hid.keybind_a", false},
-    {kB, {rex::VirtualKey::kEscape, rex::VirtualKey::kBack, kNoKey}, "hid.keybind_b", false},
-    {kX, {kNoKey}, "hid.keybind_x", false},
-    {kY, {kNoKey}, "hid.keybind_y", false},
-    {kLB, {rex::VirtualKey::kPrior, rex::VirtualKey::kQ, kNoKey}, "hid.keybind_left_shoulder", false},
-    {kRB, {rex::VirtualKey::kNext, rex::VirtualKey::kE, kNoKey}, "hid.keybind_right_shoulder", false},
-    {kLT, {rex::VirtualKey::kHome, kNoKey}, "hid.keybind_left_trigger", false},
-    {kRT, {rex::VirtualKey::kEnd, kNoKey}, "hid.keybind_right_trigger", false},
-    {kSelect, {kNoKey}, "hid.keybind_back", false},
-    {kStart, {rex::VirtualKey::kTab, kNoKey}, "hid.keybind_start", false},
+    {kUp, mk::Up, true}, {kDown, mk::Down, true}, {kLeft, mk::Left, true}, {kRight, mk::Right, true},
+    {kA, mk::Confirm}, {kB, mk::Back}, {kX, mk::Primary}, {kY, mk::Secondary},
+    {kLB, mk::Previous}, {kRB, mk::Next}, {kLT, mk::First}, {kRT, mk::Last},
+    {kSelect, mk::Filter}, {kStart, mk::Focus}, {kLB, mk::PageUp}, {kRB, mk::PageDown},
 };
 constexpr size_t kKeyCount = std::size(kKeys);
 
-// The row's keys without the mouse and the keys that every menu has for itself.
-const std::vector<rex::VirtualKey>& RowKeys(size_t bind) {
-  static std::array<std::string, kKeyCount> texts;
-  static std::array<std::vector<rex::VirtualKey>, kKeyCount> keys;
-  const char* row = kKeys[bind].row;
-  if (!row) return keys[bind];
-  std::string text = bfbc2::ReadSetting<std::string>(row, std::string());
-  if (text == texts[bind]) return keys[bind];
-  texts[bind] = text;
-  keys[bind].clear();
-  std::string_view rest = texts[bind];
-  while (!rest.empty()) {
-    const size_t comma = rest.find(',');
-    std::string_view name = rest.substr(0, comma);
-    rest.remove_prefix(comma == std::string_view::npos ? rest.size() : comma + 1);
-    while (!name.empty() && name.front() == ' ') name.remove_prefix(1);
-    while (!name.empty() && name.back() == ' ') name.remove_suffix(1);
-    const auto source = name.empty() ? std::nullopt : [&]() -> std::optional<rex::InputSource> {
-      auto parsed = rex::ParseInputSource(name);
-      if (!parsed) return std::nullopt;
-      return *parsed;
-    }();
-    if (!source || source->type != rex::InputSourceType::kKey || source->code <= 0x06) continue;  // 1 to 6: the mouse
-    const auto key = static_cast<rex::VirtualKey>(source->code);
-    bool taken = false;
-    for (const KeyBind& other : kKeys) taken = taken || std::ranges::find(other.keys, key) != other.keys.end();
-    if (!taken) keys[bind].push_back(key);
+// The game DLL reads the same live settings as the PC overlay. Only
+// reparse a shortcut when its saved text changes.
+bool MenuHeld(rex::hid::IInputSystem& in, mk::Id id) {
+  struct Binding {
+    std::string name, text;
+    std::vector<rex::VirtualKey> keys;
+  };
+  static std::array<Binding, mk::Count> cache;
+  auto& bind = cache[id];
+  const auto& action = mk::kActions[id];
+  if (bind.name.empty()) bind.name = std::string("bfbc2.") + action.cvar;
+  const auto text = bfbc2::ReadSetting<std::string>(bind.name, action.keys);
+  if (text != bind.text) {
+    bind.text = text;
+    bind.keys.clear();
+    std::string_view rest(text);
+    while (!rest.empty()) {
+      const auto comma = rest.find(',');
+      const auto key = rex::ParseVirtualKey(rest.substr(0, comma));
+      if (key != rex::VirtualKey::kNone) bind.keys.push_back(key);
+      if (comma == std::string_view::npos) break;
+      rest.remove_prefix(comma + 1);
+    }
   }
-  return keys[bind];
+  return std::ranges::any_of(bind.keys, [&](rex::VirtualKey key) { return in.IsKeyDown(key); });
 }
 
 struct State {
-  bool active = false, seed = true;
+  bool active = false, seed = true, start_held = false;
   Clock::time_point hud_at{};
   Clock::time_point polled{}, closed{}, looked{}, opened{};
   std::array<bool, kKeyCount> held{};
@@ -434,12 +424,7 @@ struct State {
 bool AnyHeld(rex::hid::IInputSystem& in) {
   for (size_t i = 0; i < kKeyCount; ++i) {
     if (kKeys[i].code != kA && kKeys[i].code != kB && kKeys[i].code != kStart) continue;
-    for (rex::VirtualKey key : kKeys[i].keys) {
-      if (key != kNoKey && in.IsKeyDown(key)) return true;
-    }
-    for (rex::VirtualKey key : RowKeys(i)) {
-      if (in.IsKeyDown(key)) return true;
-    }
+    if (MenuHeld(in, kKeys[i].id)) return true;
   }
   return in.IsButtonDown(rex::MouseButton::kLeft) || in.IsButtonDown(rex::MouseButton::kRight);
 }
@@ -580,12 +565,7 @@ void Go(Apt& apt, uint32_t ui, const Page& page, Clock::time_point now) {
 
 void Click(Apt& apt, uint32_t ui, const Page& page, float x, float y, Clock::time_point now) {
   const Target* target = Under(page, x, y);
-  if (!target) {
-    // A page whose rows are not known: the click confirms, as on the pad.
-    const bool rows = std::ranges::any_of(page.targets, [](const Target& t) { return t.kind != Target::kPrompt; });
-    if (!rows && page.kind == Page::kNone && page.accept) apt.Press(ui, kA);
-    return;
-  }
+  if (!target) return;
   if (target->kind == Target::kPrompt) {
     apt.Press(ui, target->code);
     return;
@@ -595,6 +575,16 @@ void Click(Apt& apt, uint32_t ui, const Page& page, float x, float y, Clock::tim
   const bool shown = target->column == page.column || page.columns == 1;
   const size_t column = size_t(page.columns > 1 ? target->column : 0);
   const bool selected = shown && column < page.selected.size() && page.selected[column] == target->index;
+  // Use the clicked item's own index when the movie supports direct
+  // selection. Never confirm a different row if the script rejects it.
+  if (shown && !selected && target->kind == Target::kRow && page.row_owner &&
+      apt.Defined(apt.Member(page.row_owner, "selectItem"))) {
+    g.going = false;
+    apt.InvokeOn(page.row_owner, "selectItem", {apt.Int(target->index)});
+    if (page.kind == Page::kMenu && apt.Number(page.row_owner, "_cur_sel", -1) == target->index)
+      apt.Press(ui, kA);
+    return;
+  }
   g.goal = *target;
   g.going = true;
   g.enter = target->kind == Target::kRow && (page.kind == Page::kMenu || page.kind == Page::kMain || selected);
@@ -1091,7 +1081,8 @@ bool LoadingKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t root, u
   if (g.level_page != "loading" || !apt.Defined(apt.Member(root, "jsquestion"))) return false;
   const bool asks = apt.Number(apt.Member(root, "showSquadQuestion"), 0) != 0 && !apt.Defined(apt.Member(root, "squadDecision"));
   if (code == kA) {
-    if (apt.Number(apt.Member(root, "gameIsReady"), 0) == 0 || g.squad_sent) return true;
+    if (apt.Number(apt.Member(root, "gameIsReady"), 0) == 0 || g.squad_sent ||
+        apt.Defined(apt.Member(root, "sentEnterInGame"))) return true;
     g.squad_sent = true;
     PlaySound(apt, ui, bfbc2::kSoundSelect);
     apt.Press(ui, asks && !g.squad ? kB : kA);
@@ -1182,6 +1173,12 @@ bool SocialKey(Apt& apt, uint32_t common, uint32_t code) {
   return false;
 }
 
+void OpenMatchMenu(Apt& apt, uint32_t root) {
+  g.loadout_pending = g.loadout_from_pause = false;
+  g.built = {};
+  apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+}
+
 // Store the selection directly. Sending the normal accept event also queues
 // newspawn, which opens after exitPageMenu has already returned to play.
 bool FinishPauseKit(Apt& apt, bfbc2::UiBridge& bridge, uint32_t root, uint32_t code) {
@@ -1245,7 +1242,7 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
           bfbc2::hud::ExpectTeam(3 - team);
           apt.Invoke(ui, "_root.fscommandProxy", {"selectTeam", team == 1 ? "2" : "1"});
         }
-      } else if (b == int(bfbc2::apt::kMatchMenu)) apt.InvokeOn(apt.Member(place.root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      } else if (b == int(bfbc2::apt::kMatchMenu)) OpenMatchMenu(apt, place.root);
       else if (b == int(bfbc2::apt::kOptionsPage)) bridge.options_asked = true;
       else if (!LoadingKey(apt, ui, bridge, place.root, uint32_t(b))) {
         if (b == int(kB) && !place.in_level) bridge.back_sheet = bridge.page_sheet.version.load();
@@ -1379,8 +1376,13 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
 
   // In a level the in-game menu is seen soon enough to be hidden before it has faded in.
   const bool in_level = bfbc2::ReadSetting<int32_t>("bfbc2.client_phase", 0) == 2;
+  // The title prompt precedes currentMenu. Send its movie one event on
+  // press, without feeding the same key to the next page or gameplay.
+  const bool start_down = !in_level && (MenuHeld(*in, mk::Confirm) || in->IsButtonDown(rex::MouseButton::kLeft));
+  const bool start_pressed = start_down && !g.start_held;
+  g.start_held = start_down;
   // While it loads and just after, too: its first page must not be drawn once before it is seen.
-  bool poll = g.covered || (in_level && (!bridge->level_there.load() || now - g.entered < milliseconds(8000))) ||
+  bool poll = start_pressed || g.covered || (in_level && (!bridge->level_there.load() || now - g.entered < milliseconds(8000))) ||
               now - g.polled >= milliseconds(in_level ? 12 : 50);
   const bool work = bridge->form_press.load() || bridge->typed_version.load() != g.typed || bridge->browse_join.load() || bridge->browse_back.load() || bridge->browse_refresh.load() || g.browser || bridge->pause_back.load() || bridge->pause_choose.load() || bridge->loadout_asked.load() || bridge->sound.load() || bridge->leave.load() || g.frames_to_leave || screen != g.screen_was_open ||
                     std::ranges::any_of(bridge->options, [](const auto& o) { return o.changed.load(); });
@@ -1440,7 +1442,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     const uint32_t menu = apt.Member(common, "currentMenu");
     const int type = apt.Defined(menu) ? apt.TypeOf(menu) : -1;
     bool up = type == kTypeString || type == kTypeArray;
-    bool start = false, movie_open = false;
+    bool start = false, movie_open = false, match_over = false;
     place.menu = menu;
     place.in_level = in_level;
     const bool level_there = apt.Defined(apt.Member(root, "mcMenu"));
@@ -1503,22 +1505,21 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       // The big map key opens and closes the full map while the match is played.
       const uint32_t big_presses = bfbc2::g_bigmap_presses.load(std::memory_order_relaxed);
       const uint32_t game = Extern(apt);
-      const bool over = apt.Number(apt.Member(game, "hudState"), -1) ==
-                        apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
+      match_over = apt.Number(apt.Member(game, "hudState"), -1) ==
+                   apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
       if (big_presses != g.bigmap_seen) {
         g.bigmap_seen = big_presses;
-        if (!menu_up && !over && !start && place.level_page != "lightboard" && !g.active &&
+        if (!menu_up && !match_over && !start && place.level_page != "lightboard" && !g.active &&
             apt.Number(apt.Member(game, "singleplayer"), 0) == 0)
           bridge->big_map = !bridge->big_map.load(std::memory_order_relaxed);
       }
-      if (menu_up || over || start || g.active || place.level_page == "lightboard") bridge->big_map = false;
+      if (menu_up || match_over || start || g.active || place.level_page == "lightboard") bridge->big_map = false;
       // The scoreboard's key: the pad's button for it reaches the game's movies only while they have the keyboard.
       const bool score = Clock::now().time_since_epoch().count() - bfbc2::g_score_key.load(std::memory_order_relaxed) <
                          std::chrono::duration_cast<Clock::duration>(milliseconds(150)).count();
       if (score != g.score) {
-        const uint32_t movie = apt.Member(root, "mcMenu"), game = Extern(apt);
-        const bool over = apt.Number(apt.Member(game, "hudState"), -1) == apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
-        if (score && !menu_up && !over && apt.Number(apt.Member(game, "singleplayer"), 0) == 0) {
+        const uint32_t movie = apt.Member(root, "mcMenu");
+        if (score && !menu_up && !match_over && apt.Number(apt.Member(game, "singleplayer"), 0) == 0) {
           // The game's own scoreboard is not seen: it would stand there until ours is read from it.
           apt.Hide(movie, true);
           g.score_hidden = true;
@@ -1545,6 +1546,8 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       }
     } else if (loading) {
       place.level_page = "loading";
+      // The multiplayer briefing takes input before currentMenu is populated.
+      if (apt.Defined(apt.Member(root, "jsquestion"))) up = true;
       if (g.level_page != "loading") g.squad = 1, g.squad_sent = false;
       place.squad = g.squad;
       // The match is about to be entered by itself: with the answer that is chosen.
@@ -1641,6 +1644,10 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       bridge->dialog_focus = accept == codes.end() ? 0 : int(accept - codes.begin());
     }
     bridge->raw = raw;
+    if (bridge->enter_battle.exchange(false) && loading && !screen && !bridge->covered.load() &&
+        !raw && g.dialog_text.empty()) {
+      LoadingKey(apt, ui, *bridge, root, kA);
+    }
     // Ours is there for it: the game's own box and its dark plate are not drawn, from the first one on.
     if (!raw) apt.Hide(apt.Path(dice, {"Dialog", "dialogClip"}), true);
     const int options_page = up ? OptionsPage(apt, menu) : 0;
@@ -1703,6 +1710,12 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       // A key that closed the menu is let go before the soldier hears the keyboard again.
       Activate(false);
     }
+    // Consume even when another screen won the race: never replay Escape after it closes.
+    if (bridge->pause_asked.exchange(false) && in_level && level_there && !match_over &&
+        !movie_open && !g.active && !g.score && !dialog && !screen && !bridge->covered.load()) {
+      bridge->big_map = false;
+      OpenMatchMenu(apt, root);
+    }
     bridge->menu = g.active;
     bridge->quick_board = in_level && g.score && g.level_page == "lightboard" && !g.active &&
                           !dialog && !screen && !raw && !bridge->covered.load();
@@ -1711,7 +1724,6 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       bridge->score_wheel = 0;
     }
     bfbc2::g_game_menu.store(g.active, std::memory_order_release);
-    bfbc2::SetMenuKeys(g.active);
     if (!g.active) Hover(*bridge, nullptr);
   }
   if (const int chosen = bridge->choose.exchange(0); chosen) {
@@ -1775,6 +1787,8 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   const auto leaves = [&] {
     if (!in_level && !bridge->dialog_sheet.version.load()) bridge->back_sheet = bridge->page_sheet.version.load();
   };
+  if (start_pressed && !g.active && !screen && !covered && !ours && !hidden && !g.browser)
+    apt.Press(ui, kStart);
   if (!g.active || screen || covered) {
     if (!g.browser) g.click.on = false;  // the join of a server goes on
     g.tab = -1;
@@ -1820,8 +1834,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
   const int wheel = std::clamp(int(in->TakeWheel()), -5, 5);
   std::array<bool, kKeyCount> held{};
   for (size_t i = 0; i < kKeyCount; ++i) {
-    for (rex::VirtualKey key : kKeys[i].keys) held[i] = held[i] || (key != kNoKey && in->IsKeyDown(key));
-    for (rex::VirtualKey key : RowKeys(i)) held[i] = held[i] || in->IsKeyDown(key);
+    held[i] = MenuHeld(*in, kKeys[i].id);
   }
   if (g.seed) {
     // What is down when the menu opens belongs to what opened it.
@@ -1881,8 +1894,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     }
     if (code == kB) leaves();
     if (code == kStart && in_level && (g.level_page == "spawn" || g.level_page == "newspawn")) {
-      g.loadout_pending = g.loadout_from_pause = false;
-      apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      OpenMatchMenu(apt, root);
       continue;
     }
     apt.Press(ui, code);

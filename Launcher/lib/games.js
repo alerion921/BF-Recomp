@@ -496,7 +496,21 @@ const bfbc2 = (() => {
     const dlcSha = await step('dlc', () => prepareDlc(job, root));
 
     const tc = toolchain.cmakeToolArgs(root, { cl: false });
-    const configureOnce = (label) => cmake(job, root, ['--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
+    // The Ninja files and compiler paths in CMakeCache are absolute. A
+    // copied build may still see the old installation on the same drive.
+    const cache = path.join(B, 'CMakeCache.txt');
+    const moved = () => {
+      if (!exists(cache)) return false;
+      const text = fs.readFileSync(cache, 'utf8');
+      const old = /^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$/m.exec(text)?.[1];
+      return !old || path.relative(T, old.trim()) !== '';
+    };
+    if (moved()) {
+      job.log('Installation moved. Refreshing CMake paths and generated game code.');
+      fs.rmSync(path.join(T, 'generated', '.bfr-codegen.json'), { force: true });
+    }
+    const configureOnce = (label) => cmake(job, root, [...(moved() ? ['--fresh'] : []),
+      '--preset', 'win-amd64-release', `-DREXSDK_DIR=${slash(sdk(root))}`,
       '-DBFBC2_ENABLE_REGPU=OFF', '-DBFBC2_GRAPHICS_PACK=OFF',
       `-DPython3_EXECUTABLE=${slash(toolchain.paths(root).python)}`,
       ...tc], { cwd: T }, label);
@@ -573,8 +587,18 @@ const bfbc2 = (() => {
     await step('install', async () => {
       const L = layout(root, id);
       fs.mkdirSync(L.app, { recursive: true });
-      for (const f of fs.readdirSync(B)) {
-        if (!/\.(exe|dll)$/i.test(f) && f !== 'recomplauncher.json') continue;
+      const runtime = fs.readdirSync(B).filter(f => /\.(exe|dll)$/i.test(f));
+      const required = ['bfbc2_recomp.exe', 'bfbc2_recomp_Game.dll', 'bfbc2_recomp_Splash.dll',
+                        'native_x_renderer.dll', 'SDL3.dll',
+                        // RexGlue 0.15 ships separate modules. Older installs may still contain rexruntime.dll.
+                        'rexapp.dll', 'rexbase.dll', 'rexkernel.dll', 'rexppc.dll'];
+      if (dlcSha) required.push('bfbc2_recomp_GameDlc.dll');
+      if (fs.readFileSync(path.join(T, 'bfbc2_recomp_manifest.toml'), 'utf8').includes(PLUGIN_BEGIN))
+        required.push('bfbc2_recomp_PsRestored.dll');
+      for (const file of required) {
+        if (!exists(path.join(B, file))) throw new Error('Build output missing ' + file + '. Retry the game build.');
+      }
+      for (const f of runtime) {
         // Windows keeps a program that has just ended for a moment longer.
         for (let tries = 0; ; ++tries) {
           try {
@@ -590,6 +614,7 @@ const bfbc2 = (() => {
       for (const f of ['recomplauncher.json', 'THIRD_PARTY_NOTICES.txt']) {
         if (exists(path.join(T, f))) fs.copyFileSync(path.join(T, f), path.join(L.app, f));
       }
+      fs.writeFileSync(path.join(L.app, 'runtime.txt'), runtime.join('\n') + '\n');
       writeToml(root, {});
       saveState(root, id, { builtAt: new Date().toISOString(), dlcXex: dlcSha || null });
       // The build now runs the newest pack's program: switch that pack on (and anything it can't run off).
@@ -627,10 +652,14 @@ const bfbc2 = (() => {
     bfbc2_precipitation: 'bfbc2.bfbc2_precipitation',
     bfbc2_menu_fps: 'bfbc2.bfbc2_menu_fps', bfbc2_gpu_system: 'bfbc2.bfbc2_gpu_system',
     bfbc2_brightness: 'native_x_renderer.midtone_brightness',
-    bfbc2_native_keys: 'bfbc2.bfbc2_native_keys', bfbc2_vehicle_mnk: 'bfbc2.bfbc2_vehicle_mnk',
     bfbc2_vehicle_mouse_sensitivity: 'bfbc2.bfbc2_vehicle_mouse_sensitivity',
+    bfbc2_turret_sensitivity: 'bfbc2.bfbc2_turret_sensitivity',
+    bfbc2_gunner_sensitivity: 'bfbc2.bfbc2_gunner_sensitivity',
+    bfbc2_helicopter_sensitivity: 'bfbc2.bfbc2_helicopter_sensitivity',
+    bfbc2_uav_sensitivity: 'bfbc2.bfbc2_uav_sensitivity',
+    bfbc2_vehicle_camera_sensitivity: 'bfbc2.bfbc2_vehicle_camera_sensitivity',
     bfbc2_vehicle_invert_y: 'bfbc2.bfbc2_vehicle_invert_y',
-    mnk_capture_mouse: 'bfbc2.mnk_capture_mouse', mnk_raw_aim: 'bfbc2.mnk_raw_aim',
+    mnk_capture_mouse: 'bfbc2.mnk_capture_mouse',
     mnk_ads_sensitivity: 'bfbc2.mnk_ads_sensitivity', mnk_invert_y: 'bfbc2.mnk_invert_y',
   };
   for (const k of ['bfbc2_dx_map_warmup', 'bfbc2_dx_dlss', 'bfbc2_dx_quality', 'bfbc2_dx_sharpness', 'bfbc2_dx_dlssg',
@@ -672,6 +701,10 @@ const bfbc2 = (() => {
     const all = fields(configLines(root)), out = {};
     for (const [key, field] of all) if (!key.includes('.')) out[key] = field.value;
     for (const [k, full] of Object.entries(keys)) if (all.has(full)) out[k] = all.get(full).value;
+    if (out.bfbc2_vehicle_mouse_sensitivity) {
+      for (const key of ['bfbc2_helicopter_sensitivity', 'bfbc2_uav_sensitivity', 'bfbc2_vehicle_camera_sensitivity'])
+        out[key] ??= out.bfbc2_vehicle_mouse_sensitivity;
+    }
     if (out.gpu_backend === '"any"') out.gpu_backend = '"auto"';
     if (out.draw_resolution_scale_x) out.resolution_scale = out.draw_resolution_scale_x;
     if (all.has('gpu.frame_limit')) {

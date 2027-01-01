@@ -11,7 +11,7 @@ const sameMaster = (a, b) => String(a == null ? '' : a).toLowerCase() === String
 const LOG_CAP = 2000;
 
 const NUM_FIELDS = new Set([
-  'where', 'players', 'start', 'tickets', 'rate', 'xp', 'destruction', 'spotting',
+  'where', 'players', 'start', 'tickets', 'rate', 'xp', 'destruction', 'spotting', 'hardcore', 'friendly_fire',
   'unlocks', 'kicks', 'difficulty', 'enemy_health', 'bots', 'bot_skill', 'infantry_only', 'port', 'beacon',
 ]);
 
@@ -799,6 +799,20 @@ function renderRulesTab() {
     <div class="setting">
       <div><div class="s-label">Time of day</div></div>
       <select class="ds-select" id="plan-sky" data-plan-select="sky">${strOptions(skies.map((s) => ({ value: s.id, label: s.name })), p.sky)}</select>
+    </div>
+    <div class="setting">
+      <div><div class="s-label">Hardcore</div></div>
+      <div class="seg">
+        <button data-set-plan="hardcore" data-value="0" class="${p.hardcore ? '' : 'on accent'}">Off</button>
+        <button data-set-plan="hardcore" data-value="1" class="${p.hardcore ? 'on accent' : ''}">On</button>
+      </div>
+    </div>
+    <div class="setting">
+      <div>
+        <div class="s-label">Friendly fire</div>
+        <div class="s-help">Use the map's setting, allow full team damage, or disable team damage.</div>
+      </div>
+      ${ruleSeg('friendly_fire', p.friendly_fire)}
     </div>
     <div class="setting">
       <div><div class="s-label">Destruction</div></div>

@@ -18,7 +18,6 @@ struct LauncherSettings {
   bool fullscreen = true;
   int monitor = 0;
   bool vsync = false;
-  std::string input_backend = "xinput";
   int audio_device_sample_frames = 0;
   bool mnk_mode = true;
   bool mnk_capture_mouse = true;

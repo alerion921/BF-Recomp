@@ -2,6 +2,13 @@
 
 #include "bfbc2_game_hud.h"
 
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/thread_state.h>
+#if defined(_WIN32) && defined(_MSC_VER)
+#include <excpt.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -18,6 +25,7 @@
 #include <string_view>
 #include <utility>
 
+#include "bfbc2_aim_motion.h"
 #include "bfbc2_game_pages.h"
 #include "bfbc2_game_ui.h"
 #include "bfbc2_pack_weapons.h"
@@ -725,7 +733,23 @@ void PollExtra(Apt& apt, UiBridge& bridge, uint32_t root, uint32_t game, bool le
 
 }  // namespace
 
+// These cameras look through a modeled screen. The HUD reports the
+// vehicle for passengers too, even when the soldier still owns the input.
+bool EnclosedSight(Apt& apt, uint32_t game) {
+  const std::string vehicle = apt.String(apt.Member(game, "vMapId"));
+  const std::string sight = apt.String(apt.Member(game, "chId"));
+  if (sight == "3ptank") return false;
+  if (sight.ends_with("_cannon") || sight.ends_with("_gunner") || sight == "uav_pilot") return true;
+  // Secondary seats can use a generic reticle or hide it completely.
+  constexpr std::string_view armor[] = {
+      "M1A2", "T90R", "M3A3", "BMD3", "BMDA", "MRKV", "BlackEagle",
+      "M48V", "T54V", "Sherman", "Chi-Ha", "StalkerT2"};
+  for (auto id : armor) if (vehicle == id) return true;
+  return false;
+}
+
 void PollSight(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
+  g_aim_motion.enclosed_sight.store(level && EnclosedSight(apt, pages::Extern(apt)), std::memory_order_relaxed);
   static bool taken = false;
   const bool on = bridge.hud_on.load();
   Sight now{};
@@ -1376,6 +1400,22 @@ KillWatch g_kills;
 // them by number at +0xB8. A player has his side at +0x30 (the soldier has a function for it, the player does not) and
 // gives his soldier, or none, by the function at 0x34; a soldier has his health's at +0x2C, function 8.
 REX_EXTERN(sub_82CED8F0);
+// World lists include non-vehicles. Their +12 field can be flags rather
+// than a Data pointer. Copy speculative names before parsing them, including
+// the two guest pointers, so a page disappearing mid-sample drops one icon.
+static bool CopyTacticalBytes(void* dst, const uint8_t* src, size_t size) {
+#if defined(_WIN32) && defined(_MSC_VER)
+  __try {
+    std::memcpy(dst, src, size);
+  } __except (GetExceptionCode() == 0xC0000005u ? 1 : 0) {
+    return false;
+  }
+#else
+  std::memcpy(dst, src, size);
+#endif
+  return true;
+}
+
 static void WatchTactical(PPCContext& from, uint8_t* base) {
   using bfbc2::hud::Real;
   using bfbc2::hud::Word;
@@ -1420,9 +1460,23 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
     REX_CALL_INDIRECT_FUNC(function);
     return ctx.r3.u32;
   };
-  auto* memory = REX_GUEST_MEMORY();
+  auto* thread = rex::kernel::ThreadState::Get();
+  auto* memory = thread ? thread->GetAddressSpace() : nullptr;
   const auto readable = [&](uint32_t at, uint32_t n) {
-    return memory && at >= 0x10000 && n && n - 1 <= UINT32_MAX - at && memory->GetReadOnlySpan(at, n).has_value();
+    // GetReadOnlySpan checks protection only. Reserved pages can still
+    // advertise read access even though no storage has been committed.
+    if (!memory || at < 0x10000 || !n || n - 1 > UINT32_MAX - at) return false;
+    auto* heap = memory->LookupHeap(at);
+    const uint64_t end = uint64_t(at) + n;
+    if (!heap || end > uint64_t(heap->GetHeapBase()) + heap->GetHeapSize()) return false;
+    const uint64_t step = heap->GetPageSize();
+    for (uint64_t page = at & ~(step - 1); page < end; page += step) {
+      uint32_t protect = 0, state = 0;
+      if (!heap->QueryProtect(uint32_t(page), &protect, &state) ||
+          !(state & rex::kernel::kMemoryAllocationCommit) || !(protect & rex::kernel::kMemoryProtectRead))
+        return false;
+    }
+    return true;
   };
   const auto byte_at = [&](uint32_t address) { return readable(address, 1) ? base[address] : uint8_t(0); };
   const auto half_at = [&](uint32_t address) {
@@ -1449,13 +1503,14 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
     const float h = std::atan2(Real(base, at + 0x20), Real(base, at + 0x28));
     return std::isfinite(h) ? h : 0.f;
   };
-  const auto text_at = [&](uint32_t string) {
-    std::string out;
-    if (!readable(string, 8)) return out;
-    const uint32_t begin = Word(base, string), end = Word(base, string + 4);
-    if (!begin || end <= begin || end - begin > 96 || !readable(begin, end - begin)) return out;
-    out.assign(reinterpret_cast<const char*>(base + begin), end - begin);
-    return out;
+  const auto vehicle_name = [&](uint32_t data, char (&name)[96]) -> std::string_view {
+    uint8_t header[8];
+    if ((data & 3) || !readable(data, 0x14) ||
+        !CopyTacticalBytes(header, base + data + 0xC, sizeof(header))) return {};
+    const uint32_t begin = Word(header, 0), end = Word(header, 4);
+    if (end <= begin || end - begin > sizeof(name) || !readable(begin, end - begin) ||
+        !CopyTacticalBytes(name, base + begin, end - begin)) return {};
+    return {name, end - begin};
   };
   const auto ride_kind = [&](std::string_view name) -> uint8_t {
     const auto id = name.substr(name.find_last_of("/\\") + 1);
@@ -1523,23 +1578,24 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
     const uint32_t type = half_at((tac.rush ? kMarkerClass : kFlagClass) + 0x1C);
     if (type >= half_at(entities + 104) && type <= half_at(entities + 106)) {
       const uint32_t list = lists + 16 * type;
-      const uint32_t begin = Word(base, list), end = Word(base, list + 4);
-      if (begin && end >= begin && end - begin <= 4 * 512) {
+      const bool valid = readable(list, 8);
+      const uint32_t begin = valid ? Word(base, list) : 0, end = valid ? Word(base, list + 4) : 0;
+      if (end > begin && !((begin | end) & 3) && end - begin <= 4 * 512 && readable(begin, end - begin)) {
         for (uint32_t at = begin; at < end && tac.flags < 16; at += 4) {
           const uint32_t entity = Word(base, at);
-          if (!entity) continue;
+          if ((entity & 3) || !readable(entity, 108)) continue;
           // The client flag's weak link (+100, sub_82CF9930) resolves
           // to the visible HUD marker. Use its actual position and label.
           uint32_t marker = entity;
           if (!tac.rush) {
             const auto link = Word(base, entity + 100);
-            const auto ref = link ? Word(base, link) : 0;
+            const auto ref = readable(link, 4) ? Word(base, link) : 0;
             if (ref <= 4) continue;
             marker = ref - 4;
           }
-          if (!tac.rush && !byte_at(marker + 184)) continue;
+          if (!readable(marker, 185) || (!tac.rush && !byte_at(marker + 184))) continue;
           const auto data = Word(base, marker + 12);
-          if (!data) continue;
+          if (!readable(data, 176)) continue;
           if (tac.rush) {
             const int side = int(Word(base, marker + 176));
             if ((side && side != tac.team) || Word(base, data + 132) != 0 || Real(base, data + 164) > 0) continue;
@@ -1548,8 +1604,9 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
           if (!place(marker, flag.x, flag.z)) continue;
           flag.owner = tac.rush ? (attacking ? -1 : tac.team) : int(Word(base, entity + 104));
           const auto start = Word(base, data + 168);
-          if (start && Word(base, data + 172) == start + 1 && base[start] >= 'A' && base[start] <= 'Z')
-            flag.letter = char(base[start]);
+          const auto letter = byte_at(start);
+          if (Word(base, data + 172) == start + 1 && letter >= 'A' && letter <= 'Z')
+            flag.letter = char(letter);
           ++tac.flags;
         }
       }
@@ -1566,13 +1623,15 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
         const uint32_t list = lists + 16 * type;
         if (!readable(list, 8)) continue;
         const uint32_t begin = Word(base, list), end = Word(base, list + 4);
-        if (!begin || end < begin || end - begin > 4 * 512 || !readable(begin, end - begin)) continue;
+        if (!begin || end <= begin || ((begin | end) & 3) || end - begin > 4 * 512 || !readable(begin, end - begin)) continue;
         for (uint32_t at = begin; at < end && tac.ride_count < 64; at += 4) {
           const uint32_t entity = Word(base, at);
           if (!entity || (entity & 3) || !readable(entity, 0x98)) continue;
           const uint32_t data = Word(base, entity + 12);
-          if (!data || (data & 3) || !readable(data + 0xC, 8)) continue;
-          const uint8_t kind = ride_kind(text_at(data + 0xC));
+          char name[96];
+          const auto path = vehicle_name(data, name);
+          if (path.empty()) continue;
+          const uint8_t kind = ride_kind(path);
           if (!kind) continue;
           auto& ride = tac.rides[tac.ride_count];
           if (!place(entity, ride.x, ride.z)) continue;
@@ -1580,7 +1639,7 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
           ride.kind = kind;
           ride.side = 0;
           const uint32_t seats = Word(base, entity + 0x90), last_seat = Word(base, entity + 0x94);
-          if (seats && last_seat > seats && last_seat - seats <= 4 * 8 && readable(seats, last_seat - seats)) {
+          if (seats && last_seat > seats && !((seats | last_seat) & 3) && last_seat - seats <= 4 * 8 && readable(seats, last_seat - seats)) {
             for (uint32_t seat = seats; seat < last_seat; seat += 4) {
               const uint32_t slot = Word(base, seat);
               if (!slot || !readable(slot + 0xE8, 4)) continue;

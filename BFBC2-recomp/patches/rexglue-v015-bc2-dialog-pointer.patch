@@ -1,0 +1,15 @@
+--- a/src/ui/ui_event.cpp
++++ b/src/ui/ui_event.cpp
+@@ -40,6 +40,12 @@
+ }
+ 
+ void UISystem::State::ApplyPointerMode(PointerMode mode) {
++  // BC2 also draws the orange pointer for SDK prompts and overlays.
++  // Keep absolute motion, but avoid a second system arrow over the dialog.
++  if (mode == PointerMode::kFree && focused.load() &&
++      (block_held.load() || overlay_visible_count.load())) {
++    mode = PointerMode::kHidden;
++  }
+   if (!driver || mode == applied_pointer_mode) {
+     return;
+   }
