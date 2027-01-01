@@ -324,6 +324,13 @@ struct Bot {
   double was_at = 0, aside_until = 0;
   float aside = 0;
   int stuck = 0;
+  struct Recovery {
+    Vec origin, target, last;
+    double until = 0, moved = 0, retry = 0;
+    std::array<float, 4> tried{};
+    size_t failures = 0;
+    bool moving = false;
+  } recovery;
   float flag_distance = 0;
   double guard_until = 0;
   // Confinement survives local path retries, but never death or a vehicle ride.
@@ -407,6 +414,7 @@ std::array<Who, kMost> g_who;
 std::array<uint32_t, kMost> g_ours{};  // their players, for the game's functions below
 double g_now = 0, g_next_new = 0;
 int g_people = 0;
+int g_exit_scans = 0;
 float g_dt = 1.f / 30;
 std::minstd_rand g_random{std::random_device{}()};
 
@@ -1074,7 +1082,7 @@ void LearnPassages() {
     if (nav_cell_index(w.grid, prev.at.x, prev.at.z) == nav_cell_index(w.grid, one.at.x, one.at.z)) continue;
     if (one.ours && !driver) {
       const auto bot = std::ranges::find(g_bots, one.player, &Bot::player);
-      if (bot == g_bots.end() || !bot->has_goal || bot->stuck ||
+      if (bot == g_bots.end() || !bot->has_goal || bot->stuck || bot->recovery.until ||
           Flat(one.at, bot->goal) >= Flat(prev.at, bot->goal) - 0.4f) continue;
     }
     if (one.person || w.stairs) ObserveRoute(prev.at, driver, one.person ? 3 : 1);
@@ -2317,6 +2325,101 @@ void KeepWay(Bot& bot, bool wheels, float left, const Vec& goal) {
   }
 }
 
+// A tight corner may need a short step backwards before the doorway is visible.
+// Rank the whole circle first, then spend body and floor probes on promising lanes.
+bool FindExit(Bot& bot) {
+  auto& r = bot.recovery;
+  struct Lane { float angle, length, score; };
+  std::array<Lane, 20> lanes;
+  int count = 0;
+  const float goal = Heading(bot.at, bot.goal);
+  const float away = Heading(r.origin, bot.at);
+  const bool leaving = Flat(r.origin, bot.at) > .5f;
+  const Vec chest{bot.at.x, bot.at.y + .85f, bot.at.z};
+  for (int i = 0; i < int(lanes.size()); ++i) {
+    const float angle = Turn(goal + (float(i) + (r.failures % 2 ? .5f : 0.f)) * (2 * kPi / float(lanes.size())));
+    float length = 3.2f;
+    Vec hit, normal;
+    if (Ray(chest, {chest.x + length * std::sin(angle), chest.y, chest.z + length * std::cos(angle)},
+            0x18, &hit, &normal, bot.soldier) && normal.y < kFlatEnough) {
+      if (!Good(hit)) continue;
+      length = Flat(chest, hit) - .4f;
+    }
+    if (length < .7f) continue;
+    float score = .45f * std::cos(angle - goal);
+    if (leaving) score += 1.4f * std::cos(angle - away);
+    for (size_t j = 0; j < r.failures; ++j)
+      if (std::abs(Turn(angle - r.tried[j])) < .65f) score -= 4.f;
+    lanes[count++] = {angle, length, score};
+  }
+  std::sort(lanes.begin(), lanes.begin() + count, [](const Lane& a, const Lane& b) {
+    return a.length + a.score > b.length + b.score;
+  });
+  float best = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < count; ++i) {
+    const auto& lane = lanes[i];
+    if (lane.length + lane.score <= best) break;
+    const float dx = std::sin(lane.angle), dz = std::cos(lane.angle);
+    Vec from = bot.at;
+    for (float step : {.8f, 1.6f, 2.4f, 3.2f}) {
+      const float distance = std::min(step, lane.length);
+      const float x = bot.at.x + distance * dx, z = bot.at.z + distance * dz;
+      Vec floor, normal;
+      if (!Ray({x, from.y + .65f, z}, {x, from.y - .9f, z}, 0x18, &floor, &normal, bot.soldier) ||
+          !Good(floor) || normal.y < kFlatEnough || floor.y > from.y + .5f) break;
+      const auto blocked = [&](float side, float height) {
+        return Ray({from.x + side * dz, from.y + height, from.z - side * dx},
+                   {x + side * dz, floor.y + height, z - side * dx}, 0x18, nullptr, nullptr, bot.soldier);
+      };
+      if (blocked(0, .34f) || blocked(0, 1.55f) || blocked(-.27f, .95f) || blocked(.27f, .95f)) break;
+      if (distance + lane.score > best) {
+        best = distance + lane.score;
+        r.target = floor;
+      }
+      if (distance == lane.length) break;
+      from = floor;
+    }
+  }
+  return std::isfinite(best);
+}
+
+bool RecoverWalk(Bot& bot, float& heading) {
+  auto& r = bot.recovery;
+  if (!r.until) return false;
+  if (r.moving) {
+    if (Flat(bot.at, r.target) < .3f) {
+      r.moving = false;
+    } else if (Flat(bot.at, r.target) < Flat(r.last, r.target) - .25f) {
+      r.last = bot.at;
+      r.moved = g_now;
+    } else if (g_now - r.moved > .5) {
+      r.tried[r.failures++] = Heading(bot.at, r.target);
+      r.moving = false;
+    }
+  }
+  if (g_now >= r.until || (!r.moving && Flat(bot.at, r.origin) >= 4.f) || std::abs(bot.fall) > 4 ||
+      bot.charge != Bot::kNoCharge || g_now < bot.reposition_until) {
+    r = {};
+    NewWay(bot);
+    bot.was_at = 0;
+    return false;
+  }
+  if (!r.moving) {
+    if (!g_exit_scans) return false;
+    --g_exit_scans;
+    if (r.failures == r.tried.size() || !FindExit(bot)) {
+      r = {};
+      r.retry = g_now + 1.5;
+      return false;
+    }
+    r.moving = true;
+    r.last = bot.at;
+    r.moved = g_now;
+  }
+  heading = Heading(bot.at, r.target);
+  return true;
+}
+
 // Probe only when moving. A short wall can be vaulted. At a tall
 // obstruction keep one world-space heading long enough to clear a corner,
 // even if a replacement path arrives while the bot is moving sideways.
@@ -2500,10 +2603,12 @@ bool Walk(Bot& bot, float& heading, float& left) {
   bot.on_approach = false;
   // Final approach must be closer than defibrillator reach.
   if (bot.has_goal && bot.errand == Bot::kRevive && left < 2.5f && std::abs(bot.goal.y - bot.at.y) < 1.1f) {
+    bot.recovery = {};
     heading = Heading(bot.at, bot.goal);
     return left > (bot.revive_attempt ? .55f : .8f);
   }
   if (!bot.has_goal || (left < (bot.work ? 1.1f : 1.5f) && std::abs(bot.goal.y - bot.at.y) < 2.2f)) return false;
+  if (RecoverWalk(bot, heading)) return true;
   Vec to = bot.goal;
   if (Approach* a = bot.work && left < 400 ? ApproachTo(bot.goal) : nullptr) {
     // Close to the station: from place to place, up the stairs and through the doors.
@@ -3526,6 +3631,7 @@ void Sit(Bot& bot, const Someone& self) {
   const Ride& ride = *found;
   const int seat = self.seat;
   if (bot.vehicle != ride.entity) {
+    bot.recovery = {};
     bot.breach = {};
     bot.climb = {};
     bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
@@ -4105,7 +4211,7 @@ void Live(Bot& bot, const Someone& self) {
   bool walks = Walk(bot, heading, left);
   const bool needs_height = bot.has_goal && bot.goal.y - bot.at.y > 2.2f;
   const bool needs_drop = bot.has_goal && bot.at.y - bot.goal.y > 2.2f;
-  if ((bot.climb.phase != bot.climb.kIdle || ((walks || needs_height || needs_drop) && SeekLadder(bot))) && Climb(bot)) return;
+  if ((bot.climb.phase != bot.climb.kIdle || (!bot.recovery.until && (walks || needs_height || needs_drop) && SeekLadder(bot))) && Climb(bot)) return;
   // While a flag is taken, or a charge is watched, it goes here and there around it.
   if (!walks && bot.has_goal && bot.goal_entity && !bot.work && bot.errand == Bot::kNothing && !enemy && g_now >= bot.step_again) {
     bot.step_again = g_now + Random(2, 5);
@@ -4364,7 +4470,7 @@ void Live(Bot& bot, const Someone& self) {
 
   float throttle = 0, strafe = 0;
   if (walks) {
-    if (!enemy && !runs && !working && !helps && !blasts && !fire && bot.tool < 0 && bot.errand == Bot::kNothing &&
+    if (!bot.recovery.until && !enemy && !runs && !working && !helps && !blasts && !fire && bot.tool < 0 && bot.errand == Bot::kNothing &&
         bot.charge == Bot::kNoCharge && g_now >= bot.grenade_until && left > 5 && std::abs(bot.fall) < 3 &&
         !(bot.goal_kind == Goal::kFlag && left < 12))
       CheckRoom(bot, eye);
@@ -4376,7 +4482,9 @@ void Live(Bot& bot, const Someone& self) {
       bot.progress_at = g_now;
       bot.progress_from = bot.at;
     }
-    if (!loop && (!bot.was_at || Flat(bot.at, bot.was) > 0.8f)) {
+    if (bot.recovery.until) {
+      bot.was_at = bot.progress_at = 0;
+    } else if (!loop && (!bot.was_at || Flat(bot.at, bot.was) > 0.8f)) {
       if (bot.was_at && g_now - bot.was_at < 1.0) bot.stuck = 0;
       bot.was = bot.at;
       bot.was_at = g_now;
@@ -4407,14 +4515,21 @@ void Live(Bot& bot, const Someone& self) {
         bot.way_again = 0;
       }
       if (again >= 8 && bot.no_way >= 3) bot.goal_until = bot.errand_until = 0;
+      if (g_now >= bot.recovery.retry && g_now >= bot.smash_until && g_now >= bot.reposition_until &&
+          !blasts && bot.charge == Bot::kNoCharge && bot.breach.stage == Bot::Breach::kNone &&
+          std::abs(bot.fall) < 3 && bot.has_goal && left > 1.5f && !bot.jump) {
+        bot.recovery.origin = bot.at;
+        bot.recovery.until = g_now + 4;
+      }
     }
 
     // Forward and sideways of where it looks; +1 sideways is to the left there.
     const float to = Turn(heading + bot.yaw);
     throttle = std::cos(to);
     strafe = -std::sin(to);
-    if ((!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
+    if (!bot.recovery.until && (!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
+    if (bot.recovery.until) bot.recovery = {};
     bot.was_at = bot.progress_at = 0;
     if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0 && g_now >= bot.smash_until) {
       // It does not stand still in front of him.
@@ -4898,6 +5013,8 @@ void SquadOrders() {
 }
 
 void Step(uint32_t players) {
+  // Spread simultaneous stalls (for example a crowded spawn) over server steps.
+  g_exit_scans = 2;
   auto* bridge = bfbc2::GameUiBridge();
   const bool hosted = bridge && bridge->hosting.on.load() && bridge->hosting.difficulty.load() < 0;
   const bool wanted = hosted && bridge->hosting.bots.load(std::memory_order_relaxed) > 0;
@@ -5028,6 +5145,7 @@ void Step(uint32_t players) {
         bot.enemy = bot.target = bot.vehicle = 0;
         bot.goal_until = 0;
         bot.was_at = bot.fired = bot.work_since = 0;
+        bot.recovery = {};
         bot.escape_until = bot.probe_at = bot.jump_again = 0;
         bot.jump = false;
         bot.tool = -1;
