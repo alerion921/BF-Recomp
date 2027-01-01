@@ -14,6 +14,8 @@
 #include "bfbc2_crosshair.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
+#include "bfbc2_game_text.h"
+#include "bfbc2_game_tips.h"
 #include "bfbc2_icon_atlas.h"
 #include "bfbc2_icons.h"
 #include "bfbc2_keybinds.h"
@@ -336,13 +338,20 @@ void Killer(const Pen& p, const Hud& hud) {
       at += cw;
     }
   }
-  if (!k.tip[1][0]) return;
+  if (!k.tip_number) return;
+  std::string title = FieldText(k.tip[0]), words = FieldText(k.tip[1]);
+  if (game_tips::Placeholder(words) || !game_tips::Matches(hud.mode_id, k.tip_attacker, title, k.tip[1])) {
+    const auto tip = game_tips::Fallback(hud.mode_id, k.tip_attacker, k.tip_number - 1, game_text::Find);
+    title = MenuText(tip.heading);
+    words = FieldText(tip.words);
+  } else if (game_tips::Placeholder(title)) {
+    title = MenuText("MAINMENU_MP");
+  }
   constexpr float right = look::kRight, w = look::kSide, pad = 14;
-  const std::string words = FieldText(k.tip[1]);
   const float tall = Stage::Font(false)->CalcTextSizeA(16 * s.scale, FLT_MAX, (w - 2 * pad - 4) * s.scale, words.c_str()).y / s.scale + 42, ty = 662 - tall;
   s.Box(right - w, ty, w, tall, plate);
   s.Box(right - w, ty, 4, tall, p.orange);
-  look::Fit(s, right - w + pad + 4, ty + 8, w - 2 * pad, Upper(FieldText(k.tip[0])), 14, p.orange);
+  look::Fit(s, right - w + pad + 4, ty + 8, w - 2 * pad, Upper(title), 14, p.orange);
   s.WriteWrapped(right - w + pad + 4, ty + 29, w - 2 * pad - 4, words, 16, p.white);
 }
 
@@ -1030,13 +1039,8 @@ void BigMap(const Pen& p, const Hud& hud, const UiBridge::Tactical& tac) {
   s.Box(x, y, 4, h, p.orange);
   const std::string name = hud.map_name[0] ? FieldText(hud.map_name) : std::string("MAP");
   const std::string_view mode(hud.mode_id);
-  std::string mode_name = mode == "squadrush"   ? FieldText("@MP_LOADING_GAME_MODE_SQGR")
-                          : mode == "goldrush"  ? FieldText("@MP_LOADING_GAME_MODE_GR")
-                          : mode == "tdm"       ? FieldText("@MP_LOADING_GAME_MODE_TDM")
-                          : mode == "conquest"  ? FieldText("@MP_LOADING_GAME_MODE_CQ")
-                          : mode == "onslaught" ? FieldText("@MAINMENU_COOP")
-                          : mode.empty()        ? std::string("CONQUEST")
-                                                : MenuText(mode);
+  const auto title = game_tips::Keys(mode).title;
+  const std::string mode_name = !title.empty() ? MenuText(title) : mode.empty() ? std::string("CONQUEST") : MenuText(mode);
   s.Write(x + 26, y + 15, "TACTICAL MAP", 13, p.orange);
   look::Fit(s, x + 26, y + 34, w - 280, Upper(name), 23, p.white);
   look::Fit(s, x + w - 256, y + 18, 230, Upper(mode_name), 15, p.orange, 'r');
@@ -1090,7 +1094,8 @@ void SmoothFades(Hud& hud, float dt) {
        [&] { std::memcpy(hud.notice, last.notice, sizeof(hud.notice)); });
   fade(revived, hud.revived[0] && hud.revived_fade > 0.02f, !Same(hud.revived, last.revived), hud.revived_fade,
        [&] { std::memcpy(hud.revived, last.revived, sizeof(hud.revived)); });
-  fade(order, hud.order && hud.order_fade > 0.02f, hud.order != last.order, hud.order_fade, [&] { hud.order = last.order; });
+  if (!hud.order) order = {};
+  else hud.order_fade = order.Step(hud.order_fade, dt) ? order.shown : 0;
   fade(mission, hud.mission[0] && hud.mission_fade > 0.02f, !Same(hud.mission, last.mission), hud.mission_fade, [&] {
     std::memcpy(hud.mission, last.mission, sizeof(hud.mission));
     hud.mission_done = last.mission_done;

@@ -107,6 +107,10 @@ static int request_begin(NavRequest *q)
     if(q->goal<0 && !isnan(q->target[1]))q->goal=nearest_node(g,q->target[0],NAN,q->target[2]);
     if(q->start<0 && q->mask && !q->longLegs && q->goal>=0 && !q->prefix){q->phase=3;return 1;}
     if(q->start<0 || q->goal<0){request_finish(q,0,q->start<0?"no start node":"no goal node");return 0;}
+    if(!q->prefix && !infantry_start_clear(g,q->ray,q->start,s[0],s[1],s[2])){
+        if(q->maxPts<2){request_finish(q,0,"obstructed start node");return 0;}
+        q->phase=3;return 1;  // resume the search for a reachable start within the tick budget
+    }
     float directDistance=hypotf(q->source[0]-q->target[0],q->source[2]-q->target[2]);
     // 1.6.8: 30 m (was 120): "clear, so drive straight" sent vehicles across the fields beside the road - in the 1.6.7
     // log the most common vehicle route was the vehicle and the flag, nothing between. Further out, A* finds the road.

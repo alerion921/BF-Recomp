@@ -252,6 +252,8 @@ struct UiBridge {
       char name[36], rank[48], rank_picture[96];
       float health;          // 0 to 1
       int8_t kit;            // as a mate's; -1: not known
+      uint8_t tip_number;    // one per multiplayer death, 0 for screens without tips
+      int8_t tip_attacker;   // -1 when the side isn't known yet
       char weapon[52], weapon_picture[96];
       char special[2][52], special_picture[2][96];
       char tip[2][600];      // its heading, its words

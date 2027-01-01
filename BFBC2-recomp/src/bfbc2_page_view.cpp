@@ -238,7 +238,8 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
     const bool spawn = Has(row.flags, 'p');
     look::Plate(s, x, y, w, height - 2, here && !spawn, list.focus, over);
     if (spawn && here) s.Box(x, y, 4, height - 2, c.orange);
-    const ImU32 color = spawn ? (Has(row.flags, 'q') ? (off ? s.Color(224, 120, 120) : s.Color(150, 214, 120))
+    const ImU32 color = Has(row.flags, 'r') ? (here && list.focus ? s.Color(98, 0, 0) : s.Color(255, 98, 98))
+                        : spawn ? (Has(row.flags, 'q') ? (off ? s.Color(224, 120, 120) : s.Color(150, 214, 120))
                                                        : (off ? c.grey : c.white))
                         : Has(row.flags, 'm') && !(here && list.focus)   ? c.note
                         : Has(row.flags, 'q') && !(here && list.focus) ? s.Color(150, 214, 120)

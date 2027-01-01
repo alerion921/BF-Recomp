@@ -67,6 +67,53 @@ static void CheckFenceRoute() {
   nav_free(grid);
 }
 
+static void CheckBlockedSpawn() {
+  // The spawn snaps across the wall into the row leading straight to
+  // the objective. Back up to the west cell and leave via the back row.
+  NavGrid* grid = nav_create("spawn", 0, 0, 9, 6, 3);
+  assert(grid);
+  constexpr int a = 0, b = NAV_LAYERS, goal = 2 * NAV_LAYERS, c = 3 * NAV_LAYERS, d = 4 * NAV_LAYERS;
+  for (int node : {a, b, goal, c, d}) grid->flags[node] = NAV_WALKABLE;
+  grid->edges[a] = 1 << 2;
+  grid->edges[b] = (1 << 2) | (1 << 0);
+  grid->edges[goal] = 1 << 4;
+  grid->edges[c] = (1 << 6) | (1 << 0);
+  grid->edges[d] = (1 << 6) | (1 << 4);
+  const auto wall = [](const float* from, const float* to, float*, float*) -> int {
+    if ((from[0] < 3.75f) == (to[0] < 3.75f)) return 0;
+    const float t = (3.75f - from[0]) / (to[0] - from[0]);
+    return from[2] + t * (to[2] - from[2]) < 3;
+  };
+  const float spawn[]{3.1f, 0, 1.5f};
+  for (bool sealed : {false, true}) {
+    if (sealed) grid->flags[a] = grid->flags[c] = 0;
+    for (int owner : {-1, 2}) {
+      nav_set_path_owner(owner);
+      float points[24];
+      int n = 0;
+      for (int i = 0; i < 100; ++i) {
+        n = nav_find_path(grid, wall, spawn[0], spawn[1], spawn[2], 7.5f, 0, 1.5f, points, 8);
+        if (!nav_last_deferred()) break;
+        nav_process_paths(2);
+      }
+      assert(!nav_last_deferred());
+      if (sealed) {
+        assert(n == 0);
+        continue;
+      }
+      assert(n > 0 && points[0] < spawn[0]);
+      const float* previous = spawn;
+      for (int i = 0; i < n; ++i) {
+        assert(nav_segment_clear(wall, previous, points + 3 * i));
+        previous = points + 3 * i;
+      }
+      assert(previous[0] == 7.5f && previous[2] == 1.5f);
+    }
+  }
+  nav_set_path_owner(-1);
+  nav_free(grid);
+}
+
 static void CheckCrossingWaypoints() {
   // Even with clear rays right now, smoothing must retain the actual
   // approach and landing of a crossing in the middle of a straight route.
@@ -135,6 +182,12 @@ static void CheckApproach() {
   assert(FollowApproach(nodes, 2, {-.6f, 0, .35f}, clear) == 2);
   assert(FollowApproach(nodes, 2, {-1.2f, 2, 0}, clear) == 2);
   assert(FollowApproach(nodes, 2, nodes[2].at, clear) == 3);
+  const Vec through{-1.2f, 0, .32f};
+  assert(FollowApproach(nodes, 2, through, clear) == 3);
+  assert(FollowApproach(nodes, 2, through, [](Vec, Vec) { return false; }) == 2);
+  assert(FollowApproach(nodes, 2, {-1.2f, 2, .32f}, clear) == 2);
+  nodes[2].jump = true;
+  assert(FollowApproach(nodes, 2, through, clear) == 2);
   nodes[1].climb = 0;
   assert(FollowApproach(nodes, 0, {}, clear) == 1);
   assert(FollowApproach(nodes, 1, nodes[1].at, clear) == 1);
@@ -157,6 +210,14 @@ static void CheckTraffic() {
   assert(open > 15 && CruiseSpeed(true, false, 0, 0, 0, 150) > 11);
   assert(CruiseSpeed(false, false, 0, 1.5f, 8, 150) < open / 2);
   assert(CruiseSpeed(false, true, 0, 0, 0, 150) < open);
+  assert(!ApproachesGoal(100, 3.1f - .65f, 9));
+  assert(!ApproachesGoal(10, 1.4f, 9));
+  assert(ApproachesGoal(100, 1.4f, 9));
+  assert(InPivotSweep(tank, car, -6, 0));
+  assert(!InPivotSweep(tank, car, -6, 6));
+  assert(TankExit(.2f, 1, [](float angle) { return angle < -3; }) < -3);
+  assert(TankExit(-2.4f, 1, [](float) { return true; }) == -2.4f);
+  assert(!TankExit(.2f, 1, [](float) { return false; }));
 }
 
 static void CheckDetour() {
@@ -200,12 +261,164 @@ static void CheckDetour() {
   assert(!route.connected && !route.path.empty() && route.path.back().z == 1.5f);
 }
 
+static void CheckRoomEscape() {
+  FootTrail shortLaps;
+  for (int i = 0; i < 5; ++i)
+    assert(shortLaps.Record({i % 2 ? 1.25f : 0.f, 0, 0}, i + 1) == (i == 4));
+  FootTrail trail;
+  double now = 0;
+  // Enter from the west, then pace between the two ends of the room.
+  for (int x : {-5, -4, -3, -2, -1, 0, 1, 0, -1, 0, 1, 0}) {
+    now += .25;
+    assert(!trail.Record({float(x), 0, 0}, now));
+  }
+  const Vec inside{-1, 0, 0}, outside{-4, 0, 0};
+  assert(trail.Record(inside, now + .25));
+  assert(!trail.Reenters(inside, outside));
+  assert(trail.Reenters(outside, {5, 0, 0}));
+  assert(!trail.Reenters({-4, 3, 0}, {5, 3, 0}));
+
+  const auto normal = [](Vec) { return 1.f; };
+  const auto noFallback = [](Vec) { return -std::numeric_limits<float>::infinity(); };
+  Detour route;
+  route.Begin(inside, {30, 0, 0});
+  route.trail = trail.WayOut();
+  while (!route.open.empty()) {
+    route.Advance([](Vec, Vec& p) { return p.z == 0; }, [](Vec) { return false; }, noFallback, normal, true);
+  }
+  // No through route yet: leave via the entrance, without replaying the
+  // laps or recording this retreat as a successful shortcut.
+  assert(!route.connected && !route.path.empty() && AtStep(route.path.back(), outside));
+  for (Vec p : route.path) assert(p.x <= inside.x);
+
+  // A newly blocked entrance invalidates the trail. Search the other way.
+  route.Begin(inside, {30, 0, 0});
+  route.trail = trail.WayOut();
+  const auto floor = [](Vec, Vec& p) { return p.x == -1 && p.z >= 0; };
+  while (!route.open.empty()) {
+    route.Advance(floor, [](Vec p) { return p.z >= 3; }, noFallback, normal, true);
+  }
+  assert(route.connected && !route.path.empty() && route.path.back().z == 3);
+  route.continuation = Vec{-1, 0, 7.9f};
+  size_t on = 0;
+  const auto clear = [](Vec, Vec) { return true; };
+  for (Vec p : route.path) {
+    const Vec* next = route.Next(p, on, clear);
+    assert(next && next->z > p.z);
+  }
+  assert(route.Next({-1, 0, 5}, on, clear) && !route.Next(*route.continuation, on, clear));
+  on = route.path.size() - 1;
+  const Vec past_exit{-1, 0, 3.4f};
+  assert(route.Next(past_exit, on, [](Vec, Vec) { return false; }) == &route.path.back());
+  assert(route.Next(past_exit, on, clear) == &*route.continuation);
+  route.path = {{-1, 0, 2.75f}, {-1, 0, 3}};
+  on = 0;
+  assert(route.Next({-1, 0, 3.1f}, on, clear) == &*route.continuation);
+  assert(route.Next({-1, 0, 7.6f}, on, clear) == &*route.continuation);
+  assert(!route.Next({-1, 0, 8.2f}, on, clear));
+  assert(route.Next({-1, 0, 7.6f}, on, [](Vec, Vec) { return false; }) == &*route.continuation);
+  assert(route.Next({-1, 0, 9.f}, on, clear) == &*route.continuation);
+  assert(!trail.Record(outside, now + 15));
+  assert(!trail.Reenters(outside, inside));
+}
+
+static void CheckWallEscape() {
+  // The only end of this wall is beyond the local flood. A return wall
+  // forces the soldier west first, away from the objective to the east.
+  float opening = 18;
+  const auto floor = [&](Vec, Vec& p) {
+    if (p.x > .5f && p.x < 1.8f && p.z < opening) return false;
+    return !(p.x > -3 && p.x <= .5f && p.z > 2 && p.z < 3);
+  };
+  const WallFace face{{1, 1.15f, 0}, {-1, 0, 0}};
+  const auto search = [&](Detour& route) {
+    const auto connect = [&](Vec p) {
+      assert(face.Across(p));
+      return p.x >= 2;
+    };
+    const auto normal = [](Vec) { return 1.f; };
+    while (!route.open.empty()) route.Advance(floor, connect, normal, normal);
+    assert(route.connected && !route.path.empty() && !route.expanded);
+    Vec from = route.origin;
+    for (Vec p : route.path) {
+      assert(floor(from, p) && std::hypot(p.x - from.x, p.z - from.z) <= .71f);
+      from = p;
+    }
+    assert(from.x >= 2 && from.z >= opening);
+  };
+  Detour first;
+  first.Begin({}, {6, 0, 0});
+  first.wall.emplace().face = face;
+  search(first);
+  assert(std::any_of(first.path.begin(), first.path.end(), [](Vec p) { return p.x <= -3; }));
+
+  // Another spawn, a different objective, but the same wall. Recheck
+  // the connector and the old route, then find a new exit if it closed.
+  const Vec spawn{-.75f, 0, 7};
+  const WallFace nearby{{1, 1.15f, 7}, {-1, 0, 0}};
+  for (bool closed : {false, true}) {
+    if (closed) opening = 21;
+    Detour next;
+    next.Begin(spawn, {10, 0, 4});
+    next.wall.emplace().face = nearby;
+    next.trail = nearby.Join(spawn, face, first.path);
+    assert(!next.trail.empty());
+    search(next);
+    assert((next.wall->turns > 0) == closed);
+  }
+  assert(nearby.Join(spawn, {face.hit, {1, 0, 0}}, first.path).empty());
+}
+
+static void CheckLongWall() {
+  // The exit comes out past a turn. Take the clear onward leg rather
+  // than returning to the doorway, but never skip a ladder's foot.
+  const std::vector<Vec> way{{0, 0, 0}, {0, 0, 3}, {2, 0, 3}, {6, 0, 3}};
+  const auto ahead = [](Vec p) { return p.x == 2; };
+  assert(Detour::Rejoin(way, 1, -1, ahead) == 2);
+  assert(!Detour::Rejoin(way, 1, 2, ahead));
+  assert(Detour::Rejoin(way, 1, 2, [](Vec) { return true; }) == 1);
+  assert(!Detour::Rejoin(way, 3, -1, ahead));
+
+  // A single lane leads along the wall, then turns beyond the first grid.
+  const auto floor = [](Vec, Vec& p) {
+    return (p.x == 0 && p.z >= 0 && p.z <= 16) || (p.z == 16 && p.x >= 0 && p.x <= 3);
+  };
+  const auto reached = [](Vec p) { return p.x == 3 && p.z == 16; };
+  const auto normal = [](Vec) { return 1.f; };
+  const auto along = [](Vec p) { return p.z; };
+  Detour route;
+  route.Begin({}, {3, 0, 0});
+  while (!route.open.empty()) route.Advance(floor, reached, along, normal);
+  assert(!route.connected && !route.path.empty());
+  const Vec corner = route.path.back();
+  const bool extended = route.Extend(corner);
+  assert(extended && route.DoublesBack(corner, {0, 0, -5}));
+  assert(!route.DoublesBack({0, 3, 5}, {0, 3, -5}));
+  while (!route.open.empty()) route.Advance(floor, reached, along, normal);
+  assert(route.connected && reached(route.path.back()) && !route.Extend(route.path.back()));
+
+  // The only opening in the jamb lies between coarse samples.
+  const auto doorway = [](Vec, Vec& p) {
+    return p.x >= 0 && p.x <= 2 && std::abs(p.z) <= .5f && (p.x != 1 || p.z == .25f);
+  };
+  const auto through = [](Vec p) { return p.x == 2; };
+  for (bool fine : {false, true}) {
+    route.Begin({}, {2, 0, 0}, fine);
+    while (!route.open.empty()) route.Advance(doorway, through, along, normal);
+    assert(route.connected == fine);
+  }
+}
+
 int main(int argc, char** argv) {
   CheckFenceRoute();
+  CheckBlockedSpawn();
   CheckCrossingWaypoints();
   CheckApproach();
   CheckTraffic();
   CheckDetour();
+  CheckRoomEscape();
+  CheckWallEscape();
+  CheckLongWall();
   Crossing c{{{0, 0, 0}, 0, 1, 3.6f}};
   assert(!c.Measure([](Vec&, float, float) { return false; }));
   assert(c.Measure([](Vec& p, float, float) {

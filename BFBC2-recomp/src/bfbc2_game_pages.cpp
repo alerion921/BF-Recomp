@@ -10,6 +10,8 @@
 
 #include <rex/logging/log_category.h>
 
+#include "bfbc2_game_hud.h"
+#include "bfbc2_game_tips.h"
 #include "bfbc2_game_ui.h"
 #include "bfbc2_host_kits.h"
 #include "bfbc2_kits.h"
@@ -865,12 +867,8 @@ struct Builder {
   std::string Mode() {
     std::string mode = Text(apt, apt.At(Game("mapInfo"), 0), 1);
     if (place.level_page == "loading") mode = apt.String(Game("gameModeID"));  // there it is the map's description
-    return mode == "squadrush"   ? "@MP_LOADING_GAME_MODE_SQGR"
-           : mode == "goldrush"  ? "@MP_LOADING_GAME_MODE_GR"
-           : mode == "tdm"       ? "@MP_LOADING_GAME_MODE_TDM"
-           : mode == "conquest"  ? "@MP_LOADING_GAME_MODE_CQ"
-           : mode == "onslaught" ? "@MAINMENU_COOP"
-                                 : "@MAINMENU_MP";
+    const auto title = game_tips::Keys(mode).title;
+    return title.empty() ? "@MAINMENU_MP" : Key(title);
   }
 
   void Members(int id, uint32_t squad, std::string_view title, int selected, bool focus) {
@@ -965,7 +963,7 @@ struct Builder {
 
   static std::string Count(int value) { return value < 0 ? "-" : std::to_string(value); }
 
-  void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus) {
+  void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus, const hud::ScoreLives& lives) {
     const bool hosted = Hosted();
     out.List(id, title, focus, 1, {"#:0.14:r", "@PC_NAME::", "K:0.17:r", "D:0.17:r", "A:0.17:r", "@PC_SCORE:0.36:r"});
     NavList& rows = Nav_(size_t(id));
@@ -980,6 +978,7 @@ struct Builder {
       else if (Value(apt, row, 6) == 1) flags += 'q';
       const std::string at = std::to_string(i + 1);
       const std::string name = ScoreName(apt, row, hosted && local);
+      if (lives.Dead(name, id ? 3 - lives.own_team : lives.own_team, local)) flags += 'r';
       const std::string rank_cell = RankedName(name, row, 3);
       if (!local) nav.players += name + '\n';
       const auto stats = progression::CombatOf(Text(apt, row, 0), false);
@@ -1010,6 +1009,7 @@ struct Builder {
     else Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
     if (!round) MatchStatus();
     if (!round && pointer) out.Line({"social"});
+    const auto lives = round ? hud::ScoreLives{} : hud::CurrentLives();
     if (mode == "tdm") {
       const uint32_t squads = Game("eorSquads"), players = Game("eorSquadPlayers");
       for (int i = apt.Length(squads) - 1, id = 0; i >= 0 && id < 4; --i, ++id) {
@@ -1023,7 +1023,8 @@ struct Builder {
           if (int(Value(apt, player, 3)) == number) {
             const std::string name = Text(apt, player, 0);
             const auto stats = progression::CombatOf(name, round);
-            out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "",
+            const bool dead = !round && lives.Dead(name, number >> 8);
+            out.Row(p, dead ? "r" : Value(apt, squad, 1) == 2 ? "q" : "",
                     {RankedName(name, player, 4), Count(stats.kills), Count(stats.deaths), Count(stats.assists), Text(apt, player, 1)});
           }
         }
@@ -1040,10 +1041,10 @@ struct Builder {
     const bool rush = mode == "goldrush" || mode == "squadrush", attack = apt.Number(Game("isAttacker"), 0) == 1;
     nav.focus = right ? 1 : 0;
     Team(0, Game("friendlyTeamScores"), friends, rush ? attack ? "@MP_LOADING_TEAM_GR_1" : "@MP_LOADING_TEAM_GR_2" : "@PC_YOUR_TEAM",
-         pointer && !right);
+         pointer && !right, lives);
     if (mode != "onslaught") {
       Team(1, Game("enemyTeamScores"), enemies, rush ? attack ? "@MP_LOADING_TEAM_GR_2" : "@MP_LOADING_TEAM_GR_1" : "@PC_ENEMY_TEAM",
-           pointer && right);
+           pointer && right, lives);
     }
   }
 
@@ -1811,20 +1812,20 @@ void TeamKeys(Apt& apt, bool loading, std::string& team, std::string& objective)
   if (mode == "goldrush" || mode == "squadrush") {
     const bool attack = apt.Number(apt.Member(game, loading ? "loadIsAttacker" : "isAttacker"), 0) == 1;
     team = attack ? "MP_LOADING_TEAM_GR_1" : "MP_LOADING_TEAM_GR_2";
-    objective = attack ? "MP_LOADING_OBJECTIVE_GR_1" : "MP_LOADING_OBJECTIVE_GR_2";
+    objective = game_tips::Objective(mode, attack);
   } else if (mode == "tdm") {
     const double number = loading ? apt.Number(apt.At(faction, 2), 1) : apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 1);
     team = "MP_LOADING_TEAM_TDM_" + Whole(number - 1);
-    objective = "MP_LOADING_OBJECTIVE_TDM";
+    objective = game_tips::Objective(mode, -1);
   } else if (mode == "onslaught") {
     team = "MP_LOADING_OBJECTIVE_HEADER";
-    objective = "MP_LOADING_OBJECTIVE_COOP";
+    objective = game_tips::Objective(mode, -1);
   } else {
     const int side = int(apt.Number(apt.At(faction, 0), 1));
     const bool vietnam = apt.String(apt.Member(game, "mod")) == "VIETNAM";
     team = side == 2 ? vietnam ? "MP_LOADING_TEAM_NAM_CQ_2" : "MP_LOADING_TEAM_CQ_2"
            : side == 3 ? "MP_LOADING_TEAM_CQ_3" : "MP_LOADING_TEAM_CQ_1";
-    objective = "MP_LOADING_OBJECTIVE_CQ";
+    objective = game_tips::Objective("conquest", -1);
   }
 }
 
