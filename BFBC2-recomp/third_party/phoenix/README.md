@@ -39,8 +39,18 @@ not shared road closures.
 In hosted matches, infantry and drivers have separate search workspaces but share the tick budget. When
 both queues are busy they alternate even if a search needs several ticks. While queued, infantry can
 continue along checked stretches or step through a narrow opening and drivers can follow a clear lane.
-Once the search starts, its starting point stays fixed. Ground vehicles plan toward a nearby drivable
-point and check their final approach locally.
+Once the search starts, its starting point stays fixed. Ground vehicles request their road route while
+boarding or on departure, before steering at a distant objective. A stopped driver can start along a
+checked, proven road while queued. Waiting for the planner alone never triggers a turnaround.
+If a fence separates a vehicle from its nearest road cell, the planner tries another reachable join.
+It probes alternate edges at reported blockages and checks the full hull width along each output leg.
+Drivers plan toward a nearby drivable point and check their final approach locally.
+
+Road preferences come from the terrain survey and recorded passages, not the minimap image. Repeated
+passes can identify narrow streets even when the whole street borders buildings. Drivers keep the
+approach to a sharp bend, braking for obstacles beyond the turn without marking the street closed.
+Tanks can pivot onto the next leg and cars can back up to make the turn without losing the route.
+The bounded `road route` and `course` logs show planner results, waypoints, positions and driver inputs.
 
 If a spawn's nearest walking-map node is across a wall, infantry try a reachable starting node instead. At a
 blocking wall they trace both directions within the local search budget. After 0.4 seconds of searching they
@@ -67,8 +77,9 @@ when clear, and replan around reported obstructions. Drivers leave steering room
 If a driver trying to travel hasn't moved four metres in four seconds, it checks for a way out at low speed.
 Changing routes or queue leaders doesn't restart the timer. Drivers try a checked local lane, a wider pass,
 a tank turn or a reverse manoeuvre. Boarding, holding a point and waiting for a new objective do not count.
-For tanks, rocking a few metres back and forth no longer clears a stall. After repeated turns in the same
-area they check longer lanes toward the objective before reversing, including straight and shallow exits.
+For cars and tanks, rocking a few metres back and forth doesn't clear a stall. Drivers must move
+12 metres from the original blockage, and a reverse manoeuvre alone doesn't count. After repeated turns
+in the same area tanks check longer lanes toward the objective before reversing, including straight and shallow exits.
 They recheck clearance during the 12-metre pull-out, then exclude the old position from their own next
 route. A failed exit steers the next search away from that heading.
 With destruction enabled they may try a slow push through a thin, bullet-permeable panel after checking

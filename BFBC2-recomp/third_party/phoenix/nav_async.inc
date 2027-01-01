@@ -17,7 +17,7 @@ typedef struct NavRequest {
     int longLegs, state, phase, maxPts, start, goal, closed, popped;
     int rescueAttempts, rescueCursor, prefix, n, partial, routeRestarts, bestNode;
     float bestDistance;
-    int scanNode,scanDirection,scanPhysics;
+    int scanNode,scanDirection,scanBlock;
     int *nodes, len, anchor, next, trial;
     float *ncost;   // 1.6.9: the search's cost at each route node (vehicle string pulling compares against it)
     double lastUsed;
@@ -66,15 +66,15 @@ static int request_edge_blocked(const NavRequest *q,int from,int to)
         ((blocks[k].from==from && blocks[k].to==to) || (blocks[k].from==to && blocks[k].to==from)))return 1;
     return 0;
 }
-static int request_near_block(const NavRequest *q,int node)
+// Probe alternate edges at the actual obstruction. Checking every neighbour
+// within 20 m of it cost thousands of hull rays before the next driver got a
+// turn. Output still checks the full width of every leg, including adjacent nodes.
+static int request_at_block(const NavRequest *q,int node)
 {
     if(!q->mask || g_activeRequest<0 || !g_vehicleEdgeNext[g_activeRequest])return 0;
-    float p[3];node_pos(q->grid,node,p);
     VehicleEdgeBlock *blocks=g_vehicleEdges[g_activeRequest];
-    for(int k=0;k<32;k++)if(blocks[k].serial==q->serial && blocks[k].until>q->lastUsed){
-        float b[3];node_pos(q->grid,blocks[k].to,b);
-        if(fabsf(p[1]-b[1])<4 && hypotf(p[0]-b[0],p[2]-b[2])<20)return 1;
-    }
+    for(int k=0;k<32;k++)if(blocks[k].serial==q->serial && blocks[k].until>q->lastUsed &&
+        (blocks[k].from==node || blocks[k].to==node))return 1;
     return 0;
 }
 static void request_block_edge(NavRequest *q,int from,int to)
@@ -268,16 +268,17 @@ static void request_advance(NavRequest *q,double deadline)
             }
         }
         if((q->popped&255)==0 && now_ms()-q->startedAt>8000){if(request_partial_best(q))break;request_finish(q,0,"A* time limit");return;}
-        q->scanNode=cur;q->scanDirection=0;q->scanPhysics=q->ray && request_near_block(q,cur);
+        q->scanNode=cur;q->scanDirection=0;q->scanBlock=request_at_block(q,cur);
         }
         for(int d=q->scanDirection;d<8;d++){
-            if(q->scanPhysics && now_ms()>=deadline){q->scanDirection=d;return;}
+            if(q->scanBlock && now_ms()>=deadline){q->scanDirection=d;return;}
             q->scanDirection=d+1;
             int nb=step_node(g,cur,d);
-            if(nb<0 || s->stamp[nb]==s->generation+1 || (q->mask && (!q->mask[nb] || request_edge_blocked(q,cur,nb))))continue;
+            if(nb<0 || s->stamp[nb]==s->generation+1 || (q->mask && !q->mask[nb]))continue;
+            if(q->scanBlock && request_edge_blocked(q,cur,nb))continue;
             if(q->mask && nav_link_bad(g,cur,nb,d))continue;   // 1.6.6: a kerb, a divider, a step (vehicle scan)
             if(q->mask && g_vehicleAvoid[3]>0){float p[3];node_pos(g,nb,p);if(vehicle_avoids_point(p[0],p[1],p[2]))continue;}
-            if(q->scanPhysics){
+            if(q->scanBlock && q->ray){
                 float from[3],to[3];node_pos(g,cur,from);node_pos(g,nb,to);
                 if(!nav_segment_clear(q->ray,from,to)){request_block_edge(q,cur,nb);continue;}
             }
@@ -304,9 +305,11 @@ static void request_advance(NavRequest *q,double deadline)
         for(int k=0;k<g_linkCount && !q->mask;k++)if(g_links[k].g==g && g_links[k].from==cur)
             request_relax(s,g,cur,g_links[k].to,s->cost[cur]+g_links[k].cost,gx,gz,hw);
     }
-    if(q->phase==1 && !s->heapN && q->scanNode<0){
+    // Don't throw away a usable stretch of road just because the spawn
+    // component is small. Rescue is for starts without a useful way out.
+    if(q->phase==1 && !s->heapN && q->scanNode<0 && !request_partial_best(q)){
         if(q->closed<64 && !q->longLegs && q->rescueAttempts<3 && q->maxPts>1){q->phase=3;return;}
-        if(!request_partial_best(q)){request_finish(q,0,"A* exhausted");return;}
+        request_finish(q,0,"A* exhausted");return;
     }
     while(q->phase==2 && q->anchor<q->len-1 && q->n<q->maxPts){
         if(now_ms()>=deadline)return;
@@ -346,12 +349,18 @@ static void request_advance(NavRequest *q,double deadline)
             float to[3];node_pos(g,q->nodes[q->next],to);
             // DriveRay excludes the requesting hull, not every obstacle near it.
             if(!nav_segment_clear(q->ray,q->fromPos,to)){
+                // The nearest road cell can be across the spawn fence. A
+                // self-edge block cannot fix the join from the actual hull.
+                if(q->anchor<0 && !q->prefix && !q->longLegs && q->maxPts>1){
+                    nav_release(q->nodes);q->nodes=NULL;nav_release(q->ncost);q->ncost=NULL;
+                    q->closed=0;q->phase=3;return;
+                }
                 int from=q->anchor>=0?q->nodes[q->anchor]:q->start;
                 request_block_edge(q,from,q->nodes[q->next]);
                 // Do not discard clear waypoints because a distant corner is
                 // blocked. Drive that validated prefix, then resume planning.
                 float progress=hypotf(q->fromPos[0]-q->source[0],q->fromPos[2]-q->source[2]);
-                if(q->n && progress>4){q->partial=1;request_finish(q,1,"ok (clear prefix before obstacle)");return;}
+                if(q->n && progress>6){q->partial=1;request_finish(q,1,"ok (clear prefix before obstacle)");return;}
                 if(q->anchor>=0 && q->routeRestarts++<4){
                     nav_release(q->nodes);q->nodes=NULL;nav_release(q->ncost);q->ncost=NULL;q->n=0;
                     request_begin(q);return;

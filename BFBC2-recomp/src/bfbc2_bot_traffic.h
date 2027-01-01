@@ -17,17 +17,27 @@ inline Hull Footprint(bool tank) {
   return tank ? Hull{3.8f, 1.85f} : Hull{2.6f, 1.2f};
 }
 
-inline constexpr float kTankRun = 12.f;
+inline constexpr float kDriveExit = 12.f;
 
-// A tank can reverse and pull forward more than four metres without
-// leaving the same obstacle. Keep the original stall until it clears it.
+inline unsigned char DriveClass(unsigned char surveyed, int score) {
+  if (!surveyed) return 0;
+  if (score <= -3) return 5;
+  if (score >= 5) return 6;
+  // Bot samples cap at three. A narrow exit may be entirely edge cells
+  // (classes 3/4), even after several drivers have passed through it.
+  if (score >= 3) return surveyed <= 2 ? 7 : 1;
+  return surveyed;
+}
+
+// A short reverse and pull-out can cross the normal progress threshold
+// in both directions without ever getting past the same obstacle.
 struct DriveProgress {
   Vec anchor;
   double since = -1, retry_at = 0;
   int attempts = 0;
 
-  bool Track(Vec at, double now, bool tank = false) {
-    const float distance = tank && attempts ? kTankRun : 4.f;
+  bool Track(Vec at, double now) {
+    const float distance = attempts ? kDriveExit : 4.f;
     if (since >= 0 && std::hypot(at.x - anchor.x, at.z - anchor.z) < distance) return false;
     const bool recovered = attempts != 0;
     anchor = at;
@@ -37,8 +47,10 @@ struct DriveProgress {
     return recovered;
   }
 
-  bool Due(double now, float speed) const {
-    return since >= 0 && now >= retry_at && speed < 1.f;
+  bool Due(double now, float speed, bool pending = false, bool yielding = false) const {
+    // A queued or running route isn't a failed drive. Only a real traffic
+    // conflict can require backing up while the planner owns the start.
+    return since >= 0 && now >= retry_at && speed < 1.f && (!pending || yielding);
   }
 
   void Retry(Vec at, double now) {
@@ -47,6 +59,26 @@ struct DriveProgress {
     retry_at = now + 4;
   }
 };
+
+// At a right angle the whole incoming street projects onto the start of
+// the outgoing one. Don't discard the corner until we actually reach it.
+inline bool ReachedBend(Vec from, Vec at, Vec bend, Vec next) {
+  const float dx = at.x - bend.x, dz = at.z - bend.z;
+  const float ix = bend.x - from.x, iz = bend.z - from.z;
+  const float ox = next.x - bend.x, oz = next.z - bend.z;
+  const float in = std::hypot(ix, iz), out = std::hypot(ox, oz);
+  const bool sharp = ix * ox + iz * oz < .8f * in * out;
+  const float radius = sharp ? std::clamp(in * .5f, 1.f, 2.5f) : 5.f;
+  if (std::hypot(dx, dz) <= radius) return true;
+  return out > 0 && dx * ix + dz * iz >= -radius * in && dx * ox + dz * oz > 0 &&
+         std::abs(dx * oz - dz * ox) <= radius * out;
+}
+
+// The bumper sweep looks straight ahead, including past the next turn.
+// Keep braking for a wall there, but don't mark the planned street blocked.
+inline bool TurningAway(float turn, float corner, float toBend, float gap) {
+  return std::abs(turn) >= .35f || (corner >= .35f && toBend <= gap + 2.5f);
+}
 
 // A clear lane alone is not a route. In particular, steering toward a
 // clamped angle with the objective behind us can keep selecting straight ahead.
