@@ -386,6 +386,8 @@ void OptionsScreen::BuildGameplay() {
   Toggle("skip_splash", "Skip the intro", "The main menu comes at once and the game loads behind it.", Save::kNative);
   Toggle("psrestored", "PS Restored", "Signs in to their servers for online games. Off: only matches of your own and of other players here.",
          Save::kNative);
+  Toggle("discord_rich_presence", "Discord Rich Presence",
+         "Show your activity, mode, map and elapsed time on Discord. Requires the Discord desktop app.");
 }
 
 void OptionsScreen::BuildSound() {

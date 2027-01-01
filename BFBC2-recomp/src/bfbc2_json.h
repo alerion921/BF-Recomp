@@ -9,6 +9,15 @@
 
 namespace bfbc2 {
 
+inline std::string JsonQuote(std::string_view text) {
+  std::string out = "\"";
+  for (char c : text) {
+    if (c == '"' || c == '\\') out += '\\';
+    if (static_cast<unsigned char>(c) >= 0x20) out += c;
+  }
+  return out + "\"";
+}
+
 // Just enough JSON for one answer, and the way in which the site's page writes the same data for its scripts: names without
 // quotes, !0 and !1 for true and false, $R[12]= before each value.
 struct Json {

@@ -408,6 +408,9 @@ bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
   DrawStart(io);
   if (view_.visible()) view_.Draw(io, true);
   DrawScreen(io);
+#ifdef _WIN32
+  presence_.Update(online_, ImGui::GetTime());
+#endif
   // Exclusive dialogs block game input, so the requested pointer mode
   // alone cannot distinguish them from free-pointer gameplay.
   if (auto* input = REX_INPUT(); input && ui_.IsFocused()) {
