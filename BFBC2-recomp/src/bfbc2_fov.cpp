@@ -70,7 +70,10 @@ double Bfbc2SmoothFov(int slot, double value) {
 void Bfbc2CameraFov(PPCRegister& degrees) {
   double value = degrees.f64;
   bfbc2::g_aim_motion.game_fov.store(value, std::memory_order_relaxed);
-  const double extra = bfbc2::ReadSetting<double>(
+  // Widening a modeled viewport exposes the world outside its frame.
+  // Use the live camera value (including optical zoom) for those seats.
+  const bool enclosed = bfbc2::g_aim_motion.enclosed_sight.load(std::memory_order_relaxed);
+  const double extra = enclosed ? 0.0 : bfbc2::ReadSetting<double>(
       bfbc2::g_aim_motion.mounted.load(std::memory_order_relaxed) ? "bfbc2.bfbc2_vehicle_fov" : "bfbc2.bfbc2_fov", 0.0);
   // The offset that the game adds is its zoom (55 and about -40 for a rifle's scope), so the setting counts in full for
   // the plain view only and less the further it is zoomed in, down to nothing: a scope shows what it does on the console.

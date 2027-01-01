@@ -30,7 +30,4 @@ extern std::atomic<int> g_place;
 // How many seats the vehicle he is in shows (its list has more for some); 0: not known.
 extern std::atomic<int> g_seats;
 
-// The menus read the keys themselves: the keyboard is kept off the pad (bfbc2_vehicle_input.cpp).
-void SetMenuKeys(bool on);
-
 }  // namespace bfbc2

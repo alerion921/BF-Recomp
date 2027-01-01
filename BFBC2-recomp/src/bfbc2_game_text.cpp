@@ -75,7 +75,7 @@ void Rename() {
       {"XBOX LIVE", "PS RESTORED"},           {"Xbox LIVE", "PS Restored"},
       {"EA ACCOUNT", "PS RESTORED ACCOUNT"},  {"EA Account", "PS Restored account"},
       {"EA account", "PS Restored account"},  {"XBOX 360 CONSOLE", "PC"},
-      {"XBOX 360 CONTROLLER", "CONTROLLER"},  {"XBOX 360 MEMORY UNIT", "DRIVE"},
+      {"XBOX 360 CONTROLLER", "KEYBOARD AND MOUSE"},  {"XBOX 360 MEMORY UNIT", "DRIVE"},
       {"XBOX 360 GUIDE", "MENU"}};
   for (auto& [key, text] : g_texts) {
     for (const auto& [from, to] : kNew) {

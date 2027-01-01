@@ -56,6 +56,12 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 
 // What the menus' drawing asks of the game's side, which is not here: a letter of Windows' and no texts of the game's.
 namespace bfbc2 {
+// Setup also runs on a fresh machine with no installed game or profile.
+std::string menukeys::BindingText(Id id) { return kActions[id].keys; }
+std::string menukeys::Label(Id id) {
+  const auto text = BindingText(id);
+  return Upper(text.substr(0, text.find(',')));
+}
 UiBridge& GetUiBridge() {
   static UiBridge bridge;
   return bridge;
@@ -673,7 +679,7 @@ class FilesPage {
         Words(s, kLeft, 320, kRight - kLeft, 60, dlc ? "No additional DLC installed." :
               maps ? "No extra maps in enabled packs." : "No extra weapons in enabled packs.", muted);
       }
-      if (form_.Button("back", kLeft, 616, 190, "Back", false, 'c', 46) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      if (form_.Button("back", kLeft, 616, 190, "Back", false, 'c', 46) || menukeys::Pressed(menukeys::Back)) {
         view_ = View::Home;
         nextFocus = dlc ? "showDlc" : maps ? "showMaps" : "showWeapons";
       }

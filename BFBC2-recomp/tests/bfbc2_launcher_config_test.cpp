@@ -93,6 +93,7 @@ int main() {
   CHECK(!bfbc2::ValidateLauncherLaunchOptions(launch_options, error));
   {
     std::ofstream config(config_path);
+    config << "input_backend = \"xinput\"\n";
     config << "unrelated_setting = \"preserve-me\"\n";
   }
 
@@ -109,7 +110,6 @@ int main() {
   settings.fullscreen = false;
   settings.monitor = 2;
   settings.vsync = true;
-  settings.input_backend = "sdl";
   settings.audio_device_sample_frames = 1024;
   settings.mnk_mode = true;
   settings.mnk_capture_mouse = true;
@@ -146,7 +146,7 @@ int main() {
   CHECK(!loaded.fullscreen);
   CHECK(loaded.monitor == 2);
   CHECK(loaded.vsync);
-  CHECK(loaded.input_backend == "sdl");
+  CHECK(!parsed.contains("input_backend"));
   CHECK(loaded.audio_device_sample_frames == 1024);
   CHECK(loaded.mnk_mode);
   CHECK(loaded.mnk_capture_mouse);

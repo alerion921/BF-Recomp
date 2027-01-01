@@ -11,12 +11,11 @@
 //
 // Bfbc2InputNode, at the two places the second loop has a concept's input (r3, the concept r26), keeps the
 // seat's layout. Bfbc2VehicleInput, at the loop's end (mapper r27, state r28), writes the keyboard and mouse in
-// any seat that is not on foot (on foot the controls stay as they are: the keys as a pad, the mouse through the
-// soldier's aim, bfbc2_mouse_look.cpp):
+// the local action state. Only the layout comes from the original mapper in vehicles.
 //   - by the concept and the pad input this seat reads it from: W and S throttle and brake/reverse a land
 //     vehicle and climb and descend a helicopter (its throttle is a stick), A and D steer and yaw;
 //   - turrets and mounted guns turn by as many degrees as the mouse says, as the soldier's aim does, as fast as the
-//     vehicle can (Turret below). Flight retains the spring stick response.
+//     vehicle can (Turret below). Flight uses this tick's mouse counts for pitch and roll.
 //   - the buttons from the Vehicle keys (bfbc2_vkey_*, F1 > Controls), each written where the seat has it;
 //   - 1 to 5 are the seats, as the HUD lists them. The game has no "seat N" action: Change seat is pressed until
 //     the player sits there (ReadSeat), and which free seat comes next is its own.
@@ -27,7 +26,7 @@
 // Where the soldier's layout is there and nothing aims (a place in the story where he can only look about), the mouse
 // is written as its right stick and the keys stay the pad's.
 //
-// On foot (bfbc2.bfbc2_native_keys) the keys of the PC layout (the keybind_* rows, F1 > Controls) are written the
+// On foot the keys of the PC layout (the keybind_* rows, F1 > Controls) are written the
 // same way: each concept gets the keys of the pad input the game's on-foot layout reads it from (Space jumps
 // because the layout jumps on the pad's A), so the bindings and the HUD's key prompts stay one; the movement keys
 // give exactly +1 or -1 (no stick curve or dead zone), the wheel's notches press their action for a tick. Where the
@@ -35,12 +34,6 @@
 // has a key of its own (bfbc2_fkey_*). A number is the weapon that comes to the hands, whatever is in them
 // (ChooseWeapon below).
 //
-// While the player is in the world with these (alive on foot, the soldier's aim running, or in a vehicle seat),
-// the keyboard and mouse stop feeding the SDK's pad (IInputSystem::SetKeyboardPadFeed, our SDK patch
-// rexglue-v015-keyboard-pad-feed.patch), so a key presses only its own actions; a controller's pad stays and adds
-// to them (the stronger value, any press). Out of the world (dead, the spawn and loading screens, the main menu:
-// no mapping for a quarter of a second) and while the game's own pause menu is open (its key pressed, until it is
-// pressed again, a movement key is held or fire is pressed), the keyboard is the pad again, as before.
 #include "bfbc2_recomp_init.h"
 
 #include <algorithm>
@@ -53,7 +46,6 @@
 #include <format>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -191,7 +183,7 @@ struct PersonalControls {
 // sub_832CD500 its momentum first loses a share (kept, or kept_less when the input asks for less than there is, or for
 // the other way), then the input's force adds to it (sub_82C68E60). A stick held over needs half a second to bring a
 // turret to its speed, and it runs on after. The mouse does not want that: Turn asks for the force that gives the speed
-// that the mouse has now, as far as the vehicle has it, and remembers what is still to turn.
+// that the mouse has now, allowing for the momentum it will have to brake on release.
 struct Turret {
   double force = 0;  // of the whole input
   double kept = 0, kept_less = 0, limit = 0, inertia = 0, mass = 0;
@@ -199,31 +191,36 @@ struct Turret {
   bool known = false;
 };
 struct Turning {
-  double momentum = 0, left = 0;  // left: radians the mouse has asked for and the turret has not turned yet
+  double momentum = 0;
 };
 
-// The input (-1 to 1, at most most) with which the turret follows the mouse by angle radians in a step of dt seconds.
+// Request the angle for this tick only. Never queue unachievable mouse
+// displacement: a fast sweep must not swallow the next fine correction.
 double Turn(const Turret& t, Turning& now, double angle, double most, double dt) {
-  const double strongest = t.linear ? most : most * most, step = t.force * dt;
-  if (angle * now.left < 0) now.left = 0;  // the other way at once
-  now.left += angle;
-  const double top = std::min(t.limit, step * strongest / (1 - t.kept)) / t.inertia;
-  now.left = std::clamp(now.left, -0.2 * top, 0.2 * top);
-  if (angle == 0 && std::abs(now.left) < 2e-5 && std::abs(now.momentum) * dt < 2e-5 * t.inertia) {
+  if (!t.known) {
+    // Until this axis reports its dynamics, use a linear 90 deg/s mapping.
     now = {};
-    return 0;
+    return std::clamp(angle / (dt * 1.5707963267948966), -1.0, 1.0);
   }
-  const double wanted = now.left * t.inertia / dt, m = now.momentum;
+  const double strongest = t.linear ? most : most * most, step = t.force * dt;
+  const double m = now.momentum;
+  if (angle == 0 && m == 0) return 0;
   const auto stronger = [&](double u) { return u * m > 0 && t.force * std::abs(u) >= std::abs(m); };
-  const auto ask = [&](double kept) { return std::clamp((wanted - 1.5 * kept * m) / step, -strongest, strongest); };
-  double u = ask(t.kept), kept = t.kept;
+  // The game integrates the average of damped and final momentum. Reserve
+  // half a damped step for braking, crediting the previous step's reserve.
+  // With no counts this asks for exactly enough opposing force to stop.
+  const auto ask = [&](double kept) {
+    const double target = (2 * angle * t.inertia / dt + (t.kept_less - kept) * m) / (1 + t.kept_less);
+    return std::clamp((std::clamp(target, -t.limit, t.limit) - kept * m) / step, -strongest, strongest);
+  };
+  double kept = t.kept, u = ask(kept);
   if (m != 0 && !stronger(u)) {
     kept = t.kept_less;
     u = ask(kept);
     if (stronger(u)) u = std::copysign(0.999 * std::abs(m) / t.force, m);
   }
   now.momentum = std::clamp(kept * m + step * u, -t.limit, t.limit);
-  now.left -= dt * 0.5 * (kept * m + now.momentum) / t.inertia;
+  if (std::abs(now.momentum) < 1e-10 * t.inertia) now.momentum = 0;
   return t.linear ? u : std::copysign(std::sqrt(std::abs(u)), u);
 }
 
@@ -280,10 +277,8 @@ struct State {
   std::array<std::string, aActionCount> text{};
   std::array<std::vector<rex::InputSource>, aActionCount> sources{};
   std::array<bool, aActionCount> was_held{};
-  double stick_x = 0, stick_y = 0;
   uint32_t aim_vehicle = 0;
   int aim_seat = -1;
-  double quiet_x = 0, quiet_y = 0;
   Turning turn_x, turn_y;
   Clock::time_point last{};
   uint32_t aim_updates = 0;
@@ -313,12 +308,7 @@ struct State {
   // Give consecutive wheel detents separate rising edges.
   int wheel_up = 0, wheel_down = 0;
   int pending_wheel = 0;
-  // The keyboard feeds the pad (SDK) unless the player is in the world; the game's pause menu has it back.
-  std::atomic<bool> feed{true};
-  bool menu = false, menu_key_was = false;
-  Clock::time_point menu_release{};  // the pad keeps the keyboard until then (the menu's own close)
-  double move_held = 0;
-  std::atomic<int64_t> last_native{0};  // steady clock ticks of the last tick written natively
+  bool menu_key_was = false;
 };
 State g;
 
@@ -564,6 +554,12 @@ uint32_t ChooseWeapon(rex::hid::IInputSystem& in, const Hands& hands, bool launc
   const bool under = g.ask == kUnder, there = hands.place == g.ask || (under && hands.place == kUnder2);
   const bool has = hands.has[size_t(g.ask)] || (under && hands.has[kUnder2]);
   if (there || !has || now - g.ask_at > std::chrono::milliseconds(2500)) {
+    if (g.ask > kSidearm && !there) {
+      static unsigned reports = 0;
+      if (reports++ < 16)
+        REXLOG_INFO("[NativeInput] gadget slot {} {} (held {}, presses {}, cooldown {:.2f})",
+                    g.ask, has ? "timed out" : "absent from kit", hands.place, g.ask_presses, hands.cooldown);
+    }
     g.ask = -1;
     return kConcepts;
   }
@@ -593,39 +589,6 @@ bool RowHeld(rex::hid::IInputSystem& in, const char* row) {
     if (auto parsed = rex::ParseInputSource(key)) sources.push_back(*parsed);
   }
   return std::ranges::any_of(sources, [&](const auto& s) { return SourceHeld(in, s); });
-}
-
-// The keyboard feeds the pad where neither the seat nor one of the game's menus (bfbc2_game_ui.cpp) reads it itself.
-std::atomic<bool> g_menu_keys{false}, g_feed_applied{true};
-
-void ApplyFeed(rex::hid::IInputSystem& in) {
-  const bool on = g.feed.load() && !g_menu_keys.load();
-  if (g_feed_applied.exchange(on) != on) in.SetKeyboardPadFeed(on);
-}
-
-void SetFeed(rex::hid::IInputSystem& in, bool on) {
-  if (g.feed.exchange(on) != on) ApplyFeed(in);
-}
-
-// The keyboard back to the pad when no mapping has been written natively for a quarter of a second.
-void StartWatchdog() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    static std::jthread watchdog([](const std::stop_token& stop) {
-      while (!stop.stop_requested()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        const int64_t last = g.last_native.load(std::memory_order_acquire);
-        if (!last) continue;
-        if (Clock::now().time_since_epoch().count() - last > std::chrono::duration_cast<Clock::duration>(
-                                                                 std::chrono::milliseconds(250)).count()) {
-          g.last_native.store(0, std::memory_order_release);
-          if (!g.feed.exchange(true)) {
-            if (auto* in = REX_INPUT()) ApplyFeed(*in);
-          }
-        }
-      }
-    });
-  });
 }
 
 // What the seat is, from the pad inputs its layout reads; kUnknown (nothing is changed) when it is none of these.
@@ -884,11 +847,6 @@ void bfbc2::WatchKeys() {
   if (auto* in = REX_INPUT()) LookAtKeys(*in);
 }
 
-void bfbc2::SetMenuKeys(bool on) {
-  if (g_menu_keys.exchange(on) == on) return;
-  if (auto* in = REX_INPUT()) ApplyFeed(*in);
-}
-
 // The mapping is done: r27 the mapper, r28 the state the game keeps and sends.
 void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   struct Reset {
@@ -898,27 +856,13 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   auto* in = REX_INPUT();
   const uint32_t state = state_reg.u32;
   if (!memory || !in || !state || !g.node_reset) return;
-  // Sample the merged trigger on PC and the original one on pad.
+  // Publish the local weapon trigger to the animation hooks.
   const auto publish_weapon = [&](bool action) {
     const auto trigger = memory->Load<rex::be_u32>(state + 8 + 4 * kFire);
     const bool firing = trigger && std::bit_cast<float>(static_cast<uint32_t>(*trigger)) > .01f;
     bfbc2::g_aim_motion.firing.store(firing, std::memory_order_relaxed);
     bfbc2::g_aim_motion.weapon_action.store(firing || action, std::memory_order_relaxed);
   };
-  if (!in->GetSettings().mnk_mode.Get()) {
-    g.personal = {};
-    g.in_seat = g.awaiting_aim = false;
-    const auto pad = memory->Load<rex::be_u64>(state + 0x68);
-    const uint64_t held_bits = pad ? static_cast<uint64_t>(*pad) : 0;
-    constexpr uint64_t actions = (1ull << kZoom) | (1ull << kReload) | (1ull << kSprint) |
-                                 (1ull << kMelee) | (1ull << kGrenade) | (1ull << kSwitchWeapon);
-    publish_weapon((held_bits & actions) != 0);
-    bfbc2::g_aim_motion.mounted.store(false, std::memory_order_relaxed);
-    bfbc2::g_place.store(0, std::memory_order_relaxed);
-    SetFeed(*in, true);
-    return;
-  }
-  StartWatchdog();
   StepKeys(*in);
 
   const auto now = Clock::now();
@@ -934,6 +878,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   const Seat seat = ReadSeat(*memory);
   if (const uint32_t entry = seat.mounted ? seat.entry : 0; g_entry.load(std::memory_order_relaxed) != entry) {
     std::lock_guard lock(g_works.lock);
+    g.turn_x = g.turn_y = {};
     g_works.entry = entry;
     g_works.curves_known = false;
     g_works.curves.clear();
@@ -941,12 +886,15 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g_works.share.fill(1);
     g_entry.store(entry, std::memory_order_release);
   }
-  bfbc2::g_aim_motion.mounted.store(seat.mounted, std::memory_order_relaxed);
   Role role = RoleOf(recent_aim && !seat.mounted);
   // The soldier's layout in a seat: a mounted gun, or his own weapon.
   if (role == kOnFoot && seat.vehicle) role = seat.mounted ? kGunner : kPassenger;
   const bool own_weapon = seat.vehicle && !seat.mounted && role == kPassenger;
   const bool soldier_aims = !seat.mounted && (recent_aim || own_weapon) && role != kDriver;
+  // Layout-only builds have no ReadSeat data. The soldier hook must
+  // still leave the counts for the driver or mounted gunner.
+  bfbc2::g_aim_motion.mounted.store(seat.mounted || role == kDriver || role == kGunner,
+                                   std::memory_order_relaxed);
   const bool flies = role == kDriver && Reads(kRoll, kLeftX);
   const bool uav = role == kDriver && !flies && UavLayout();
   const unsigned context = flies ? keybinds::kPilot : uav ? keybinds::kUav : keybinds::kGround;
@@ -1008,13 +956,9 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   if (just_exited) {
     g.in_seat = false;
     g.awaiting_aim = !aim_advanced;
-    g.stick_x = g.stick_y = 0;
     g.seek = -1;
     g.pulse = false;
     g.was_held.fill(false);
-    g.menu = false;
-    g.menu_release = {};
-    g.move_held = 0;
     if (g.exit_logs++ < 4) {
       REXLOG_INFO("[NativeInput] seat exit: soldier aim {}, pointer locked {}",
                   aim_advanced ? "active" : "pending",
@@ -1026,11 +970,6 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.in_seat = true;
     g.awaiting_aim = false;
   }
-  // On foot, keep native keys even when soldier aim updates pause. Otherwise
-  // leave() turns pad feed back on and Control becomes a crouch toggle.
-  const bool native = on_foot ? bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true)
-                              : bfbc2::ReadSetting<bool>("bfbc2.bfbc2_vehicle_mnk", true);
-  // The window has no focus, or the F1 menu has the pointer: the pad is blocked, so are these.
   const bool blocked = in->GetPointerModeToApply() == rex::PointerMode::kFree &&
                        bfbc2::ReadSetting<bool>("bfbc2.mnk_capture_mouse", false);
   auto leave = [&]() {
@@ -1038,58 +977,44 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     g.personal.aim_down = false;
     g.seek = -1;
     g.pulse = false;
-    g.stick_x = g.stick_y = 0;
+    g.turn_x = g.turn_y = {};
     g.was_held.fill(false);
     g.wheel_up = g.wheel_down = g.pending_wheel = 0;
-    SetFeed(*in, true);
   };
-  // The mouse as the right stick of the layout: a stick that the mouse moves and that springs back to the centre.
-  auto mouse_stick = [&](double gain, bool invert) {
+  // Counts are displacement since the last simulation step. Scale to the
+  // duration of that step, with no residual input when the mouse stops.
+  double mouse_x = 0, mouse_y = 0;
+  auto read_motion = [&](double sensitivity, bool invert) {
     const auto motion = in->TakeMotion();
-    const double spring = std::max(0.0, 1.0 - 10.0 * dt);
-    g.stick_x = std::clamp(g.stick_x * spring + motion.dx * gain, -1.0, 1.0);
-    g.stick_y = std::clamp(g.stick_y * spring - motion.dy * gain * (invert ? -1.0 : 1.0), -1.0, 1.0);
+    const int rate = StepRate();
+    const double gain = 0.02 * sensitivity * (rate >= 30 && rate <= 120 ? rate : 30) / 30.0;
+    mouse_x = std::clamp(motion.dx * gain, -1.0, 1.0);
+    mouse_y = std::clamp(motion.dy * gain * (invert ? 1.0 : -1.0), -1.0, 1.0);
   };
-  // An analog concept: the keys' or mouse's value where it is stronger than the controller's.
   auto analog = [&](uint32_t c, double v) {
     if (g.node[c] == kUndefined) return;
     if (c == kBrake || c == kHandBrake || c == kFire) v = std::clamp(v, 0.0, 1.0);
     v = std::clamp(v, -1.0, 1.0);
-    const auto old = memory->Load<rex::be_u32>(state + 8 + 4 * c);
-    const float pad = old ? std::bit_cast<float>(static_cast<uint32_t>(*old)) : 0.0f;
-    if (std::abs(v) > std::abs(pad)) StoreF(*memory, state + 8 + 4 * c, v);
+    StoreF(*memory, state + 8 + 4 * c, v);
   };
   // Looking about where nothing aims: a place in the story, or a seat whose camera alone turns.
   auto look = [&]() {
     if (recent_aim || just_exited || in->GetPointerModeToApply() != rex::PointerMode::kLocked) return false;
-    mouse_stick(0.02 * in->GetSettings().mnk_sensitivity.Get(), bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false));
+    read_motion(in->GetSettings().mnk_sensitivity.Get(), bfbc2::ReadSetting<bool>("bfbc2.mnk_invert_y", false));
     for (uint32_t c : {kYaw, kPitch, kRoll}) {
       const Node node = NodeOf(g.node[c]);
       if (node.family != kRightX && node.family != kRightY) continue;
-      const double v = node.family == kRightX ? g.stick_x : g.stick_y;
+      const double v = node.family == kRightX ? mouse_x : mouse_y;
       analog(c, node.half ? std::max(0.0, v * node.half) : v);
     }
     return true;
   };
   // One of the game's menus is up: its keys are its own (bfbc2_game_ui.cpp). The key that closes it does not open it again.
   if (bfbc2::g_game_menu.load(std::memory_order_acquire)) {
-    g.menu = false;
-    g.menu_release = {};
     g.menu_key_was = true;
-    g.move_held = 0;
     return leave();
   }
-  if (on_foot && !native && !blocked && bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true) &&
-      bfbc2::ReadSetting<bool>("bfbc2.bfbc2_native_keys", true)) {
-    const double x = g.stick_x, y = g.stick_y;
-    leave();
-    g.stick_x = x;
-    g.stick_y = y;
-    if (!look()) g.stick_x = g.stick_y = 0;
-    return;
-  }
-  if (role == kUnknown || !native || blocked ||
-      ((on_foot || soldier_aims) && !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true))) return leave();
+  if (role == kUnknown || blocked) return leave();
 
   // Leave a release tick between notches even when both wheel directions
   // share the switch button. Bound the backlog after a fast scroll.
@@ -1116,8 +1041,6 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   g.wheel_down = !release && g.pending_wheel < 0;
   g.pending_wheel += g.wheel_down - g.wheel_up;
 
-  // The game's pause menu takes the keys as a pad: its key gives it the keyboard until it is pressed again, a
-  // movement key is held or fire is pressed.
   std::array<bool, aActionCount> held{};
   if (!on_foot) {
     for (size_t a = 0; a < aActionCount; ++a) {
@@ -1135,37 +1058,19 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
                               : held[aForward] || held[aBack] || held[aLeft] || held[aRight] ||
                                     held[aClimb] || held[aDescend] || held[aYawLeft] || held[aYawRight] ||
                                     held[aUavUp] || held[aUavDown];
-  const bool firing = on_foot ? RowHeld(*in, "keybind_right_trigger") : held[aFire];
   const bool menu_pressed = menu_key && !g.menu_key_was;
   g.menu_key_was = menu_key;
-  if (menu_pressed) {
-    g.menu = !g.menu;
-    // Closed by its key: the pad keeps the keyboard a little longer, for the menu to see the key and close.
-    if (!g.menu) g.menu_release = now + std::chrono::milliseconds(300);
-  }
-  g.move_held = moving ? g.move_held + dt : 0.0;
-  if (g.menu && (g.move_held >= 0.4 || (firing && !menu_key))) g.menu = false;
-  if (g.menu || now < g.menu_release) {
-    g.personal.aiming = false;
-    g.personal.aim_down = false;
-    g.seek = -1;
-    g.stick_x = g.stick_y = 0;
-    SetFeed(*in, true);
-    // Opened this tick: the pad was read before the keyboard was its again, so the game's own action is pressed.
-    if (menu_pressed && g.menu && g.node[kIngameMenu] != kUndefined) {
-      const auto old = memory->Load<rex::be_u64>(state + 0x68);
-      const rex::be_u64 out = (old ? static_cast<uint64_t>(*old) : 0) | (uint64_t(1) << kIngameMenu);
-      (void)memory->Store(state + 0x68, out);
-    }
-    return;
-  }
-  SetFeed(*in, false);
-  g.last_native.store(now.time_since_epoch().count(), std::memory_order_release);
 
   const auto bits_value = memory->Load<rex::be_u64>(state + 0x68);
   uint64_t bits = bits_value ? static_cast<uint64_t>(*bits_value) : 0;
-  // A digital concept this seat has: set while held (a controller's press stays).
+  // Preserve the analog flags and engine metadata. Only PC actions
+  // contribute digital presses. Escape is an edge, including after resume.
+  bits &= ~uint64_t{0xFFFFFF00};
+  for (uint32_t c = 0; c < 8; ++c) {
+    if (g.node[c] != kUndefined) StoreF(*memory, state + 8 + 4 * c, 0);
+  }
   auto press = [&](uint32_t c, bool on) {
+    if (c == kIngameMenu) on = menu_pressed;
     if (c >= 8 && c < kConcepts && g.node[c] != kUndefined && on) bits |= uint64_t(1) << c;
   };
   // Any of concept c's pad buttons held, by the keybind_* rows (the on-foot layout's keys).
@@ -1194,10 +1099,6 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       g.personal.aiming = false;
     if (on_foot) publish_weapon(interrupt || active(kZoom));
     if (on_foot && g.node[kChangePose] != kUndefined) {
-      // Mapper and pad feed write ChangePose while the crouch key is held.
-      // press() only turns bits on, so a held pad bit would keep the concept
-      // down and the game would see one wentDown, which is toggle crouch.
-      bits &= ~(uint64_t(1) << kChangePose);
       press(kChangePose, g.personal.Pose(crouch, stand, now));
     }
   };
@@ -1220,8 +1121,8 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
                                                        buttons(kGadget2), now)
                                         : kConcepts;
     // Let the raw hook have the first tick after a seat. If it hasn't resumed by the next mapping, the mouse is the
-    // stick until it does (TakeMotion drains the counts once). Never synthesize fire.
-    if (!look()) g.stick_x = g.stick_y = 0;
+    // fallback until it does (TakeMotion drains the counts once). Never synthesize fire.
+    look();
     // The PC layout's rows, by the pad input this layout reads each concept from.
     const double forward = RowHeld(*in, "keybind_lstick_up"), back = RowHeld(*in, "keybind_lstick_down");
     const double steer = double(RowHeld(*in, "keybind_lstick_right")) - double(RowHeld(*in, "keybind_lstick_left"));
@@ -1291,7 +1192,6 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     if (seat.vehicle != g.aim_vehicle || seat.index != g.aim_seat || dt >= 0.1) {
       g.aim_vehicle = seat.vehicle;
       g.aim_seat = seat.index;
-      g.stick_x = g.stick_y = g.quiet_x = g.quiet_y = 0;
       g.turn_x = g.turn_y = {};
     }
     // What the mouse's two axes turn in this seat, where the game has said so.
@@ -1300,9 +1200,9 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     std::vector<Curve> curves;
     Turret across, along;
     double across_share = 1, along_share = 1;
-    if (turret) {
+    if (seat.entry && seat.mounted) {
       std::lock_guard lock(g_works.lock);
-      if (g_works.entry && g_works.entry == seat.entry && g_works.curves_known) {
+      if (g_works.entry && g_works.entry == seat.entry) {
         turrets = g_works.turrets;
         share = g_works.share;
         curves = g_works.curves;
@@ -1314,8 +1214,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       if (family == kRightX && turrets[c].mass > across.mass) across = turrets[c], across_share = share[c];
       if (family == kRightY && turrets[c].mass > along.mass) along = turrets[c], along_share = share[c];
     }
-    const bool follows = across.known && along.known;
-    if (follows) {
+    if (turret) {
       // The soldier's own 0.07 degrees for a count and his sensitivity, times the vehicle's. A sight slows it as it
       // slows the pad.
       const auto motion = in->TakeMotion();
@@ -1325,29 +1224,14 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       // The game's step, not the time between two calls: steps come in pairs when a frame was long.
       const int rate = StepRate();
       const double step = 1.0 / (rate >= 30 && rate <= 120 ? rate : 30);
-      g.stick_x = Turn(across, g.turn_x, motion.dx * angle * across_share, across_share, step) / across_share;
-      g.stick_y = Turn(along, g.turn_y, motion.dy * (invert ? 1.0 : -1.0) * angle * along_share, along_share, step) /
+      mouse_x = Turn(across, g.turn_x, motion.dx * angle * across_share, across_share, step) / across_share;
+      mouse_y = Turn(along, g.turn_y, motion.dy * (invert ? 1.0 : -1.0) * angle * along_share, along_share, step) /
                   along_share;
-    } else if (turret) {
-      const auto motion = in->TakeMotion();
-      const double sensitivity = role == kGunner
-          ? bfbc2::ReadSetting<double>("bfbc2.bfbc2_gunner_sensitivity", 1.0)
-          : bfbc2::ReadSetting<double>("bfbc2.bfbc2_turret_sensitivity", 1.0);
-      // Average counts per second over a short window, independent of render FPS.
-      // Reverse immediately and discard excess travel at the vehicle's turn limit.
-      const double elapsed = std::max(0.001, dt);
-      const double weight = -std::expm1(-elapsed / 0.010);
-      const auto aim = [&](double counts, double previous, double& quiet) {
-        quiet = counts == 0 ? quiet + elapsed : 0;
-        if (quiet >= 0.022) return 0.0;
-        if (counts * previous < 0) previous = 0;
-        const double rate = counts * (0.002 * sensitivity) / elapsed;
-        return std::clamp(previous + weight * (rate - previous), -1.0, 1.0);
-      };
-      g.stick_x = aim(motion.dx, g.stick_x, g.quiet_x);
-      g.stick_y = aim(motion.dy * (invert ? 1.0 : -1.0), g.stick_y, g.quiet_y);
     } else {
-      mouse_stick(0.02 * bfbc2::ReadSetting<double>("bfbc2.bfbc2_vehicle_mouse_sensitivity", 1.0), invert);
+      const char* sensitivity = flies ? "bfbc2.bfbc2_helicopter_sensitivity"
+                              : uav   ? "bfbc2.bfbc2_uav_sensitivity"
+                                      : "bfbc2.bfbc2_vehicle_camera_sensitivity";
+      read_motion(bfbc2::ReadSetting<double>(sensitivity, 1.0), invert);
     }
 
     const double forward = flies ? held[aClimb] : uav ? held[aUavUp] : held[aForward];
@@ -1358,7 +1242,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     // the triggers). On the PC the mouse is its cyclic, pitch and roll; W and S climb and descend, A and D yaw. What
     // else the pilot's layout reads from one of these axes (it strafes with the pitch's) goes with that axis.
     std::array<double, 8> values{};
-    std::array<bool, 8> written{}, aims{};
+    std::array<bool, 8> written{};
     for (uint32_t c = 0; c < 8; ++c) {
       if (g.node[c] == kUndefined) continue;
       const Node node = NodeOf(g.node[c]);
@@ -1368,18 +1252,18 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       switch (c) {
         case kThrottle: v = forward - (g.node[kBrake] != kUndefined ? 0.0 : back); break;
         case kStrafe:
-          v = !flies ? steer : node.family == kRightY ? g.stick_y : node.family == kLeftX ? g.stick_x : steer;
+          v = !flies ? steer : node.family == kRightY ? mouse_y : node.family == kLeftX ? mouse_x : steer;
           break;
         case kBrake: v = back; break;
         case kHandBrake: v = held[aHandBrake]; break;
         case kFire: v = held[aFire]; break;
         default:  // yaw, pitch, roll
           if (flies) {
-            v = c == kRoll ? g.stick_x : c == kPitch ? g.stick_y : steer;
+            v = c == kRoll ? mouse_x : c == kPitch ? mouse_y : steer;
             break;
           }
-          v = node.family == kRightX ? g.stick_x
-            : node.family == kRightY ? g.stick_y
+          v = node.family == kRightX ? mouse_x
+            : node.family == kRightY ? mouse_y
             : node.family == kLeftY  ? double(held[aForward]) - double(held[aBack])
                                      : steer;
           break;
@@ -1387,10 +1271,9 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       if (node.half) v = std::max(0.0, v * node.half);
       values[c] = v;
       written[c] = true;
-      aims[c] = follows && c >= kYaw && c <= kRoll && (node.family == kRightX || node.family == kRightY);
     }
-    // The game puts the pad's curves on what it reads here, one after the other: back through them for the mouse.
-    for (size_t i = follows ? curves.size() : 0; i-- > 0;) {
+    // Undo the seat's response curves for all vehicles, including aircraft.
+    for (size_t i = curves.size(); i-- > 0;) {
       const Curve& curve = curves[i];
       double size = 0;
       for (uint32_t c : curve.inputs) {
@@ -1400,7 +1283,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
       if (size < 1e-6 || size >= 1) continue;
       const double part = curve.Before(size) / size;
       for (uint32_t c : curve.inputs) {
-        if (c < 8 && aims[c]) values[c] *= part;
+        if (c < 8 && written[c]) values[c] *= part;
       }
     }
     for (uint32_t c = 0; c < 8; ++c) {
@@ -1410,7 +1293,7 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
   // A seat where the soldier aims his own weapon: his keys are the on-foot ones (the keyboard pad is off here, so
   // they are written as on foot), the mouse stays his aim's.
   if (soldier_aims) {
-    if (!look()) g.stick_x = g.stick_y = 0;
+    look();
     for (uint32_t c = 8; c < kConcepts; ++c) {
       // Number keys belong to seats here, even when firing a personal weapon.
       if (c == kChangeEntry || c == kChangeVehicle) continue;

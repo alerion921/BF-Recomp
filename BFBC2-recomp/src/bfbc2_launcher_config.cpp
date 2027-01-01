@@ -226,7 +226,6 @@ bool LoadLauncherSettings(const std::filesystem::path& config_path,
       !ReadValue(config, "fullscreen", settings.fullscreen, error) ||
       !ReadValue(config, "monitor", monitor, error) ||
       !ReadValue(config, "vsync", settings.vsync, error) ||
-      !ReadValue(config, "input_backend", settings.input_backend, error) ||
       !ReadValue(config, "audio_device_sample_frames",
                  audio_device_sample_frames, error) ||
       !ReadValue(config, "mnk_mode", settings.mnk_mode, error) ||
@@ -255,7 +254,6 @@ bool ValidateLauncherSettings(const LauncherSettings& settings,
       "720p", "1080p", "1440p", "4k"};
   constexpr std::array<std::string_view, 3> kSwapPostEffects = {
       "none", "fxaa", "fxaa_extreme"};
-  constexpr std::array<std::string_view, 2> kInputBackends = {"xinput", "sdl"};
   constexpr std::array<int, 4> kAudioBuffers = {0, 512, 1024, 2048};
 
   if (settings.game_data_root.empty()) {
@@ -295,10 +293,6 @@ bool ValidateLauncherSettings(const LauncherSettings& settings,
   }
   if (settings.monitor < 0 || settings.monitor > 4) {
     error = "Monitor must be Auto or Monitor 1 through 4.";
-    return false;
-  }
-  if (!Contains(kInputBackends, std::string_view(settings.input_backend))) {
-    error = "Unknown controller backend: " + settings.input_backend;
     return false;
   }
   if (!Contains(kAudioBuffers, settings.audio_device_sample_frames)) {
@@ -353,7 +347,7 @@ bool SaveLauncherSettings(const std::filesystem::path& config_path,
   config.insert_or_assign("fullscreen", settings.fullscreen);
   config.insert_or_assign("monitor", settings.monitor);
   config.insert_or_assign("vsync", settings.vsync);
-  config.insert_or_assign("input_backend", settings.input_backend);
+  config.erase("input_backend");
   config.insert_or_assign("audio_device_sample_frames",
                           settings.audio_device_sample_frames);
   config.insert_or_assign("mnk_mode", settings.mnk_mode);

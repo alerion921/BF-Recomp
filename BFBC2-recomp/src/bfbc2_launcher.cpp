@@ -38,7 +38,6 @@ enum ControlId {
   kFullscreenCheck,
   kMonitorCombo,
   kVsyncCheck,
-  kInputBackendCombo,
   kCaptureMouseCheck,
   kAudioBufferCombo,
   kLaunchModeCombo,
@@ -89,10 +88,6 @@ constexpr std::array<Choice, 3> kPostAaChoices = {{
 constexpr std::array<const wchar_t *, 5> kMonitorLabels = {
     L"Auto / current monitor", L"Monitor 1", L"Monitor 2", L"Monitor 3",
     L"Monitor 4"};
-constexpr std::array<Choice, 2> kInputBackendChoices = {{
-    {L"XInput", "xinput"},
-    {L"SDL", "sdl"},
-}};
 constexpr std::array<const wchar_t *, 4> kAudioBufferLabels = {
     L"Auto", L"512 frames (low latency)", L"1024 frames",
     L"2048 frames (most stable)"};
@@ -157,10 +152,6 @@ constexpr wchar_t kVsyncTooltip[] =
     L"Synchronizes presentation to the display refresh rate to reduce "
     L"tearing. This may add latency. It can also be changed from the in-game "
     L"Escape menu.";
-constexpr wchar_t kInputBackendTooltip[] =
-    L"Selects the host controller API. XInput is the normal Windows choice; "
-    L"SDL may help with controllers not exposed through XInput. Changing "
-    L"this requires restarting the game.";
 constexpr wchar_t kAudioBufferTooltip[] =
     L"Controls how many audio frames are buffered. Smaller buffers can reduce "
     L"latency but are more likely to crackle or underrun; larger buffers are "
@@ -620,20 +611,11 @@ private:
 
     AddPageControl(LauncherPage::kInputAudio, L"BUTTON", L"Input and audio",
                    BS_GROUPBOX, 0, 34, 124, 752, 348);
-    HWND input_backend_label = AddPageLabel(
-        LauncherPage::kInputAudio, L"Controller backend", 52, 158, 180, 24);
-    input_backend_combo_ = AddPageCombo(
-        LauncherPage::kInputAudio, kInputBackendCombo, 242, 154, 300);
-    FillChoiceCombo(input_backend_combo_, kInputBackendChoices,
-                    settings_.input_backend);
-    AddSettingTooltip(input_backend_label, input_backend_combo_,
-                      kInputBackendTooltip);
-
     HWND audio_buffer_label =
-        AddPageLabel(LauncherPage::kInputAudio, L"Audio buffer", 52, 202, 180,
+        AddPageLabel(LauncherPage::kInputAudio, L"Audio buffer", 52, 158, 180,
                      24);
     audio_buffer_combo_ = AddPageCombo(
-        LauncherPage::kInputAudio, kAudioBufferCombo, 242, 198, 300);
+        LauncherPage::kInputAudio, kAudioBufferCombo, 242, 154, 300);
     int audio_index = 0;
     for (size_t i = 0; i < kAudioBufferValues.size(); ++i) {
       if (kAudioBufferValues[i] == settings_.audio_device_sample_frames) {
@@ -648,7 +630,7 @@ private:
 
     capture_mouse_check_ = AddPageControl(
         LauncherPage::kInputAudio, L"BUTTON", L"Capture mouse while playing",
-        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 52, 254, 300, 26,
+        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 52, 210, 300, 26,
         kCaptureMouseCheck);
     SendMessageW(capture_mouse_check_, BM_SETCHECK,
                  settings_.mnk_capture_mouse ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -657,7 +639,7 @@ private:
     AddPageLabel(
         LauncherPage::kInputAudio,
         L"Mouse and keyboard settings can also be changed from the in-game "
-        L"Escape menu. Controller backend and audio buffer changes require "
+        L"Escape menu. Audio buffer changes require "
         L"restarting the game.",
         52, 350, 700, 72);
 
@@ -746,8 +728,6 @@ private:
         static_cast<int>(SendMessageW(post_aa_combo_, CB_GETCURSEL, 0, 0));
     const int monitor =
         static_cast<int>(SendMessageW(monitor_combo_, CB_GETCURSEL, 0, 0));
-    const int input_backend = static_cast<int>(
-        SendMessageW(input_backend_combo_, CB_GETCURSEL, 0, 0));
     const int audio =
         static_cast<int>(SendMessageW(audio_buffer_combo_, CB_GETCURSEL, 0, 0));
     if (backend < 0 || backend >= static_cast<int>(kBackendChoices.size()) ||
@@ -759,8 +739,6 @@ private:
         anisotropic >= static_cast<int>(kAnisotropicValues.size()) ||
         post_aa < 0 || post_aa >= static_cast<int>(kPostAaChoices.size()) ||
         monitor < 0 || monitor >= static_cast<int>(kMonitorLabels.size()) ||
-        input_backend < 0 ||
-        input_backend >= static_cast<int>(kInputBackendChoices.size()) ||
         audio < 0 || audio >= static_cast<int>(kAudioBufferValues.size())) {
       error = "One or more launcher selections are invalid.";
       return false;
@@ -783,7 +761,6 @@ private:
         SendMessageW(fullscreen_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     settings.vsync =
         SendMessageW(vsync_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    settings.input_backend = kInputBackendChoices[input_backend].value;
     settings.audio_device_sample_frames = kAudioBufferValues[audio];
     settings.mnk_capture_mouse =
         SendMessageW(capture_mouse_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -997,7 +974,6 @@ private:
   HWND fullscreen_check_ = nullptr;
   HWND monitor_combo_ = nullptr;
   HWND vsync_check_ = nullptr;
-  HWND input_backend_combo_ = nullptr;
   HWND capture_mouse_check_ = nullptr;
   HWND audio_buffer_combo_ = nullptr;
   HWND launch_mode_combo_ = nullptr;

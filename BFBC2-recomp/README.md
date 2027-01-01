@@ -21,10 +21,8 @@ are intentionally ignored by Git.
 >    x86 binary tied to Windows and Direct3D, and there is no source code to
 >    port it from. Going through the console version gives a path to other
 >    operating systems and CPU architectures.
-> 2. **Native controller support.** The Xbox 360 version was designed around a
->    gamepad: its menus, HUD, aiming and control tuning all assume one. A
->    controller works as it did on the console, and mouse and keyboard are
->    mapped on top.
+> 2. **Input mapping.** The original game exposes per-seat actions. The PC
+>    vehicle controls write these actions directly from keyboard and mouse input.
 > 3. **Existing frameworks did much of the heavy lifting.** ReXGlue provides
 >    the PowerPC recompiler, the Xbox 360 kernel and the Xenos GPU emulation.
 >    [Skate 3 Recomp](https://github.com/mchughalex/skate3recomp) provided
@@ -146,12 +144,15 @@ change across the vehicle tabs.
 | Seek driver, passenger or gunner | 1, 2, 3 |
 | Cycle available seats | 4 or 5 |
 
-The [PC controls](https://strategywiki.org/wiki/Battlefield:_Bad_Company_2/Controls)
-are adapted to the Xbox input mapper. The two weapon keys share one switch
-action. Seat shortcuts use the game's change-seat action, so occupied seats
-can be skipped. Spot, scoreboard and campaign binoculars share Back on foot.
-The native mapper hooks cover the base game, Update 3 and Title
-Update 6. Other builds fall back to the keyboard pad.
+Under **Controls > Menu shortcuts**, assign primary and alternate keyboard keys
+or reset just the menu bindings. Prompts show the first bound key.
+By default, use arrows or WASD to navigate menus, Enter or Space to confirm, Escape
+or Backspace to return, and Q/E to change tabs. Click a row to select it,
+right-click to go back, or scroll with the wheel. R, Y and F activate
+the additional actions shown on each page. Gameplay bindings are separate.
+
+The native gameplay input hooks cover the base game, Update 3 and Title
+Update 6. The PC menu bridge targets Title Update 6.
 
 **1:1 infantry mouse aim** is enabled by default. Use mouse capture for raw
 relative movement. At `mnk_sensitivity = 1.0`, each mouse count turns the view
@@ -159,11 +160,9 @@ by 0.07 degrees on foot. `mnk_ads_linked = true` (the default) keeps the same
 turn distance when zoomed. With it off, `mnk_ads_sensitivity` is used while
 aiming, on the same scale.
 `mnk_invert_y` reverses vertical movement. The game still applies its own
-pitch limits and aim assist. Controller input stays on the original path.
-
-Set `mnk_raw_aim = false` to use stick emulation on foot. The stick curve
-and deadzone settings apply to that path. Set `bfbc2_vehicle_mnk = false`
-to use the keyboard pad in vehicles as well.
+pitch limits. Vehicles always use native keyboard
+and mouse input. Helicopters use W/S for altitude, A/D for yaw and mouse
+movement for pitch and roll.
 
 Use `--mnk_sensitivity=<value>` to tune look speed. Bindings are cvars such as
 `--keybind_b=E,C` and accept comma-separated alternatives. Mouse button names

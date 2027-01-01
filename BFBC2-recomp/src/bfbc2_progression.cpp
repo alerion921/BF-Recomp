@@ -198,7 +198,14 @@ void LoadFile() {
 // For class, vehicle and bonus items use a shared hosted rank progression.
 // Converted BC1 choices point to the same persistent IDs. Vietnam's normal
 // weapons and BF1943's fixed kit have no independent rank requirements.
+// New players are shown as rank 1, but have earned rank 0 until 6500 XP.
+// The four basic class tools must be in the loadout from the first spawn.
+bool StarterTool(std::string_view id) {
+  return id == "ammb" || id == "rept" || id == "medk" || id == "mots";
+}
+
 int HostedRequirement(std::string_view id) {
+  if (StarterTool(id)) return 0;
   static const std::unordered_map<std::string_view, int> ranks = {
       {"mcs", 0}, {"s12k", 1}, {"mp443", 2}, {"m1911", 3}, {"sp_sprint", 4},
       {"sp_ammsupp", 5}, {"sp_grsupp", 6}, {"sp_expsupp", 7}, {"sp_shotgun_c", 8},
@@ -206,7 +213,6 @@ int HostedRequirement(std::string_view id) {
       {"sp_buldmplus", 14}, {"sp_shotgun_s", 15}, {"sp_expdmplus", 16}, {"spas12", 17},
       {"mk14ebr", 18}, {"n2k", 19}, {"u12", 20}, {"g3", 21},
 
-      {"ammb", 1}, {"rept", 1}, {"medk", 1}, {"mots", 1},
       {"xm8", 2}, {"scar", 2}, {"m249", 2}, {"t194", 2}, {"qby88", 2},
       {"40mmsmk", 3}, {"atm", 3}, {"defi", 3}, {"mst", 3},
       {"f2000", 4}, {"aks74u", 4}, {"qju88", 4}, {"sv98", 4},
@@ -588,10 +594,19 @@ REX_HOOK_RAW(sub_82CC8B00) {
   const uint32_t player = ctx.r3.u32, item = ctx.r4.u32;
   __imp__sub_82CC8B00(ctx, base);
   auto* bridge = bfbc2::GameUiBridge();
-  // Native availability reads the replicated bits for both clients and
-  // server players. The unrestricted rule also covers pre-replication UI.
-  if (player && item && bridge && bridge->hosting.on.load(std::memory_order_relaxed) &&
-      bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) ctx.r3.u64 = 1;
+  if (!player || !item || (ctx.r3.u32 & 0xFF) || !bridge ||
+      !bridge->hosting.on.load(std::memory_order_relaxed)) return;
+  if (bridge->hosting.unlock_rule.load(std::memory_order_relaxed) == 1) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  // The first kit can be assembled before ApplyUnlocks replicates its bits.
+  // Only consider four-character persistent IDs on a native denial.
+  using bfbc2::progression::Word;
+  const uint32_t start = Word(item + 64), end = Word(item + 68);
+  if (start && end > start && end - start == 4 &&
+      bfbc2::progression::StarterTool(bfbc2::host_ranks::KeyOf(bfbc2::progression::Text(item + 64))))
+    ctx.r3.u64 = 1;
 }
 
 // What a player's specializations do is asked with two things of his: which he has chosen (+132, a bit for each type), and

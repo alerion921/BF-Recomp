@@ -6,10 +6,17 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 #include "bfbc2_menu_stage.h"
+#include "bfbc2_keybinds.h"
 
 namespace bfbc2 {
+
+namespace menukeys {
+std::string BindingText(Id id);
+const std::vector<std::pair<ImGuiKey, std::string>>& KeyboardKeys();
+}
 
 class Form {
  public:
@@ -37,8 +44,8 @@ class Form {
             float height = look::kRow);
   // Keys along the bottom: the one that was pressed or clicked, else -1. Each key as in Pressed.
   struct Key {
-    ImGuiKey key;
-    std::string cap, text;
+    menukeys::Id key;
+    std::string text;
     bool shown = true;
   };
   int Keys(const std::vector<Key>& keys);

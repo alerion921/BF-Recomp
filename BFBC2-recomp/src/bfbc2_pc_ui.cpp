@@ -41,25 +41,28 @@ constexpr uint32_t kAtlasHeight = 256;
 constexpr int kDetail = 3;
 constexpr uint64_t kAtlasHash = 0xC4114997E792AF94ull;
 
+bool g_menu = false;
+
 // Inclusive pixel boxes of the Xbox 360 glyphs in the atlas.
 struct Icon {
   uint16_t x0, y0, x1, y1;
   const char* binding;  // keybind cvar, or "@DPAD" for the combined d-pad glyph
+  menukeys::Id menu = menukeys::Count;
 };
 
 constexpr Icon kIcons[] = {
-    {205, 1, 232, 28, "keybind_a"},
-    {37, 201, 64, 228, "keybind_b"},
-    {70, 187, 97, 214, "keybind_x"},
-    {116, 155, 143, 182, "keybind_y"},
-    {77, 161, 113, 184, "keybind_left_shoulder"},
-    {114, 129, 150, 152, "keybind_right_shoulder"},
-    {173, 1, 202, 30, "keybind_left_trigger"},
-    {145, 74, 174, 103, "keybind_right_trigger"},
+    {205, 1, 232, 28, "keybind_a", menukeys::Confirm},
+    {37, 201, 64, 228, "keybind_b", menukeys::Back},
+    {70, 187, 97, 214, "keybind_x", menukeys::Primary},
+    {116, 155, 143, 182, "keybind_y", menukeys::Secondary},
+    {77, 161, 113, 184, "keybind_left_shoulder", menukeys::Previous},
+    {114, 129, 150, 152, "keybind_right_shoulder", menukeys::Next},
+    {173, 1, 202, 30, "keybind_left_trigger", menukeys::First},
+    {145, 74, 174, 103, "keybind_right_trigger", menukeys::Last},
     {69, 1, 114, 42, "@LS"},  // left stick: move + click (sprint)
     {1, 38, 46, 79, "@RS"},   // right stick: look
-    {181, 33, 214, 58, "keybind_start"},
-    {1, 194, 34, 219, "keybind_back"},
+    {181, 33, 214, 58, "keybind_start", menukeys::Focus},
+    {1, 194, 34, 219, "keybind_back", menukeys::Filter},
     {1, 126, 38, 163, "@DPAD"},
 };
 
@@ -209,6 +212,13 @@ uint64_t Signature() {
     const std::string value = rex::cvar::GetFlagByName(cvar);
     hash = Fnv1aUpdate(hash, value);
     hash = Fnv1aUpdate(hash, "\n");
+  }
+  if (g_menu) {
+    hash = Fnv1aUpdate(hash, "menu");
+    for (const auto& action : menukeys::kActions) {
+      hash = Fnv1aUpdate(hash, action.cvar);
+      hash = Fnv1aUpdate(hash, rex::cvar::GetFlagByName(action.cvar));
+    }
   }
   return hash;
 }
@@ -360,7 +370,8 @@ void DrawKeyCap(std::vector<uint8_t>& rgba, uint32_t width, const Icon& icon) {
   } else if (std::strcmp(icon.binding, "@DPAD") == 0) {
     text = RenderDpad(DpadParts(), w, h);
   } else {
-    const std::wstring label = BoundLabel(icon.binding);
+    const std::wstring label = BoundLabel(g_menu && icon.menu != menukeys::Count
+                                              ? menukeys::kActions[icon.menu].cvar : icon.binding);
     text = label.size() == 2 && label[0] == L'@' ? RenderMouse(label[1], w, h)
                                                  : RenderLabel(label.c_str(), w, h);
   }
@@ -403,6 +414,13 @@ void Install(std::filesystem::path) {
   RedrawLocked(true);
 }
 
+void SetMenuPrompts(bool menu) {
+  std::lock_guard lock(g_mutex);
+  if (menu == g_menu) return;
+  g_menu = menu;
+  RedrawLocked(false);
+}
+
 void OnBindingsChanged() {
   std::lock_guard lock(g_mutex);
   RedrawLocked(false);
@@ -415,6 +433,7 @@ void OnBindingsChanged() {
 namespace bfbc2::pc_ui {
 
 void Install(std::filesystem::path) {}
+void SetMenuPrompts(bool) {}
 void OnBindingsChanged() {}
 
 }  // namespace bfbc2::pc_ui

@@ -68,8 +68,7 @@ void Bfbc2MouseLook(PPCRegister& yaw_step, PPCRegister& pitch_step,
   auto* controls = REX_INPUT();
   // At a vehicle's gun or wheel the mouse is that one's (bfbc2_vehicle_input.cpp).
   if (aim.mounted.load(std::memory_order_relaxed)) return;
-  if (!controls || !controls->GetSettings().mnk_mode.Get() ||
-      !bfbc2::ReadSetting<bool>("bfbc2.mnk_raw_aim", true)) return;
+  if (!controls) return;
   const auto motion = controls->TakeMotion();
 
   constexpr double kRadiansPerCount = 0.07 * std::numbers::pi / 180.0;

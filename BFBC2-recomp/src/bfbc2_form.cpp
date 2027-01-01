@@ -11,6 +11,82 @@ namespace {
 void Sound(UiSound sound) { GetUiBridge().sound = sound; }
 }  // namespace
 
+// Use the same names for key capture and for dispatching menu shortcuts.
+const std::vector<std::pair<ImGuiKey, std::string>>& menukeys::KeyboardKeys() {
+  static const auto keys = [] {
+    std::vector<std::pair<ImGuiKey, std::string>> result;
+    for (int i = 0; i < 26; ++i)
+      result.emplace_back(static_cast<ImGuiKey>(ImGuiKey_A + i), std::string(1, char('A' + i)));
+    for (int i = 0; i < 10; ++i) {
+      result.emplace_back(static_cast<ImGuiKey>(ImGuiKey_0 + i), std::to_string(i));
+      result.emplace_back(static_cast<ImGuiKey>(ImGuiKey_Keypad0 + i), "Numpad" + std::to_string(i));
+    }
+    for (int i = 0; i < 12; ++i)
+      result.emplace_back(static_cast<ImGuiKey>(ImGuiKey_F1 + i), "F" + std::to_string(i + 1));
+    constexpr std::pair<ImGuiKey, const char*> kKeys[] = {
+        {ImGuiKey_Space, "Space"},          {ImGuiKey_Enter, "Return"},
+        {ImGuiKey_KeypadEnter, "Return"},   {ImGuiKey_Escape, "Escape"},
+        {ImGuiKey_Tab, "Tab"},              {ImGuiKey_Backspace, "Backspace"},
+        {ImGuiKey_LeftShift, "Shift"},      {ImGuiKey_RightShift, "Shift"},
+        {ImGuiKey_LeftCtrl, "Control"},     {ImGuiKey_RightCtrl, "Control"},
+        {ImGuiKey_LeftAlt, "Alt"},          {ImGuiKey_RightAlt, "Alt"},
+        {ImGuiKey_UpArrow, "Up"},           {ImGuiKey_DownArrow, "Down"},
+        {ImGuiKey_LeftArrow, "Left"},       {ImGuiKey_RightArrow, "Right"},
+        {ImGuiKey_Insert, "Insert"},        {ImGuiKey_Delete, "Delete"},
+        {ImGuiKey_Home, "Home"},            {ImGuiKey_End, "End"},
+        {ImGuiKey_PageUp, "PageUp"},        {ImGuiKey_PageDown, "PageDown"},
+        {ImGuiKey_CapsLock, "CapsLock"},    {ImGuiKey_NumLock, "NumLock"},
+        {ImGuiKey_ScrollLock, "ScrollLock"}, {ImGuiKey_Pause, "Pause"},
+        {ImGuiKey_GraveAccent, "Backtick"}, {ImGuiKey_Minus, "Minus"},
+        {ImGuiKey_Equal, "Plus"},           {ImGuiKey_LeftBracket, "LBracket"},
+        {ImGuiKey_RightBracket, "RBracket"}, {ImGuiKey_Backslash, "Backslash"},
+        {ImGuiKey_Semicolon, "Semicolon"},  {ImGuiKey_Apostrophe, "Quote"},
+        {ImGuiKey_Comma, "Comma"},          {ImGuiKey_Period, "Period"},
+        {ImGuiKey_Slash, "Slash"},          {ImGuiKey_KeypadAdd, "NumpadPlus"},
+        {ImGuiKey_KeypadSubtract, "NumpadMinus"}, {ImGuiKey_KeypadMultiply, "NumpadStar"},
+        {ImGuiKey_KeypadDivide, "NumpadSlash"},
+    };
+    for (auto [key, name] : kKeys) result.emplace_back(key, name);
+    return result;
+  }();
+  return keys;
+}
+
+// Resolve names only when a binding changes. The setup executable shares
+// these controls but runs before there is a game settings registry.
+static bool MenuInput(menukeys::Id id, bool held, bool repeat, bool typing) {
+  struct Binding {
+    std::string text;
+    std::vector<ImGuiKey> keys;
+  };
+  static std::array<Binding, menukeys::Count> cache;
+  auto& bind = cache[id];
+  const auto text = menukeys::BindingText(id);
+  if (text != bind.text) {
+    bind.text = text;
+    bind.keys.clear();
+    std::string_view rest(text);
+    while (!rest.empty()) {
+      const auto comma = rest.find(',');
+      for (const auto& [key, name] : menukeys::KeyboardKeys()) {
+        if (name == rest.substr(0, comma)) bind.keys.push_back(key);
+      }
+      if (comma == std::string_view::npos) break;
+      rest.remove_prefix(comma + 1);
+    }
+  }
+  for (ImGuiKey key : bind.keys) {
+    if (typing && key != ImGuiKey_Enter && key != ImGuiKey_KeypadEnter &&
+        key != ImGuiKey_Escape && key != ImGuiKey_Tab && key != ImGuiKey_UpArrow && key != ImGuiKey_DownArrow &&
+        !(key >= ImGuiKey_F1 && key <= ImGuiKey_F12)) continue;
+    if (held ? ImGui::IsKeyDown(key) : ImGui::IsKeyPressed(key, repeat)) return true;
+  }
+  return false;
+}
+
+bool menukeys::Pressed(Id id, bool repeat, bool typing) { return MenuInput(id, false, repeat, typing); }
+bool menukeys::Held(Id id) { return MenuInput(id, true, false, false); }
+
 void Form::Reset(std::string_view first) {
   first_ = first;
   here_ = first;
@@ -42,13 +118,12 @@ void Form::Begin(const Stage& stage, ImGuiIO& io, bool on, Buttons buttons) {
   dx_ = dy_ = 0;
   accept_ = back_ = edge_ = false;
   if (on_) {
-    const bool letters = !was_typing_;
-    if (Pressed({ImGuiKey_UpArrow}, true) || (letters && Pressed({ImGuiKey_W}, true))) dy_ = -1;
-    if (Pressed({ImGuiKey_DownArrow}, true) || (letters && Pressed({ImGuiKey_S}, true))) dy_ = 1;
-    if (Pressed({ImGuiKey_LeftArrow}, true) || (letters && Pressed({ImGuiKey_A}, true))) dx_ = -1;
-    if (Pressed({ImGuiKey_RightArrow}, true) || (letters && Pressed({ImGuiKey_D}, true))) dx_ = 1;
-    accept_ = Pressed({ImGuiKey_Enter, ImGuiKey_KeypadEnter}, false) || (letters && Pressed({ImGuiKey_Space}, false));
-    back_ = Pressed({ImGuiKey_Escape}, false) || (letters && Pressed({ImGuiKey_Backspace}, false)) ||
+    if (menukeys::Pressed(menukeys::Up, true, was_typing_)) dy_ = -1;
+    if (menukeys::Pressed(menukeys::Down, true, was_typing_)) dy_ = 1;
+    if (menukeys::Pressed(menukeys::Left, true, was_typing_)) dx_ = -1;
+    if (menukeys::Pressed(menukeys::Right, true, was_typing_)) dx_ = 1;
+    accept_ = menukeys::Pressed(menukeys::Confirm, false, was_typing_);
+    back_ = menukeys::Pressed(menukeys::Back, false, was_typing_) ||
             ImGui::IsMouseClicked(ImGuiMouseButton_Right);
   }
   pointed_.clear();
@@ -77,7 +152,7 @@ void Form::End() {
     here_ = it->id;
     return;
   }
-  if (on_ && ImGui::IsKeyPressed(ImGuiKey_Tab, true)) {
+  if (on_ && menukeys::Pressed(menukeys::Focus, true, typing_)) {
     const size_t at = size_t(it - items_.begin()), n = items_.size();
     here_ = items_[(at + (io_->KeyShift ? n - 1 : 1)) % n].id;
     Sound(kSoundMove);
@@ -203,8 +278,8 @@ int Form::Table(std::string_view id, float x, float y, float w, float h, int cou
   }
   if (here && on_) {
     int jump = 0;
-    if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true)) jump = room - 1;
-    if (ImGui::IsKeyPressed(ImGuiKey_PageUp, true)) jump = 1 - room;
+    if (menukeys::Pressed(menukeys::PageDown, true, typing_)) jump = room - 1;
+    if (menukeys::Pressed(menukeys::PageUp, true, typing_)) jump = 1 - room;
     if (jump) selected = std::clamp(selected + jump, 0, count - 1), Sound(kSoundMove);
   }
   if (scroll->seen != selected) {
@@ -245,13 +320,12 @@ int Form::Keys(const std::vector<Key>& keys) {
   int pressed = -1;
   for (size_t i = 0; i < keys.size(); ++i) {
     if (!keys[i].shown) continue;
-    prompts.push_back({keys[i].cap, keys[i].text});
+    prompts.push_back({menukeys::Label(keys[i].key), keys[i].text});
     which.push_back(int(i));
-    // Enter and Escape are the controls' and the page's; a letter is typed where one types.
-    const ImGuiKey key = keys[i].key;
-    const bool letter = key >= ImGuiKey_0 && key <= ImGuiKey_Z;
-    if (on_ && key != ImGuiKey_None && key != ImGuiKey_Enter && key != ImGuiKey_Escape && !(letter && typing_) &&
-        !((key == ImGuiKey_Delete || key == ImGuiKey_Backspace) && typing_) && ImGui::IsKeyPressed(key, false)) {
+    // Confirm and Back are handled by the focused control and the page.
+    const auto key = keys[i].key;
+    if (on_ && key != menukeys::Confirm && key != menukeys::Back &&
+        menukeys::Pressed(key, false, typing_)) {
       pressed = int(i);
     }
   }
