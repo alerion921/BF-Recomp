@@ -1,5 +1,5 @@
 # Shared source allowlist, launcher build, validation and versioning for both BAT files.
-param([switch]$UpdateTest)
+param([switch]$UpdateTest, [switch]$Publish)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $destination = 'G:\Recomps\BFBC2-Remastered'
@@ -60,12 +60,20 @@ function Under([string]$folder) {
     }
 }
 function Copy-One([string]$from, [string]$to) {
+    if ($Publish -and !$tracked.Contains($from)) { throw "Refusing to publish an untracked file: $from" }
     if (-not $to) { $to = $from }
     $target = Join-Path $data $to
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
     Copy-Item -LiteralPath (Join-Path $root $from) -Destination $target
 }
 
+function Get-ReleaseHead {
+    $revision = git.exe -C $root rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Cannot identify the checkout to publish.' }
+    $changes = git.exe -C $root status --porcelain --untracked-files=normal
+    if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Publishing requires a clean checkout. For a local ZIP use Make-Release.bat local.' }
+    $revision
+}
 
 # Refuse to traverse links, including the installed BFBC2-recomp\game junction.
 function Assert-OrdinaryPath([string]$path) {
@@ -144,6 +152,27 @@ function Update-TestInstall {
 
 try {
     $ProgressPreference = 'SilentlyContinue'
+    if ($Publish) {
+        if ($UpdateTest) { throw 'A test update cannot publish a release.' }
+        if (!(Get-Command git.exe -ErrorAction SilentlyContinue)) {
+            throw 'Install Git for Windows to publish, or use Make-Release.bat local.'
+        }
+        if (!(Get-Command gh.exe -ErrorAction SilentlyContinue)) {
+            throw 'Install GitHub CLI and run gh auth login, or use Make-Release.bat local.'
+        }
+        $origin = git.exe -C $root remote get-url origin
+        if ($LASTEXITCODE -ne 0 -or $origin -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)alerion921/BF-Recomp(\.git)?/?$') {
+            throw 'Publishing requires the official alerion921/BF-Recomp origin. For a local ZIP use Make-Release.bat local.'
+        }
+        $revision = Get-ReleaseHead
+        $canPublish = gh.exe api --hostname github.com repos/alerion921/BF-Recomp --jq .permissions.push
+        if ($LASTEXITCODE -ne 0 -or $canPublish -ne 'true') {
+            throw 'GitHub CLI needs write access to alerion921/BF-Recomp. Check gh auth status or use Make-Release.bat local.'
+        }
+        $paths = git.exe -C $root ls-files
+        if ($LASTEXITCODE -ne 0) { throw 'Could not list tracked files.' }
+        $tracked = [Collections.Generic.HashSet[string]]::new([string[]]$paths, [StringComparer]::OrdinalIgnoreCase)
+    }
     if ($UpdateTest) {
         Write-Host "  BFBC2 Remastered - update $destination"
         Assert-TestInstall
@@ -298,6 +327,11 @@ try {
                 }
                 if ($expected.Count) { throw "Incomplete ZIP: $($expected.Keys -join ', ')" }
             } finally { $archive.Dispose() }
+            if ($Publish) {
+                # Stage this exact verified archive, never a leftover ZIP from an earlier run.
+                $upload = Join-Path $out ('BFBC2-Remastered-' + [guid]::NewGuid().ToString('N') + '.zip')
+                [IO.File]::Copy($tempZip, $upload)
+            }
             if ([IO.File]::Exists($zip)) {
                 Assert-OrdinaryPath $zip
                 [IO.File]::Replace($tempZip, $zip, [System.Management.Automation.Language.NullString]::Value)
@@ -305,7 +339,12 @@ try {
         } finally {
             if ([IO.File]::Exists($tempZip)) { [IO.File]::Delete($tempZip) }
         }
-        Write-Host "`n  Done. Send this file:`n  $zip" -ForegroundColor Green
+        Write-Host "`n  Packaged $zip" -ForegroundColor Green
+        if ($Publish) {
+            if ((Get-ReleaseHead) -ne $revision) { throw 'Checkout changed while packaging. Nothing was published.' }
+            & (Join-Path $node 'node.exe') (Join-Path $PSScriptRoot 'publish-release.js') $revision $upload
+            if ($LASTEXITCODE -ne 0) { throw 'GitHub publication did not finish. Check the error above and the Release page.' }
+        }
     }
     exit 0
 } catch {
