@@ -198,6 +198,8 @@ static NavRayFn g_rayNoTerrain;   // same ray ignoring terrain: tells terrain hi
 void nav_set_terrain_test(NavRayFn rayIgnoringTerrain) { g_rayNoTerrain = rayIgnoringTerrain; }
 static NavHitClassFn g_classify;
 void nav_set_hit_classifier(NavHitClassFn fn) { g_classify = fn; }
+static NavFenceFilterFn g_fenceFilter;
+void nav_set_fence_filter(NavFenceFilterFn fn) { g_fenceFilter = fn; }
 
 // A cell with more walkable surfaces than layers (a bridge over a road over a basement) keeps the top 2 and the
 // bottom L-2: the deck you walk on and the ground under it matter more than the middle storeys. Water ends the probe:
@@ -1659,6 +1661,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             if (nl < 0) continue;
             int nb = nc * L + nl;
             if (g_pathMask && !g_pathMask[nb]) continue;
+            if (!g_pathMask && g_fenceFilter && !g_fenceFilter(cur, nb)) continue;
             float cost = gs[cur] + g->cell + (g_pathMask ? 2.0f : FENCE_COST);
             if (CLOSED(nb)) continue;
             if (!SEEN(nb) || cost < gs[nb]) {

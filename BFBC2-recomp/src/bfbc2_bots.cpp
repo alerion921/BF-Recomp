@@ -43,6 +43,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <xmmintrin.h>
@@ -245,6 +246,7 @@ struct SquadOrder {
 };
 struct Match {
   bool protect_team = true;
+  bool destruction = true;
   double sample_at = 0;
   std::array<SquadOrder, kNoSquad> orders{};
   double squads_at = 0;
@@ -340,20 +342,13 @@ struct Bot {
   double retry_exit = 0;
   float flag_distance = 0;
   double guard_until = 0;
-  // Confinement survives local path retries, but never death or a vehicle ride.
-  struct Breach {
-    Vec anchor, wall, retreat;
-    float walking = 0;
-    double last = 0, probe = 0, until = 0;
-    enum Stage { kNone, kBack, kAim, kCharge, kCheck } stage = kNone;
-  } breach;
   float progress_left = 0, leg_left = 0;
-  double progress_at = 0, cut_again = 0;
-  bool cut = false;
-  Vec smash_at;
-  double smash_until = 0, smash_again = 0, panel_probe = 0;
-  int smash_tries = 0;
-  bool smash_fired = false;
+  double progress_at = 0;
+  struct FenceAttempt {
+    Vec at;
+    int from = -1, to = -1;
+    double until = 0, fired = 0;
+  } fence;
   uint32_t waiting_player = 0;
   double waiting_since = 0;
   float escape = 0, wall_side = 0;
@@ -575,87 +570,8 @@ bool NearRide(const Vec& hit) {
     return ride.health > 0 && Flat(ride.at, hit) < 3.6f && std::abs(ride.at.y - hit.y) < 3.2f;
   });
 }
-// A bar fence stops a soldier. A long fence still hits on both sides, so a
-// gap is a nearby ray that misses the bars or a bullet that passes them.
-// A brick wall, a container and a vehicle hit on every nearby ray.
-bool BarredFace(const Vec& from, const Vec& to, const Vec& hit, const Vec& normal, uint32_t ignore = 0) {
-  if (!Good(hit) || normal.y >= kFlatEnough || NearRide(hit)) return false;
-  const float dx = to.x - from.x, dz = to.z - from.z, len = std::hypot(dx, dz);
-  if (len < 0.05f) return false;
-  const float x = dx / len, z = dz / len, reach = Flat(from, hit);
-  int left_gaps = 0, right_gaps = 0, solid = 0;
-  for (const float side : {-0.34f, -0.18f, 0.18f, 0.34f}) {
-    const Vec a{from.x - side * z, from.y, from.z + side * x};
-    const Vec b{a.x + (reach + 0.7f) * x, a.y, a.z + (reach + 0.7f) * z};
-    Vec other, n;
-    const bool blocked = Ray(a, b, 0x18, &other, &n, ignore) && Good(other) && n.y < kFlatEnough &&
-                         Flat(a, other) < reach + 0.32f;
-    if (!blocked || BulletPasses(a, b, other, ignore)) {
-      if (side < 0) ++left_gaps;
-      else ++right_gaps;
-    } else {
-      ++solid;
-    }
-  }
-  // A wall corner misses on one side only. Bars leave a gap on both sides.
-  if (left_gaps < 1 || right_gaps < 1 || solid < 1) return false;
-  const Vec open{hit.x + 0.42f * x, hit.y, hit.z + 0.42f * z};
-  Vec again;
-  return !Ray(open, {open.x + 0.7f * x, open.y, open.z + 0.7f * z}, 0x18, &again, nullptr, ignore) ||
-         Flat(open, again) > 0.35f;
-}
-bool OpenBeyond(const Vec& from, const Vec& to, const Vec& hit, uint32_t ignore = 0) {
-  const float dx = to.x - from.x, dz = to.z - from.z, len = std::hypot(dx, dz);
-  if (len < 0.05f) return false;
-  const float x = dx / len, z = dz / len;
-  const Vec open{hit.x + 0.5f * x, hit.y, hit.z + 0.5f * z};
-  Vec again;
-  return !Ray(open, {open.x + 0.7f * x, open.y, open.z + 0.7f * z}, 0x18, &again, nullptr, ignore) ||
-         Flat(open, again) > 0.35f;
-}
-// Corrugated panels stop both movement and bullets. Their rails and
-// projecting posts can make them thicker than a sheet. Check for a low
-// top and walkable ground immediately behind the face, not a roof.
-bool PanelWithClearBack(const Vec& hit, const Vec& n, uint32_t ignore) {
-  if (!Good(n) || std::abs(n.y) > .28f) return false;
-  const Vec above{hit.x + .4f * n.x, hit.y + 2.3f, hit.z + .4f * n.z};
-  const Vec behind{hit.x - .45f * n.x, above.y, hit.z - .45f * n.z};
-  if (Ray(above, behind, 0x18, nullptr, nullptr, ignore)) return false;
-  Vec floor, up;
-  if (!Ray(behind, {behind.x, hit.y - 2.f, behind.z}, 0x18, &floor, &up, ignore) ||
-      up.y < kFlatEnough || floor.y > hit.y - .55f) return false;
-  Vec back, normal;
-  const Vec rear{behind.x, hit.y, behind.z}, front{above.x, hit.y, above.z};
-  if (Ray(rear, front, 0x18, &back, &normal, ignore))
-    return Flat(hit, back) < .31f && normal.x * n.x + normal.z * n.z < -.65f;
-  // A one-sided sheet has no back face. Confirm the projectile mesh
-  // touches the front and that the sheet continues above the lower rail.
-  Vec bullet, upper;
-  return Ray(front, rear, 0x1A, &bullet, nullptr, ignore) && Flat(hit, bullet) < .14f &&
-         Ray({front.x, front.y + .55f, front.z}, {rear.x, rear.y + .55f, rear.z},
-             0x18, &upper, nullptr, ignore) && Flat(hit, upper) < .16f;
-}
-
-bool FenceToShoot(const Vec& from, const Vec& to, const Vec& hit, const Vec& normal, uint32_t ignore) {
-  if (!Good(hit) || normal.y >= kFlatEnough || NearRide(hit)) return false;
-  if (ThinSheet(hit, normal, ignore) && OpenBeyond(from, to, hit, ignore)) return true;
-  if (PanelWithClearBack(hit, normal, ignore) || BarredFace(from, to, hit, normal, ignore)) return true;
-  if (!BulletPasses(from, to, hit, ignore) || !OpenBeyond(from, to, hit, ignore)) return false;
-  // A wall edge can let one bullet slip past. A fence or pane lets the nearby shots through too.
-  const float dx = to.x - from.x, dz = to.z - from.z, len = std::hypot(dx, dz);
-  if (len < 0.05f) return false;
-  const float x = dx / len, z = dz / len;
-  int through = 0;
-  for (const float side : {-0.22f, 0.22f}) {
-    const Vec a{from.x - side * z, from.y, from.z + side * x};
-    const Vec b{a.x + (Flat(from, hit) + 0.8f) * x, a.y, a.z + (Flat(from, hit) + 0.8f) * z};
-    Vec other;
-    if (!Ray(a, b, 0x18, &other, nullptr, ignore) || BulletPasses(a, b, other, ignore)) ++through;
-  }
-  return through >= 2;
-}
-// Water stops a soldier's ray unless it is a bullet's. A standing face that
-// bullets pass through, a thin face, or a bar fence is a fence.
+// The survey records possible crossings, not permission to fire. Even
+// thin, bullet-stopping walls can be marked as fences.
 int MapRayHit() {
   Vec h;
   if (std::abs(g_ray_from.y - g_ray_to.y) > Flat(g_ray_from, g_ray_to))
@@ -735,6 +651,7 @@ struct Walking {
   double began = 0, said = 0, learn_at = 0, save_at = 0, scan_at = 0;
   std::vector<unsigned char> trails, trouble, base_drive;
   std::unordered_map<uint32_t, RouteSample> memory;
+  std::set<std::pair<int, int>> failed_fences;
   struct Track { Vec at; uint32_t body, vehicle; double time; };
   std::unordered_map<uint32_t, Track> tracks;
   struct Observation { Vec at; bool drive; int strength; };
@@ -744,6 +661,10 @@ struct Walking {
   std::ofstream checkpoint;
   size_t written = 0;
 } g_walk;
+
+int AllowFence(int from, int to) {
+  return g_match.destruction && !g_walk.failed_fences.contains(std::minmax(from, to));
+}
 
 // One measurement per step, even during the initial navigation build. Keep
 // usable local escapes when the grid has no node on a narrow landing.
@@ -967,12 +888,14 @@ void ForgetWalking() {
   nav_cancel_paths();
   nav_clear_links();
   for (Bot& bot : g_bots) {
+    bot.fence = {};
     bot.climb = {};
     bot.ladder_link = bot.ladder_exit = -1;
     bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
   }
   nav_set_road_mask(nullptr, nullptr);
   nav_set_danger(nullptr, nullptr);
+  nav_set_fence_filter(nullptr);
   if (g_walk.drive) nav_mask_free(g_walk.drive);
   if (g_walk.grid) nav_free(g_walk.grid);
   g_walk = Walking{};
@@ -1126,6 +1049,7 @@ void KeepWalking() {
       }
     }
     nav_set_hit_classifier(&MapRayHit);
+    nav_set_fence_filter(&AllowFence);
     nav_set_probe_range(high.y + 120, low.y - 60);
     constexpr float kAround = 80;
     if (!g_walk.file.empty()) g_walk.grid = nav_load(g_walk.file.c_str());
@@ -2024,9 +1948,7 @@ void NewWay(Bot& bot) {
   bot.way_again = 0;
   bot.stuck = 0;
   bot.was_at = bot.escape_until = bot.progress_at = bot.wall_until = 0;
-  bot.cut = false;
-  bot.smash_until = 0;
-  bot.smash_tries = 0;
+  bot.fence = {};
 }
 
 // ---- Tools and weapons
@@ -2387,9 +2309,9 @@ bool FloorStep(const Vec& from, Vec& to) {
 }
 
 bool CanDetour(const Bot& bot) {
-  return bot.has_goal && !bot.asked && !bot.recovery.active && !bot.jump && !bot.cut && !bot.work_since &&
-         bot.charge == Bot::kNoCharge && bot.breach.stage == Bot::Breach::kNone && std::abs(bot.fall) < 3 &&
-         g_now >= bot.retry_exit && g_now >= bot.smash_until && g_now >= bot.reposition_until &&
+  return bot.has_goal && !bot.asked && !bot.recovery.active && !bot.jump && !bot.work_since &&
+         bot.charge == Bot::kNoCharge && !bot.fence.until && std::abs(bot.fall) < 3 &&
+         g_now >= bot.retry_exit && g_now >= bot.reposition_until &&
          int(bot.on) != bot.ladder_exit;
 }
 
@@ -2528,7 +2450,7 @@ bool RecoverWalk(Bot& bot, float& heading) {
     if (++r.retries < 4) {
       BeginDetour(bot);
     } else {
-      // Leave room for a ladder, breach or fresh map route if the
+      // Leave room for a ladder or fresh map route if the
       // soldier cannot actually follow the locally measured steps.
       bot.retry_exit = g_now + 3;
       NewWay(bot);
@@ -2540,15 +2462,36 @@ bool RecoverWalk(Bot& bot, float& heading) {
   return true;
 }
 
+// A map mark alone isn't enough. Require a low, thin screen that blocks a
+// soldier across both shoulders but lets projectiles through, with a landing.
+bool FenceToShoot(const Bot& bot, const Vec& hit, float heading, Vec& face) {
+  const float x = std::sin(heading), z = std::cos(heading);
+  const Vec chest{bot.at.x, bot.at.y + 1.12f, bot.at.z};
+  const Vec end{hit.x + .6f * x, chest.y, hit.z + .6f * z};
+  Vec normal;
+  if (!Ray(chest, end, 0x18, &face, &normal, bot.soldier) || !Good(face) ||
+      Flat(face, hit) > .15f || Flat(chest, face) >= Flat(chest, bot.leg) ||
+      Ray(chest, end, 0x1A, nullptr, nullptr, bot.soldier) || !ThinSheet(face, normal, bot.soldier)) return false;
+  for (float side : {-.22f, .22f}) {
+    const Vec a{chest.x - side * z, chest.y, chest.z + side * x};
+    const Vec b{end.x - side * z, end.y, end.z + side * x};
+    Vec other;
+    if (!Ray(a, b, 0x18, &other, nullptr, bot.soldier) || !Good(other) ||
+        std::abs(Flat(a, other) - Flat(chest, face)) > .2f || Ray(a, b, 0x1A, nullptr, nullptr, bot.soldier))
+      return false;
+  }
+  const Vec above{end.x, chest.y + 2.f, end.z};
+  Vec floor, up;
+  return !Ray({chest.x, above.y, chest.z}, above, 0x18, nullptr, nullptr, bot.soldier) &&
+         Ray(above, {end.x, bot.at.y - .85f, end.z}, 0x18, &floor, &up, bot.soldier) &&
+         Good(floor) && up.y >= kFlatEnough && floor.y <= bot.at.y + .5f;
+}
+
 // Probe only when moving. A short wall can be vaulted. At a tall
 // obstruction keep one world-space heading long enough to clear a corner,
 // even if a replacement path arrives while the bot is moving sideways.
 void AvoidObstacle(Bot& bot, float& heading, float left) {
-  if (g_now < bot.smash_until) return;
-  if (bot.smash_until && !bot.smash_fired) {
-    bot.smash_again = std::max(bot.smash_again, g_now + .8);
-    bot.smash_until = 0;
-  }
+  if (bot.fence.until) return;
   if (g_now < bot.escape_until) {
     heading = bot.escape;
     return;
@@ -2615,60 +2558,25 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
     }
     return;
   }
-  // A route along the fence can keep the forward probe clear forever.
-  // Check for a shortcut across a tall panel toward the objective at
-  // most once per second, even when the path has turned parallel to it.
-  if (!jumpable && bot.has_goal && !bot.on_approach && bot.on >= bot.way.size() && bot.tool < 0 && bot.charge == Bot::kNoCharge &&
-      g_now >= bot.panel_probe && g_now >= bot.smash_again && g_now >= bot.cut_again) {
-    bot.panel_probe = g_now + Random(.9f, 1.3f);
-    const float direct = Heading(bot.at, bot.goal);
-    if (std::abs(Turn(direct - heading)) > .45f && left > 3) {
-      const Vec a{bot.at.x, bot.at.y + 1.12f, bot.at.z};
-      const Vec b{a.x + 3 * std::sin(direct), a.y, a.z + 3 * std::cos(direct)};
-      Vec face, n;
-      if (Ray(a, b, 0x18, &face, &n, bot.soldier) && Good(face) &&
-          !NearRide(face) && PanelWithClearBack(face, n, bot.soldier)) {
-        if (Flat(face, bot.smash_at) > 1.8f) bot.smash_tries = 0;
-        bot.smash_at = face;
-        bot.smash_fired = false;
-        bot.smash_until = g_now + 1.65;
-        bot.smash_again = bot.smash_until + 6;
-        return;
-      }
-    }
-  }
   if (!blocked && !shin_blocked) {
     bot.wall_until = 0;
     return;
   }
-  // Only examine the face in the path of travel. A goal bearing through
-  // a building is not evidence that the wall is blocking the next step.
-  if (blocked && !jumpable && bot.tool < 0 && bot.charge == Bot::kNoCharge &&
-      g_now >= bot.smash_again && g_now >= bot.cut_again) {
-    const Vec chest{bot.at.x, bot.at.y + 1.12f, bot.at.z};
-    const Vec end{chest.x + 3.4f * std::sin(heading), chest.y, chest.z + 3.4f * std::cos(heading)};
-    Vec face, n;
-    if (Ray(chest, end, 0x18, &face, &n, bot.soldier) && Good(face) &&
-        Flat(face, hit) < .5f && FenceToShoot(chest, end, face, n, bot.soldier)) {
-      if (Flat(face, bot.smash_at) > 1.8f) bot.smash_tries = 0;
-      if (bot.smash_tries < 2) {
-        bot.smash_at = face;
-        bot.smash_fired = false;
-        bot.smash_until = g_now + 1.65;
-        bot.smash_again = bot.smash_until;
-        return;
+  if (blocked && !jumpable && Good(hit) && !bot.on_approach && bot.on && bot.on < bot.way.size() &&
+      !bot.enemy && bot.tool < 0 && g_now >= bot.grenade_until && CanDetour(bot)) {
+    const int from = RouteNode(bot.way[bot.on - 1], false), to = RouteNode(bot.leg, false);
+    if (g_walk.stairs && bfbc2::bot_navigation::MarkedFence(*g_walk.grid, from, to) &&
+        RouteNode(bot.at, false) == from && !NearRide(hit)) {
+      if (AllowFence(from, to)) {
+        Vec face;
+        if (FenceToShoot(bot, hit, heading, face)) {
+          bot.fence = {face, from, to, g_now + 1.25};
+          return;
+        }
+        g_walk.failed_fences.insert(std::minmax(from, to));
       }
-      bot.smash_again = g_now + 8;
-      bot.smash_tries = 0;
-      // Some panes pass bullets but still block movement. Try a close
-      // melee hit before routing around one that survived both bursts.
-      if (Flat(chest, face) < 1.45f && BulletPasses(chest, end, face, bot.soldier) &&
-          !FriendBetween(bot, chest, face)) {
-        bot.cut = true;
-        bot.cut_again = g_now + 1;
-        bot.probe_at = g_now + .55;
-        return;
-      }
+      BeginDetour(bot);
+      return;
     }
   }
   if (blocked && Good(hit) && Good(wall) && std::hypot(wall.x, wall.z) > 0.5f) {
@@ -3789,7 +3697,6 @@ void Sit(Bot& bot, const Someone& self) {
   if (bot.vehicle != ride.entity) {
     bot.recovery = {};
     bot.dead_ends = {};
-    bot.breach = {};
     bot.climb = {};
     bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
     bot.vehicle = ride.entity;
@@ -3960,63 +3867,6 @@ void Sit(Bot& bot, const Someone& self) {
 
 // ---- On foot
 
-// Probe only after prolonged failed travel. A roof and a steep obstruction
-// towards the objective exclude ordinary delays in the open.
-void CheckRoom(Bot& bot, const Vec& eye) {
-  auto& b = bot.breach;
-  if (g_now - b.last > 5 || Far(bot.at, b.anchor) > 10) {
-    b.anchor = bot.at;
-    b.walking = 0;
-  }
-  b.last = g_now;
-  b.walking += g_dt;
-  if (b.walking < 30 || g_now < b.probe) return;
-  b.probe = g_now + Random(2, 4);
-  const auto firing = FiringOf(bot.soldier, 2);
-  const bool c4 = IsC4(firing);
-  if (!firing || (!c4 && bot.second != Tool::kLauncher) || !Word(firing + 0x7C)) return;
-  if (!Ray(eye, {eye.x, eye.y + 6, eye.z}, 0x18, nullptr, nullptr, bot.soldier)) return;
-  const float distance = c4 ? 10.f : 7.f;
-  for (float offset : {0.f, 0.65f, -0.65f}) {
-    const float angle = Heading(bot.at, bot.goal) + offset;
-    const float reach = std::min(Flat(bot.at, bot.goal), c4 ? 3.f : 9.f);
-    Vec wall, normal;
-    if (!Ray(eye, {eye.x + reach * std::sin(angle), eye.y - 0.3f, eye.z + reach * std::cos(angle)},
-             0x18, &wall, &normal, bot.soldier) || !Good(wall) || std::abs(normal.y) > 0.45f ||
-        !ClearOfTeam(bot, wall, distance) || std::ranges::any_of(g_match.rides, [&](const Ride& r) {
-          return Far(wall, r.at) < 4;
-        })) continue;
-    // Only back away along a clear lane with floor underneath.
-    for (float side : {0.f, 0.7f, -0.7f}) {
-      Vec back{wall.x - std::sin(angle + side) * distance, bot.at.y, wall.z - std::cos(angle + side) * distance};
-      if (Flat(eye, wall) >= distance) back = bot.at;
-      if (Flat(bot.at, back) > 0.2f) {
-        const Vec high{back.x, back.y + 1.6f, back.z};
-        if (Ray(eye, high, 0x18, nullptr, nullptr, bot.soldier) ||
-            Ray({eye.x, bot.at.y + 0.45f, eye.z}, {back.x, back.y + 0.45f, back.z}, 0x18, nullptr, nullptr, bot.soldier) ||
-            !Ray(high, {back.x, back.y - 0.75f, back.z}, 0x18, nullptr, nullptr, bot.soldier)) continue;
-      }
-      b.wall = wall;
-      b.retreat = back;
-      b.walking = 0;
-      b.stage = c4 ? Bot::Breach::kCharge : Bot::Breach::kBack;
-      b.until = g_now + 6;
-      if (c4) {
-        bot.charge = Bot::kPlace;
-        bot.charge_on = 0;
-        bot.charge_at = wall;
-        bot.charges = 0;
-        bot.charge_flies = bot.charge_fired = false;
-        bot.charge_since = bot.charge_step = g_now;
-      }
-      bot.tool_taken = bot.fire_until = 0;
-      NewWay(bot);
-      REXLOG_INFO("[Bots] trying {} exit at {:.1f} {:.1f} {:.1f}", c4 ? "C4" : "launcher", wall.x, wall.y, wall.z);
-      return;
-    }
-  }
-}
-
 // Its C4: beside the vehicle it throws one or two at it, gets away from it and blows them up. True while its hands and
 // eyes are busy with that.
 bool Blast(Bot& bot, const Vec& eye, Input& input, float& want_yaw, float& want_pitch, bool& walks, bool& fire) {
@@ -4053,12 +3903,10 @@ bool Blast(Bot& bot, const Vec& eye, Input& input, float& want_yaw, float& want_
       bot.charge_step = g_now;
     }
     const int want = ride && Armoured(*ride) ? 2 : 1;
-    const bool wall = bot.breach.stage == Bot::Breach::kCharge;
-    const bool gone = wall ? far > 5 : !ride || ride->health <= 0 || far > 8;
+    const bool gone = !ride || ride->health <= 0 || far > 8;
     if (bot.charges >= want || (bot.charges && (gone || g_now - bot.charge_step > 2.5))) {
       bot.charge = Bot::kAway;
       bot.charge_step = g_now;
-      if (wall) return true;
       const float to = Heading(bot.charge_at, bot.at) + Random(-0.5f, 0.5f);
       bot.goal = {bot.at.x + std::sin(to) * 18, bot.at.y, bot.at.z + std::cos(to) * 18};
       bot.has_goal = true;
@@ -4077,7 +3925,7 @@ bool Blast(Bot& bot, const Vec& eye, Input& input, float& want_yaw, float& want_
   }
   if (bot.charge == Bot::kAway) {
     // It blows up 8 m around.
-    if (far > (bot.breach.stage == Bot::Breach::kCharge ? 9.4f : 11.5f) || g_now - bot.charge_step > 7) {
+    if (far > 11.5f || g_now - bot.charge_step > 7) {
       if (far < 9) return done();
       bot.charge = Bot::kBlow;
       bot.charge_step = g_now;
@@ -4094,83 +3942,6 @@ bool Blast(Bot& bot, const Vec& eye, Input& input, float& want_yaw, float& want_
     bot.charge_step = g_now;
   }
   if (g_now - bot.charge_step > (bot.charge_fired ? 1.0 : 2.5)) return done();
-  return true;
-}
-
-// Keep other errands from replacing the retreat or claiming the trigger.
-bool BreachStep(Bot& bot, bool visible) {
-  using B = Bot::Breach;
-  auto& b = bot.breach;
-  if (b.stage == B::kNone) return false;
-  const Vec eye{bot.at.x, bot.at.y + 1.6f, bot.at.z};
-  const float distance = Flat(eye, b.wall);
-  const auto finish = [&] {
-    b = {};
-    bot.charge = Bot::kNoCharge;
-    bot.hands = 0;
-    bot.was_at = 0;
-    NewWay(bot);
-    return false;
-  };
-  const float heading = Heading(eye, b.wall);
-  const Vec beyond{b.wall.x + std::sin(heading), b.wall.y, b.wall.z + std::cos(heading)};
-  if (b.stage == B::kCheck) {
-    if (g_now < b.until) { Push(bot, {}); return true; }
-    const bool open = !Ray(eye, beyond, 0x18, nullptr, nullptr, bot.soldier);
-    finish();
-    if (open) {
-      bot.escape = heading;
-      bot.escape_until = g_now + 0.6;
-    }
-    return false;
-  }
-  Input input;
-  float yaw = -heading, pitch = std::atan2(b.wall.y - eye.y + Over(distance, 75, 1), std::max(distance, 0.1f));
-  bool walk = false, fire = false;
-  if (b.stage == B::kCharge) {
-    if (bot.charge == Bot::kPlace && !bot.charge_flies && (visible || !ClearOfTeam(bot, b.wall, 10))) return finish();
-    if (!Blast(bot, eye, input, yaw, pitch, walk, fire)) {
-      if (!bot.charge_fired) return finish();
-      b.stage = B::kCheck;
-      b.until = g_now;
-    }
-    walk = bot.charge == Bot::kAway && distance < 9.5f;
-    if (bot.charge == Bot::kBlow && (distance < 9 || !ClearOfTeam(bot, b.wall, 10))) fire = false;
-  } else {
-    if (visible || g_now > b.until || !ClearOfTeam(bot, b.wall, 7)) return finish();
-    if (distance < 6.5f) {
-      walk = true;
-    } else if (b.stage == B::kBack) {
-      if (g_now >= bot.tool_taken) {
-        bot.tool_taken = g_now + 0.4;
-        if (Take(bot.soldier, 2)) {
-          b.stage = B::kAim;
-          bot.tool_since = g_now;
-        }
-      }
-    } else if (g_now - bot.tool_since > 1.3 && std::abs(Turn(yaw - bot.yaw)) < 0.03f &&
-               std::abs(pitch - bot.pitch) < 0.03f) {
-      Vec hit;
-      const auto firing = FiringOf(bot.soldier, 2);
-      if (Held(bot.soldier) != 2 || !firing || IsC4(firing) || !Word(firing + 0x7C) ||
-          !Ray(eye, beyond, 0x18, &hit, nullptr, bot.soldier) || Far(hit, b.wall) > 0.6f ||
-          FriendBetween(bot, eye, b.wall)) return finish();
-      fire = true;
-      b.stage = B::kCheck;
-      b.until = g_now + 1;
-      bot.second_again = g_now + 15;
-    }
-  }
-  const float turn = TheSkill().turn * g_dt;
-  bot.yaw += std::clamp(Turn(yaw - bot.yaw), -turn, turn);
-  bot.pitch += std::clamp(pitch - bot.pitch, -turn, turn);
-  if (walk) {
-    const float to = Heading(bot.at, b.retreat) + bot.yaw;
-    input.level[kThrottle] = std::cos(to);
-    input.level[kStrafe] = -std::sin(to);
-  }
-  input.level[kFire] = fire ? 1.f : 0.f;
-  Push(bot, input);
   return true;
 }
 
@@ -4272,8 +4043,8 @@ bool Climb(Bot& bot) {
   }
   if (bot.tool >= 0) PutAway(bot);
   bot.work_since = 0;
-  bot.breach = {};
-  bot.cut = bot.jump = false;
+  bot.fence = {};
+  bot.jump = false;
   const bool approaching = phase == climb.kApproach;
   const bool down = climb.down;
   const Vec& start = down ? c.exit : c.foot;
@@ -4341,7 +4112,6 @@ void Live(Bot& bot, const Someone& self) {
   if (visible) bot.enemy_at = enemy->at;
   const float enemy_far = enemy ? Far(bot.at, bot.enemy_at) : 1000;
 
-  if (BreachStep(bot, visible)) return;
   const bool holding_flag = KeepCapture(bot);
   // The goal that it had may be done.
   const bool gone = bot.goal_entity && std::ranges::none_of(g_match.goals, [&](const Goal& g) { return g.entity == bot.goal_entity; });
@@ -4534,7 +4304,7 @@ void Live(Bot& bot, const Someone& self) {
     } else if (ready && on_him && (g_now < bot.fire_until || g_now >= bot.pause_until) &&
                !FriendBetween(bot, eye, aim) &&
                !Ray(eye, aim, 0x1A, nullptr, nullptr, bot.soldier, enemy->vehicle ? enemy->vehicle : enemy->soldier)) {
-      shot_range = Far(eye, aim) + 2.f;
+      shot_range = Far(eye, aim);
       if (g_now < bot.fire_until) {
         fire = true;
       } else if (g_now >= bot.pause_until) {
@@ -4569,47 +4339,56 @@ void Live(Bot& bot, const Someone& self) {
   } else if (!working && walks) {
     want_yaw = -heading;
   }
-  bool firing_at_fence = false;
-  // Shoot the breakable fence on the direct way. A few hits open it; a wall
-  // that stays is walked around after two bursts.
-  if ((!visible || enemy_far > 14) && !working && !helps && !blasts && bot.tool < 0 &&
-      g_now >= bot.grenade_until && g_now < bot.smash_until) {
-    Vec hit, normal;
-    // Cast through the surface, not exactly to it. An endpoint hit can
-    // disappear on the next frame even though the sheet is still there.
-    const Vec aim{bot.smash_at.x + .3f * (bot.smash_at.x - eye.x),
-                  bot.smash_at.y + .3f * (bot.smash_at.y - eye.y),
-                  bot.smash_at.z + .3f * (bot.smash_at.z - eye.z)};
-    fire = false;
-    if (!Ray(eye, aim, 0x18, &hit, &normal, bot.soldier) || !Good(hit) ||
-        Far(hit, bot.smash_at) > .45f || NearRide(hit)) {
-      bot.smash_until = 0;
+  auto& fence = bot.fence;
+  if (fence.until && (!walks || enemy || working || helps || blasts || bot.tool >= 0 ||
+      g_now < bot.grenade_until || bot.on_approach || bot.on >= bot.way.size() ||
+      RouteNode(bot.at, false) != fence.from || RouteNode(bot.leg, false) != fence.to ||
+      !AllowFence(fence.from, fence.to) || NearRide(fence.at))) {
+    fence = {};
+    bot.probe_at = 0;
+  }
+  if (fence.until) {
+    const Vec aim{fence.at.x + .3f * (fence.at.x - eye.x),
+                  fence.at.y + .3f * (fence.at.y - eye.y),
+                  fence.at.z + .3f * (fence.at.z - eye.z)};
+    Vec hit;
+    if (g_now >= fence.until || !Ray(eye, aim, 0x18, &hit, nullptr, bot.soldier) ||
+        !Good(hit) || Far(hit, fence.at) > .15f || Ray(eye, aim, 0x1A, nullptr, nullptr, bot.soldier)) {
+      // A hole at the aim point isn't a passage for a standing soldier.
+      const bool open = BodyClear(bot.at, bot.leg) &&
+          !Ray({bot.at.x, bot.at.y + .65f, bot.at.z}, {bot.leg.x, bot.leg.y + .65f, bot.leg.z}, 0x18) &&
+          !Ray({bot.at.x, bot.at.y + 1.12f, bot.at.z}, {bot.leg.x, bot.leg.y + 1.12f, bot.leg.z}, 0x18);
+      if (!open && fence.fired) g_walk.failed_fences.insert(std::minmax(fence.from, fence.to));
+      fence = {};
+      bot.probe_at = 0;
+      if (!open && CanDetour(bot)) {
+        BeginDetour(bot);
+        walks = false;
+      }
     } else {
-      want_yaw = -Heading(eye, bot.smash_at);
-      want_pitch = std::atan2(bot.smash_at.y - eye.y, std::max(Flat(eye, bot.smash_at), 0.4f));
+      want_yaw = -Heading(eye, fence.at);
+      want_pitch = std::atan2(fence.at.y - eye.y, std::max(Flat(eye, fence.at), 0.4f));
       walks = false;
-      shot_range = Far(eye, hit) + (g_match.protect_team ? 2.f : 0.f);
+      shot_range = Far(eye, hit);
       const int held = Held(bot.soldier);
-      if ((held == 0 || held == 1) && g_now >= bot.reload &&
-          std::abs(Turn(want_yaw - bot.yaw)) < 0.18f && std::abs(want_pitch - bot.pitch) < 0.22f &&
+      if ((!fence.fired || g_now - fence.fired < .3) && (held == 0 || held == 1) && g_now >= bot.reload &&
+          std::abs(Turn(want_yaw - bot.yaw)) < .04f && std::abs(want_pitch - bot.pitch) < .04f &&
           !FriendBetween(bot, eye, hit))
-        fire = firing_at_fence = true;
+        fire = true;
     }
-  } else if (g_now >= bot.smash_until) {
-    bot.smash_until = 0;
   }
   // Its weapon is in its hands again after a tool, a pistol, a vehicle.
   if (bot.tool < 0 && !blasts && g_now >= bot.hands && g_now >= bot.grenade_until) {
     bot.hands = g_now + 0.6;
     if (Held(bot.soldier) > 0) Take(bot.soldier, 0);
   }
-  if (!enemy && g_now >= bot.smash_until && bot.fired > (bot.slow ? 0.2 : 1.0)) {
+  if (!enemy && !fence.until && bot.fired > (bot.slow ? 0.2 : 1.0)) {
     bot.fired = 0;
     bot.reload = g_now + 0.2;
   }
   if (!working && g_now < bot.reload && bot.tool < 0 && !blasts) input.Press(kReload);
   // Where nothing happens it looks around.
-  if (!walks && !enemy && !working && !helps && !blasts && bot.tool < 0 && g_now >= bot.smash_until) {
+  if (!walks && !enemy && !working && !helps && !blasts && bot.tool < 0 && !fence.until) {
     if (g_now >= bot.glance_again) {
       bot.glance = Turn(bot.yaw + Random(-2.2f, 2.2f));
       bot.glance_again = g_now + Random(1.2f, 2.8f);
@@ -4622,23 +4401,27 @@ void Live(Bot& bot, const Someone& self) {
   bot.yaw += std::clamp(Turn(want_yaw - bot.yaw), -turn, turn);
   bot.pitch += std::clamp(want_pitch - bot.pitch, -turn * 0.8f, turn * 0.8f);
 
-  // Test the final aim after turn limits and intentional misses, every
-  // tick of a burst. A blocked trigger stays released until clear.
-  if (fire && shot_range > 0 && g_match.protect_team && FriendBetween(bot, eye, AimEnd(bot, eye, shot_range)))
-    fire = false;
-  // Count one burst only after both friendly-fire checks allow the trigger.
-  if (fire && firing_at_fence && !bot.smash_fired) {
-    bot.smash_fired = true;
-    ++bot.smash_tries;
+  // The target can be visible around a corner while the actual barrel
+  // still points into it. Check the final aim on every tick of a burst.
+  if (fire && shot_range > 0) {
+    if (bot.tool < 0) {
+      const uint32_t target = enemy ? (enemy->vehicle ? enemy->vehicle : enemy->soldier) : 0;
+      const float range = fence.until ? shot_range + .3f : shot_range;
+      if (Ray(eye, AimEnd(bot, eye, range), 0x1A, nullptr, nullptr, bot.soldier, target)) fire = false;
+      shot_range += 2.f;
+    }
+    if (g_match.protect_team && FriendBetween(bot, eye, AimEnd(bot, eye, shot_range))) fire = false;
+  }
+  // Start the burst only once the trigger is allowed, then give the
+  // collision mesh a moment to update before checking the crossing.
+  if (fire && fence.until && !fence.fired) {
+    fence.fired = g_now;
+    fence.until = g_now + .5;
   }
   if (fire && bot.tool < 0 && !blasts) bot.fired += g_dt;
 
   float throttle = 0, strafe = 0;
   if (walks) {
-    if (!bot.recovery.active && !enemy && !runs && !working && !helps && !blasts && !fire && bot.tool < 0 && bot.errand == Bot::kNothing &&
-        bot.charge == Bot::kNoCharge && g_now >= bot.grenade_until && left > 5 && std::abs(bot.fall) < 3 &&
-        !(bot.goal_kind == Goal::kFlag && left < 12))
-      CheckRoom(bot, eye);
     // Running back and forth is movement, not progress. Measure the
     // current leg (or remaining approach cost), not distance to the flag.
     if (!bot.progress_at || bot.leg_left < bot.progress_left - .5f) {
@@ -4688,7 +4471,7 @@ void Live(Bot& bot, const Someone& self) {
     if (!bot.recovery.active && (!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
     bot.was_at = bot.progress_at = 0;
-    if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0 && g_now >= bot.smash_until) {
+    if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0 && !fence.until) {
       // It does not stand still in front of him.
       if (g_now >= bot.aside_until) {
         bot.aside = Random(-1, 1);
@@ -4696,11 +4479,6 @@ void Live(Bot& bot, const Someone& self) {
       }
       strafe = bot.slow ? bot.aside * 0.4f : bot.aside;
     }
-  }
-  if (bot.cut) {
-    if (walks && !working && !helps && !blasts && !fire && !enemy &&
-        !FriendBetween(bot, eye, AimEnd(bot, eye, 2.6f))) input.Press(kMelee);
-    bot.cut = false;
   }
   if (bot.jump) {
     if (walks) input.Press(kJump);
@@ -5205,6 +4983,7 @@ void Step(uint32_t players) {
   if (!some && !wanted) return;
   // Game defaults vary by map. Treat them as live unless explicitly off.
   g_match.protect_team = bridge->hosting.friendly_fire.load() != int(bfbc2::host::Rule::kOff);
+  g_match.destruction = bridge->host_destruction.load() != int(bfbc2::host::Rule::kOff);
   FindGoals();
   const int teams = TeamsInPlay();
   if (hosted && teams == 2) {
@@ -5314,10 +5093,8 @@ void Step(uint32_t players) {
         bot.errand_look = 0;
         bot.revive_again = g_now;
         bot.fifth_again = g_now + Random(5, 20);
-        bot.breach = {};
         bot.climb = {};
-        bot.panel_probe = bot.smash_until = bot.smash_again = 0;
-        bot.smash_tries = 0;
+        bot.fence = {};
         bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
         bot.guard_until = 0;
         bot.goal_entity = 0;

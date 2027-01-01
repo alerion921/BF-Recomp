@@ -296,7 +296,8 @@ static void request_advance(NavRequest *q,double deadline)
             if(nx<0 || nz<0 || nx>=g->w || nz>=g->h)continue;
             int nc=nz*g->w+nx;
             int nl=neighbour_layer(g,c,cur%L,nc,0);
-            if(nl>=0)request_relax(g,cur,nc*L+nl,g_searchCost[cur]+g->cell+FENCE_COST,gx,gz,hw);
+            if(nl>=0 && (!g_fenceFilter || g_fenceFilter(cur,nc*L+nl)))
+                request_relax(g,cur,nc*L+nl,g_searchCost[cur]+g->cell+FENCE_COST,gx,gz,hw);
         }
         for(int k=0;k<g_linkCount && !q->mask;k++)if(g_links[k].g==g && g_links[k].from==cur)
             request_relax(g,cur,g_links[k].to,g_searchCost[cur]+g_links[k].cost,gx,gz,hw);

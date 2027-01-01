@@ -8,6 +8,52 @@
 
 using namespace bfbc2::bot_navigation;
 
+static void CheckFenceRoute() {
+  // The front row has a fence. The back row is a longer, open detour.
+  NavGrid* grid = nav_create("fence", 0, 0, 6, 6, 3);
+  assert(grid);
+  constexpr int a = 0, b = NAV_LAYERS, c = 2 * NAV_LAYERS, d = 3 * NAV_LAYERS;
+  for (int node : {a, b, c, d}) grid->flags[node] = NAV_WALKABLE;
+  grid->edges[a] = grid->edges[b] = 1 << 2;
+  grid->edges[c] = (1 << 6) | (1 << 0);
+  grid->edges[d] = (1 << 6) | (1 << 4);
+  grid->fences[a] = 1 << 1;
+  grid->fences[b] = 1 << 5;
+  assert(!MarkedFence(*grid, a, b));  // offset doorway
+  grid->fences[a] = 1 << 0;
+  assert(!MarkedFence(*grid, a, b));  // no matching return crossing
+  grid->fences[b] = 1 << 4;
+  assert(MarkedFence(*grid, a, b) && MarkedFence(*grid, b, a));
+  grid->flags[b + 1] = NAV_WALKABLE;
+  grid->height[b + 1] = 4;
+  grid->fences[b + 1] = 1 << 4;
+  assert(!MarkedFence(*grid, a, b + 1));  // wrong floor
+  assert(!MarkedFence(*grid, a, d));
+
+  const auto wall = [](const float* from, const float* to, float*, float*) -> int {
+    return (from[0] < 3) != (to[0] < 3) && std::min(from[2], to[2]) < 3;
+  };
+  for (int owner : {-1, 0}) {
+    nav_set_path_owner(owner);
+    for (bool blocked : {false, true}) {
+      if (blocked) nav_set_fence_filter([](int, int) { return 0; });
+      float points[3 * 8];
+      int n = 0;
+      for (int i = 0; i < 100; ++i) {
+        n = nav_find_path(grid, wall, 1.5f, 0, 1.5f, 4.5f, 0, 1.5f, points, 8);
+        if (!nav_last_deferred()) break;
+        nav_process_paths(2);
+      }
+      assert(n > 0 && points[3 * n - 3] == 4.5f && points[3 * n - 1] == 1.5f);
+      bool went_around = false;
+      for (int i = 0; i < n; ++i) went_around |= points[3 * i + 2] > 3;
+      assert(went_around == blocked);
+      nav_set_fence_filter(nullptr);
+    }
+  }
+  nav_free(grid);
+}
+
 static void CheckDetour() {
   // The objective is east. The only doorway is in the west wall.
   const auto floor = [](Vec, Vec& p) {
@@ -38,6 +84,7 @@ static void CheckDetour() {
 }
 
 int main(int argc, char** argv) {
+  CheckFenceRoute();
   CheckDetour();
   Crossing c{{{0, 0, 0}, 0, 1, 3.6f}};
   assert(!c.Measure([](Vec&, float, float) { return false; }));

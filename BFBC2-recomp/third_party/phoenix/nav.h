@@ -14,6 +14,9 @@ typedef int (*NavRayFn)(const float *from, const float *to, float *hitPos, float
 #define NAV_HIT_FENCE 2
 typedef int (*NavHitClassFn)(void);
 void nav_set_hit_classifier(NavHitClassFn fn);
+// Optional live veto of a surveyed infantry fence crossing, not an ordinary walking edge.
+typedef int (*NavFenceFilterFn)(int from, int to);
+void nav_set_fence_filter(NavFenceFilterFn fn);
 
 typedef struct NavGrid {
     char level[32];

@@ -10,6 +10,21 @@
 
 namespace bfbc2::bot_navigation {
 
+// Phoenix stores two different things in fences: even bits mark a fence
+// crossing, odd bits a walkable doorway offset from the cell centre.
+inline bool MarkedFence(const NavGrid& grid, int from, int to) {
+  const int count = grid.w * grid.h * NAV_LAYERS;
+  if (from < 0 || to < 0 || from >= count || to >= count || !grid.fences) return false;
+  const int a = from / NAV_LAYERS, b = to / NAV_LAYERS;
+  const int dx = b % grid.w - a % grid.w, dz = b / grid.w - a / grid.w;
+  if (std::abs(dx) + std::abs(dz) != 1) return false;
+  const int d = dx > 0 ? 0 : dz > 0 ? 2 : dx < 0 ? 4 : 6;
+  const int back = (d + 4) % 8;
+  return (grid.fences[from] & (1 << d)) && (grid.fences[to] & (1 << back)) &&
+         !(grid.edges[from] & (1 << d)) && !(grid.edges[to] & (1 << back)) &&
+         nav_drive_step(&grid, from, d) == to && nav_drive_step(&grid, to, back) == from;
+}
+
 // Bridge the gap between the soldier's actual position and the next leg of
 // the walking map. A doorway may be narrower than one cell of that map.
 struct Detour {
