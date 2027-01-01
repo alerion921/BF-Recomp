@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 
 #include "bfbc2_bot_ladders.h"
 
@@ -14,6 +15,69 @@ struct Hull {
 
 inline Hull Footprint(bool tank) {
   return tank ? Hull{3.8f, 1.85f} : Hull{2.6f, 1.2f};
+}
+
+inline constexpr float kDriveExit = 12.f;
+
+inline unsigned char DriveClass(unsigned char surveyed, int score) {
+  if (!surveyed) return 0;
+  if (score <= -3) return 5;
+  if (score >= 5) return 6;
+  // Bot samples cap at three. A narrow exit may be entirely edge cells
+  // (classes 3/4), even after several drivers have passed through it.
+  if (score >= 3) return surveyed <= 2 ? 7 : 1;
+  return surveyed;
+}
+
+// A short reverse and pull-out can cross the normal progress threshold
+// in both directions without ever getting past the same obstacle.
+struct DriveProgress {
+  Vec anchor;
+  double since = -1, retry_at = 0;
+  int attempts = 0;
+
+  bool Track(Vec at, double now) {
+    const float distance = attempts ? kDriveExit : 4.f;
+    if (since >= 0 && std::hypot(at.x - anchor.x, at.z - anchor.z) < distance) return false;
+    const bool recovered = attempts != 0;
+    anchor = at;
+    since = now;
+    retry_at = now + 4;
+    attempts = 0;
+    return recovered;
+  }
+
+  bool Due(double now, float speed, bool pending = false, bool yielding = false) const {
+    // A queued or running route isn't a failed drive. Only a real traffic
+    // conflict can require backing up while the planner owns the start.
+    return since >= 0 && now >= retry_at && speed < 1.f && (!pending || yielding);
+  }
+
+  void Retry(Vec at, double now) {
+    if (!attempts) anchor = at;
+    ++attempts;
+    retry_at = now + 4;
+  }
+};
+
+// At a right angle the whole incoming street projects onto the start of
+// the outgoing one. Don't discard the corner until we actually reach it.
+inline bool ReachedBend(Vec from, Vec at, Vec bend, Vec next) {
+  const float dx = at.x - bend.x, dz = at.z - bend.z;
+  const float ix = bend.x - from.x, iz = bend.z - from.z;
+  const float ox = next.x - bend.x, oz = next.z - bend.z;
+  const float in = std::hypot(ix, iz), out = std::hypot(ox, oz);
+  const bool sharp = ix * ox + iz * oz < .8f * in * out;
+  const float radius = sharp ? std::clamp(in * .5f, 1.f, 2.5f) : 5.f;
+  if (std::hypot(dx, dz) <= radius) return true;
+  return out > 0 && dx * ix + dz * iz >= -radius * in && dx * ox + dz * oz > 0 &&
+         std::abs(dx * oz - dz * ox) <= radius * out;
+}
+
+// The bumper sweep looks straight ahead, including past the next turn.
+// Keep braking for a wall there, but don't mark the planned street blocked.
+inline bool TurningAway(float turn, float corner, float toBend, float gap) {
+  return std::abs(turn) >= .35f || (corner >= .35f && toBend <= gap + 2.5f);
 }
 
 // A clear lane alone is not a route. In particular, steering toward a
@@ -80,6 +144,24 @@ float TankExit(float toward, float side, Clear clear) {
   return 0;
 }
 
+// After repeated turns in one patch, look for a longer lane toward the
+// objective, including straight ahead and shallow bends. A zero heading is valid.
+template<class Clear>
+std::optional<float> TankRunHeading(float heading, float toward, float side, std::optional<float> failed, Clear clear) {
+  const auto usable = [&](float course) {
+    return (!failed || std::cos(course - *failed) < .85f) && clear(course);
+  };
+  if (usable(toward)) return toward;
+  for (float offset : {.35f, .7f, 1.05f, 1.4f, 1.75f, 2.1f, 2.45f, 2.8f, 3.14f}) {
+    for (float sign : {side, -side}) {
+      const float course = toward + sign * offset;
+      if (usable(course)) return course;
+    }
+  }
+  if (usable(heading)) return heading;
+  return std::nullopt;
+}
+
 // Project the centre onto the other hull. During a pivot even a vehicle
 // beside or behind the driver can be hit by a swinging corner.
 inline bool InPivotSweep(Hull self, Hull other, float along, float side) {
@@ -112,7 +194,7 @@ struct Traffic {
 // Coordinates and velocities in the driver's frame, reversed when backing
 // up. Project the other hull onto both axes, including a truck broadside.
 inline Traffic TrafficAhead(Hull self, Hull other, float speed, float ahead, float side,
-                            float forward, float lateral, float alignment) {
+                            float forward, float lateral, float alignment, bool reversing = false) {
   alignment = std::clamp(alignment, -1.f, 1.f);
   const float across = std::sqrt(1.f - alignment * alignment);
   const float length = self.length + other.length * std::abs(alignment) + other.width * across + 1.2f;
@@ -137,10 +219,13 @@ inline Traffic TrafficAhead(Hull self, Hull other, float speed, float ahead, flo
   // Keep a faster convoy leader visible to the driver: the wall sweep
   // must not treat its moving hull as a stationary obstacle.
   if (!crossing && closing <= 0 && gap > 0) return {BrakingSpeed(gap, lead), gap, false, false};
-  const float following = std::max(0.f, gap * .85f + lead * .35f);
+  // Leave steering room before reaching a stopped queue. Keep the real
+  // bumper gap for the pass check and don't take this space away in reverse.
+  const float room = crossing || reversing ? 0.f : std::max(0.f, 2.5f - std::abs(forward));
+  const float following = std::max(0.f, (gap - room) * .85f + lead * .35f);
   // Oncoming traffic needs room to stop too.
   const float closingDistance = forward < 0 ? forward * forward / 10.f - forward * .35f : 0.f;
-  const float safe = BrakingSpeed(gap - speed * .35f - closingDistance, lead);
+  const float safe = BrakingSpeed(gap - room - speed * .35f - closingDistance, lead);
   return {std::min(safe, following), gap, alignment < -.65f, crossing};
 }
 

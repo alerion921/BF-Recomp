@@ -485,6 +485,40 @@ static void CheckBlockedSpawn() {
   }
   nav_set_path_owner(-1);
   nav_free(grid);
+
+  // The closest road centre is on the other side of a fence. The real
+  // vehicle can join the cell to its west and drive around the back.
+  grid = nav_create("garage", 0, 0, 15, 10, 5);
+  assert(grid);
+  constexpr int e = 5 * NAV_LAYERS;
+  unsigned char drive[6 * NAV_LAYERS]{};
+  for (int node : {a, b, goal, c, d, e}) {
+    grid->flags[node] = NAV_WALKABLE;
+    drive[node] = 1;
+  }
+  grid->edges[a] = 1 << 2;
+  grid->edges[b] = (1 << 4) | 1;
+  grid->edges[c] = grid->edges[d] = 1;
+  grid->edges[e] = 1 << 6;
+  grid->edges[goal] = 1 << 4;
+  const auto fence = [](const float* from, const float* to, float*, float*) -> int {
+    return (from[0] < 6) != (to[0] < 6) && std::min(from[2], to[2]) < 5;
+  };
+  nav_set_path_mask(drive);
+  nav_set_path_owner(64);
+  nav_set_vehicle_width(Footprint(true).width);
+  float out[24];
+  int count = 0;
+  for (int i = 0; i < 100; ++i) {
+    count = nav_find_path(grid, fence, 5.1f, 0, 2.5f, 12.5f, 0, 2.5f, out, 8);
+    if (!nav_last_deferred()) break;
+    nav_process_paths_balanced(2);
+  }
+  assert(count >= 3 && out[0] == 2.5f && out[3 * count - 3] == 12.5f && out[3 * count - 1] == 2.5f);
+  nav_set_vehicle_width(1.5f);
+  nav_set_path_owner(-1);
+  nav_set_path_mask(nullptr);
+  nav_free(grid);
 }
 
 static void CheckCrossingWaypoints() {
@@ -569,6 +603,11 @@ static void CheckApproach() {
 static void CheckTraffic() {
   const Hull tank = Footprint(true), car = Footprint(false);
   assert(TrafficAhead(tank, tank, 12, 8, 0, 0, 0, 1).limit == 0);
+  // A stopped leader used to draw the follower inside its own pass threshold.
+  const auto queue = TrafficAhead(car, tank, 0, 10, 0, 0, 0, 1);
+  assert(queue.limit == 0 && queue.gap > 1.5f);
+  assert(TrafficAhead(car, tank, 0, 11.5f, 0, 0, 0, 1, true).limit >= 3);
+  assert(TrafficAhead(car, tank, 0, 10, 0, 4, 0, 1).limit >= 4);
   const auto convoy = TrafficAhead(car, car, 15, 16, 0, 7, 0, 1);
   assert(convoy.limit > 7 && convoy.limit < 15);
   const auto pulling_away = TrafficAhead(car, car, 6, 10, 0, 9, 0, 1);
@@ -606,6 +645,105 @@ static void CheckTraffic() {
   assert(BypassTurn(1, 12, [](float turn) { return turn < 0; }) == -.4f);
   assert(BypassTurn(-1, 3, [](float) { return true; }) < -.9f);
   assert(!BypassTurn(1, 12, [](float) { return false; }));
+}
+
+static void CheckRoadDeparture() {
+  // The cheap street goes east out of spawn and then north. The straight
+  // diagonal is drivable but would miss the exit through the perimeter.
+  NavGrid* grid = nav_create("departure", 0, 0, 27, 27, 3);
+  assert(grid && grid->w == 9 && grid->h == 9);
+  unsigned char drive[9 * 9 * NAV_LAYERS]{};
+  for (int z = 0; z < 9; ++z) {
+    for (int x = 0; x < 9; ++x) {
+      const int node = (z * 9 + x) * NAV_LAYERS;
+      grid->flags[node] = NAV_WALKABLE;
+      grid->edges[node] = 0xff;
+      drive[node] = DriveClass(4, z == 0 || x == 8 ? 3 : 0);
+    }
+  }
+  const Vec spawn{1.5f, 0, 1.5f}, goal{25.5f, 0, 25.5f};
+  const auto clear = [](const float*, const float*, float*, float*) { return 0; };
+  nav_set_path_mask(drive);
+  for (int owner : {64, 65, 66}) {
+    // Only 36 cells can be reached before this gap. Keep the road to
+    // the gap instead of looking for a new start on the other side.
+    const bool gap = owner == 66;
+    if (gap) {
+      for (int x = 0; x < 9; ++x) drive[(4 * 9 + x) * NAV_LAYERS] = 0;
+    }
+    nav_set_path_owner(owner);
+    nav_set_vehicle_width(Footprint(owner != 64).width);
+    float points[24];
+    int n = 0;
+    for (int i = 0; i < 100; ++i) {
+      n = nav_find_path(grid, clear, spawn.x, 0, spawn.z, goal.x, 0, goal.z, points, 8);
+      if (!nav_last_deferred()) break;
+      nav_process_paths_balanced(2);
+    }
+    assert(n >= 2 && nav_last_partial() == gap);
+    assert(points[0] >= 22.5f && points[2] == spawn.z);
+    assert(points[3 * n - 3] == goal.x && points[3 * n - 1] == (gap ? 10.5f : goal.z));
+  }
+  nav_set_vehicle_width(1.5f);
+  nav_set_path_owner(-1);
+  nav_set_path_mask(nullptr);
+  nav_free(grid);
+
+  const Vec bend{25.5f, 0, 1.5f};
+  assert(!ReachedBend(spawn, spawn, bend, goal));
+  assert(!ReachedBend(spawn, {15, 0, 2}, bend, goal));
+  assert(ReachedBend(spawn, {24, 0, 1.5f}, bend, goal));
+  assert(ReachedBend(spawn, {26, 0, 10}, bend, goal));
+  assert(!ReachedBend(spawn, {15, 0, 1.5f}, bend, {12, 0, 10}));
+  assert(TurningAway(0, 1.57f, 8, 10));   // the wall is beyond the turn
+  assert(!TurningAway(0, 1.57f, 16, 5));  // the lane itself is blocked
+}
+
+static void CheckDriveProgress() {
+  DriveProgress drive;
+  const Vec start{-164, 142.5f, -258};
+  assert(!drive.Track(start, 10));
+  assert(!drive.Due(13.9, 0));
+  // A short reverse, braking and a different route back to the same spot
+  // must not postpone recovery. Don't interrupt a car pulling away.
+  assert(!drive.Track({-164, 142.5f, -260.5f}, 13));
+  assert(!drive.Track(start, 14));
+  assert(!drive.Due(14, 3) && drive.Due(14, 0));
+  assert(!drive.Due(14, 0, true, false));
+  assert(drive.Due(14, 0, true, true));  // a stopped queue still needs recovery
+  drive.Retry(start, 14);
+  assert(!drive.Due(15, 0) && drive.Due(18, 0));
+  drive.Retry(start, 18);
+  assert(!drive.Track({-160, 142.5f, -252}, 19));
+  assert(!drive.Track(start, 20) && drive.attempts == 2);
+  assert(drive.Track({-150, 142.5f, -252}, 21));
+  assert(!drive.Due(22, 0));
+  drive = {};  // Boarding or holding the point is not a stalled drive.
+  assert(!drive.Due(60, 0));
+  assert(!drive.Track(start, 60) && !drive.Due(60, 0));
+}
+
+static void CheckTankRun() {
+  // Sharqi: the tank crossed the old four-metre threshold repeatedly,
+  // but each turnaround was still beside the same spawn fence.
+  DriveProgress drive;
+  const Vec spawn{246.2f, 147, -29.1f};
+  drive.Track(spawn, 0);
+  drive.Retry(spawn, 4);
+  assert(!drive.Track({244.2f, 147, -34.4f}, 19));
+  assert(drive.Due(19, 0));
+  drive.Retry({244.2f, 147, -34.4f}, 19);
+  assert(!drive.Track({249, 147, -34}, 29));
+  assert(!drive.Track({245.2f, 146.9f, -32}, 44));
+  assert(drive.Track({234, 147, -40}, 50));
+
+  const auto straight = TankRunHeading(0, 0, 1, {}, [](float angle) { return angle == 0; });
+  assert(straight && *straight == 0);
+  const auto bend = TankRunHeading(0, 0, 1, {}, [](float angle) { return angle < -.3f && angle > -.5f; });
+  assert(bend && *bend == -.35f);
+  const auto alternate = TankRunHeading(0, -3.1f, 1, 3.1f, [](float) { return true; });
+  assert(alternate && std::cos(*alternate - 3.1f) < .85f);
+  assert(!TankRunHeading(1, 2, 1, {}, [](float) { return false; }));
 }
 
 static void CheckDetour() {
@@ -850,6 +988,9 @@ int main(int argc, char** argv) {
   CheckCrossingWaypoints();
   CheckApproach();
   CheckTraffic();
+  CheckRoadDeparture();
+  CheckDriveProgress();
+  CheckTankRun();
   CheckDetour();
   CheckRoomEscape();
   CheckWallEscape();
