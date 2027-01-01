@@ -113,8 +113,8 @@ int StepOf(std::initializer_list<int> values, int now, int by) {
 }
 
 constexpr std::string_view kModes[] = {"All modes", "Conquest", "Rush", "Squad Rush", "Squad Deathmatch", "Onslaught"};
-constexpr const char* kGames[] = {"All games", "Bad Company 2", "Vietnam", "Bad Company 1", "Battlefield 1943", "Battlefield 2", "Battlefield 3", "Other packs"};
-constexpr std::string_view kSources[] = {"", "BC2", "NAM", "BC1", "1943", "BF2", "BF3", "PACK"};
+constexpr const char* kGames[] = {"All games", "Bad Company 2", "Vietnam", "Bad Company 1", "Battlefield 1943", "Battlefield 2", "Battlefield 2142", "Battlefield 3", "Other packs"};
+constexpr std::string_view kSources[] = {"", "BC2", "NAM", "BC1", "1943", "BF2", "2142", "BF3", "PACK"};
 constexpr const char* kSizes[] = {"All sizes", "16", "32", "64", "Default"};
 
 // "Conquest - Vietnam / Hill 137": the mode and the map of a level's label.
@@ -153,6 +153,7 @@ RotationMap RotationEntry(const PrivateLevel& level) {
   if (id.starts_with("BFBC1_")) game = "BC1";
   else if (id.starts_with("BF1943_")) game = "1943";
   else if (id.starts_with("BF2_")) game = "BF2";
+  else if (id.starts_with("BF2142_")) game = "2142";
   else if (id.starts_with("BF3_")) game = "BF3";
   else if (id.starts_with("NAM_")) {
     game = "NAM";

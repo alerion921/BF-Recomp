@@ -704,7 +704,7 @@ std::string Clean(std::string text, size_t most) {
 }
 // "BF1943_WAKE_ISLAND_S" -> "Wake Island", for a pack that does not say it.
 std::string NameOf(std::string id) {
-  for (const std::string_view game : {"BF1943_", "BFBC1_", "BF3_"}) {
+  for (const std::string_view game : {"BF1943_", "BFBC1_", "BF2142_", "BF3_"}) {
     if (id.starts_with(game)) id.erase(0, game.size());
   }
   if (id.ends_with("_S")) id.resize(id.size() - 2);
