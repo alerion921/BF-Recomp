@@ -10,7 +10,7 @@
 //   cover  picture                   (over the whole screen on this picture: a level loads behind it)
 //   figure picture                   (a tall picture at the right side)
 //   list   id  title  focused  weight  heading:width:align ...
-//   row    index  flags  cell ...    flags: s selected, d off, h heading, m the player's own, v a value with arrows
+//   row    index  flags  cell ...    flags: s selected, d off, h heading, m the player's own, r dead, v a value with arrows
 //   top    picture  words            (over the rows of the list before it: what is chosen in it)
 //   grid   columns  rows             tile  x  y  flags  text  picture    flags: s selected, l locked, o owned
 //   group  row  rows  text           panel title  weight

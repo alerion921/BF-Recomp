@@ -1675,7 +1675,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     bfbc2::hud::PollSight(apt, *bridge, root, in_level && level_there);
     if (now - g.hud_at >= milliseconds(33)) {
       g.hud_at = now;
-      bfbc2::hud::Poll(apt, *bridge, root, in_level && level_there);
+      bfbc2::hud::Poll(apt, *bridge, root, in_level && level_there, !in_level || loading || match_over);
       bfbc2::g_weapon_slot = in_level && level_there && !g.active ? int(apt.Number(Extern(apt), "sw", -1)) : -1;
     }
     PausePoll(apt, *bridge, root, common, start, up, in_level && level_there && !place.level_page.empty(), now);

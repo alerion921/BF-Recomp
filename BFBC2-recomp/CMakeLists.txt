@@ -409,6 +409,9 @@ target_include_directories(bfbc2_normal_menu_gate_test PRIVATE src)
 add_executable(bfbc2_game_tips_test EXCLUDE_FROM_ALL tests/bfbc2_game_tips_test.cpp)
 target_include_directories(bfbc2_game_tips_test PRIVATE src)
 
+add_executable(bfbc2_match_hud_test EXCLUDE_FROM_ALL tests/bfbc2_match_hud_test.cpp)
+target_include_directories(bfbc2_match_hud_test PRIVATE src)
+
 add_executable(bfbc2_frontend_settings_test EXCLUDE_FROM_ALL
     tests/bfbc2_frontend_settings_test.cpp
     src/bfbc2_frontend_settings.cpp

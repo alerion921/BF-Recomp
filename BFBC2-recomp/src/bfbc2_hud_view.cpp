@@ -1094,7 +1094,8 @@ void SmoothFades(Hud& hud, float dt) {
        [&] { std::memcpy(hud.notice, last.notice, sizeof(hud.notice)); });
   fade(revived, hud.revived[0] && hud.revived_fade > 0.02f, !Same(hud.revived, last.revived), hud.revived_fade,
        [&] { std::memcpy(hud.revived, last.revived, sizeof(hud.revived)); });
-  fade(order, hud.order && hud.order_fade > 0.02f, hud.order != last.order, hud.order_fade, [&] { hud.order = last.order; });
+  if (!hud.order) order = {};
+  else hud.order_fade = order.Step(hud.order_fade, dt) ? order.shown : 0;
   fade(mission, hud.mission[0] && hud.mission_fade > 0.02f, !Same(hud.mission, last.mission), hud.mission_fade, [&] {
     std::memcpy(hud.mission, last.mission, sizeof(hud.mission));
     hud.mission_done = last.mission_done;

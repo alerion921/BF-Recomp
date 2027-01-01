@@ -611,7 +611,7 @@ void PollExtra(Apt& apt, UiBridge& bridge, uint32_t root, uint32_t game, bool le
   if (pending_team && time >= team_deadline) pending_team = 0;
   if (pending_team && apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 0) == pending_team) {
     team_notice = "TEAM SWITCHED   /   TEAM " + std::to_string(pending_team);
-    if (apt.String(apt.Member(game, "gameModeID")) != "conquest")
+    if (bridge.rush.load())
       team_notice = True(apt, game, "isAttacker") ? "TEAM SWITCHED   /   ATTACKING" : "TEAM SWITCHED   /   DEFENDING";
     notice_until = time + std::chrono::seconds(3);
     pending_team = 0;
@@ -794,7 +794,7 @@ void ExpectTeam(int team) {
   notice_until = {};
 }
 
-void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
+void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level, bool between_rounds) {
   static bool hidden = false;  // the game's own parts are
   const bool on = bridge.hud_on.load();
   g_bridge = &bridge;
@@ -812,6 +812,9 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   Layer layer = level && (on || hidden) ? LayerOf(apt, root) : Layer::kOther;
   const bool hardcore = layer == Layer::kHardcore, victory = layer == Layer::kVictory;
   if (hardcore) layer = Layer::kPlaying;
+  static RoleIntro intro;
+  if (between_rounds || victory) intro = {};
+  else if (layer != Layer::kPlaying) intro.Interrupt();
   static std::array<std::string, 2> clips;
   static int last_rank = -1;
   static TeamClock::time_point rank_check{};
@@ -1024,9 +1027,13 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
       bridge.rewards.Push(kind, name.c_str(), image.c_str(), rank.c_str());
       previous = name;
     }
-    if (const int frame = int(apt.Number(order, "_currentframe", 1)); frame > 1 && frame < 224) {
-      now.order = True(apt, game, "isAttacker") ? 1 : 2;
-      now.order_fade = std::clamp(std::min(float(frame) / 30, float(224 - frame) / 30), 0.f, 1.f);
+    if (!between_rounds && !now.killed && !alone) {
+      const int frame = int(apt.Number(order, "_currentframe", 1));
+      if (intro.Show(TeamClock::now(), bridge.rush.load(), frame)) {
+        const double attack = apt.Number(game, "isAttacker", -1);
+        now.order = attack == 1 ? 1 : attack == 0 ? 2 : 0;
+        now.order_fade = std::clamp(std::min(float(frame), float(RoleIntro::kEnd - frame)) / 30, 0.f, 1.f);
+      }
     }
   }
   if (apt.Defined(timer) && !alone && mode_id == "onslaught") {
@@ -1258,8 +1265,11 @@ struct KillWatch {
   struct Player {
     uint32_t object = 0, soldier = 0;
     bool alive = false;
+    uint64_t account = 0;
   };
   std::array<Player, 64> players{};
+  ScoreLives lives;
+  Clock::time_point sampled{};
   Clock::time_point polled{}, looked{}, hit{}, fell{}, told{};
   int early = 0;  // shown before their message
   // The soldiers that own bullets ran into, and when.
@@ -1404,12 +1414,38 @@ struct KillWatch {
   }
 };
 KillWatch g_kills;
+
+ScoreLives CurrentLives() {
+  ScoreLives lives;
+  {
+    std::lock_guard lock(g_kills.mutex);
+    if (KillWatch::Clock::now() - g_kills.sampled > std::chrono::milliseconds(500)) return {};
+    lives = g_kills.lives;
+  }
+  // The local profile can be substituted only while TU6 formats a name.
+  for (auto& row : lives.players) {
+    if (row.local && std::string_view(row.name).find_first_not_of(" \t") == std::string_view::npos)
+      Copy(row.name, 16, ReadSetting<std::string>("bfbc2.user_profile_name", ""));
+  }
+  return lives;
+}
 }  // namespace bfbc2::hud
 
 // The object that knows the players: at +0x2C their list, which has their number at +4, the own one at +0xB4 and all of
 // them by number at +0xB8. A player has his side at +0x30 (the soldier has a function for it, the player does not) and
 // gives his soldier, or none, by the function at 0x34; a soldier has his health's at +0x2C, function 8.
 REX_EXTERN(sub_82CED8F0);
+
+// The HUD iterates the packed active roster (sub_82CE6A78). Numbered
+// slots can have holes after disconnects and bot replacements.
+static std::pair<uint32_t, uint32_t> ActiveRoster(const uint8_t* base, uint32_t players) {
+  using bfbc2::hud::Word;
+  if (!players) return {};
+  const uint32_t first = Word(base, players + 0x94), last = Word(base, players + 0x98);
+  if (!first || last < first || last - first > 64 * 4 || ((last - first) & 3)) return {};
+  return {first, (last - first) / 4};
+}
+
 // World lists include non-vehicles. Their +12 field can be flags rather
 // than a Data pointer. Copy speculative names before parsing them, including
 // the two guest pointers, so a page disappearing mid-sample drops one icon.
@@ -1551,11 +1587,8 @@ static void WatchTactical(PPCContext& from, uint8_t* base) {
       tac.heading = heading_of(me);
     }
   }
-  // The HUD iterates the packed active roster (sub_82CE6A78). Slot
-  // numbers can have holes after disconnects and bot replacements.
-  const uint32_t roster = Word(base, players + 0x94), last = Word(base, players + 0x98);
-  const uint32_t count = last >= roster && last - roster <= 64 * 4 ? (last - roster) / 4 : 0;
-  for (uint32_t i = 0; roster && tac.team >= 1 && tac.team <= 4 && i < count; ++i) {
+  const auto [roster, count] = ActiveRoster(base, players);
+  for (uint32_t i = 0; tac.team >= 1 && tac.team <= 4 && i < count; ++i) {
     const uint32_t player = Word(base, roster + i * 4);
     if (!player || player == own) continue;
     const int team = int(Word(base, player + 0x30));
@@ -1734,42 +1767,62 @@ static void WatchKills(PPCContext& from, uint8_t* base) {
   ctx.r1.u64 = (from.r1.u32 - 512) & ~15u;
   sub_82CED8F0(ctx, base);
   const uint32_t list = ctx.r3.u32 ? Word(base, ctx.r3.u32 + 0x2C) : 0;
-  const uint32_t own = list ? Word(base, list + 0xB4) : 0, all = list ? Word(base, list + 0xB8) : 0;
-  if (!own || !all) return;
-  const auto call = [&](uint32_t object, uint32_t slot) -> uint32_t {
+  const uint32_t own = list ? Word(base, list + 0xB4) : 0;
+  const auto [roster, count] = ActiveRoster(base, list);
+  if (!own || !count) {
+    watch.players = {};
+    std::lock_guard lock(watch.mutex);
+    watch.lives = {};
+    return;
+  }
+  const auto call = [&](uint32_t object, uint32_t slot) {
     ctx.r3.u64 = object;
     const uint32_t functions = Word(base, object), function = functions ? Word(base, functions + slot) : 0;
-    if (!function) return 0;
+    if (!function) return false;
     ctx.ctr.u64 = function;
     REX_CALL_INDIRECT_FUNC(function);
-    return ctx.r3.u32;
+    return true;
   };
-  const uint32_t side = Word(base, own + 0x30);
-  const uint32_t count = std::min<uint32_t>(Word(base, list + 4), uint32_t(watch.players.size()));
+  bfbc2::hud::ScoreLives lives;
+  lives.own_team = int(Word(base, own + 0x30));
   // By who he is, not by his place: one who leaves moves all after him, and the AI's leave when they fall.
   const auto before = watch.players;
   for (uint32_t i = 0; i < uint32_t(watch.players.size()); ++i) {
     auto& player = watch.players[i];
-    const uint32_t object = i < count ? Word(base, all + 4 * i) : 0;
+    const uint32_t object = i < count ? Word(base, roster + 4 * i) : 0;
     if (object != player.object) {
       const auto was = std::ranges::find(before, object, &bfbc2::hud::KillWatch::Player::object);
       player = object && was != before.end() ? *was : bfbc2::hud::KillWatch::Player{object, 0, false};
     }
-    if (!object || object == own) continue;
-    const uint32_t soldier = call(object, 0x34);
+    if (!object) continue;
+    const uint64_t account = uint64_t(Word(base, object + 24)) << 32 | Word(base, object + 28);
+    if (player.account != account) player = {object, 0, false, account};
+    auto& row = lives.players[i];
+    row.team = int(Word(base, object + 0x30));
+    row.local = object == own;
+    // TU6 formats scoreboard names from these 16 bytes plus the clan tag.
+    std::memcpy(row.name, base + object + 0x20, 16);
+    if (!call(object, 0x34)) continue;
+    const uint32_t soldier = ctx.r3.u32;
     bool alive = false;
     if (soldier) {
       ctx.f1.f64 = 0;
-      (void)call(soldier + 0x2C, 8);
+      if (!call(soldier + 0x2C, 8) || !std::isfinite(ctx.f1.f64)) continue;
       alive = ctx.f1.f64 > 0;
     }
-    if (player.alive && !alive && Word(base, object + 0x30) != side && !watch.Settled(player.soldier, now)) {
+    if (!row.local && player.alive && !alive && row.team != lives.own_team && !watch.Settled(player.soldier, now)) {
       watch.fell = now;
       if (watch.TakeStruck(player.soldier, now) || now - watch.hit < watch.kTogether) watch.Kill(now);
     }
     player.alive = alive;
-    if (alive) player.soldier = soldier;
+    // A detached body stays dead until the next live soldier. A player
+    // who has never deployed has no body either, but hasn't died.
+    if (soldier) player.soldier = soldier;
+    row.dead = !alive && player.soldier != 0;
   }
+  std::lock_guard lock(watch.mutex);
+  watch.lives = lives;
+  watch.sampled = now;
 }
 
 // The same for soldiers without a player, the AI's in the campaign and in Onslaught: the client's list of its soldiers. sub_82CED8F0's object has the world at +4, that one the

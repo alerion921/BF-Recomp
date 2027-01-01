@@ -10,6 +10,7 @@
 
 #include <rex/logging/log_category.h>
 
+#include "bfbc2_game_hud.h"
 #include "bfbc2_game_tips.h"
 #include "bfbc2_game_ui.h"
 #include "bfbc2_host_kits.h"
@@ -962,7 +963,7 @@ struct Builder {
 
   static std::string Count(int value) { return value < 0 ? "-" : std::to_string(value); }
 
-  void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus) {
+  void Team(int id, uint32_t scores, uint32_t list, std::string_view title, bool focus, const hud::ScoreLives& lives) {
     const bool hosted = Hosted();
     out.List(id, title, focus, 1, {"#:0.14:r", "@PC_NAME::", "K:0.17:r", "D:0.17:r", "A:0.17:r", "@PC_SCORE:0.36:r"});
     NavList& rows = Nav_(size_t(id));
@@ -977,6 +978,7 @@ struct Builder {
       else if (Value(apt, row, 6) == 1) flags += 'q';
       const std::string at = std::to_string(i + 1);
       const std::string name = ScoreName(apt, row, hosted && local);
+      if (lives.Dead(name, id ? 3 - lives.own_team : lives.own_team, local)) flags += 'r';
       const std::string rank_cell = RankedName(name, row, 3);
       if (!local) nav.players += name + '\n';
       const auto stats = progression::CombatOf(Text(apt, row, 0), false);
@@ -1007,6 +1009,7 @@ struct Builder {
     else Title(Mode(), Text(apt, apt.At(Game("mapInfo"), 0), 0));
     if (!round) MatchStatus();
     if (!round && pointer) out.Line({"social"});
+    const auto lives = round ? hud::ScoreLives{} : hud::CurrentLives();
     if (mode == "tdm") {
       const uint32_t squads = Game("eorSquads"), players = Game("eorSquadPlayers");
       for (int i = apt.Length(squads) - 1, id = 0; i >= 0 && id < 4; --i, ++id) {
@@ -1020,7 +1023,8 @@ struct Builder {
           if (int(Value(apt, player, 3)) == number) {
             const std::string name = Text(apt, player, 0);
             const auto stats = progression::CombatOf(name, round);
-            out.Row(p, Value(apt, squad, 1) == 2 ? "q" : "",
+            const bool dead = !round && lives.Dead(name, number >> 8);
+            out.Row(p, dead ? "r" : Value(apt, squad, 1) == 2 ? "q" : "",
                     {RankedName(name, player, 4), Count(stats.kills), Count(stats.deaths), Count(stats.assists), Text(apt, player, 1)});
           }
         }
@@ -1037,10 +1041,10 @@ struct Builder {
     const bool rush = mode == "goldrush" || mode == "squadrush", attack = apt.Number(Game("isAttacker"), 0) == 1;
     nav.focus = right ? 1 : 0;
     Team(0, Game("friendlyTeamScores"), friends, rush ? attack ? "@MP_LOADING_TEAM_GR_1" : "@MP_LOADING_TEAM_GR_2" : "@PC_YOUR_TEAM",
-         pointer && !right);
+         pointer && !right, lives);
     if (mode != "onslaught") {
       Team(1, Game("enemyTeamScores"), enemies, rush ? attack ? "@MP_LOADING_TEAM_GR_2" : "@MP_LOADING_TEAM_GR_1" : "@PC_ENEMY_TEAM",
-           pointer && right);
+           pointer && right, lives);
     }
   }
 
