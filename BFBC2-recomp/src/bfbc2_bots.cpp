@@ -425,6 +425,7 @@ struct Bot {
   Vec speed_from, moved_from, back_from;
   int troubles = 0, no_way = 0;
   double no_route_since = 0;
+  bfbc2::bot_navigation::DriveProgress drive;
   struct TankTurn {
     enum Phase { kOff, kBack, kPivot, kPullOut } phase = kOff;
     Vec from;
@@ -685,7 +686,7 @@ struct Walking {
   std::vector<uint32_t> survey;
   int ladder_logs = 0;
   int exit_logs = 0, fence_logs = 0, traffic_logs = 0, roof_logs = 0, vault_logs = 0;
-  int parapet_logs = 0, parapet_rejections = 0;
+  int parapet_logs = 0, parapet_rejections = 0, drive_logs = 0;
   int ladder_count = 0;
   std::array<int, 3> last_survey{-1, -1, -1};
   bool survey_changed = false;
@@ -4049,7 +4050,8 @@ bool LocalDrive(Bot& bot, const Ride& ride) {
   return bot.local_clear;
 }
 
-bfbc2::bot_navigation::Traffic RoadTraffic(const Ride& ride, float heading, float speed, const Ride*& blocker) {
+bfbc2::bot_navigation::Traffic RoadTraffic(const Ride& ride, float heading, float speed, const Ride*& blocker,
+                                          bool reversing = false) {
   using namespace bfbc2::bot_navigation;
   const float x = std::sin(heading), z = std::cos(heading);
   const Hull self = Footprint(ride.kind == Ride::kTank);
@@ -4062,7 +4064,7 @@ bfbc2::bot_navigation::Traffic RoadTraffic(const Ride& ride, float heading, floa
     const float alignment = std::cos(other.heading - heading);
     const auto conflict = TrafficAhead(self, Footprint(other.kind == Ride::kTank), speed, dx * x + dz * z,
                                        dx * z - dz * x, other.moves.x * x + other.moves.z * z,
-                                       other.moves.x * z - other.moves.z * x, alignment);
+                                       other.moves.x * z - other.moves.z * x, alignment, reversing);
     if (conflict.limit < traffic.limit) {
       traffic = conflict;
       blocker = &other;
@@ -4108,18 +4110,23 @@ bool TryLightPanel(Bot& bot, const Ride& ride, Vec hit, Vec normal, float distan
   return true;
 }
 
+void BeginBypass(Bot& bot, const Ride& ride, float angle) {
+  NewWay(bot);
+  if (angle) bot.detour_side = angle > 0 ? 1.f : -1.f;
+  bot.detour_heading = Turn(ride.heading + angle);
+  bot.detour_from = ride.at;
+  bot.detour_until = g_now + 3;
+  bot.ahead_at = 0;
+  bot.bypass = true;
+}
+
 bool Bypass(Bot& bot, const Ride& ride, float turn, float gap) {
   const float prefer = bot.detour_side ? bot.detour_side : (turn < 0 ? -1.f : 1.f);
   const float angle = bfbc2::bot_navigation::BypassTurn(prefer, gap, [&](float offset) {
     return TankLane(ride, ride.heading + offset, 12);
   });
   if (!angle) return false;
-  NewWay(bot);
-  bot.detour_side = angle > 0 ? 1.f : -1.f;
-  bot.detour_heading = Turn(ride.heading + angle);
-  bot.detour_from = ride.at;
-  bot.detour_until = g_now + 3;
-  bot.bypass = true;
+  BeginBypass(bot, ride, angle);
   return true;
 }
 
@@ -4214,6 +4221,56 @@ void TurnTank(Bot& bot, const Ride& ride, Input& input) {
   }
 }
 
+void RecoverDrive(Bot& bot, const Ride& ride, Input& input, const Ride* blocker,
+                  const bfbc2::bot_navigation::Traffic& traffic) {
+  bot.drive.Retry(ride.at, g_now);
+  const char* reason = blocker ? "traffic" : bot.ahead ? "obstacle" : bot.asked ? "path pending" :
+                       bot.no_way ? "no route" : "no movement";
+  const auto report = [&](const char* action) {
+    if (g_walk.drive_logs >= 80 || (bot.drive.attempts > 1 && bot.drive.attempts % 3)) return;
+    ++g_walk.drive_logs;
+    REXLOG_INFO("[Bots] driver {} stalled {:.1f}s at {:.1f} {:.1f} {:.1f}, goal {:.0f}m: {} -> {} (attempt {})",
+                IndexOf(bot), g_now - bot.drive.since, ride.at.x, ride.at.y, ride.at.z, Flat(ride.at, bot.goal),
+                reason, action, bot.drive.attempts);
+  };
+  if (blocker) {
+    bot.yield_since = g_now;
+    bot.avoid_ride = blocker->at;
+    bot.avoid_until = g_now + 6;
+  }
+  // A live search has a fixed source. Commit to a checked stretch instead
+  // of returning to the very same queue on the next tick.
+  if (!blocker && !bot.ahead && g_now >= bot.avoid_until && LocalDrive(bot, ride)) {
+    const float course = Heading(ride.at, bot.local_drive);
+    const float turn = Turn(course - ride.heading);
+    if (TankLane(ride, course, Flat(ride.at, bot.local_drive)) &&
+        (ride.kind != Ride::kTank || std::abs(turn) < .18f || CanPivot(ride, turn))) {
+      report("local drive");
+      return BeginBypass(bot, ride, turn);
+    }
+  }
+  if (ride.kind == Ride::kTank) {
+    report("tank turn");
+    return StartTankTurn(bot, ride, input);
+  }
+  const float gap = blocker ? traffic.gap : bot.ahead ? bot.obstacle_distance : 6.f;
+  const bool opposing = blocker && blocker->who[0] && traffic.oncoming;
+  if (!opposing && gap > (blocker ? 1.5f : 2.f) && bot.drive.attempts % 2 &&
+      Bypass(bot, ride, Turn(Heading(ride.at, bot.goal) - ride.heading), gap)) {
+    report("bypass");
+    return;
+  }
+  report("back out");
+  ++bot.troubles;
+  // With no new exclusion, retain a pending route until the rear is clear.
+  if (!bot.asked || blocker) NewWay(bot);
+  bot.detour_side = bot.detour_side > 0 ? -1.f : 1.f;
+  bot.back_yaw = bot.detour_side * .75f;
+  bot.back_until = g_now + 1.1;
+  bot.recover_at = g_now + 3;
+  bot.ahead_at = bot.rear_at = 0;
+}
+
 void Drive(Bot& bot, const Ride& ride, Input& input) {
   const bool tracks = ride.kind == Ride::kTank;
   const bool convoy = bot.goal_entity && bot.goal_kind == Goal::kFlag;
@@ -4236,6 +4293,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
         const auto mate = std::ranges::find(g_bots, one.player, &Bot::player);
         return mate != g_bots.end() && mate->errand == Bot::kBoard && mate->errand_for == ride.entity;
       }) && std::ranges::any_of(ride.who.begin(), ride.who.begin() + ride.seats, [](uint32_t who) { return !who; })) {
+    bot.drive = {};
     return stop();
   }
   const float left = Flat(ride.at, bot.goal);
@@ -4244,6 +4302,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
   const float near = 8.f;
   if (!bot.has_goal || left < near) {
     if (bot.asked) NewWay(bot);
+    bot.drive = {};
     bot.tank = {};
     bot.back_until = 0;
     stop();
@@ -4256,6 +4315,10 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     return;
   }
   bot.idle_since = 0;
+  if (bot.drive.Track(ride.at, g_now) && g_walk.drive_logs < 80) {
+    ++g_walk.drive_logs;
+    REXLOG_INFO("[Bots] driver {} moved 4m after stall at {:.1f} {:.1f} {:.1f}", IndexOf(bot), ride.at.x, ride.at.y, ride.at.z);
+  }
   if (bot.bypass && (g_now >= bot.detour_until || Flat(ride.at, bot.detour_from) >= 9)) {
     bot.bypass = false;
     bot.detour_until = bot.local_drive_at = 0;
@@ -4296,7 +4359,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
   }
   bot.foot_wait = 0;
   const Ride* blocker = nullptr;
-  auto traffic = RoadTraffic(ride, ride.heading + (reversing ? kPi : 0.f), std::abs(bot.speed), blocker);
+  auto traffic = RoadTraffic(ride, ride.heading + (reversing ? kPi : 0.f), std::abs(bot.speed), blocker, reversing);
   if (reversing) {
     if ((blocker && traffic.limit < std::max(3.f, -bot.speed + 1)) ||
         (g_now >= bot.rear_at && !ClearLane(ride, ride.heading + kPi, 8))) {
@@ -4305,6 +4368,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
       return stop();
     }
     if (g_now >= bot.rear_at) bot.rear_at = g_now + .15;
+    if (bot.asked) NewWay(bot);
     input.level[kBrake] = 1;
     input.level[kYaw] = bot.back_yaw;
     bot.moved_at = g_now;
@@ -4328,6 +4392,10 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     bot.yielding_to = yielding ? blocker->entity : 0;
     bot.yield_since = g_now;
   }
+  // Replanning, switching queue leaders and braking all reset the short
+  // throttle-stall timer below. None of them means the hull went anywhere.
+  const bool stalled = bot.drive.Due(g_now, ride.speed) && g_now >= bot.recover_at && g_now >= bot.detour_until &&
+                       !traffic.crossing && (!blocker || blocker->speed < 1);
   if (blocker) {
     // Other drivers are temporary, not evidence that this road is bad.
     if (yielding) {
@@ -4337,9 +4405,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     }
     const float gap = Flat(ride.at, blocker->at);
     const double waited = g_now - bot.yield_since;
-    const bool jammed = waited > 4 && ride.speed < 1 && blocker->speed < 1 && !traffic.crossing &&
-                        g_now >= bot.recover_at && g_now >= bot.detour_until;
-    if (!jammed && !traffic.crossing && (traffic.oncoming || (blocker->speed < 1 && waited > .8)) &&
+    if (!stalled && !traffic.crossing && (traffic.oncoming || (blocker->speed < 1 && waited > .8)) &&
         g_now >= bot.detour_until && g_now >= bot.pass_at && traffic.gap > 1.5f) {
       // Both oncoming drivers keep right. Never steer around a moving
       // convoy leader or turn into the next lane without checking it.
@@ -4355,24 +4421,7 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
         break;
       }
     }
-    if (jammed) {
-      if (tracks) return StartTankTurn(bot, ride, input);
-      // Yielding resets the ordinary stall timer every tick. A parked
-      // blocker won't take its turn, so make space for a wider pass.
-      bot.yield_since = g_now;
-      bot.avoid_ride = blocker->at;
-      bot.avoid_until = g_now + 6;
-      if (!traffic.oncoming && traffic.gap > 1.5f &&
-          Bypass(bot, ride, Turn(Heading(ride.at, bot.goal) - ride.heading), traffic.gap)) return stop();
-      NewWay(bot);
-      bot.detour_side = bot.detour_side > 0 ? -1.f : 1.f;
-      bot.back_yaw = bot.detour_side * .75f;
-      bot.back_until = g_now + 1.1;
-      bot.recover_at = g_now + 3;
-      bot.ahead_at = bot.rear_at = 0;
-      return stop();
-    }
-    if (traffic.limit < 2 && waited > 1.2 && !bot.asked && g_now >= bot.avoid_until && g_now >= bot.detour_until) {
+    if (!stalled && traffic.limit < 2 && waited > 1.2 && !bot.asked && g_now >= bot.avoid_until && g_now >= bot.detour_until) {
       // Freeze the exclusion for this request: moving it every tick would
       // restart the async search. Don't change the map for other drivers.
       bot.avoid_ride = blocker->at;
@@ -4419,8 +4468,14 @@ void Drive(Bot& bot, const Ride& ride, Input& input) {
     nav_set_path_mask(nullptr);
   }
   if ((!rolling || waiting) && g_now >= bot.detour_until) KeepWay(bot, true, left, bot.goal);
-  if (blocker && traffic.limit < 1 && g_now >= bot.detour_until && (bot.asked || g_now >= bot.avoid_until)) return stop();
   const bool local = bot.way.empty() || bot.on >= bot.way.size();
+  // Collect any completed route before abandoning a search. Give a newly
+  // cleared lane a chance to move normally instead of backing into the queue.
+  if (stalled && (yielding || bot.ahead || (local && !rolling))) {
+    RecoverDrive(bot, ride, input, blocker, traffic);
+    return stop();
+  }
+  if (blocker && traffic.limit < 1 && g_now >= bot.detour_until && (bot.asked || g_now >= bot.avoid_until)) return stop();
   if (local && !rolling && g_now >= bot.detour_until &&
       (bot.asked || (g_walk.drive && !bot.no_way) || !LocalDrive(bot, ride))) {
     if (yielding) return stop();
@@ -4950,6 +5005,7 @@ void Sit(Bot& bot, const Someone& self) {
     bot.speed_at = g_now;
     bot.speed = 0;
     bot.troubles = bot.no_way = 0;
+    bot.drive = {};
     bot.tank = {};
     bot.no_route_since = 0;
     bot.local_drive_at = bot.detour_until = bot.blocked_since = bot.ahead_at = 0;
@@ -4980,6 +5036,7 @@ void Sit(Bot& bot, const Someone& self) {
     if (said++ < 24) REXLOG_INFO("[Bots] number {} of team {} is in a vehicle (kind {}, seat {} of {})", self.number, bot.team, int(ride.kind), seat, ride.seats);
   }
   bot.at = ride.at;
+  if (seat != 0) bot.drive = {};
   const bool can_leave = g_now >= bot.wait_until;
   if (can_leave && (ride.kind == Ride::kOther || ride.up.y < 0.25f || (ride.whole > 0 && ride.health < ride.whole * 0.17f))) {
     bot.wait_until = g_now + 1;

@@ -63,8 +63,10 @@ Combat, capturing a flag, working on a station, climbing and vehicle use don't c
 attempt prefers another location or floor if available. This isn't a free teleport or a player replacement.
 
 Healthy ground drivers stay aboard in stalled traffic or when routing fails. They check alternate lanes, back up
-when clear, and replan around reported obstructions. After four seconds yielding to the same stopped vehicle,
-wheeled drivers try a wider pass or back up for another approach. With destruction enabled they may try a slow push through
-a thin, bullet-permeable panel after checking the exit across the hull. Ground drivers wait between Rush sectors
-and screen the approaches when all flags are held. These are routing precautions, not a test against the game's
-combat-area polygons.
+when clear, and replan around reported obstructions. Drivers leave steering room behind a stopped vehicle.
+If a driver trying to travel hasn't moved four metres in four seconds, it checks for a way out at low speed.
+Changing routes or queue leaders doesn't restart the timer. Drivers try a checked local lane, a wider pass,
+a tank turn or a reverse manoeuvre. Boarding, holding a point and waiting for a new objective do not count.
+With destruction enabled they may try a slow push through a thin, bullet-permeable panel after checking
+the exit across the hull. Ground drivers wait between Rush sectors and screen the approaches when all
+flags are held. These are routing precautions, not a test against the game's combat-area polygons.

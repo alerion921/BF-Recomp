@@ -569,6 +569,11 @@ static void CheckApproach() {
 static void CheckTraffic() {
   const Hull tank = Footprint(true), car = Footprint(false);
   assert(TrafficAhead(tank, tank, 12, 8, 0, 0, 0, 1).limit == 0);
+  // A stopped leader used to draw the follower inside its own pass threshold.
+  const auto queue = TrafficAhead(car, tank, 0, 10, 0, 0, 0, 1);
+  assert(queue.limit == 0 && queue.gap > 1.5f);
+  assert(TrafficAhead(car, tank, 0, 11.5f, 0, 0, 0, 1, true).limit >= 3);
+  assert(TrafficAhead(car, tank, 0, 10, 0, 4, 0, 1).limit >= 4);
   const auto convoy = TrafficAhead(car, car, 15, 16, 0, 7, 0, 1);
   assert(convoy.limit > 7 && convoy.limit < 15);
   const auto pulling_away = TrafficAhead(car, car, 6, 10, 0, 9, 0, 1);
@@ -606,6 +611,26 @@ static void CheckTraffic() {
   assert(BypassTurn(1, 12, [](float turn) { return turn < 0; }) == -.4f);
   assert(BypassTurn(-1, 3, [](float) { return true; }) < -.9f);
   assert(!BypassTurn(1, 12, [](float) { return false; }));
+}
+
+static void CheckDriveProgress() {
+  DriveProgress drive;
+  const Vec start{-164, 142.5f, -258};
+  assert(!drive.Track(start, 10));
+  assert(!drive.Due(13.9, 0));
+  // A short reverse, braking and a different route back to the same spot
+  // must not postpone recovery. Don't interrupt a car pulling away.
+  assert(!drive.Track({-164, 142.5f, -260.5f}, 13));
+  assert(!drive.Track(start, 14));
+  assert(!drive.Due(14, 3) && drive.Due(14, 0));
+  drive.Retry(start, 14);
+  assert(!drive.Due(15, 0) && drive.Due(18, 0));
+  drive.Retry(start, 18);
+  assert(drive.Track({-160, 142.5f, -252}, 19));
+  assert(!drive.Due(20, 0));
+  drive = {};  // Boarding or holding the point is not a stalled drive.
+  assert(!drive.Due(60, 0));
+  assert(!drive.Track(start, 60) && !drive.Due(60, 0));
 }
 
 static void CheckDetour() {
@@ -850,6 +875,7 @@ int main(int argc, char** argv) {
   CheckCrossingWaypoints();
   CheckApproach();
   CheckTraffic();
+  CheckDriveProgress();
   CheckDetour();
   CheckRoomEscape();
   CheckWallEscape();

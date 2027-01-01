@@ -16,6 +16,34 @@ inline Hull Footprint(bool tank) {
   return tank ? Hull{3.8f, 1.85f} : Hull{2.6f, 1.2f};
 }
 
+// Track the hull, not the current route or blocker. Rocking back and forth
+// in a queue must not keep buying another four seconds.
+struct DriveProgress {
+  Vec anchor;
+  double since = -1, retry_at = 0;
+  int attempts = 0;
+
+  bool Track(Vec at, double now) {
+    if (since >= 0 && std::hypot(at.x - anchor.x, at.z - anchor.z) < 4.f) return false;
+    const bool recovered = attempts != 0;
+    anchor = at;
+    since = now;
+    retry_at = now + 4;
+    attempts = 0;
+    return recovered;
+  }
+
+  bool Due(double now, float speed) const {
+    return since >= 0 && now >= retry_at && speed < 1.f;
+  }
+
+  void Retry(Vec at, double now) {
+    if (!attempts) anchor = at;
+    ++attempts;
+    retry_at = now + 4;
+  }
+};
+
 // A clear lane alone is not a route. In particular, steering toward a
 // clamped angle with the objective behind us can keep selecting straight ahead.
 inline bool ApproachesGoal(float remaining, float angle, float range) {
@@ -112,7 +140,7 @@ struct Traffic {
 // Coordinates and velocities in the driver's frame, reversed when backing
 // up. Project the other hull onto both axes, including a truck broadside.
 inline Traffic TrafficAhead(Hull self, Hull other, float speed, float ahead, float side,
-                            float forward, float lateral, float alignment) {
+                            float forward, float lateral, float alignment, bool reversing = false) {
   alignment = std::clamp(alignment, -1.f, 1.f);
   const float across = std::sqrt(1.f - alignment * alignment);
   const float length = self.length + other.length * std::abs(alignment) + other.width * across + 1.2f;
@@ -137,10 +165,13 @@ inline Traffic TrafficAhead(Hull self, Hull other, float speed, float ahead, flo
   // Keep a faster convoy leader visible to the driver: the wall sweep
   // must not treat its moving hull as a stationary obstacle.
   if (!crossing && closing <= 0 && gap > 0) return {BrakingSpeed(gap, lead), gap, false, false};
-  const float following = std::max(0.f, gap * .85f + lead * .35f);
+  // Leave steering room before reaching a stopped queue. Keep the real
+  // bumper gap for the pass check and don't take this space away in reverse.
+  const float room = crossing || reversing ? 0.f : std::max(0.f, 2.5f - std::abs(forward));
+  const float following = std::max(0.f, (gap - room) * .85f + lead * .35f);
   // Oncoming traffic needs room to stop too.
   const float closingDistance = forward < 0 ? forward * forward / 10.f - forward * .35f : 0.f;
-  const float safe = BrakingSpeed(gap - speed * .35f - closingDistance, lead);
+  const float safe = BrakingSpeed(gap - room - speed * .35f - closingDistance, lead);
   return {std::min(safe, following), gap, alignment < -.65f, crossing};
 }
 
