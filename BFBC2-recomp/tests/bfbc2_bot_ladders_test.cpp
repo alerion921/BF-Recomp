@@ -166,6 +166,20 @@ static void CheckWalkingRoutes() {
   assert(!WalkStride(grid, nullptr, *short_step, flag));
   grid->edges[NAV_LAYERS] |= 1;
 
+  // No straight exit. Only the side opposite the first choice has a floor.
+  const auto opening = [](Vec at, Vec& p) {
+    if (p.z <= at.z + .5f) return false;
+    p.y = .25f;
+    return true;
+  };
+  assert(!WalkOut(from, flag, 0, opening));
+  const auto exit = WalkOut(from, flag, 1, opening);
+  assert(exit && exit->x > from.x && exit->z > from.z && exit->y == .25f);
+  const auto along_wall = WalkOut(from, flag, -1, [](Vec at, Vec& p) { return p.x <= at.x; });
+  assert(along_wall && along_wall->z > from.z + .9f);
+  assert(!WalkOut(from, flag, -1, [](Vec, Vec&) { return false; }));
+  assert(!WalkOut(from, *short_step, 1, [](Vec, Vec&) { return true; }));
+
   // Record the order in which the planner actually checks the routes.
   static std::vector<int> order;
   const auto clear = [](const float*, const float*, float*, float*) {
@@ -192,6 +206,47 @@ static void CheckWalkingRoutes() {
     assert(!nav_pending_paths());
     if (balanced) assert((order == std::vector<int>{64, 0, 65, 1}));
     else assert((order == std::vector<int>{64, 65, 0, 1}));
+  }
+
+  // A disconnected driving start yields for a rescue scan. The walker
+  // must get a turn first, without overwriting the driver's visited nodes.
+  drive[2 * NAV_LAYERS] = 0;
+  static float walker_start;
+  const auto probe = [](const float* a, const float*, float*, float*) {
+    const int owner = nav_active_path_owner();
+    if (order.empty() || order.back() != owner) order.push_back(owner);
+    if (owner == 0 && !walker_start) walker_start = a[0];
+    return 0;
+  };
+  float points[12];
+  const auto poll = [&](int owner, float x) {
+    nav_set_path_owner(owner);
+    nav_set_path_mask(owner == 64 ? drive : nullptr);
+    const int n = nav_find_path(grid, probe, x, 0, from.z, owner == 64 ? flag.x : 4.5f, 0, flag.z, points, 4);
+    nav_set_path_mask(nullptr);
+    nav_set_path_owner(-1);
+    return n;
+  };
+  for (bool cancel : {false, true}) {
+    nav_cancel_paths();
+    order.clear();
+    walker_start = 0;
+    poll(64, from.x);
+    poll(0, 13.5f);
+    assert(nav_path_waiting(64) && nav_path_waiting(0));
+    nav_process_paths_balanced(8);
+    assert(!nav_path_waiting(64) && nav_path_waiting(0) && nav_pending_paths() == 2);
+    if (cancel) nav_cancel_path(64);
+    poll(0, 10.5f);
+    for (int i = 0; i < 100 && nav_pending_paths(); ++i) nav_process_paths_balanced(8);
+    assert(!nav_pending_paths() && !order.empty() && order.front() == 0 && walker_start == 10.5f);
+    assert(poll(0, 10.5f) == 1 && points[0] == 4.5f);
+    if (cancel) {
+      assert(order.size() == 1);
+    } else {
+      assert(order.back() == 64 && poll(64, from.x) == 2);
+      assert(points[0] == 10.5f && points[3] == flag.x);
+    }
   }
   nav_free(grid);
 }
@@ -606,6 +661,22 @@ static void CheckLongWall() {
   const auto normal = [](Vec) { return 1.f; };
   const auto along = [](Vec p) { return p.z; };
   Detour route;
+  // A busy search can release a checked stretch, but not report it as
+  // a completed escape. Continue from the walked end, not the old origin.
+  for (bool wall : {false, true}) {
+    route.Begin({}, {3, 0, 0});
+    if (wall) route.wall.emplace().face = {{1, 1, 0}, {-1, 0, 0}};
+    assert(!route.TakeProgress());
+    for (int i = 0; i < 16 && !route.open.empty(); ++i) {
+      route.Advance(floor, reached, along, normal);
+      if (route.TakeProgress()) break;
+    }
+    assert(!route.connected && route.open.empty() && !route.path.empty());
+    const Vec end = route.path.back();
+    assert(end.x == 0 && end.z >= 3 && end.z < 6);
+    assert(route.Extend(end) && route.origin.z == end.z && route.DoublesBack(end, {}));
+    if (wall) assert(route.wall && !route.wall->turns && route.wall->face.hit.x == 1);
+  }
   route.Begin({}, {3, 0, 0});
   while (!route.open.empty()) route.Advance(floor, reached, along, normal);
   assert(!route.connected && !route.path.empty());

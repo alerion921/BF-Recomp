@@ -144,6 +144,23 @@ inline std::optional<Vec> WalkStride(const NavGrid* grid, NavRayFn ray, Vec from
   return std::nullopt;
 }
 
+// A spawn doorway can be narrower than a grid cell. Prefer forward
+// progress, then edge along a wall if the shoulders cannot clear it.
+template<class Clear>
+std::optional<Vec> WalkOut(Vec from, Vec target, float side, Clear clear) {
+  const float dx = target.x - from.x, dz = target.z - from.z;
+  const float left = std::hypot(dx, dz);
+  if (left <= 4) return std::nullopt;
+  const float toward = std::atan2(dx, dz);
+  for (float offset : {0.f, .8f, -.8f, 1.35f, -1.35f, 1.65f, -1.65f}) {
+    if (offset && !side) break;
+    const float angle = toward + side * offset;
+    Vec next{from.x + std::sin(angle), from.y, from.z + std::cos(angle)};
+    if (clear(from, next)) return next;
+  }
+  return std::nullopt;
+}
+
 // Keep the first human even if TU6 reorders the roster or promotes a new arrival.
 // An existing human leader breaks a tie when we first see a populated squad.
 struct SquadGroup {

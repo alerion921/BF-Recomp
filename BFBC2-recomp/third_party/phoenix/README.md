@@ -20,12 +20,15 @@ soldier walked, even with a different objective. They recheck the connection, ev
 Drivers share fixed obstruction reports for 18 seconds. Pedestrians and moving traffic trigger local diversions,
 not shared road closures.
 
-In hosted matches, queued route searches alternate between infantry and drivers when both are waiting.
-Infantry can start on a checked stretch of ground while a search runs from the end of that stretch.
-Ground vehicles plan toward a nearby drivable point and check their final approach locally.
+In hosted matches, infantry and drivers have separate search workspaces but share the tick budget. When
+both queues are busy they alternate even if a search needs several ticks. While queued, infantry can
+continue along checked stretches or step through a narrow opening and drivers can follow a clear lane.
+Once the search starts, its starting point stays fixed. Ground vehicles plan toward a nearby drivable
+point and check their final approach locally.
 
 If a spawn's nearest walking-map node is across a wall, infantry try a reachable starting node instead. At a
-blocking wall they trace both directions within the local search budget before committing to a side. The exit
+blocking wall they trace both directions within the local search budget. After a second of searching they
+can walk a checked stretch of at least three metres and resume from there without recording an exit. The exit
 can lead away from the objective first. A few clear metres toward the target on the original side of the wall
 no longer count as getting around it. The local doorway search remains available if neither trace finds an exit.
 Infantry keep a short, per-soldier trail across route changes. After two returns to the same patch they try to

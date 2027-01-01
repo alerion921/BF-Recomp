@@ -1,6 +1,5 @@
-// Main-thread route queue. One A* workspace is shared by all bot requests.
-// Searches and shortcut checks resume next tick; unfinished searches never
-// produce a guessed route or make a destination look unreachable.
+// Main-thread route queue. Walkers and drivers each share one A* workspace
+// so an expensive hull search can yield to infantry without losing its frontier.
 #define NAV_PATH_OWNERS 128
 #include <stdlib.h>
 #ifdef PHX_HARNESS
@@ -32,15 +31,26 @@ typedef struct NavRequest {
 static NavRequest g_requests[NAV_PATH_OWNERS];
 static int g_requestOwner=-1, g_activeRequest=-1, g_nextRequest;
 static int g_nextDriver, g_walkerTurn;
-static int g_searchSize, g_searchHeapCap, g_searchHeapN;
-static float *g_searchCost;
-static int *g_searchParent;
-static unsigned *g_searchStamp, g_searchGeneration;
-static HeapItem *g_searchHeap;
+static int g_running[2]={-1,-1};
+typedef struct NavSearch {
+    int size, heapCap, heapN;
+    float *cost;
+    int *parent;
+    unsigned *stamp, generation;
+    HeapItem *heap;
+} NavSearch;
+static NavSearch g_searches[2];
 static int g_lastPartial, g_lastDeferred;
+
+static void search_clear(NavSearch *s)
+{
+    nav_release(s->cost);nav_release(s->parent);nav_release(s->stamp);nav_release(s->heap);
+    memset(s,0,sizeof *s);
+}
 
 void nav_set_path_owner(int owner) { g_requestOwner=owner; }
 int nav_active_path_owner(void) { return g_activeRequest>=0 ? g_activeRequest : g_requestOwner; }
+int nav_path_waiting(int owner) { return owner>=0 && owner<NAV_PATH_OWNERS && g_requests[owner].state==1; }
 int nav_last_partial(void) { return g_lastPartial; }
 int nav_last_deferred(void) { return g_lastDeferred; }
 // Physics-invalid edges are remembered per driver. The shared infantry grid
@@ -50,7 +60,7 @@ static VehicleEdgeBlock g_vehicleEdges[NAV_PATH_OWNERS][32];
 static unsigned g_vehicleEdgeNext[NAV_PATH_OWNERS];
 static int request_edge_blocked(const NavRequest *q,int from,int to)
 {
-    if(!q->mask || g_activeRequest<0)return 0;
+    if(!q->mask || g_activeRequest<0 || !g_vehicleEdgeNext[g_activeRequest])return 0;
     VehicleEdgeBlock *blocks=g_vehicleEdges[g_activeRequest];
     for(int k=0;k<32;k++)if(blocks[k].serial==q->serial && blocks[k].until>q->lastUsed &&
         ((blocks[k].from==from && blocks[k].to==to) || (blocks[k].from==to && blocks[k].to==from)))return 1;
@@ -58,7 +68,7 @@ static int request_edge_blocked(const NavRequest *q,int from,int to)
 }
 static int request_near_block(const NavRequest *q,int node)
 {
-    if(!q->mask || g_activeRequest<0)return 0;
+    if(!q->mask || g_activeRequest<0 || !g_vehicleEdgeNext[g_activeRequest])return 0;
     float p[3];node_pos(q->grid,node,p);
     VehicleEdgeBlock *blocks=g_vehicleEdges[g_activeRequest];
     for(int k=0;k<32;k++)if(blocks[k].serial==q->serial && blocks[k].until>q->lastUsed){
@@ -75,6 +85,8 @@ static void request_block_edge(NavRequest *q,int from,int to)
 }
 static void request_clear(int owner)
 {
+    int driving=g_requests[owner].mask!=NULL;
+    if(g_running[driving]==owner)g_running[driving]=-1;
     nav_release(g_requests[owner].nodes);
     nav_release(g_requests[owner].ncost);
     memset(&g_requests[owner],0,sizeof g_requests[owner]);
@@ -89,6 +101,7 @@ int nav_pending_paths(void)
 void nav_cancel_paths(void)
 {
     for(int k=0;k<NAV_PATH_OWNERS;k++)request_clear(k);
+    for(int i=0;i<2;i++)search_clear(&g_searches[i]);
     g_requestOwner=-1;g_nextRequest=g_nextDriver=g_walkerTurn=0;
     memset(g_vehicleEdges,0,sizeof g_vehicleEdges);memset(g_vehicleEdgeNext,0,sizeof g_vehicleEdgeNext);
 }
@@ -120,43 +133,43 @@ static int request_begin(NavRequest *q)
         request_finish(q,1,"ok (clear direct driving route)");return 0;
     }
     int size=g->w*g->h*L;
-    if(g_searchSize!=size){
-        nav_release(g_searchCost);nav_release(g_searchParent);nav_release(g_searchStamp);nav_release(g_searchHeap);
-        g_searchCost=nav_alloc((size_t)size*sizeof *g_searchCost);
-        g_searchParent=nav_alloc((size_t)size*sizeof *g_searchParent);
-        g_searchStamp=nav_alloc((size_t)size*sizeof *g_searchStamp);
-        g_searchHeapCap=size+1024;
-        g_searchHeap=nav_alloc((size_t)g_searchHeapCap*sizeof *g_searchHeap);
-        g_searchSize=size;g_searchGeneration=0;
-        if(!g_searchCost || !g_searchParent || !g_searchStamp || !g_searchHeap){
-            nav_release(g_searchCost);nav_release(g_searchParent);nav_release(g_searchStamp);nav_release(g_searchHeap);
-            g_searchCost=NULL;g_searchParent=NULL;g_searchStamp=NULL;g_searchHeap=NULL;g_searchSize=0;
+    NavSearch *search=&g_searches[q->mask!=NULL];
+    if(search->size!=size){
+        search_clear(search);
+        search->cost=nav_alloc((size_t)size*sizeof *search->cost);
+        search->parent=nav_alloc((size_t)size*sizeof *search->parent);
+        search->stamp=nav_alloc((size_t)size*sizeof *search->stamp);
+        search->heapCap=size+1024;
+        search->heap=nav_alloc((size_t)search->heapCap*sizeof *search->heap);
+        search->size=size;
+        if(!search->cost || !search->parent || !search->stamp || !search->heap){
+            search_clear(search);
             request_finish(q,0,"navigation allocation failed");return 0;
         }
     }
-    if(!g_searchCost || !g_searchParent || !g_searchStamp || !g_searchHeap){request_finish(q,0,"navigation allocation failed");return 0;}
-    g_searchGeneration+=2;
-    if(!g_searchGeneration){memset(g_searchStamp,0,(size_t)size*sizeof *g_searchStamp);g_searchGeneration=2;}
-    g_searchHeapN=0;q->closed=q->popped=0;q->phase=1;q->scanNode=-1;
+    search->generation+=2;
+    if(!search->generation){memset(search->stamp,0,(size_t)size*sizeof *search->stamp);search->generation=2;}
+    search->heapN=0;q->closed=q->popped=0;q->phase=1;q->scanNode=-1;
     q->bestNode=q->start;
     float startPos[3];node_pos(g,q->start,startPos);
     q->bestDistance=hypotf(startPos[0]-q->target[0],startPos[2]-q->target[2]);
-    g_searchCost[q->start]=0;g_searchParent[q->start]=-1;g_searchStamp[q->start]=g_searchGeneration;
-    heap_push(g_searchHeap,&g_searchHeapN,0,q->start);
+    search->cost[q->start]=0;search->parent[q->start]=-1;search->stamp[q->start]=search->generation;
+    heap_push(search->heap,&search->heapN,0,q->start);
     return 1;
 }
-static void request_relax(const NavGrid *g,int cur,int nb,float cost,int gx,int gz,float hw)
+static void request_relax(NavSearch *s,const NavGrid *g,int cur,int nb,float cost,int gx,int gz,float hw)
 {
-    if(g_searchStamp[nb]==g_searchGeneration+1)return;
-    if(g_searchStamp[nb]>=g_searchGeneration && cost>=g_searchCost[nb])return;
-    g_searchCost[nb]=cost;g_searchParent[nb]=cur;g_searchStamp[nb]=g_searchGeneration;
+    if(s->stamp[nb]==s->generation+1)return;
+    if(s->stamp[nb]>=s->generation && cost>=s->cost[nb])return;
+    s->cost[nb]=cost;s->parent[nb]=cur;s->stamp[nb]=s->generation;
     int hx=abs(gx-(nb/L)%g->w),hz=abs(gz-(nb/L)/g->w);
     float h=(float)(hx>hz?hx+0.4142f*hz:hz+0.4142f*hx)*g->cell;
-    if(g_searchHeapN<g_searchHeapCap)heap_push(g_searchHeap,&g_searchHeapN,cost+h*hw,nb);
+    if(s->heapN<s->heapCap)heap_push(s->heap,&s->heapN,cost+h*hw,nb);
 }
 static int request_rescue(NavRequest *q,double deadline)
 {
     const NavGrid *g=q->grid;
+    const NavSearch *s=&g_searches[q->mask!=NULL];
     const unsigned char *savedMask=g_pathMask;g_pathMask=NULL;
     int origin=nearest_node(g,q->source[0],q->source[1],q->source[2]);g_pathMask=savedMask;
     if(origin<0 || q->longLegs || q->rescueAttempts>=3){request_finish(q,0,"A* exhausted");return 0;}
@@ -171,7 +184,7 @@ static int request_rescue(NavRequest *q,double deadline)
             if(x<0 || z<0 || x>=g->w || z>=g->h)continue;
             int node=(z*g->w+x)*L+l;
             if(!(g->flags[node]&NAV_WALKABLE) || !g->edges[node] || (q->mask && !q->mask[node]) ||
-               (q->closed>0 && g_searchSize==g->w*g->h*L && g_searchStamp && g_searchStamp[node]==g_searchGeneration+1) ||
+               (q->closed>0 && s->size==g->w*g->h*L && s->stamp[node]==s->generation+1) ||
                fabsf(g->height[node]-g->height[origin])>1.5f)continue;
             float p[3];node_pos(g,node,p);
             if(q->mask){g_pathMask=NULL;int connected=straight_walkable(g,origin,node);g_pathMask=savedMask;if(!connected)continue;}
@@ -184,14 +197,15 @@ static int request_rescue(NavRequest *q,double deadline)
 }
 static void request_prepare_output(NavRequest *q)
 {
+    const NavSearch *s=&g_searches[q->mask!=NULL];
     q->len=0;
-    for(int c=q->goal;c>=0;c=g_searchParent[c])q->len++;
+    for(int c=q->goal;c>=0;c=s->parent[c])q->len++;
     q->nodes=nav_alloc((size_t)q->len*sizeof *q->nodes);
     if(!q->nodes){request_finish(q,0,"navigation allocation failed");return;}
     int k=q->len;
-    for(int c=q->goal;c>=0;c=g_searchParent[c])q->nodes[--k]=c;
+    for(int c=q->goal;c>=0;c=s->parent[c])q->nodes[--k]=c;
     nav_release(q->ncost);q->ncost=q->mask?nav_alloc((size_t)q->len*sizeof *q->ncost):NULL;
-    if(q->ncost)for(int i=0;i<q->len;i++)q->ncost[i]=g_searchCost[q->nodes[i]];
+    if(q->ncost)for(int i=0;i<q->len;i++)q->ncost[i]=s->cost[q->nodes[i]];
     q->anchor=-1;q->trial=-1;q->n=0;q->phase=2;
     memcpy(q->fromPos,q->source,12);
     if(isnan(q->fromPos[1]))q->fromPos[1]=q->grid->height[q->start];
@@ -203,7 +217,8 @@ static void request_prepare_output(NavRequest *q)
 static int request_partial_best(NavRequest *q)
 {
     if(!q->mask || q->phase!=1 || q->bestNode<0 || q->bestNode==q->start)return 0;
-    if(g_searchStamp[q->bestNode]!=g_searchGeneration+1)return 0;   // closed in this search: its parents are valid
+    const NavSearch *s=&g_searches[q->mask!=NULL];
+    if(s->stamp[q->bestNode]!=s->generation+1)return 0;   // closed in this search: its parents are valid
     const NavGrid *g=q->grid;float p[3];node_pos(g,q->bestNode,p);
     float original=hypotf(q->source[0]-q->target[0],q->source[2]-q->target[2]);
     if(original-q->bestDistance<12 || hypotf(p[0]-q->source[0],p[2]-q->source[2])<12)return 0;
@@ -213,10 +228,11 @@ static int request_partial_best(NavRequest *q)
 static void request_advance(NavRequest *q,double deadline)
 {
     const NavGrid *g=q->grid;
+    NavSearch *s=&g_searches[q->mask!=NULL];
     // Even a resumed neighbor scan must observe the active job's deadline.
     if(q->phase==1 && now_ms()-q->startedAt>8000 && !request_partial_best(q)){request_finish(q,0,"A* time limit");return;}
     if(q->phase>=2 && now_ms()-q->startedAt>16000){request_finish(q,0,"A* time limit");return;}
-    if(!q->phase && !request_begin(q))return;
+    if(!q->phase && (!request_begin(q) || now_ms()>=deadline))return;
     if(q->phase==3){if(!request_rescue(q,deadline) || now_ms()>=deadline)return;}
     int gx=(q->goal/L)%g->w,gz=(q->goal/L)/g->w;
     const unsigned char *roads=ROAD_MASK(g),*trees=TREE_DIST(g),*danger=DANGER(g);
@@ -225,14 +241,16 @@ static void request_advance(NavRequest *q,double deadline)
     // AltBotMod V12: soldiers 1.2 with roads (V11 0.9): on Riverside's grid the same routes (lengths within 4%) for
     // about half the nodes expanded - the live planner managed ~1 route a second for 59 bots, so bots waited in a queue.
     float hw=q->mask?VEH_HW:roads?1.2f:1.5f;   // 1.6.1 vehicles 0.7 (was 1.5: greedy - beelines over open ground beat the road, costs barely counted)
-    while(q->phase==1 && (g_searchHeapN || q->scanNode>=0)){
+    while(q->phase==1 && (s->heapN || q->scanNode>=0)){
         int cur=q->scanNode;
         if(cur<0){
-        HeapItem item=heap_pop(g_searchHeap,&g_searchHeapN);cur=item.node;
-        if(g_searchStamp[cur]==g_searchGeneration+1)continue;
-        if((++q->popped&31)==0 && now_ms()>=deadline){heap_push(g_searchHeap,&g_searchHeapN,item.f,cur);return;}
+        HeapItem item=heap_pop(s->heap,&s->heapN);cur=item.node;
+        // Sample the clock in batches for grid work, but before every
+        // expensive collision probe, including on a resumed edge scan.
+        if((++q->popped&7)==0 && now_ms()>=deadline){heap_push(s->heap,&s->heapN,item.f,cur);return;}
+        if(s->stamp[cur]==s->generation+1)continue;
         if(cur==q->goal){request_prepare_output(q);break;}
-        g_searchStamp[cur]=g_searchGeneration+1;
+        s->stamp[cur]=s->generation+1;
         int searchLimit=q->mask?250000:120000;
         if(++q->closed>searchLimit){request_finish(q,0,"A* expansion limit");return;}
         if(q->mask){
@@ -253,10 +271,10 @@ static void request_advance(NavRequest *q,double deadline)
         q->scanNode=cur;q->scanDirection=0;q->scanPhysics=q->ray && request_near_block(q,cur);
         }
         for(int d=q->scanDirection;d<8;d++){
-            if(now_ms()>=deadline){q->scanDirection=d;return;}
+            if(q->scanPhysics && now_ms()>=deadline){q->scanDirection=d;return;}
             q->scanDirection=d+1;
             int nb=step_node(g,cur,d);
-            if(nb<0 || (q->mask && (!q->mask[nb] || request_edge_blocked(q,cur,nb))))continue;
+            if(nb<0 || s->stamp[nb]==s->generation+1 || (q->mask && (!q->mask[nb] || request_edge_blocked(q,cur,nb))))continue;
             if(q->mask && nav_link_bad(g,cur,nb,d))continue;   // 1.6.6: a kerb, a divider, a step (vehicle scan)
             if(q->mask && g_vehicleAvoid[3]>0){float p[3];node_pos(g,nb,p);if(vehicle_avoids_point(p[0],p[1],p[2]))continue;}
             if(q->scanPhysics){
@@ -271,7 +289,7 @@ static void request_advance(NavRequest *q,double deadline)
             if(!q->mask && trees && trees[nb]<=TREE_NEAR_DM)mul*=6.0f;
             if(!q->mask)mul*=DANGER_MUL(danger,nb);
             if(!q->mask && g->edges[nb]!=0xff && !(g->flags[nb]&NAV_WATER))mul*=1.5f;
-            request_relax(g,cur,nb,g_searchCost[cur]+step*mul+(climb>0?climb*2.0f:0),gx,gz,hw);
+            request_relax(s,g,cur,nb,s->cost[cur]+step*mul+(climb>0?climb*2.0f:0),gx,gz,hw);
         }
         q->scanNode=-1;
         for(int d=0;d<8 && !q->mask;d+=2){
@@ -281,12 +299,12 @@ static void request_advance(NavRequest *q,double deadline)
             int nc=nz*g->w+nx;
             int nl=neighbour_layer(g,c,cur%L,nc,0);
             if(nl>=0 && (!g_fenceFilter || g_fenceFilter(cur,nc*L+nl)))
-                request_relax(g,cur,nc*L+nl,g_searchCost[cur]+g->cell+FENCE_COST,gx,gz,hw);
+                request_relax(s,g,cur,nc*L+nl,s->cost[cur]+g->cell+FENCE_COST,gx,gz,hw);
         }
         for(int k=0;k<g_linkCount && !q->mask;k++)if(g_links[k].g==g && g_links[k].from==cur)
-            request_relax(g,cur,g_links[k].to,g_searchCost[cur]+g_links[k].cost,gx,gz,hw);
+            request_relax(s,g,cur,g_links[k].to,s->cost[cur]+g_links[k].cost,gx,gz,hw);
     }
-    if(q->phase==1 && !g_searchHeapN && q->scanNode<0){
+    if(q->phase==1 && !s->heapN && q->scanNode<0){
         if(q->closed<64 && !q->longLegs && q->rescueAttempts<3 && q->maxPts>1){q->phase=3;return;}
         if(!request_partial_best(q)){request_finish(q,0,"A* exhausted");return;}
     }
@@ -353,6 +371,7 @@ static void request_advance(NavRequest *q,double deadline)
 }
 static int waiting_request(int cursor,int driving)
 {
+    if(g_running[driving]>=0)return g_running[driving];
     for(int k=0;k<NAV_PATH_OWNERS;k++){
         int owner=(cursor+k)%NAV_PATH_OWNERS;
         if(g_requests[owner].state==1 && (g_requests[owner].mask!=NULL)==driving)return owner;
@@ -364,28 +383,32 @@ static void process_paths(double maxMs,int balanced)
     double begin=now_ms(),deadline=begin+fmax(0.05,fmin(8.0,maxMs));
     for(int k=0;k<NAV_PATH_OWNERS;k++)if(g_requests[k].state && begin-g_requests[k].lastUsed>5000.0)request_clear(k);
     while(now_ms()<deadline){
-        if(g_activeRequest<0){
-            // Normally drivers go first. With both queues busy, rotate each
-            // independently so a requeued vehicle cannot starve infantry.
-            int driver=balanced?g_nextDriver:g_nextRequest;
-            if(balanced && g_walkerTurn)g_activeRequest=waiting_request(g_nextRequest,0);
-            if(g_activeRequest<0)g_activeRequest=waiting_request(driver,1);
-            if(g_activeRequest<0 && !(balanced && g_walkerTurn))g_activeRequest=waiting_request(g_nextRequest,0);
-            if(g_activeRequest<0)break;
-            g_requests[g_activeRequest].state=2;
-            int next=(g_activeRequest+1)%NAV_PATH_OWNERS;
-            if(!g_requests[g_activeRequest].mask)g_nextRequest=next;
-            else if(balanced)g_nextDriver=next;
-            g_walkerTurn=g_requests[g_activeRequest].mask!=NULL;
-        }
+        // Alternate on budget exhaustion as well as completion. A single
+        // driver's collision probes used to stall the entire walking queue.
+        int driver=balanced?g_nextDriver:g_nextRequest;
+        int walkersFirst=balanced && g_walkerTurn;
+        g_activeRequest=walkersFirst?waiting_request(g_nextRequest,0):waiting_request(driver,1);
+        if(g_activeRequest<0)g_activeRequest=walkersFirst?waiting_request(driver,1):waiting_request(g_nextRequest,0);
+        if(g_activeRequest<0)break;
         NavRequest *q=&g_requests[g_activeRequest];
-        if(q->mask && deadline<begin+2.0)deadline=begin+2.0;   /* and 2 ms a tick while one runs (3 ms left the server no spare time) */
+        int driving=q->mask!=NULL;
+        if(q->state==1){
+            q->state=2;
+            g_running[driving]=g_activeRequest;
+            int next=(g_activeRequest+1)%NAV_PATH_OWNERS;
+            if(!driving)g_nextRequest=next;
+            else if(balanced)g_nextDriver=next;
+        }
+        g_walkerTurn=driving;
+        if(driving && deadline<begin+2.0)deadline=begin+2.0;   /* retain the driver's 2 ms minimum within this tick */
         if(q->serial!=q->grid->serial){request_clear(g_activeRequest);continue;}
         const unsigned char *saved=g_pathMask;int longSaved=g_longLegs;float widthSaved=g_vehicleWidth,avoidSaved[4];memcpy(avoidSaved,g_vehicleAvoid,sizeof avoidSaved);
         g_pathMask=q->mask;g_longLegs=q->longLegs;g_vehicleWidth=q->vehicleWidth;memcpy(g_vehicleAvoid,q->vehicleAvoid,sizeof g_vehicleAvoid);
         request_advance(q,deadline);
         g_pathMask=saved;g_longLegs=longSaved;g_vehicleWidth=widthSaved;memcpy(g_vehicleAvoid,avoidSaved,sizeof g_vehicleAvoid);
-        if(q->state==3)g_activeRequest=-1;else break;
+        g_activeRequest=-1;
+        if(q->state!=3)break;
+        g_running[driving]=-1;
     }
 }
 void nav_process_paths(double maxMs) { process_paths(maxMs,0); }
@@ -405,6 +428,9 @@ int nav_find_path(const NavGrid *g,NavRayFn ray,float sx,float sy,float sz,float
         return n;
     }
     int owner=g_requestOwner;NavRequest *q=&g_requests[owner];
+    // A waiting job has no frontier yet. Move its start with the bot's
+    // checked local steps without moving the owner to the back of the queue.
+    if(q->state==1){q->source[0]=sx;q->source[1]=sy;q->source[2]=sz;}
     float dx=sx-q->source[0],dz=sz-q->source[2];
     if(q->state && (q->grid!=g || q->serial!=g->serial || q->mask!=g_pathMask || q->longLegs!=g_longLegs || q->vehicleWidth!=g_vehicleWidth || (q->mask && memcmp(q->vehicleAvoid,g_vehicleAvoid,sizeof g_vehicleAvoid)) ||
        q->ray!=ray || !same_coordinate(tx,q->target[0]) || !same_coordinate(ty,q->target[1]) ||

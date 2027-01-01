@@ -354,6 +354,40 @@ struct Detour {
     return false;
   }
 
+  void FinishSearch() {
+    for (int i = best; i >= 0 && cells[i].parent != i; i = cells[i].parent) path.push_back(cells[i].at);
+    std::reverse(path.begin(), path.end());
+    open = {};
+    cells.clear();
+  }
+
+  // Under load, walk a measured stretch instead of waiting for every
+  // probe. It's not a connection: Extend must search again from the end.
+  bool TakeProgress() {
+    if (open.empty() || passed.size() >= 4 || checked < trail.size()) return false;
+    const auto useful = [&](Vec p) { return std::hypot(p.x - origin.x, p.z - origin.z) >= 3.f; };
+    if (wall && !wall->Finished()) {
+      WallSearch::Probe* choice = nullptr;
+      float least = std::numeric_limits<float>::infinity();
+      for (auto& side : wall->sides) {
+        if (side.done || side.path.empty() || !useful(side.path.back())) continue;
+        const Vec p = side.path.back();
+        const float left = std::hypot(p.x - target.x, p.z - target.z);
+        if (left < least) choice = &side, least = left;
+      }
+      if (!choice) return false;
+      path = std::move(choice->path);
+      const auto face = wall->face;
+      wall.emplace().face = face;
+      open = {};
+      cells.clear();
+    } else {
+      if (best < 0 || !useful(cells[best].at)) return false;
+      FinishSearch();
+    }
+    return true;
+  }
+
   // The detour can emerge beyond the old turn. Look for a checked
   // connection farther along the same route, but never bypass a ladder.
   template<class Clear>
@@ -413,7 +447,9 @@ struct Detour {
       checked = 0;
     }
     if (wall && !wall->Finished()) {
-      wall->Advance(origin, step, connect, path);
+      wall->Advance(origin, [&](Vec from, Vec& to) {
+        return !DoublesBack(from, to) && step(from, to);
+      }, connect, path);
       if (!path.empty()) {
         connected = true;
         open = {};
@@ -447,10 +483,7 @@ struct Detour {
       }
       if (++expanded < 480 && !open.empty()) return;
     }
-    for (int i = best; i >= 0 && cells[i].parent != i; i = cells[i].parent) path.push_back(cells[i].at);
-    std::reverse(path.begin(), path.end());
-    open = {};
-    cells.clear();
+    FinishSearch();
   }
 };
 
