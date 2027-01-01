@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <imgui_internal.h>
@@ -20,6 +21,7 @@
 #include "bfbc2_icons.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_kits.h"
+#include "bfbc2_match_hud.h"
 #include "bfbc2_menu_stage.h"
 #include "bfbc2_ui_bridge.h"
 
@@ -473,11 +475,18 @@ void Deathmatch(const Pen& p, const Hud& hud) {
   }
 }
 
-// The first keys of these actions, side by side: "WASD", or the words when they are not single letters.
+// Keep WASD compact, but separate longer key names.
 std::string KeysOf(std::initializer_list<const char*> rows) {
   std::string keys;
-  for (const char* row : rows) keys += Upper(keybinds::FirstKey(row));
-  return keys.size() == rows.size() ? keys : FieldText("@PC_MOVE_KEYS");
+  bool compact = true;
+  for (const char* row : rows) {
+    const std::string label = Upper(keybinds::DisplayName(keybinds::FirstKey(row)));
+    if (label.size() != 1) compact = false;
+    if (!keys.empty()) keys += ' ';
+    keys += label.empty() ? "-" : label;
+  }
+  if (compact) std::erase(keys, ' ');
+  return keys;
 }
 
 // The keys that change the seat: the one for the next seat when it has one, else "1 - 5".
@@ -490,50 +499,27 @@ std::string SeatKeys() {
 
 // The key of what the game explains or asks for, from the Controls page: by what the words are about, else by the pad's
 // input that the game means (its InputNodeType), which is another action on foot, at a wheel and at a gun (hud.place).
-std::string KeyOf(const char* text, int input, int place) {
+std::string KeyOf(const char* text, int input, int place, bool campaign) {
   const auto key = [](const char* row) { return Upper(keybinds::DisplayName(keybinds::FirstKey(row))); };
   const bool pilot = place == int(keybinds::kPilot), uav = place == int(keybinds::kUav), gunner = place == 8;
   const bool drives = pilot || uav || place == int(keybinds::kGround), own_hands = !drives && !gunner;
-  struct Means {
-    std::string_view words;
-    const char* foot;
-    const char* wheel;  // null: the same
-  };
-  static constexpr Means kMeans[] = {
-      {"VEHICLE_HINT_ACCELERATE", "bfbc2_vkey_forward", nullptr},
-      {"VEHICLE_HINT_BRAKE", "bfbc2_vkey_back", nullptr},
-      {"VEHICLE_HINT_FIRE", "bfbc2_vkey_fire", nullptr},
-      {"VEHICLE_HINT_ZOOM", "bfbc2_vkey_secondary", "bfbc2_vkey_zoom"},
-      {"VEHICLE_HINT_FLY_UP", "bfbc2_vkey_climb", nullptr},
-      {"VEHICLE_HINT_FLY_DOWN", "bfbc2_vkey_descend", nullptr},
-      {"TOOLTIP_SP_01_FIREWEAPON", "keybind_right_trigger", "bfbc2_vkey_fire"},
-      {"TOOLTIP_SP_01_ZOOMWEAPON", "keybind_left_trigger", "bfbc2_vkey_zoom"},
-      {"TOOLTIP_SP_01_THROWGRENADE", "keybind_left_shoulder", nullptr},
-      {"TOOLTIP_SP_01_PLACETNT", "keybind_right_trigger", nullptr},
-      {"TOOLTIP_SP_01_DETONATETNT", "keybind_left_trigger", nullptr},
-      {"TOOLTIP_SP_01_USEKNIFE", "keybind_right_shoulder", nullptr},
-      {"TOOLTIP_SP003B_KNIFE", "keybind_right_shoulder", nullptr},
-      {"TOOLTIP_SP_01_CROUCH", "keybind_rstick_press", nullptr},
-      {"TOOLTIP_SP_01_EXITVEHICLE", "bfbc2_vkey_exit", nullptr},
-      {"TOOLTIP_SP_02_TANK_BINOCS", "bfbc2_fkey_special", "bfbc2_vkey_scoreboard"},
-      {"TOOLTIP_SP_02_SWITCH_PRIMARY", "bfbc2_fkey_primary", nullptr},
-  };
-  const std::string_view words = text;
-  // The text's name, or its words where the game had looked them up already.
+  const std::string words = Upper(std::string(hud::HintSubject(text)));
+  const auto lookup = [](std::string_view name) { return Upper(FieldText(name)); };
   const auto is = [&](std::string_view name) {
-    return words == name || (words.find('_') == std::string_view::npos && (place || !name.starts_with("VEHICLE_")) && words == FieldText(name));
+    return words == name || (place && words.find('_') == std::string::npos && words == lookup(name));
   };
   if (is("VEHICLE_HINT_CHANGE_POSITION")) return SeatKeys();
-  if (is("TOOLTIP_SP_01_LOOK")) return FieldText("@PC_MOUSE");
-  // Climbing and diving by the throttle's words: the pilot's keys for it.
-  if (pilot && is("VEHICLE_HINT_ACCELERATE")) return key("bfbc2_vkey_climb");
-  if (pilot && is("VEHICLE_HINT_BRAKE")) return key("bfbc2_vkey_descend");
-  for (const Means& m : kMeans) {
-    if (is(m.words)) return key(!own_hands && !gunner && m.wheel ? m.wheel : m.foot);
+  if (is("VEHICLE_HINT_ACCELERATE")) return key(pilot ? "bfbc2_vkey_climb" : "bfbc2_vkey_forward");
+  if (is("VEHICLE_HINT_BRAKE")) return key(pilot ? "bfbc2_vkey_descend" : "bfbc2_vkey_back");
+  if (is("VEHICLE_HINT_FIRE")) return key("bfbc2_vkey_fire");
+  if (is("VEHICLE_HINT_ZOOM")) return key(drives ? "bfbc2_vkey_zoom" : "bfbc2_vkey_secondary");
+  if (is("VEHICLE_HINT_FLY_UP")) return key("bfbc2_vkey_climb");
+  if (is("VEHICLE_HINT_FLY_DOWN")) return key("bfbc2_vkey_descend");
+  if (const char* row = hud::CampaignHint(words, drives, gunner, lookup)) {
+    return row[0] == '@' ? FieldText(row) : key(row);
   }
   if (input < 0) return {};
-  if (input > 19 && input < 26) return FieldText("@PC_MOUSE");
-  if (input > 33) return FieldText("@PC_MOUSE");
+  if ((input >= 20 && input <= 25) || input >= 34) return FieldText("@PC_MOUSE");
   if (input >= 16) {
     return pilot ? KeysOf({"bfbc2_vkey_yaw_left", "bfbc2_vkey_yaw_right"})
            : own_hands || gunner ? KeysOf({"keybind_lstick_up", "keybind_lstick_left", "keybind_lstick_down", "keybind_lstick_right"})
@@ -554,6 +540,7 @@ std::string KeyOf(const char* text, int input, int place) {
       "bfbc2_vkey_camera", "bfbc2_vkey_countermeasure", "bfbc2_vkey_countermeasure", "bfbc2_vkey_countermeasure",
       "bfbc2_vkey_back", "bfbc2_vkey_fire", "bfbc2_vkey_forward", "bfbc2_vkey_secondary", "bfbc2_vkey_look_back", "bfbc2_vkey_look_back"};
   if (own_hands) {
+    if (campaign && input == 1) return key("bfbc2_fkey_special");
     if (place && input == 3) return SeatKeys();
     return key(kFoot[input]);
   }
@@ -566,7 +553,7 @@ std::string KeyOf(const char* text, int input, int place) {
 }
 
 // What the game explains, at the right side; beside a vehicle's seats.
-void Hints(const Pen& p, const Hud& hud, float size) {
+void Hints(const Pen& p, const Hud& hud, float size, bool campaign) {
   const float right = hud.vehicle.shown ? 1012.f : 1179.f;
   Stage s = Around(p.s, right, 504, size);
   s.fade = hud.hint_fade;
@@ -574,23 +561,25 @@ void Hints(const Pen& p, const Hud& hud, float size) {
   constexpr float row = 30, pad = 12, most = 470;
   float w = 0;
   int count = 0;
+  struct Line { std::string key, text; };
+  Line lines[std::extent_v<decltype(hud.hint)>];
   for (const auto& hint : hud.hint) {
     if (!hint.text[0]) continue;
-    const std::string key = KeyOf(hint.text, hint.input, hud.place);
-    w = std::max(w, std::min(most, s.Width(FieldText(hint.text), 16)) + (key.empty() ? 0 : look::KeyWidth(s, key) + 9));
-    ++count;
+    auto& line = lines[count++];
+    line.key = KeyOf(hint.text, hint.input, hud.place, campaign);
+    line.text = FieldText(hint.text);
+    w = std::max(w, std::min(most, s.Width(line.text, 16)) + (line.key.empty() ? 0 : look::KeyWidth(s, line.key) + 9));
   }
   if (!count) return;
   w += 2 * pad;
   float y = 504 - float(count) * row * 0.5f;
   s.Box(right - w, y - 5, w, float(count) * row + 10, s.Color(10, 10, 10, 190));
   s.Box(right - w, y - 5, 4, float(count) * row + 10, ink.orange);
-  for (const auto& hint : hud.hint) {
-    if (!hint.text[0]) continue;
-    const std::string key = KeyOf(hint.text, hint.input, hud.place);
+  for (int i = 0; i < count; ++i) {
+    const auto& [key, text] = lines[i];
     float at = right - w + pad + 2;
     if (!key.empty()) at += look::KeyCap(s, at, y + 4, key) + 9;
-    look::Fit(s, at, y + 5, right - pad - at + 4, FieldText(hint.text), 16, ink.white);
+    look::Fit(s, at, y + 5, right - pad - at + 4, text, 16, ink.white);
     y += row;
   }
 }
@@ -1179,7 +1168,7 @@ void DrawHud(ImGuiIO& io, bool menus) {
     if (hud.mate_count || hud.looking) Squad(pen, hud);
     if (hud.ammo) Ammunition(pen, hud);
     if (hud.killed) Killer(pen, hud);
-    if (hud.hint_fade > 0.02f) Hints(pen, hud, size);
+    if (hud.hint_fade > 0.02f) Hints(pen, hud, size, bridge.campaign.load());
     if (hud.lock > 0) Lock(pen, hud, size);
     Messages(pen, hud, size);
     if (hud.feed_count || hud.own_count) Kills(pen, hud, size);

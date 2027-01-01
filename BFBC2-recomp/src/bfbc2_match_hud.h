@@ -6,6 +6,54 @@
 
 namespace bfbc2::hud {
 
+// A hint can arrive as an ID, an @-prefixed field with arguments, or its displayed words.
+inline std::string_view HintSubject(std::string_view field) {
+  field = field.substr(0, field.find('\x1f'));
+  while (!field.empty() && field.front() == ' ') field.remove_prefix(1);
+  while (!field.empty() && field.back() == ' ') field.remove_suffix(1);
+  if (field.starts_with('@')) field.remove_prefix(1);
+  return field;
+}
+
+// Match the action before falling back to the pad input. The same stick picture
+// can mean looking around or clicking to crouch.
+template<class Lookup>
+const char* CampaignHint(std::string_view field, bool drives, bool gunner, Lookup lookup) {
+  struct Action {
+    std::string_view name;
+    const char* foot;
+    const char* driver = nullptr;
+    const char* gun = nullptr;
+  };
+  static constexpr Action actions[] = {
+      {"TOOLTIP_SP_01_CROUCH", "keybind_rstick_press"},
+      {"TOOLTIP_SP_01_LOOK", "@PC_MOUSE"},
+      {"TOOLTIP_SP_01_SPRINT", "keybind_lstick_press"},
+      {"TOOLTIP_SP_01_JUMP", "keybind_a"},
+      {"TOOLTIP_SP_01_RELOAD", "keybind_x", "bfbc2_vkey_reload", "bfbc2_vkey_reload"},
+      {"TOOLTIP_SP_01_FIREWEAPON", "keybind_right_trigger", "bfbc2_vkey_fire", "bfbc2_vkey_fire"},
+      {"TOOLTIP_SP_01_ZOOMWEAPON", "keybind_left_trigger", "bfbc2_vkey_zoom", "bfbc2_vkey_secondary"},
+      {"TOOLTIP_SP_01_THROWGRENADE", "keybind_left_shoulder"},
+      {"TOOLTIP_SP_01_PLACETNT", "keybind_right_trigger"},
+      {"TOOLTIP_SP_01_DETONATETNT", "keybind_left_trigger"},
+      {"TOOLTIP_SP_01_USEKNIFE", "keybind_right_shoulder"},
+      {"TOOLTIP_SP003B_KNIFE", "keybind_right_shoulder"},
+      {"TOOLTIP_SP_01_EXITVEHICLE", "bfbc2_vkey_exit"},
+      {"TOOLTIP_SP_02_TANK_BINOCS", "bfbc2_fkey_special", "bfbc2_vkey_scoreboard"},
+      {"TOOLTIP_SP_02_SWITCH_PRIMARY", "bfbc2_fkey_primary"},
+  };
+  const auto subject = HintSubject(field);
+  if (subject.empty()) return nullptr;
+  const bool literal = subject.find('_') == subject.npos;
+  for (const auto& action : actions) {
+    if (subject != action.name && !(literal && subject == lookup(action.name))) continue;
+    if (drives && action.driver) return action.driver;
+    if (gunner && action.gun) return action.gun;
+    return action.foot;
+  }
+  return nullptr;
+}
+
 // The movie can restart adhint on subsequent spawns. Only follow its first
 // forward playback during the opening of the first playable life.
 struct RoleIntro {

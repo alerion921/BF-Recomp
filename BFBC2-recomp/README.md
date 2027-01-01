@@ -125,6 +125,10 @@ right-click to remove it, or use **+** to add an alternative. Vehicle and
 helicopter movement bindings are independent. Shared seat and camera keys
 change across the vehicle tabs.
 
+Campaign prompts use the first key assigned to the action under **Controls**.
+For example, Crouch shows Ctrl by default, while Look around uses the mouse.
+Binoculars use **Binoculars / special equipment**, not the multiplayer Spot key.
+
 | Action | Default |
 | --- | --- |
 | Move, sprint, crouch | WASD, Shift, Ctrl or C |

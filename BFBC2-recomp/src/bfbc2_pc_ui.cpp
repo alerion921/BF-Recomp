@@ -41,39 +41,37 @@ constexpr uint32_t kAtlasHeight = 256;
 constexpr int kDetail = 3;
 constexpr uint64_t kAtlasHash = 0xC4114997E792AF94ull;
 
-bool g_menu = false;
+Prompts g_prompts = Prompts::Gameplay;
 
 // Inclusive pixel boxes of the Xbox 360 glyphs in the atlas.
 struct Icon {
   uint16_t x0, y0, x1, y1;
-  const char* binding;  // keybind cvar, or "@DPAD" for the combined d-pad glyph
+  const char* binding;
   menukeys::Id menu = menukeys::Count;
+  const char* campaign = nullptr;
+
+  const char* Binding() const {
+    if (g_prompts == Prompts::Menu && menu != menukeys::Count) return menukeys::kActions[menu].cvar;
+    if (g_prompts == Prompts::Campaign && campaign) return campaign;
+    return binding;
+  }
 };
 
 constexpr Icon kIcons[] = {
     {205, 1, 232, 28, "keybind_a", menukeys::Confirm},
     {37, 201, 64, 228, "keybind_b", menukeys::Back},
     {70, 187, 97, 214, "keybind_x", menukeys::Primary},
-    {116, 155, 143, 182, "keybind_y", menukeys::Secondary},
+    {116, 155, 143, 182, "bfbc2_fkey_next_weapon", menukeys::Secondary},
     {77, 161, 113, 184, "keybind_left_shoulder", menukeys::Previous},
     {114, 129, 150, 152, "keybind_right_shoulder", menukeys::Next},
     {173, 1, 202, 30, "keybind_left_trigger", menukeys::First},
     {145, 74, 174, 103, "keybind_right_trigger", menukeys::Last},
     {69, 1, 114, 42, "@LS"},  // left stick: move + click (sprint)
-    {1, 38, 46, 79, "@RS"},   // right stick: look
+    // The scripted crouch prompt uses the stick picture for a click. Look is a mouse axis in the native HUD.
+    {1, 38, 46, 79, "@RS", menukeys::Count, "keybind_rstick_press"},
     {181, 33, 214, 58, "keybind_start", menukeys::Focus},
-    {1, 194, 34, 219, "keybind_back", menukeys::Filter},
+    {1, 194, 34, 219, "bfbc2_fkey_spot", menukeys::Filter, "bfbc2_fkey_special"},
     {1, 126, 38, 163, "@DPAD"},
-};
-
-constexpr const char* kBindings[] = {
-    "keybind_left_trigger",  "keybind_right_trigger", "keybind_lstick_up",
-    "keybind_lstick_down",   "keybind_lstick_left",   "keybind_lstick_right",
-    "keybind_lstick_press",  "keybind_a",             "keybind_b",
-    "keybind_x",             "keybind_y",             "keybind_left_shoulder",
-    "keybind_right_shoulder", "keybind_rstick_press", "keybind_dpad_up",
-    "keybind_dpad_down",     "keybind_dpad_left",     "keybind_dpad_right",
-    "keybind_back",          "keybind_start",
 };
 
 std::string_view Trim(std::string_view s) {
@@ -168,34 +166,8 @@ std::wstring BoundLabel(const char* cvar) {
   return token.empty() ? L"-" : LabelForKeyName(token);
 }
 
-bool IsSingleKeyLabel(const std::wstring& label) {
-  return label.size() == 1 && label[0] != L'-';
-}
-
-std::wstring MovementLabel() {
-  constexpr const char* kDirs[] = {
-      "keybind_lstick_up", "keybind_lstick_left", "keybind_lstick_down",
-      "keybind_lstick_right"};
-  std::wstring joined;
-  for (const char* cvar : kDirs) {
-    const std::wstring label = BoundLabel(cvar);
-    if (!IsSingleKeyLabel(label)) return L"\u2191\u2190\u2193\u2192";
-    joined += label;
-  }
-  return joined;
-}
-
-std::vector<std::wstring> DpadParts() {
-  constexpr const char* kDirs[] = {
-      "keybind_dpad_up", "keybind_dpad_left", "keybind_dpad_down", "keybind_dpad_right"};
-  std::vector<std::wstring> parts;
-  for (const char* cvar : kDirs) {
-    const std::wstring label = BoundLabel(cvar);
-    if (!IsSingleKeyLabel(label)) return {L"\u2191", L"\u2190", L"\u2193", L"\u2192"};
-    parts.push_back(label);
-  }
-  return parts;
-}
+constexpr const char* kMove[] = {"keybind_lstick_up", "keybind_lstick_left", "keybind_lstick_down", "keybind_lstick_right"};
+constexpr const char* kDpad[] = {"keybind_dpad_up", "keybind_dpad_left", "keybind_dpad_down", "keybind_dpad_right"};
 
 uint64_t Fnv1aUpdate(uint64_t hash, std::string_view data) {
   for (const unsigned char c : data) {
@@ -206,20 +178,16 @@ uint64_t Fnv1aUpdate(uint64_t hash, std::string_view data) {
 
 uint64_t Signature() {
   uint64_t hash = 0xcbf29ce484222325ull;
-  for (const char* cvar : kBindings) {
+  const auto add = [&](const char* cvar) {
     hash = Fnv1aUpdate(hash, cvar);
     hash = Fnv1aUpdate(hash, std::string_view("\0", 1));
-    const std::string value = rex::cvar::GetFlagByName(cvar);
-    hash = Fnv1aUpdate(hash, value);
+    if (cvar[0] != '@') hash = Fnv1aUpdate(hash, rex::cvar::GetFlagByName(cvar));
     hash = Fnv1aUpdate(hash, "\n");
-  }
-  if (g_menu) {
-    hash = Fnv1aUpdate(hash, "menu");
-    for (const auto& action : menukeys::kActions) {
-      hash = Fnv1aUpdate(hash, action.cvar);
-      hash = Fnv1aUpdate(hash, rex::cvar::GetFlagByName(action.cvar));
-    }
-  }
+  };
+  for (const Icon& icon : kIcons) add(icon.Binding());
+  for (const char* row : kMove) add(row);
+  add("keybind_lstick_press");
+  for (const char* row : kDpad) add(row);
   return hash;
 }
 
@@ -322,32 +290,35 @@ std::vector<uint8_t> RenderMouse(wchar_t part, int w, int h) {
   return cover;
 }
 
-// Two labels stacked in one icon box (movement keys above sprint key).
-std::vector<uint8_t> RenderStack(const std::wstring& top, const std::wstring& bottom,
-                                 int w, int h) {
+std::vector<uint8_t> RenderKey(const std::wstring& label, int w, int h) {
+  return label.size() == 2 && label[0] == L'@' ? RenderMouse(label[1], w, h) : RenderLabel(label.c_str(), w, h);
+}
+
+// Each movement binding has its own space above sprint, including mouse buttons and longer key names.
+std::vector<uint8_t> RenderMovement(int w, int h) {
   const int half = h / 2;
-  const std::vector<uint8_t> a = RenderLabel(top.c_str(), w, half);
-  const std::vector<uint8_t> b = RenderLabel(bottom.c_str(), w, h - half);
-  std::vector<uint8_t> cover(size_t(w) * h, 0);
-  for (int y = 0; y < h; ++y) {
-    for (int x = 0; x < w; ++x) {
-      const uint8_t first = y < half ? a[size_t(y) * w + x] : 0;
-      const uint8_t second = y >= half ? b[size_t(y - half) * w + x] : 0;
-      cover[size_t(y) * w + x] = std::max(first, second);
+  std::vector<uint8_t> cover(size_t(w) * half, 0);
+  for (int i = 0; i < 4; ++i) {
+    const int x = i * w / 4, width = (i + 1) * w / 4 - x;
+    const auto part = RenderKey(BoundLabel(kMove[i]), width, half);
+    for (int y = 0; y < half; ++y) {
+      std::copy_n(part.data() + y * width, width, cover.data() + y * w + x);
     }
   }
+  const auto sprint = RenderKey(BoundLabel("keybind_lstick_press"), w, h - half);
+  cover.insert(cover.end(), sprint.begin(), sprint.end());
   return cover;
 }
 
 // The four d-pad keys laid out as a cross.
-std::vector<uint8_t> RenderDpad(const std::vector<std::wstring>& parts, int w, int h) {
+std::vector<uint8_t> RenderDpad(int w, int h) {
   const int cell = std::max(8, int(std::min(w, h) * 0.4f));
   const int mid_x = (w - cell) / 2, mid_y = (h - cell) / 2;
   const int xs[4] = {mid_x, 0, mid_x, w - cell};
   const int ys[4] = {0, mid_y, h - cell, mid_y};
   std::vector<uint8_t> cover(size_t(w) * h, 0);
   for (int i = 0; i < 4; ++i) {
-    const std::vector<uint8_t> part = RenderLabel(parts[i].c_str(), cell, cell);
+    const auto part = RenderKey(BoundLabel(kDpad[i]), cell, cell);
     for (int y = 0; y < cell; ++y) {
       for (int x = 0; x < cell; ++x) {
         uint8_t& dst = cover[size_t(ys[i] + y) * w + xs[i] + x];
@@ -363,17 +334,15 @@ std::vector<uint8_t> RenderDpad(const std::vector<std::wstring>& parts, int w, i
 void DrawKeyCap(std::vector<uint8_t>& rgba, uint32_t width, const Icon& icon) {
   const int w = (icon.x1 - icon.x0 + 1) * kDetail, h = (icon.y1 - icon.y0 + 1) * kDetail;
   std::vector<uint8_t> text;
-  if (std::strcmp(icon.binding, "@LS") == 0) {
-    text = RenderStack(MovementLabel(), BoundLabel("keybind_lstick_press"), w, h);
-  } else if (std::strcmp(icon.binding, "@RS") == 0) {
-    text = RenderMouse(L'M', w, h);  // to look about; crouching has its own key
-  } else if (std::strcmp(icon.binding, "@DPAD") == 0) {
-    text = RenderDpad(DpadParts(), w, h);
+  const char* binding = icon.Binding();
+  if (std::strcmp(binding, "@LS") == 0) {
+    text = RenderMovement(w, h);
+  } else if (std::strcmp(binding, "@RS") == 0) {
+    text = RenderMouse(L'M', w, h);
+  } else if (std::strcmp(binding, "@DPAD") == 0) {
+    text = RenderDpad(w, h);
   } else {
-    const std::wstring label = BoundLabel(g_menu && icon.menu != menukeys::Count
-                                              ? menukeys::kActions[icon.menu].cvar : icon.binding);
-    text = label.size() == 2 && label[0] == L'@' ? RenderMouse(label[1], w, h)
-                                                 : RenderLabel(label.c_str(), w, h);
+    text = RenderKey(BoundLabel(binding), w, h);
   }
   const float r = std::min(w, h) * 0.15f, edge = 0.9f * kDetail;
   for (int y = 0; y < h; ++y) {
@@ -414,10 +383,10 @@ void Install(std::filesystem::path) {
   RedrawLocked(true);
 }
 
-void SetMenuPrompts(bool menu) {
+void SetPrompts(Prompts prompts) {
   std::lock_guard lock(g_mutex);
-  if (menu == g_menu) return;
-  g_menu = menu;
+  if (prompts == g_prompts) return;
+  g_prompts = prompts;
   RedrawLocked(false);
 }
 
@@ -433,7 +402,7 @@ void OnBindingsChanged() {
 namespace bfbc2::pc_ui {
 
 void Install(std::filesystem::path) {}
-void SetMenuPrompts(bool) {}
+void SetPrompts(Prompts) {}
 void OnBindingsChanged() {}
 
 }  // namespace bfbc2::pc_ui

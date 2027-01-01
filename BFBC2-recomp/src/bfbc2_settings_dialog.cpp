@@ -386,11 +386,14 @@ void RuntimeSettingsDialog::DrawFrameRate(ImGuiIO& io) {
 }
 
 bool RuntimeSettingsDialog::Draw(ImGuiIO& io) {
-  const bool raw = GetUiBridge().raw.load();
-  static bool raw_prompts = false;
-  if (raw != raw_prompts) {
-    pc_ui::SetMenuPrompts(raw);
-    raw_prompts = raw;
+  const auto& bridge = GetUiBridge();
+  const auto prompts = bridge.raw.load() ? pc_ui::Prompts::Menu
+                     : bridge.level_there.load() && bridge.campaign.load() ? pc_ui::Prompts::Campaign
+                                                                          : pc_ui::Prompts::Gameplay;
+  static auto last_prompts = pc_ui::Prompts::Gameplay;
+  if (prompts != last_prompts) {
+    pc_ui::SetPrompts(prompts);
+    last_prompts = prompts;
   }
   const bool keys_free = !view_.capturing() && !screen_.capturing();
   if (const std::string key = keys_free ? PressedKeyName(false) : std::string(); !key.empty()) {
@@ -697,7 +700,7 @@ bool RuntimeSettingsView::Apply(std::string_view name,
   }
   status_ = "Saved " + std::string(name) + ".";
   if (name.starts_with("bfbc2_menu_")) pc_ui::OnBindingsChanged();
-  if (name.starts_with("keybind_")) {
+  if (name.starts_with("keybind_") || name.starts_with("bfbc2_fkey_")) {
     bfbc2::pc_ui::OnBindingsChanged();
     bfbc2::pc_text::OnBindingsChanged();
   }
@@ -1421,9 +1424,8 @@ void RuntimeSettingsView::Draw(ImGuiIO& io, bool embedded) {
         if (ImGui::BeginTabItem("On foot")) {
           DrawBool("bfbc2_hold_to_aim", "Hold to aim", "Turn off to toggle sights with each click.");
           DrawBool("bfbc2_hold_to_crouch", "Hold to crouch", "Turn off to toggle crouch with each press.");
-          ImGui::TextWrapped("Mouse to look. Tap the spot key for orders or hold it for scores. "
-                             "In campaign the same button activates binoculars. "
-                             "All switch weapon keys cycle the console weapon pair.");
+          ImGui::TextWrapped("Use the mouse to look around. Campaign binoculars use the special equipment key. "
+                             "Prompts show the first key assigned to each action.");
           DrawKeybinds();
           ImGui::EndTabItem();
         }
