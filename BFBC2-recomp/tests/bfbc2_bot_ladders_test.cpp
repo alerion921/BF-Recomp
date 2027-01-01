@@ -35,6 +35,11 @@ static void CheckLeadership() {
 static void CheckFlagOrders() {
   const Vec flag{0, 0, 8};
   std::vector<Goal> goals{Goal::Flag(10, flag, 2, true), Goal::Flag(20, {50, 0, 0}, 0, false)};
+  const auto unassigned = [](const Goal&) { return 0; };
+  assert(CaptureTarget(goals, 2, {}, unassigned) == &goals[1]);
+  assert(CaptureTarget(goals, 1, {}, unassigned) == &goals[0]);
+  assert(CaptureTarget(goals, 1, {20, 0, 0}, unassigned) == &goals[1]);
+  assert(CaptureTarget(goals, 1, {}, [](const Goal& g) { return g.entity == 10 ? 3 : 0; }) == &goals[1]);
   // A spot is an order only for the leader, including when aiming at the icon.
   assert(!PingTarget(goals, {}, 0, .2f, false));
   assert(PingTarget(goals, {}, 0, .2f, true) == &goals[0]);
@@ -46,19 +51,120 @@ static void CheckFlagOrders() {
   // Neutralization switches the raising team before the flag is theirs.
   goals[0] = Goal::Flag(10, flag, 1, false);
   assert(attack.Active(goals, 60) && follow.Active(goals, 60));
+  assert(CaptureTarget(goals, 1, {}, unassigned) == &goals[0]);
   goals[0] = Goal::Flag(10, flag, 1, true);
   assert(!attack.Active(goals, 61) && !follow.Active(goals, 61));
+  assert(CaptureTarget(goals, 1, {}, unassigned) == &goals[1]);
   const SquadOrder defend{SquadOrder::kDefend, 1, 10, 1, 70};
   assert(defend.Active(goals, 61) && !defend.Active(goals, 70));
   goals[1] = Goal::Flag(20, {50, 0, 0}, 1, true);
   assert(!CaptureAvailable(goals, 1) && CaptureAvailable(goals, 2));
+  assert(!CaptureTarget(goals, 1, {}, unassigned));
+  assert(CaptureTarget(goals, 2, {}, unassigned) == &goals[0]);
   goals = {{Goal::kArm, 30, flag}};
+  assert(!CaptureTarget(goals, 2, {}, unassigned));
   assert(!attack.Active(goals, 1) && !CaptureAvailable(goals, 1));
   assert(!PingTarget(goals, {}, 0, 0, false) && PingTarget(goals, {}, 0, 0, true));
   const SquadOrder station{SquadOrder::kStation, 1, 30, 1, 45};
   assert(station.Active(goals, 44) && !station.Active(goals, 45));
   goals = {{Goal::kDisarm, 40, flag}};
   assert(!station.Active(goals, 1) && !CaptureAvailable(goals, 2));
+}
+
+static void CheckConquestPush() {
+  std::vector<Goal> goals{Goal::Flag(10, {}, 0, false), Goal::Flag(20, {180, 0, 0}, 2, true)};
+  auto& first = goals[0];
+  const auto busy = [](const Goal& g) { return g.entity == 20 ? 8 : 0; };
+  first.group.Arrive(11, 1);
+  first.group.Arrive(11, 1);
+  first.group.Arrive(14, 1, false);  // crossing on another assignment
+  assert(!MoveOn(goals, first, 1, 13));
+  first.group.Arrive(12, 1);
+  first.group.Arrive(13, 1);
+  assert(!MoveOn(goals, first, 1, 11) && !MoveOn(goals, first, 1, 12));
+  assert(MoveOn(goals, first, 1, 13) && MoveOn(goals, first, 1, 64));
+  assert(CaptureTarget(goals, 1, {}, busy) == &goals[1]);
+  first.group.Arrive(21, 2);
+  assert(!MoveOn(goals, first, 1, 13));  // contested, stay and fight
+  assert(CaptureTarget(goals, 1, {}, busy) == &first);
+
+  first = Goal::Flag(10, {}, 1, true);
+  first.group.Arrive(21, 2);
+  first.group.Arrive(22, 2);
+  assert(!first.Covered(2));
+  first.group.Arrive(23, 2);
+  assert(first.Covered(2) && first.Capturing(2, 23));
+  assert(!MoveOn(goals, first, 2, 24));  // no other flag to take
+  assert(CaptureTarget(goals, 2, {}, busy) == &first);
+
+  // A loss starts at neutralization, not only when the other team finishes.
+  first = Goal::Flag(10, {}, 2, false, &first);
+  assert(first.lost_by == 1 && !first.Covered(2));
+  first = Goal::Flag(10, {}, 2, true, &first);
+  first = Goal::Flag(10, {}, 2, true, &first);
+  const auto empty = [](const Goal&) { return 0; };
+  assert(CaptureTarget(goals, 1, {120, 0, 0}, empty) == &first);
+  assert(CaptureTarget(goals, 1, {120, 0, 0}, [](const Goal& g) { return g.entity == 10 ? 3 : 0; }) == &goals[1]);
+  first = Goal::Flag(10, {}, 1, true, &first);
+  assert(first.lost_by == 2 && !first.CaptureFor(1));
+
+  assert(FlagSpawnCost(35, 30) < FlagSpawnCost(140, 30));
+  assert(FlagSpawnCost(35, 30) < FlagSpawnCost(15, 2));
+  GroundCrew crew{32, 0, 0};
+  for (int i = 0; i < crew.alive && crew.CanRide(); ++i) ++crew.mounted;
+  assert(crew.CanDrive());  // passengers cannot consume every driver slot
+  for (int i = 0; i < crew.alive && crew.CanDrive(); ++i) ++crew.mounted, ++crew.drivers;
+  assert(crew.drivers > 0 && crew.mounted <= crew.alive / 2);
+  const GroundCrew lone{1, 0, 0};
+  assert(lone.CanDrive() && !lone.CanRide());
+}
+
+static void CheckFlagRoutes() {
+  NavGrid* grid = nav_create("flag", 0, 0, 42, 3, 3);
+  assert(grid && grid->w == 14);
+  unsigned char drive[14 * NAV_LAYERS]{};
+  for (int i = 0; i < grid->w; ++i) {
+    const int node = i * NAV_LAYERS;
+    grid->flags[node] = NAV_WALKABLE;
+    grid->edges[node] = (i ? 1 << 4 : 0) | (i + 1 < grid->w ? 1 : 0);
+    drive[node] = 1;
+  }
+  const Vec from{1.5f, 0, 1.5f}, flag{40.5f, 0, 1.5f};
+  const auto wall = [](const float*, const float* to, float*, float*) -> int { return to[0] >= 15; };
+  const auto step = FlagStride(grid, wall, from, flag);
+  assert(step && step->x > from.x && step->x < 15);
+  grid->edges[NAV_LAYERS] = 1 << 4;
+  assert(!FlagStride(grid, nullptr, from, flag));  // clear rays cannot bridge a missing walking link
+  grid->edges[NAV_LAYERS] |= 1;
+
+  // Record the order in which the planner actually checks the routes.
+  static std::vector<int> order;
+  const auto clear = [](const float*, const float*, float*, float*) {
+    const int owner = nav_active_path_owner();
+    if (order.empty() || order.back() != owner) order.push_back(owner);
+    return 0;
+  };
+  for (bool balanced : {false, true}) {
+    nav_cancel_paths();
+    order.clear();
+    for (int owner : {0, 1, 64, 65}) {
+      nav_set_path_owner(owner);
+      nav_set_path_mask(owner >= 64 ? drive : nullptr);
+      float points[12];
+      nav_find_path(grid, clear, from.x, from.y, from.z, 10.5f, 0, 1.5f, points, 4);
+      assert(nav_last_deferred());
+    }
+    nav_set_path_owner(-1);
+    nav_set_path_mask(nullptr);
+    for (int i = 0; i < 100 && nav_pending_paths(); ++i) {
+      if (balanced) nav_process_paths_balanced(2);
+      else nav_process_paths(2);
+    }
+    assert(!nav_pending_paths());
+    if (balanced) assert((order == std::vector<int>{64, 0, 65, 1}));
+    else assert((order == std::vector<int>{64, 65, 0, 1}));
+  }
+  nav_free(grid);
 }
 
 static void CheckFenceRoute() {
@@ -474,6 +580,8 @@ static void CheckLongWall() {
 int main(int argc, char** argv) {
   CheckLeadership();
   CheckFlagOrders();
+  CheckConquestPush();
+  CheckFlagRoutes();
   CheckFenceRoute();
   CheckBlockedSpawn();
   CheckCrossingWaypoints();

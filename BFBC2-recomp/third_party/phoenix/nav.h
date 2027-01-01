@@ -69,6 +69,7 @@ int nav_find_path(const NavGrid *g, NavRayFn ray, float sx, float sy, float sz, 
 // Owner -1 selects synchronous console diagnostics.
 void nav_set_path_owner(int owner);
 void nav_process_paths(double maxMs);
+void nav_process_paths_balanced(double maxMs);  // alternate waiting walkers and drivers between searches
 void nav_cancel_paths(void);
 void nav_cancel_path(int owner);
 int nav_pending_paths(void);

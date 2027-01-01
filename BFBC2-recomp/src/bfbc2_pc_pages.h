@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <imgui.h>
@@ -47,6 +48,9 @@ class PcPages {
   void Update(bool in_menu, bool dialog);
   // interactive: no question of the game's is over it.
   void Draw(ImGuiIO& io, MenuBackdrop* backdrop, bool interactive);
+  enum class FriendState { kSelf, kAdded, kAvailable };
+  FriendState MatchFriend(std::string_view name) const;
+  bool AddMatchFriend(std::string_view name);
   // An entry of the game's main menu that a page wants chosen: part of its id ("psr-browse"), once.
   std::string TakeEntry();
   // Whether the game's main menu has an entry with this in its id.

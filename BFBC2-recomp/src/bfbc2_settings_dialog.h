@@ -95,8 +95,8 @@ class RuntimeSettingsDialog final : public rex::ui::DialogBase {
   OptionsScreen screen_{view_};
   StartMenu start_;
   PauseMenu pause_;
-  PageView pages_;
   PcPages pc_{online_};
+  PageView pages_{pc_};
   FpsView fps_;
 #ifdef _WIN32
   discord::Presence presence_;

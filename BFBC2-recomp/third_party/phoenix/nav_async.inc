@@ -31,6 +31,7 @@ typedef struct NavRequest {
 } NavRequest;
 static NavRequest g_requests[NAV_PATH_OWNERS];
 static int g_requestOwner=-1, g_activeRequest=-1, g_nextRequest;
+static int g_nextDriver, g_walkerTurn;
 static int g_searchSize, g_searchHeapCap, g_searchHeapN;
 static float *g_searchCost;
 static int *g_searchParent;
@@ -88,7 +89,7 @@ int nav_pending_paths(void)
 void nav_cancel_paths(void)
 {
     for(int k=0;k<NAV_PATH_OWNERS;k++)request_clear(k);
-    g_requestOwner=-1;g_nextRequest=0;
+    g_requestOwner=-1;g_nextRequest=g_nextDriver=g_walkerTurn=0;
     memset(g_vehicleEdges,0,sizeof g_vehicleEdges);memset(g_vehicleEdgeNext,0,sizeof g_vehicleEdgeNext);
 }
 static void request_finish(NavRequest *q,int success,const char *reason)
@@ -350,23 +351,32 @@ static void request_advance(NavRequest *q,double deadline)
     }
     if(q->phase==2){q->partial=q->partial || q->anchor<q->len-1;request_finish(q,1,q->partial?"ok (waypoint continuation)":"ok");}
 }
-void nav_process_paths(double maxMs)
+static int waiting_request(int cursor,int driving)
+{
+    for(int k=0;k<NAV_PATH_OWNERS;k++){
+        int owner=(cursor+k)%NAV_PATH_OWNERS;
+        if(g_requests[owner].state==1 && (g_requests[owner].mask!=NULL)==driving)return owner;
+    }
+    return -1;
+}
+static void process_paths(double maxMs,int balanced)
 {
     double begin=now_ms(),deadline=begin+fmax(0.05,fmin(8.0,maxMs));
     for(int k=0;k<NAV_PATH_OWNERS;k++)if(g_requests[k].state && begin-g_requests[k].lastUsed>5000.0)request_clear(k);
     while(now_ms()<deadline){
         if(g_activeRequest<0){
-            /* 1.6.10: vehicle routes first - a driver sits still until it has one, and behind 30 soldiers' requests at
-               1.5 ms a tick it often waited longer than its 25 s (11 of 18 drives in one Panama Canal round) */
-            for(int k=0;k<NAV_PATH_OWNERS && g_activeRequest<0;k++){
-                int owner=(g_nextRequest+k)%NAV_PATH_OWNERS;
-                if(g_requests[owner].state==1 && g_requests[owner].mask){g_activeRequest=owner;g_requests[owner].state=2;}
-            }
-            for(int k=0;k<NAV_PATH_OWNERS && g_activeRequest<0;k++){
-                int owner=(g_nextRequest+k)%NAV_PATH_OWNERS;
-                if(g_requests[owner].state==1){g_activeRequest=owner;g_nextRequest=(owner+1)%NAV_PATH_OWNERS;g_requests[owner].state=2;}
-            }
+            // Normally drivers go first. With both queues busy, rotate each
+            // independently so a requeued vehicle cannot starve infantry.
+            int driver=balanced?g_nextDriver:g_nextRequest;
+            if(balanced && g_walkerTurn)g_activeRequest=waiting_request(g_nextRequest,0);
+            if(g_activeRequest<0)g_activeRequest=waiting_request(driver,1);
+            if(g_activeRequest<0 && !(balanced && g_walkerTurn))g_activeRequest=waiting_request(g_nextRequest,0);
             if(g_activeRequest<0)break;
+            g_requests[g_activeRequest].state=2;
+            int next=(g_activeRequest+1)%NAV_PATH_OWNERS;
+            if(!g_requests[g_activeRequest].mask)g_nextRequest=next;
+            else if(balanced)g_nextDriver=next;
+            g_walkerTurn=g_requests[g_activeRequest].mask!=NULL;
         }
         NavRequest *q=&g_requests[g_activeRequest];
         if(q->mask && deadline<begin+2.0)deadline=begin+2.0;   /* and 2 ms a tick while one runs (3 ms left the server no spare time) */
@@ -378,6 +388,8 @@ void nav_process_paths(double maxMs)
         if(q->state==3)g_activeRequest=-1;else break;
     }
 }
+void nav_process_paths(double maxMs) { process_paths(maxMs,0); }
+void nav_process_paths_balanced(double maxMs) { process_paths(maxMs,1); }
 static int same_coordinate(float a,float b) { return (isnan(a)&&isnan(b)) || fabsf(a-b)<0.001f; }
 int nav_find_path(const NavGrid *g,NavRayFn ray,float sx,float sy,float sz,float tx,float ty,float tz,float *out,int maxPts)
 {

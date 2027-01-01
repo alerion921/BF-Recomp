@@ -1,14 +1,42 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <numbers>
+#include <optional>
 #include <vector>
 
 #include "bfbc2_bot_ladders.h"
 
 namespace bfbc2::bot_navigation {
+
+struct CaptureGroup {
+  int team = 0;
+  bool contested = false;
+  std::array<uint32_t, 3> players{};
+
+  bool Contains(uint32_t player) const {
+    return player && std::ranges::find(players, player) != players.end();
+  }
+
+  void Arrive(uint32_t player, int side, bool staying = true) {
+    if (!team) team = side;
+    if (side != team) {
+      contested = true;
+      return;
+    }
+    if (!staying) return;
+    for (auto& slot : players) {
+      if (slot == player) return;
+      if (!slot) {
+        slot = player;
+        return;
+      }
+    }
+  }
+};
 
 struct Goal {
   enum Kind { kFlag, kArm, kDisarm } kind = kFlag;
@@ -17,16 +45,85 @@ struct Goal {
   int owner = 0;
   int interaction_team = 0;
   float hold = 0;
+  CaptureGroup group{};
+  int lost_by = 0;
 
-  static Goal Flag(uint32_t entity, Vec at, int raising, bool captured) {
-    return {kFlag, entity, at, captured ? raising : 0};
+  static Goal Flag(uint32_t entity, Vec at, int raising, bool captured, const Goal* previous = nullptr) {
+    Goal flag{kFlag, entity, at, captured ? raising : 0};
+    if (previous) {
+      flag.lost_by = previous->owner && previous->owner != flag.owner ? previous->owner : previous->lost_by;
+      if (flag.lost_by == flag.owner) flag.lost_by = 0;
+    }
+    return flag;
   }
 
   bool CaptureFor(int team) const { return kind == kFlag && owner != team; }
+  bool NearFlag(Vec p) const {
+    return kind == kFlag && std::hypot(at.x - p.x, at.z - p.z) < 9 && std::abs(at.y - p.y) < 6;
+  }
+  bool Covered(int team) const {
+    return CaptureFor(team) && group.team == team && !group.contested && group.players[owner ? 2 : 1];
+  }
+  bool Capturing(int team, uint32_t player) const {
+    return CaptureFor(team) && group.team == team && group.Contains(player) &&
+           (owner || group.players[2] != player);
+  }
 };
 
 inline bool CaptureAvailable(const std::vector<Goal>& goals, int team) {
   return std::ranges::any_of(goals, [team](const Goal& goal) { return goal.CaptureFor(team); });
+}
+
+// Keep the first arrivals on the point. If every remaining flag has a
+// capture group, keep supporting the fight rather than dropping all goals.
+inline bool MoveOn(const std::vector<Goal>& goals, const Goal& goal, int team, uint32_t player) {
+  return goal.Covered(team) && !goal.Capturing(team, player) &&
+         std::ranges::any_of(goals, [team](const Goal& g) { return g.CaptureFor(team) && !g.Covered(team); });
+}
+
+template <class Assigned>
+const Goal* CaptureTarget(const std::vector<Goal>& goals, int team, Vec from, Assigned assigned) {
+  const Goal* best = nullptr;
+  float least = 0;
+  for (const Goal& goal : goals) {
+    if (!goal.CaptureFor(team)) continue;
+    const float distance = std::hypot(from.x - goal.at.x, from.z - goal.at.z);
+    const auto committed = assigned(goal);
+    const float priority = goal.lost_by == team && committed < 3 ? -90.f : goal.owner ? 25.f : 0.f;
+    const float cost = distance + priority + 25.f * float(committed);
+    if (best && goal.Covered(team) && !best->Covered(team)) continue;
+    if (!best || cost < least || (best->Covered(team) && !goal.Covered(team))) best = &goal, least = cost;
+  }
+  return best;
+}
+
+inline float FlagSpawnCost(float distance, float enemy_distance) {
+  return distance + 4.f * std::max(0.f, 25.f - enemy_distance);
+}
+
+// Count seats already reserved as well as occupied. Leave room for infantry
+// and for another driver instead of filling the first transport at spawn.
+struct GroundCrew {
+  int alive = 0, mounted = 0, drivers = 0;
+
+  bool CanDrive() const { return mounted < (alive + 1) / 2 && drivers < (alive + 2) / 3; }
+  bool CanRide() const { return mounted < alive / 2 && mounted - drivers < alive / 4; }
+};
+
+// Take a checked stretch of open ground without waiting for a whole-map
+// search. A blocked or disconnected start still needs the normal planner.
+inline std::optional<Vec> FlagStride(const NavGrid* grid, NavRayFn ray, Vec from, Vec target) {
+  const float dx = target.x - from.x, dz = target.z - from.z;
+  const float left = std::hypot(dx, dz);
+  const float start[] = {from.x, from.y, from.z};
+  for (float reach : {24.f, 12.f, 6.f}) {
+    if (left < reach + 4) continue;
+    float next[3];
+    if (!nav_snap(grid, from.x + dx * reach / left, from.y, from.z + dz * reach / left, next)) continue;
+    if (std::hypot(next[0] - target.x, next[2] - target.z) > left - reach * .75f) continue;
+    if (nav_direct_route(grid, ray, start, next)) return Vec{next[0], next[1], next[2]};
+  }
+  return std::nullopt;
 }
 
 // Keep the first human even if TU6 reorders the roster or promotes a new arrival.

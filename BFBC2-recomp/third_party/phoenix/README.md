@@ -17,6 +17,10 @@ Escape paths are shared only for the current level. Nearby spawns facing the sam
 soldier walked, even with a different objective. They recheck the connection, every saved step and the way onward.
 Temporary traffic diversions are per driver, not closures written to the map.
 
+In hosted Conquest, queued route searches alternate between infantry and drivers when both are waiting.
+Infantry can start toward a flag on a short stretch of connected ground after checking live clearance.
+Other modes retain driver-first scheduling.
+
 If a spawn's nearest walking-map node is across a wall, infantry try a reachable starting node instead. At a
 blocking wall they trace both directions within the local search budget before committing to a side. The exit
 can lead away from the objective first. A few clear metres toward the target on the original side of the wall
