@@ -297,6 +297,69 @@ struct WallFace {
   }
 };
 
+// A terrace can have a low parapet but no Phoenix edge down to the street.
+// Moving along that wall resets the stall timer without getting across it.
+struct Parapet {
+  enum Phase { kIdle, kBack, kTurn, kRun, kJump } phase = kIdle;
+  WallFace face;
+  double probe_at = 0, since = 0;
+
+  static std::optional<float> Street(const NavGrid& grid, Vec at, float heading) {
+    const float x = at.x + 3.f * std::sin(heading), z = at.z + 3.f * std::cos(heading);
+    float floors[NAV_LAYERS];
+    if (!nav_floors_at(&grid, x, at.y, z, floors, NAV_LAYERS)) return std::nullopt;
+    const float drop = at.y - floors[0];
+    if (drop < 1.1f || drop > VaultAttempt::kMaxDrop || nav_is_water(&grid, x, floors[0], z)) return std::nullopt;
+    return floors[0];
+  }
+
+  float Heading() const { return std::atan2(-face.normal.x, -face.normal.z); }
+
+  // Square up to the wall, even if the ray came in at a shallow angle.
+  bool Aim(Vec at, Vec goal, Vec hit, Vec n) {
+    const float length = std::hypot(n.x, n.z);
+    if (length < .5f || std::abs(n.y) > .4f) return false;
+    const float sign = (at.x - hit.x) * n.x + (at.z - hit.z) * n.z < 0 ? -1.f : 1.f;
+    face = {hit, {sign * n.x / length, 0, sign * n.z / length}};
+    const float distance = -face.Beyond(at);
+    if (distance <= 0 || distance > 1.65f || face.Beyond(goal) < 4) return false;
+    face.hit.x = at.x - distance * face.normal.x;
+    face.hit.z = at.z - distance * face.normal.z;
+    return true;
+  }
+
+  // Measure from the wall, not the soldier: backing up must not move the
+  // landing samples onto the coping or the sloping face below it.
+  template<class Floor>
+  bool CanLand(float height, float street, Floor floor) const {
+    for (float d : {2.2f, 3.8f}) {
+      const auto y = floor(Vec{face.hit.x - d * face.normal.x, height, face.hit.z - d * face.normal.z});
+      if (!y || std::abs(*y - street) > .85f || height - *y < 1.1f || height - *y > VaultAttempt::kMaxDrop)
+        return false;
+    }
+    return true;
+  }
+
+  void Begin(double now, bool back) {
+    phase = back ? kBack : kTurn;
+    since = now;
+  }
+
+  Phase Step(Vec at, double now, bool aligned) {
+    const float distance = -face.Beyond(at);
+    const float side = (at.x - face.hit.x) * face.normal.z - (at.z - face.hit.z) * face.normal.x;
+    if (distance <= 0 || distance > 2.3f || std::abs(side) > .65f || now - since > .9)
+      return phase = kIdle;
+    if (phase == kBack && (distance >= 1.5f || now - since >= .45)) Begin(now, false);
+    if (phase == kTurn && aligned) {
+      phase = kRun;
+      since = now;
+    }
+    if (phase == kRun && aligned && now - since >= .08 && distance <= 1.15f) phase = kJump;
+    return phase;
+  }
+};
+
 // Trace both sides in simulation before committing the soldier. A small
 // flood centred on the hit can neither see a distant opening nor tell
 // which way leads out of a recess. One probe advances per budget slice.

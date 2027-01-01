@@ -139,6 +139,7 @@ using bfbc2::bot_navigation::RoofExit;
 using bfbc2::bot_navigation::StalledTravel;
 using bfbc2::bot_navigation::VaultAttempt;
 using bfbc2::bot_navigation::WallFace;
+using bfbc2::bot_navigation::Parapet;
 using bfbc2::bot_navigation::Goal;
 using bfbc2::bot_navigation::Duty;
 using bfbc2::bot_navigation::SquadGroup;
@@ -387,6 +388,7 @@ struct Bot {
   float obstacle_distance = 0;
   bool jump = false;
   VaultAttempt vault;
+  Parapet parapet;
   bfbc2::bot_navigation::Climb climb;
   int ladder_exit = -1, ladder_link = -1;
   uint32_t failed_ladder = 0;
@@ -683,6 +685,7 @@ struct Walking {
   std::vector<uint32_t> survey;
   int ladder_logs = 0;
   int exit_logs = 0, fence_logs = 0, traffic_logs = 0, roof_logs = 0, vault_logs = 0;
+  int parapet_logs = 0, parapet_rejections = 0;
   int ladder_count = 0;
   std::array<int, 3> last_survey{-1, -1, -1};
   bool survey_changed = false;
@@ -948,6 +951,7 @@ void ForgetWalking() {
     bot.redeploy_from.reset();
     bot.roof = {};
     bot.vault = {};
+    bot.parapet = {};
     bot.trail = {};
     bot.fence = {};
     bot.fence_again = 0;
@@ -3063,6 +3067,85 @@ std::optional<float> JumpFloor(const Bot& bot, Vec p, float depth, float min_dro
   return floor.y;
 }
 
+bool ClearParapet(const Bot& bot) {
+  const auto& p = bot.parapet;
+  const auto street = Parapet::Street(*g_walk.grid, bot.at, p.Heading());
+  if (!street) return false;
+  const bool landing = p.CanLand(bot.at.y, *street, [&](Vec point) {
+    return JumpFloor(bot, point, VaultAttempt::kMaxDrop + .1f, 1.1f);
+  });
+  const auto& [hit, normal] = p.face;
+  const Vec over{hit.x - normal.x, bot.at.y + .82f, hit.z - normal.z};
+  if (landing && JumpHeadroom(bot) && BodyClear({bot.at.x, over.y, bot.at.z}, over) &&
+      !ObstacleAt(bot, {hit.x - 3.8f * normal.x, bot.at.y, hit.z - 3.8f * normal.z}, 1.55f)) return true;
+  if (g_walk.parapet_rejections < 12) {
+    ++g_walk.parapet_rejections;
+    REXLOG_INFO("[Bots] {} parapet at {:.1f} {:.1f} {:.1f}: rejected {}, street height {:.1f}",
+                IndexOf(bot), hit.x, hit.y, hit.z, landing ? "clearance" : "landing", *street);
+  }
+  return false;
+}
+
+// Look across the wall toward the objective, not along a detour waypoint.
+// The cheap grid check keeps live probes local to actual drops.
+bool FindParapet(Bot& bot) {
+  auto& p = bot.parapet;
+  if (g_now < p.probe_at) return false;
+  p.probe_at = g_now + .2;
+  const float toward = Heading(bot.at, bot.goal);
+  for (float offset : {0.f, .8f, -.8f}) {
+    const float angle = toward + offset;
+    if (!Parapet::Street(*g_walk.grid, bot.at, angle)) continue;
+    const Vec end{bot.at.x + 1.8f * std::sin(angle), bot.at.y, bot.at.z + 1.8f * std::cos(angle)};
+    Vec hit, n;
+    if ((!ObstacleAt(bot, end, .65f, &hit, &n) && !ObstacleAt(bot, end, kShinHeight, &hit, &n)) ||
+        !Good(hit) || !Good(n) || !p.Aim(bot.at, bot.goal, hit, n)) continue;
+    const auto& face = p.face;
+    if (bot.vault.FailedHere(face.hit, g_now) || !ClearParapet(bot)) continue;
+    Vec back{face.hit.x + 1.6f * face.normal.x, bot.at.y, face.hit.z + 1.6f * face.normal.z};
+    p.Begin(g_now, -face.Beyond(bot.at) < 1.2f && FloorStep(bot.at, back) && std::abs(back.y - bot.at.y) < .35f);
+    NewWay(bot);
+    bot.entry = -1;
+    bot.trail = {};
+    return true;
+  }
+  return false;
+}
+
+bool CrossParapet(Bot& bot, float& heading) {
+  auto& p = bot.parapet;
+  if (p.phase == Parapet::kJump) {
+    if (g_walk.parapet_logs < 32) {
+      ++g_walk.parapet_logs;
+      REXLOG_INFO("[Bots] {} parapet at {:.1f} {:.1f} {:.1f}: {} after jump at {:.1f} {:.1f} {:.1f}",
+                  IndexOf(bot), p.face.hit.x, p.face.hit.y, p.face.hit.z,
+                  p.face.Across(bot.at) ? "crossed" : "still blocked", bot.at.x, bot.at.y, bot.at.z);
+    }
+    p.phase = Parapet::kIdle;
+  }
+  if (!g_walk.ready || !bot.has_goal || bot.enemy || bot.work_since || bot.recovery.reposition || bot.fence.until ||
+      bot.tool >= 0 || bot.charge != Bot::kNoCharge || bot.errand != Bot::kNothing || g_now < bot.grenade_until ||
+      g_now < bot.jump_again || std::abs(bot.fall) > 2 || int(bot.on) == bot.ladder_exit || Flat(bot.at, bot.goal) < 8) {
+    p.phase = Parapet::kIdle;
+    return false;
+  }
+  if (p.phase == Parapet::kIdle && !FindParapet(bot)) return false;
+  const bool aligned = std::abs(Turn(p.Heading() + bot.yaw)) < .4f;
+  const auto phase = p.Step(bot.at, g_now, aligned);
+  if (phase == Parapet::kIdle || (phase == Parapet::kJump && !ClearParapet(bot))) {
+    p.phase = Parapet::kIdle;
+    p.probe_at = g_now + 2;
+    return false;
+  }
+  heading = phase == Parapet::kBack ? Turn(p.Heading() + kPi) : p.Heading();
+  if (phase == Parapet::kJump) {
+    bot.vault = {p.face.hit, g_now + 4, heading, g_now + .65};
+    bot.jump = true;
+    bot.no_way = 0;
+  }
+  return true;
+}
+
 bool Vault(Bot& bot, float heading, std::optional<Vec> wall, bool recovery = false) {
   const float x = std::sin(heading), z = std::cos(heading);
   const auto ahead = [&](float d) { return Vec{bot.at.x + x * d, bot.at.y, bot.at.z + z * d}; };
@@ -4845,6 +4928,7 @@ void Sit(Bot& bot, const Someone& self) {
   bot.travel = {};
   bot.roof = {};
   bot.vault = {};
+  bot.parapet = {};
   Input input;
   const Ride* found = RideOf(self.vehicle);
   if (!found) {
@@ -5316,7 +5400,8 @@ void Live(Bot& bot, const Someone& self) {
   // Keep carrying the jump forward even if the next route is still pending.
   bool crossing = bot.vault.Following(g_now, bot.fall);
   if (crossing) heading = bot.vault.heading;
-  else crossing = LeaveRoof(bot, heading) || RecoverLedge(bot, heading);
+  else crossing = (bot.parapet.phase == Parapet::kIdle && LeaveRoof(bot, heading)) ||
+                  CrossParapet(bot, heading) || RecoverLedge(bot, heading);
   // A free vehicle beside the walk is taken when the goal is still far.
   // This used to run only on the carrier, so on land they kept walking past it.
   if (!crossing && bot.has_goal && bot.errand == Bot::kNothing && !bot.vehicle && !bot.recovery.active && g_now >= bot.trail.until &&
@@ -5535,7 +5620,7 @@ void Live(Bot& bot, const Someone& self) {
     if (!crossing && visible && far < (defusing ? 1.5f : 6.f)) walks = false;
     if (!crossing && !bot.recovery.active && !bot.work && !advancing && !bot.flag_ping && bot.slow && visible && far > 30) walks = false;
   } else if (!working && walks) {
-    want_yaw = -heading;
+    want_yaw = bot.parapet.phase == Parapet::kBack ? -bot.parapet.Heading() : -heading;
   }
   auto& fence = bot.fence;
   if (fence.until && (!walks || enemy || working || helps || blasts || bot.tool >= 0 ||
@@ -5720,7 +5805,9 @@ void Live(Bot& bot, const Someone& self) {
       recovery.tried_stand = true;
     }
     if (crossing) {
-      if (!enemy && (bot.jump || (g_now < bot.roof.until && !bot.roof.jumped)) && std::abs(to) < .4f) input.Press(kSprint);
+      if (bot.parapet.phase == Parapet::kTurn) throttle = strafe = 0;
+      const bool run_up = bot.parapet.phase == Parapet::kRun || (g_now < bot.roof.until && !bot.roof.jumped);
+      if (!enemy && (bot.jump || run_up) && std::abs(to) < .4f) input.Press(kSprint);
     } else if (!recovery.active && !fence.until && (!enemy || blasts || runs) && !working && bot.tool < 0 && left > (runs ? 4.f : 10.f) &&
                Flat(bot.at, bot.leg) > 1.5f && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
@@ -6542,6 +6629,7 @@ void Step(uint32_t players) {
         bot.escape_until = bot.probe_at = bot.jump_again = 0;
         bot.jump = false;
         bot.vault = {};
+        bot.parapet = {};
         bot.tool = -1;
         bot.charge = Bot::kNoCharge;
         bot.errand = Bot::kNothing;

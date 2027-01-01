@@ -281,6 +281,39 @@ static void CheckShortLedges() {
   assert(!jump.Following(2, -6));
 }
 
+static void CheckParapet() {
+  // Sharqi: facing along the pavement, against the wall. The objective
+  // is higher than the pavement, but the intervening street is lower.
+  const Vec at{214.4f, 147.1f, -80.2f}, goal{103.2f, 152.3f, -85.4f};
+  const Vec hit{214.f, 147.75f, -79.4f};
+  Parapet p;
+  assert(!p.Aim(at, {240, 147, -80}, hit, {1, 0, 0}));
+  assert(p.Aim(at, goal, hit, {-1, 0, 0}));
+  assert(std::sin(p.Heading()) < -.99f && p.face.hit.z == at.z);
+  const auto street = [](Vec point) -> std::optional<float> {
+    if (point.x > 212.f) return std::nullopt;  // facade, not the landing
+    return 141.1f;
+  };
+  assert(p.CanLand(at.y, 141.1f, street));
+  assert(!p.CanLand(at.y, 141.1f, [](Vec point) -> std::optional<float> {
+    if (point.x < 211.f) return std::nullopt;
+    return 141.1f;
+  }));
+  assert(!p.CanLand(at.y, 141.1f, [](Vec) { return std::optional<float>{140.4f}; }));
+
+  p.Begin(0, true);
+  assert(p.Step(at, 0, false) == Parapet::kBack);
+  assert(p.Step({215.6f, 147, at.z}, .35, false) == Parapet::kTurn);
+  assert(p.Step({215.6f, 147, at.z}, .5, true) == Parapet::kRun);
+  assert(p.Step({215, 147, at.z}, .65, true) == Parapet::kJump);
+  // Crowded against the wall: don't wait indefinitely for a clear run-up.
+  p.Begin(1, true);
+  assert(p.Step(at, 1.5, true) == Parapet::kRun);
+  assert(p.Step(at, 1.6, true) == Parapet::kJump);
+  p.Begin(2, false);
+  assert(p.Step({215, 147, at.z + 1}, 2.2, true) == Parapet::kIdle);
+}
+
 static void CheckRoofExit() {
   const Vec roof{278, 178.4f, -78}, flag{103, 152.3f, -85};
   const auto clear = [](Vec, Vec) { return true; };
@@ -809,6 +842,7 @@ int main(int argc, char** argv) {
   CheckObjectiveDuties();
   CheckWalkingRoutes();
   CheckShortLedges();
+  CheckParapet();
   CheckRoofExit();
   CheckStalledTravel();
   CheckFenceRoute();
@@ -845,6 +879,10 @@ int main(int argc, char** argv) {
   if (argc == 1) return 0;
   NavGrid* grid = nav_load(argv[1]);
   assert(grid);
+  const Vec pavement{214.4f, 147.1f, -80.2f};
+  const auto street = Parapet::Street(*grid, pavement, -1.5708f);
+  assert(street && std::abs(*street - 141.1f) < .2f);
+  assert(!Parapet::Street(*grid, pavement, 1.5708f));
   // Actual ladder placements, in pairs at opposite ends. Probe heights
   // from the user's survey instead of assuming that both ends are level.
   const Ladder ladders[] = {
