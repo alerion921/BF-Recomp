@@ -135,6 +135,12 @@ static void CheckApproach() {
   assert(FollowApproach(nodes, 2, {-.6f, 0, .35f}, clear) == 2);
   assert(FollowApproach(nodes, 2, {-1.2f, 2, 0}, clear) == 2);
   assert(FollowApproach(nodes, 2, nodes[2].at, clear) == 3);
+  const Vec through{-1.2f, 0, .32f};
+  assert(FollowApproach(nodes, 2, through, clear) == 3);
+  assert(FollowApproach(nodes, 2, through, [](Vec, Vec) { return false; }) == 2);
+  assert(FollowApproach(nodes, 2, {-1.2f, 2, .32f}, clear) == 2);
+  nodes[2].jump = true;
+  assert(FollowApproach(nodes, 2, through, clear) == 2);
   nodes[1].climb = 0;
   assert(FollowApproach(nodes, 0, {}, clear) == 1);
   assert(FollowApproach(nodes, 1, nodes[1].at, clear) == 1);
@@ -248,16 +254,37 @@ static void CheckRoomEscape() {
   assert(route.connected && !route.path.empty() && route.path.back().z == 3);
   route.continuation = Vec{-1, 0, 7.9f};
   size_t on = 0;
+  const auto clear = [](Vec, Vec) { return true; };
   for (Vec p : route.path) {
-    const Vec* next = route.Next(p, on);
+    const Vec* next = route.Next(p, on, clear);
     assert(next && next->z > p.z);
   }
-  assert(route.Next({-1, 0, 5}, on) && !route.Next(*route.continuation, on));
+  assert(route.Next({-1, 0, 5}, on, clear) && !route.Next(*route.continuation, on, clear));
+  on = route.path.size() - 1;
+  const Vec past_exit{-1, 0, 3.4f};
+  assert(route.Next(past_exit, on, [](Vec, Vec) { return false; }) == &route.path.back());
+  assert(route.Next(past_exit, on, clear) == &*route.continuation);
+  route.path = {{-1, 0, 2.75f}, {-1, 0, 3}};
+  on = 0;
+  assert(route.Next({-1, 0, 3.1f}, on, clear) == &*route.continuation);
+  assert(route.Next({-1, 0, 7.6f}, on, clear) == &*route.continuation);
+  assert(!route.Next({-1, 0, 8.2f}, on, clear));
+  assert(route.Next({-1, 0, 7.6f}, on, [](Vec, Vec) { return false; }) == &*route.continuation);
+  assert(route.Next({-1, 0, 9.f}, on, clear) == &*route.continuation);
   assert(!trail.Record(outside, now + 15));
   assert(!trail.Reenters(outside, inside));
 }
 
 static void CheckLongWall() {
+  // The exit comes out past a turn. Take the clear onward leg rather
+  // than returning to the doorway, but never skip a ladder's foot.
+  const std::vector<Vec> way{{0, 0, 0}, {0, 0, 3}, {2, 0, 3}, {6, 0, 3}};
+  const auto ahead = [](Vec p) { return p.x == 2; };
+  assert(Detour::Rejoin(way, 1, -1, ahead) == 2);
+  assert(!Detour::Rejoin(way, 1, 2, ahead));
+  assert(Detour::Rejoin(way, 1, 2, [](Vec) { return true; }) == 1);
+  assert(!Detour::Rejoin(way, 3, -1, ahead));
+
   // A single lane leads along the wall, then turns beyond the first grid.
   const auto floor = [](Vec, Vec& p) {
     return (p.x == 0 && p.z >= 0 && p.z <= 16) || (p.z == 16 && p.x >= 0 && p.x <= 3);

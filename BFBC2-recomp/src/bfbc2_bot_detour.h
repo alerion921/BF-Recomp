@@ -38,6 +38,19 @@ inline bool AtStep(Vec at, Vec step) {
   return std::hypot(at.x - step.x, at.z - step.z) < .23f && std::abs(at.y - step.y) < .65f;
 }
 
+// A tick can carry a soldier past a small waypoint. Accept only the
+// outgoing corridor, not a nearby point on the other side of a wall.
+template<class Clear>
+bool OnNextLeg(Vec at, Vec step, Vec next, Clear clear) {
+  const float dx = next.x - step.x, dz = next.z - step.z, length2 = dx * dx + dz * dz;
+  const float x = at.x - step.x, z = at.z - step.z, along = x * dx + z * dz;
+  if (along <= 0 || (along > length2 && !AtStep(at, next)) || x * x + z * z > 1.f) return false;
+  const float side = x * dz - z * dx;
+  return side * side < .22f * .22f * length2 &&
+         std::abs(at.y - (step.y + (next.y - step.y) * std::min(1.f, along / length2))) < .35f &&
+         clear(step, at) && clear(at, next);
+}
+
 inline bool NearLeg(Vec p, Vec from, Vec to, float radius) {
   const float dx = to.x - from.x, dz = to.z - from.z, length2 = dx * dx + dz * dz;
   const float x = p.x - from.x, z = p.z - from.z;
@@ -136,7 +149,9 @@ struct ApproachNode {
 template<class Clear>
 int FollowApproach(const std::vector<ApproachNode>& nodes, int current, Vec at, Clear clear) {
   const auto& node = nodes[size_t(current)];
-  if (!AtStep(at, node.at) || node.next < 0 || node.climb >= 0) return current;
+  if (node.next < 0 || node.climb >= 0) return current;
+  if (!AtStep(at, node.at))
+    return !node.jump && OnNextLeg(at, node.at, nodes[size_t(node.next)].at, clear) ? node.next : current;
   if (node.jump) return node.next;
   int to = node.next;
   for (int step = 0; step < 4; ++step) {
@@ -180,6 +195,7 @@ struct Detour {
   bool connected = false;
   std::vector<Vec> path;
   std::optional<Vec> continuation;
+  std::optional<Vec> last_position;
   std::vector<Vec> trail;
   std::vector<Vec> passed;
   size_t checked = 0;
@@ -213,12 +229,37 @@ struct Detour {
     return false;
   }
 
+  // The detour can emerge beyond the old turn. Look for a checked
+  // connection farther along the same route, but never bypass a ladder.
+  template<class Clear>
+  static std::optional<size_t> Rejoin(const std::vector<Vec>& way, size_t resume, int ladder_exit, Clear clear) {
+    size_t end = std::min(way.size(), resume + 3);
+    if (ladder_exit >= 0) end = std::min(end, size_t(ladder_exit));
+    while (end > resume) {
+      --end;
+      if (clear(way[end])) return end;
+    }
+    return std::nullopt;
+  }
+
   // The checked stretch beyond a doorway is part of this detour. Only
   // hand control back to the map or objective survey after walking it.
-  const Vec* Next(Vec at, size_t& on) const {
-    while (on < path.size() && AtStep(at, path[on])) ++on;
-    if (on < path.size()) return &path[on];
-    return continuation && !AtStep(at, *continuation) ? &*continuation : nullptr;
+  template<class Clear>
+  const Vec* Next(Vec at, size_t& on, Clear clear) {
+    // At a final step there's no outgoing leg to check. A short, clear
+    // stride across that step also counts, even if both samples missed it.
+    const auto before = std::exchange(last_position, at);
+    const bool stride = before && std::hypot(at.x - before->x, at.z - before->z) <= 1.f &&
+                        std::abs(at.y - before->y) < .65f;
+    const auto reached = [&](Vec step) {
+      return AtStep(at, step) || (stride && OnNextLeg(step, *before, at, clear));
+    };
+    while (on < path.size()) {
+      const Vec* next = on + 1 < path.size() ? &path[on + 1] : continuation ? &*continuation : nullptr;
+      if (!reached(path[on]) && !(next && OnNextLeg(at, path[on], *next, clear))) return &path[on];
+      ++on;
+    }
+    return continuation && !reached(*continuation) ? &*continuation : nullptr;
   }
 
   // One expansion per call so the server can share the ray budget. Only

@@ -2424,7 +2424,8 @@ void SearchExit(Bot& bot) {
     return FloorStep(from, to);
   };
   const auto returns = [&](Vec from, Vec to) {
-    return route.DoublesBack(from, to) || (escaping && bot.trail.Crosses(from, to));
+    return bfbc2::bot_navigation::NearLeg(route.origin, from, to, .8f) ||
+           route.DoublesBack(from, to) || (escaping && bot.trail.Crosses(from, to));
   };
   const auto connect = [&](const Vec& at) {
     const float moved = Flat(at, route.origin);
@@ -2451,16 +2452,14 @@ void SearchExit(Bot& bot) {
           // cost. Don't reconnect to that same pinch point after a stall.
           if (node.next >= 0 && !node.jump && node.climb < 0 &&
               !BodyClear(node.at, a->nodes[size_t(node.next)].at)) return false;
-          if (escaping || !route.passed.empty()) {
-            Vec from = at;
-            int i = here;
-            for (int n = 0; n < 8 && i >= 0; ++n) {
-              const auto& next = a->nodes[size_t(i)];
-              if (returns(from, next.at)) return false;
-              if (next.climb >= 0) break;
-              from = next.at;
-              i = next.next;
-            }
+          Vec from = at;
+          int i = here;
+          for (int n = 0; n < 8 && i >= 0; ++n) {
+            const auto& next = a->nodes[size_t(i)];
+            if (returns(from, next.at)) return false;
+            if (next.climb >= 0) break;
+            from = next.at;
+            i = next.next;
           }
           bot.recovery.join = here;
           return true;
@@ -2472,30 +2471,45 @@ void SearchExit(Bot& bot) {
         BodyClear(at, route.target)) return true;
     if (left < 1.5f && bot.goal_entity && Far(route.target, bot.goal) < .1f && Far(at, bot.goal) < 1.8f)
       return ObjectiveInReach(at, bot.goal, bot.goal_kind == Goal::kFlag);
-    if (moved < 2 || left < 2 || bot.approach >= 0) return false;
-    // Without a complete walking map, look for a way out with enough
-    // supported ground ahead to pass the obstruction before replanning.
-    if (bot.recovery.resume >= bot.way.size()) {
-      if (a && a->ready && !a->nodes.empty()) return false;
-      if (left < 5 || (!escaping && left > Flat(route.origin, route.target) + 2)) return false;
+    if (moved < 2 || bot.approach >= 0) return false;
+    // Walk the checked stretch beyond the turn before letting a nearby
+    // objective approach or a new grid search take over again.
+    const auto through = [&](Vec target, int steps) {
+      const float distance = Flat(at, target);
+      if (distance < .45f) return std::abs(at.y - target.y) < .55f && BodyClear(at, target);
       Vec from = at;
-      for (int i = 1; i <= 7; ++i) {
-        const float t = .7f * float(i) / left;
-        Vec next{at.x + (route.target.x - at.x) * t, from.y, at.z + (route.target.z - at.z) * t};
+      for (int i = 1; i <= steps; ++i) {
+        const float t = std::min(1.f, .7f * float(i) / distance);
+        Vec next{at.x + (target.x - at.x) * t, from.y, at.z + (target.z - at.z) * t};
         if (!FloorStep(from, next)) return false;
         from = next;
+        if (t == 1) {
+          if (std::abs(from.y - target.y) >= .55f) return false;
+          break;
+        }
       }
-      // Commit to the checked stretch outside the exit. Snapping back
-      // to the grid at the threshold can send us straight back inside.
       if (returns(at, from)) return false;
       route.continuation = from;
       return true;
+    };
+    if (bot.recovery.resume >= bot.way.size()) {
+      if (a && a->ready && !a->nodes.empty()) return false;
+      if (left < 5 || (!escaping && left > Flat(route.origin, route.target) + 2)) return false;
+      return through(route.target, 7);
     }
     // Rejoin a saved leg only where the grid AND live geometry agree.
     // A clear view over a pit or through a window is not a route.
-    if (!g_walk.ready || returns(at, route.target)) return false;
-    const float from[] = {at.x, at.y, at.z}, to[] = {route.target.x, route.target.y, route.target.z};
-    return nav_direct_route(g_walk.grid, &MapRay, from, to) != 0;
+    if (!g_walk.ready) return false;
+    const auto resume = bfbc2::bot_navigation::Detour::Rejoin(
+        bot.way, bot.recovery.resume, bot.ladder_exit, [&](Vec target) {
+          if (returns(at, target)) return false;
+          const float from[] = {at.x, at.y, at.z}, to[] = {target.x, target.y, target.z};
+          return nav_direct_route(g_walk.grid, &MapRay, from, to) != 0 && through(target, 3);
+        });
+    if (!resume) return false;
+    bot.recovery.resume = *resume;
+    route.target = bot.way[*resume];
+    return true;
   };
   const auto score = [&](const Vec& at) {
     // No connection yet (including while the map builds): prefer a new
@@ -2564,7 +2578,7 @@ bool RecoverWalk(Bot& bot, float& heading) {
     return true;
   }
   const size_t previous = r.on;
-  const Vec* next = route.Next(bot.at, r.on);
+  const Vec* next = route.Next(bot.at, r.on, BodyClear);
   if (r.on != previous) r.moved = 0;
   if (!next) {
     if (leaving_loop && bot.trail.Crosses(route.origin, route.origin) && !bot.trail.Crosses(bot.at, bot.at))
@@ -2854,7 +2868,7 @@ bool Walk(Bot& bot, float& heading, float& left) {
     return false;
   }
   if ((bot.errand == Bot::kNothing || bot.errand == Bot::kBoard) && !bot.work_since &&
-      !bot.recovery.reposition && !bot.recovery.escaping &&
+      !bot.recovery.reposition && !bot.recovery.escaping && !bot.recovery.route.connected &&
       !bot.fence.until && bot.charge == Bot::kNoCharge && std::abs(bot.fall) < 3 &&
       int(bot.on) != bot.ladder_exit && bot.trail.Record(bot.at, g_now)) {
     NewWay(bot);
@@ -2946,8 +2960,11 @@ bool Walk(Bot& bot, float& heading, float& left) {
   }
   KeepWay(bot, false, Flat(bot.at, to), to);
   if (bot.asked && bot.goal_entity) return false;
-  while (bot.on < bot.way.size() && int(bot.on) != bot.ladder_exit &&
-         Flat(bot.at, bot.way[bot.on]) < .45f && std::abs(bot.at.y - bot.way[bot.on].y) < 1.2f) {
+  while (bot.on < bot.way.size() && int(bot.on) != bot.ladder_exit) {
+    const Vec step = bot.way[bot.on];
+    const bool reached = Flat(bot.at, step) < .45f && std::abs(bot.at.y - step.y) < 1.2f;
+    if (!reached && (bot.on + 1 >= bot.way.size() || int(bot.on + 1) == bot.ladder_exit ||
+        !bfbc2::bot_navigation::OnNextLeg(bot.at, step, bot.way[bot.on + 1], BodyClear))) break;
     ++bot.on;
     bot.progress_at = bot.escape_until = bot.wall_until = bot.probe_at = 0;
   }
@@ -3059,7 +3076,7 @@ bool Help(Bot& bot, bool danger, float left, bool holding_flag) {
     if (bot.tool < 0) UseTool(bot, 5, {there.x, there.y + 0.9f, there.z}, 4.f);
     return true;
   }
-  if (bot.tool >= 0 || bot.charge != Bot::kNoCharge || g_now < bot.errand_look || (bot.work && left < 30)) return false;
+  if (bot.recovery.active || bot.tool >= 0 || bot.charge != Bot::kNoCharge || g_now < bot.errand_look || (bot.work && left < 30)) return false;
   if (defib >= 0) {
     bot.errand_look = g_now + Random(0.18f, 0.35f);
     const Someone* closest = nullptr;
@@ -4603,8 +4620,9 @@ void Live(Bot& bot, const Someone& self) {
   if (gone || urgent || g_now >= bot.goal_until) {
     // A detour is not a change of orders. A completed or newly armed
     // station, however, takes precedence even if the old goal was far away.
-    if (!gone && !urgent && bot.has_goal && bot.goal_entity && bot.no_way < 4 &&
-        (bot.recovery.active || bot.asked || bot.approach >= 0 || bot.on < bot.way.size() || Flat(bot.at, bot.goal) > 14))
+    const bool en_route = bot.no_way < 4 &&
+        (bot.asked || bot.approach >= 0 || bot.on < bot.way.size() || Flat(bot.at, bot.goal) > 14);
+    if (!gone && !urgent && bot.has_goal && bot.goal_entity && (bot.recovery.active || en_route))
       bot.goal_until = g_now + 18;
     else
       NewGoal(bot);
@@ -4654,7 +4672,7 @@ void Live(Bot& bot, const Someone& self) {
   const bool reviving = bot.errand == Bot::kRevive;
   if (Word(bot.player + kVehicle)) return Push(bot, {});  // it sits now
   if (helps) walks = false;
-  if (!rush_priority && !reviving) Hunt(bot, holding_flag);
+  if (!rush_priority && !reviving && !bot.recovery.active) Hunt(bot, holding_flag);
   Input input;
   float want_yaw = bot.yaw, want_pitch = 0;
   bool fire = false;
@@ -4815,7 +4833,7 @@ void Live(Bot& bot, const Someone& self) {
     if (far > 28 && visible && g_now >= bot.grenade_until) input.Press(kZoom);
     // Not into him, and slower while it shoots far. To a live charge it goes on, whoever stands there.
     if (visible && far < (bot.work && !covers && bot.goal_kind == Goal::kDisarm ? 1.5f : 6.f)) walks = false;
-    if (!bot.work && bot.slow && visible && far > 30) walks = false;
+    if (!bot.recovery.active && !bot.work && bot.slow && visible && far > 30) walks = false;
   } else if (!working && walks) {
     want_yaw = -heading;
   }
@@ -4989,7 +5007,9 @@ void Live(Bot& bot, const Someone& self) {
         Flat(bot.at, bot.leg) > 1.5f && std::abs(to) < 0.4f && g_now >= bot.aside_until) input.Press(kSprint);
   } else {
     bot.was_at = bot.progress_at = 0;
-    if (enemy && visible && !reviving && !working && !blasts && bot.tool < 0 && !fence.until) {
+    // A deliberate stop to fight or use a tool isn't a failed step.
+    if (bot.recovery.active && bot.recovery.moved) bot.recovery.moved = g_now;
+    if (!bot.recovery.active && enemy && visible && !reviving && !working && !blasts && bot.tool < 0 && !fence.until) {
       // It does not stand still in front of him.
       if (g_now >= bot.aside_until) {
         bot.aside = Random(-1, 1);

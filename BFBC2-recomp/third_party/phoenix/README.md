@@ -21,6 +21,9 @@ retrace the way in, checking each step again. If that fails, they search in all 
 the loop for 12 seconds after leaving. A failed search with no usable steps retries at 25 cm spacing. Along a
 long wall the soldier can advance the search window up to four times without losing the destination or routing
 back through earlier wall contacts. These exclusions are local to the detour, not shared map closures.
+If a soldier steps past a turn onto its clear outgoing leg, the follower advances instead of turning back.
+Detours can rejoin up to two waypoints farther along the route when the walking map and live clearance agree,
+without skipping ladder mounts. New side errands wait until the detour finishes.
 
 Healthy tank drivers stay aboard in stalled traffic or when routing fails. They check behind, back up if possible,
 turn the hull toward a clear lane and pull out before replanning. Local driving rejects lanes that end farther
