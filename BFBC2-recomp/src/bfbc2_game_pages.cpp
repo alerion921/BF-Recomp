@@ -983,6 +983,7 @@ struct Builder {
       if (!local) nav.players += name + '\n';
       const auto stats = progression::CombatOf(Text(apt, row, 0), false);
       out.Row(i, flags, {at, rank_cell, Text(apt, row, 9), Text(apt, row, 10), Count(stats.assists), Text(apt, row, 2)});
+      if (!local && place.level_page == "lightboard") out.Line({"player", name});
     }
   }
 
@@ -1023,9 +1024,10 @@ struct Builder {
           if (int(Value(apt, player, 3)) == number) {
             const std::string name = Text(apt, player, 0);
             const auto stats = progression::CombatOf(name, round);
-            const bool dead = !round && lives.Dead(name, number >> 8);
-            out.Row(p, dead ? "r" : Value(apt, squad, 1) == 2 ? "q" : "",
+            const auto* member = round ? nullptr : lives.Find(name, number >> 8);
+            out.Row(p, member && member->dead ? "r" : Value(apt, squad, 1) == 2 ? "q" : "",
                     {RankedName(name, player, 4), Count(stats.kills), Count(stats.deaths), Count(stats.assists), Text(apt, player, 1)});
+            if (!round && !pointer && !(member && member->local)) out.Line({"player", name});
           }
         }
       }

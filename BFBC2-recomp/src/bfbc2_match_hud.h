@@ -78,6 +78,17 @@ struct RoleIntro {
   }
 };
 
+inline std::string_view ScorePlayerName(std::string_view name) {
+  while (name.starts_with(' ')) name.remove_prefix(1);
+  if (name.starts_with('[')) {
+    const auto tag = name.find(']');
+    if (tag != name.npos) name.remove_prefix(tag + 1);
+    while (name.starts_with(' ')) name.remove_prefix(1);
+  }
+  while (name.ends_with(' ')) name.remove_suffix(1);
+  return name;
+}
+
 struct ScoreLives {
   struct Player {
     char name[17]{};
@@ -89,24 +100,25 @@ struct ScoreLives {
 
   // Team scores identify the local row explicitly; squad deathmatch
   // only supplies a name and the team encoded in the squad number.
-  bool Dead(std::string_view name, int team, bool local = false) const {
-    if (!own_team || team < 1 || team > 4) return false;
-    if (name.starts_with('[')) {
-      const auto tag = name.find(']');
-      if (tag != name.npos) name.remove_prefix(tag + 1);
-    }
-    while (name.starts_with(' ')) name.remove_prefix(1);
+  const Player* Find(std::string_view name, int team, bool local = false) const {
+    if (!own_team || team < 1 || team > 4) return nullptr;
+    name = ScorePlayerName(name);
     const Player* match = nullptr;
     for (const auto& p : players) {
       if (p.team != team) continue;
       if (local) {
-        if (p.local) return p.dead;
+        if (p.local) return &p;
         continue;
       }
       if (name.empty() || name != p.name) continue;
-      if (match) return false;
+      if (match) return nullptr;
       match = &p;
     }
+    return match;
+  }
+
+  bool Dead(std::string_view name, int team, bool local = false) const {
+    const auto* match = Find(name, team, local);
     return match && match->dead;
   }
 };

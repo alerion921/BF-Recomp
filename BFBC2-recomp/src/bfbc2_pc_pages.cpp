@@ -33,6 +33,7 @@
 #include "bfbc2_host_ranks.h"
 #include "bfbc2_game_font.h"
 #include "bfbc2_game_images.h"
+#include "bfbc2_match_hud.h"
 #include "bfbc2_menu_stage.h"
 #include "bfbc2_online.h"
 #include "bfbc2_start_menu.h"
@@ -531,11 +532,14 @@ void PcPages::Update(bool in_menu, bool dialog) {
     std::vector<std::string> now_there;
     for (size_t from = 0; from < names.size();) {
       const size_t to = std::min(names.find('\n', from), names.size());
-      std::string name = names.substr(from, to - from);
+      const auto row = std::string_view(names).substr(from, to - from);
       from = to + 1;
+      auto name = hud::ScorePlayerName(row);
       if (name.empty() || Same(name, me)) continue;
+      // Older player cards saved the full display name, including the clan tag.
+      if (row != name && friends_.Has(row)) name = row;
       friends_.Seen(name, playing_on_);
-      now_there.push_back(std::move(name));
+      now_there.emplace_back(name);
     }
     // The newest first, then the ones from before.
     for (std::string& name : met_) {
@@ -1708,6 +1712,22 @@ void PcPages::DrawFriendRow(const Shown& c, const net::Player& f, float x, float
   look::Words(c.s, x + 262, y + 10, 384, h, more, here ? ink : c.faint, 'l', 14);
 }
 
+PcPages::FriendState PcPages::MatchFriend(std::string_view name) const {
+  const auto player = hud::ScorePlayerName(name);
+  if (player.empty() || Same(player, rex::cvar::GetFlagByName("user_profile_name"))) return FriendState::kSelf;
+  if (friends_.Has(player) || (player != name && friends_.Has(name))) return FriendState::kAdded;
+  return FriendState::kAvailable;
+}
+
+bool PcPages::AddMatchFriend(std::string_view name) {
+  if (MatchFriend(name) != FriendState::kAvailable) return false;
+  const auto player = hud::ScorePlayerName(name);
+  if (!friends_.Add(player)) return false;
+  friends_.Seen(player, playing_on_);
+  friends_.Take(live_);
+  return true;
+}
+
 // A snapshot of the scoreboard taken when the player opened this page.
 void PcPages::DrawPlayers(const Shown& c) {
   look::Title(c.s, "MULTIPLAYER", "PLAYERS & FRIENDS", 620);
@@ -1719,8 +1739,9 @@ void PcPages::DrawPlayers(const Shown& c) {
     const auto& p = cards_[size_t(i)];
     if (p.rank > 0 && p.rank <= 50) c.Picture(RankPicture(p.rank), x + 10, y + 4, 24, 24);
     c.Fit(x + 44, y + 6, rw - 172, p.name, 18, ink);
-    c.Fit(x + rw - 120, y + 8, 104, p.local || Same(me, p.name) ? "YOU" : p.enemy ? "ENEMY" :
-          p.squad ? "SQUAD" : friends_.Has(p.name) ? "FRIEND" : "", 14, ink, 'r');
+    const auto player = hud::ScorePlayerName(p.name);
+    c.Fit(x + rw - 120, y + 8, 104, p.local || Same(me, player) ? "YOU" : p.enemy ? "ENEMY" :
+          p.squad ? "SQUAD" : (friends_.Has(player) || (player != p.name && friends_.Has(p.name))) ? "FRIEND" : "", 14, ink, 'r');
   });
   c.Fit(sx, 126, sw, "PLAYER CARD", 14, c.grey);
   if (cards_.empty()) {
@@ -1732,10 +1753,10 @@ void PcPages::DrawPlayers(const Shown& c) {
     const auto stat = [](int n) { return n < 0 ? std::string("-") : std::to_string(n); };
     c.Fit(sx, 224, sw, "KILLS  " + stat(p.kills) + "     DEATHS  " + stat(p.deaths) +
           "     ASSISTS  " + stat(p.assists) + "     SCORE  " + stat(p.score), 17, c.white);
-    const bool mine = p.local || Same(me, p.name), added = friends_.Has(p.name);
-    if (form_.Button("add", sx, 264, sw / 2 - 5, mine ? "You" : added ? "On friends list" : "Add local friend", mine || added)) {
-      if (friends_.Add(p.name)) {
-        friends_.Take(live_);
+    const auto state = p.local ? FriendState::kSelf : MatchFriend(p.name);
+    if (form_.Button("add", sx, 264, sw / 2 - 5, state == FriendState::kSelf ? "You" : state == FriendState::kAdded ? "On friends list" : "Add as friend",
+                     state != FriendState::kAvailable)) {
+      if (AddMatchFriend(p.name)) {
         Note(std::string(p.name) + " added to friends.");
       } else Note("Could not add this player. Check your friends list.", true);
     }

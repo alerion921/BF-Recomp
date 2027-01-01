@@ -1,7 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+
+#include "bfbc2_bot_ladders.h"
 
 namespace bfbc2::bot_navigation {
 
@@ -17,6 +20,54 @@ inline Hull Footprint(bool tank) {
 // clamped angle with the objective behind us can keep selecting straight ahead.
 inline bool ApproachesGoal(float remaining, float angle, float range) {
   return 2.f * remaining * std::cos(angle) > range;
+}
+
+// A convoy must be able to react before every driver has hit the same
+// obstruction. These reports expire independently of the map's road costs.
+struct RoadReports {
+  struct Block { Vec at; double until = 0; };
+  std::array<Block, 32> blocks{};
+  size_t next = 0;
+
+  void Report(Vec hit, double now) {
+    for (auto& b : blocks) {
+      if (b.until > now && std::abs(hit.y - b.at.y) < 3 && std::hypot(hit.x - b.at.x, hit.z - b.at.z) < 3) {
+        b.until = now + 18;
+        return;
+      }
+    }
+    blocks[next++ % blocks.size()] = {hit, now + 18};
+  }
+
+  const Vec* Ahead(Vec from, Vec to, float width, double now) const {
+    const float dx = to.x - from.x, dz = to.z - from.z;
+    const float length = std::hypot(dx, dz);
+    if (length < 1) return nullptr;
+    float nearest = std::min(45.f, length);
+    const Vec* result = nullptr;
+    for (const auto& b : blocks) {
+      if (b.until <= now) continue;
+      const float x = b.at.x - from.x, z = b.at.z - from.z;
+      const float along = (x * dx + z * dz) / length;
+      if (along < 1 || along > nearest || std::abs(x * dz - z * dx) > (width + 1) * length ||
+          std::abs(b.at.y - (from.y + (to.y - from.y) * along / length)) > 3) continue;
+      result = &b.at;
+      nearest = along;
+    }
+    return result;
+  }
+};
+
+// Check shallow bends first while there is still braking room. Close to a
+// blockage a sharper turn or backing out may be the only option.
+template<class Clear>
+float BypassTurn(float side, float gap, Clear clear) {
+  for (float angle : {.4f, .68f, .96f, 1.25f}) {
+    if (gap < 5 && angle < .9f) continue;
+    for (float sign : {side, -side})
+      if (clear(angle * sign)) return angle * sign;
+  }
+  return 0;
 }
 
 template<class Clear>

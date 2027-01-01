@@ -12,11 +12,13 @@
 namespace bfbc2 {
 
 class MenuBackdrop;
+class PcPages;
 
 // The game's menu pages and questions in the look of the PC menus. The game's page works on behind: it hears the keys,
 // and what is clicked here is handed to it (UiBridge::hits). What the pages hold comes as text (bfbc2_game_pages.h).
 class PageView {
  public:
+  explicit PageView(PcPages& pc) : pc_(pc) {}
   bool page_up() const { return !page_.lines.empty(); }
   // A form of the game's is up, with text to type.
   bool form_up() const { return dialog_up() && dialog_.lines.front().front() == "form"; }
@@ -46,6 +48,7 @@ class PageView {
     int index = 0;
     std::string flags;
     std::vector<std::string> cells;
+    std::string player;
   };
   struct List {
     int id = 0;
@@ -82,6 +85,9 @@ class PageView {
   void DrawForm(ImGuiIO& io, const Canvas& c);
   void Publish();
 
+  PcPages& pc_;
+  std::string score_player_;
+  bool score_add_failed_ = false;
   Doc page_, dialog_;
   bool quiet_ = false;
   bool behind_ = false;  // a box that only says to wait, while the map's own loading page is up

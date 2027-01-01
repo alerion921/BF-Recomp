@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <queue>
@@ -30,9 +31,123 @@ inline bool MarkedFence(const NavGrid& grid, int from, int to) {
 enum class FenceAction { kAvoid, kMelee, kFire };
 
 inline FenceAction FenceResponse(bool destruction, bool marked, bool stalled, bool thinPanel, bool passesBullets) {
-  if (!destruction || !thinPanel || (!marked && !stalled)) return FenceAction::kAvoid;
-  return marked && passesBullets ? FenceAction::kFire : FenceAction::kMelee;
+  if (!destruction || !thinPanel || (!marked && !stalled && !passesBullets)) return FenceAction::kAvoid;
+  return marked || passesBullets ? FenceAction::kFire : FenceAction::kMelee;
 }
+
+inline bool SamePanel(Vec face, Vec hit) {
+  return std::hypot(face.x - hit.x, face.z - hit.z) < .16f && std::abs(face.y - hit.y) < .18f;
+}
+
+struct VaultAttempt {
+  static constexpr float kWalkDrop = 4.f;  // Phoenix MAX_DROP
+  static constexpr float kMaxDrop = 6.5f;
+  Vec obstacle;
+  double until = 0;
+  float heading = 0;
+  double follow_until = 0;
+
+  bool FailedHere(Vec hit, double now) const {
+    return now < until && std::hypot(hit.x - obstacle.x, hit.z - obstacle.z) < 1.25f &&
+           std::abs(hit.y - obstacle.y) < .8f;
+  }
+
+  bool Following(double now, float fall) const {
+    return now < follow_until || (follow_until > 0 && now < follow_until + .9 && fall < -1);
+  }
+
+  // A low wall can border a lower street even when the flag is uphill.
+  // Check beyond the coping as well as immediately behind it.
+  template<class Floor>
+  static std::optional<float> LandingDrop(float height, float distance, bool wall, bool stranded, Floor floor) {
+    const float limit = stranded ? kMaxDrop : kWalkDrop;
+    const auto near_floor = floor(distance + .85f);
+    if (!near_floor || *near_floor > height + .9f || height - *near_floor > limit) return std::nullopt;
+    if (!wall && height - *near_floor < .35f) return std::nullopt;
+    const auto beyond = floor(distance + 2.4f);
+    if (!beyond || *beyond > std::min(height, *near_floor) + .9f || height - *beyond > limit) return std::nullopt;
+    return height - std::min(*near_floor, *beyond);
+  }
+};
+
+// A parachute needs room both to accelerate and to open. Never treat a
+// missing floor or a short, damaging fall as a way off the roof.
+struct RoofExit {
+  static constexpr float kMinDrop = 18.f;
+  enum Move { kNone, kApproach, kJump };
+  double probe_at = 0, until = 0;
+  float heading = 0;
+  unsigned direction = 0;
+  unsigned probes = 0, landings = 0, clearances = 0, jumps = 0;
+  bool jumped = false, chute_requested = false;
+
+  template<class Landing, class Clear, class Lip, class Step>
+  static Move Probe(Vec at, Vec goal, float angle, Landing landing, Clear clear, Lip lip, Step step) {
+    if (at.y - goal.y < kMinDrop) return kNone;
+    const auto ahead = [&](float d) {
+      return Vec{at.x + d * std::sin(angle), at.y, at.z + d * std::cos(angle)};
+    };
+    const auto usable = [&](Vec p) {
+      const auto floor = landing(p);
+      return floor && at.y - *floor >= kMinDrop && std::abs(*floor - goal.y) < at.y - goal.y;
+    };
+    const bool close = usable(ahead(5.f));
+    if (!close && !usable(ahead(8.f))) return kNone;
+    if (!clear(at, ahead(close ? 5.f : 8.f))) return kNone;
+    // A parapet or sloped eave can fill the near sample. Jump over it;
+    // the landing is out past the facade, not directly under the lip.
+    if (lip(at, ahead(1.55f)) || (close && usable(ahead(2.25f)))) return kJump;
+    // The lip is still ahead. Walk only on checked roof, then probe again
+    // from the actual takeoff point, not from the predicted one.
+    Vec mid = ahead(.75f), end = ahead(1.5f);
+    return step(at, mid) && step(mid, end) ? kApproach : kNone;
+  }
+};
+
+// Independent of waypoint, detour and order changes. A jump in place or
+// shuffling against a corner isn't progress, but a change of floor is.
+struct StalledTravel {
+  static constexpr double kRespawnAfter = 30;
+  Vec anchor;
+  double since = -1;
+  double probe_at = 0, sidestep_at = 0;
+  unsigned direction = 0;
+
+  bool Moved(Vec at) const {
+    return std::hypot(at.x - anchor.x, at.z - anchor.z) >= 2.5f || std::abs(at.y - anchor.y) >= 1.75f;
+  }
+
+  bool Stranded(double now) const { return since >= 0 && now - since >= 5; }
+
+  // Spread the live probes across ticks, even when replanning repeatedly
+  // changes the next waypoint or leaves us with no movement input.
+  std::optional<float> NextProbe(Vec at, double now) {
+    // Leave time to walk the last sidestep before the respawn deadline.
+    if (since < 0 || now < probe_at || now - since >= kRespawnAfter - 1 || Moved(at)) return std::nullopt;
+    probe_at = now + .3;
+    constexpr float offsets[] = {0.f, .55f, -.55f, 1.f, -1.f, 1.5f, -1.5f, 2.25f, -2.25f, 3.14f};
+    return offsets[direction++ % std::size(offsets)];
+  }
+
+  bool Due(Vec at, double now, bool trying) {
+    if (!trying) {
+      since = -1;
+      return false;
+    }
+    if (since < 0 || Moved(at)) {
+      anchor = at;
+      since = now;
+      probe_at = now + 1.5;
+      sidestep_at = now + 7;
+      direction = 0;
+    }
+    return now - since > kRespawnAfter;
+  }
+
+  static bool SameSpawn(Vec at, Vec spawn) {
+    return std::abs(at.y - spawn.y) < 4 && std::hypot(at.x - spawn.x, at.z - spawn.z) < 20;
+  }
+};
 
 inline bool AtStep(Vec at, Vec step) {
   return std::hypot(at.x - step.x, at.z - step.z) < .23f && std::abs(at.y - step.y) < .65f;
@@ -57,6 +172,17 @@ inline bool NearLeg(Vec p, Vec from, Vec to, float radius) {
   const float t = length2 > 0 ? std::clamp((x * dx + z * dz) / length2, 0.f, 1.f) : 0.f;
   const float sx = x - dx * t, sz = z - dz * t;
   return std::abs(p.y - (from.y + t * (to.y - from.y))) <= 1.2f && sx * sx + sz * sz < radius * radius;
+}
+
+// A measured route can still snag a shoulder. Remember the first stride
+// that failed, not the distant waypoint, and allow retreat or a side step.
+inline bool RepeatsBlockedStep(Vec at, Vec blocked, Vec from, Vec to) {
+  const float dx = blocked.x - at.x, dz = blocked.z - at.z;
+  if ((to.x - from.x) * dx + (to.z - from.z) * dz <= 0) return false;
+  const float length = std::hypot(dx, dz);
+  if (length < .1f) return false;
+  const Vec stride{at.x + .45f * dx / length, at.y, at.z + .45f * dz / length};
+  return NearLeg(stride, from, to, .22f);
 }
 
 // Unlike a waypoint timer, this survives replanning and local detours.
@@ -281,8 +407,9 @@ struct Detour {
   Vec origin, target;
   std::vector<Cell> cells;
   std::priority_queue<Visit> open;
-  int expanded = 0, best = -1;
+  int expanded = 0, best = -1, progress = -1;
   float bestScore = -std::numeric_limits<float>::infinity();
+  float progressScore = -std::numeric_limits<float>::infinity();
   bool connected = false;
   std::vector<Vec> path;
   std::optional<Vec> continuation;
@@ -327,6 +454,43 @@ struct Detour {
     for (Vec p : passed)
       if (NearLeg(p, from, to, 1.25f)) return true;
     return false;
+  }
+
+  void FinishSearch() {
+    for (int i = best; i >= 0 && cells[i].parent != i; i = cells[i].parent) path.push_back(cells[i].at);
+    std::reverse(path.begin(), path.end());
+    open = {};
+    cells.clear();
+  }
+
+  // Under load, walk a measured stretch instead of waiting for every
+  // probe. It's not a connection: Extend must search again from the end.
+  bool TakeProgress(const FootTrail* loop = nullptr) {
+    if (open.empty() || passed.size() >= 4 || checked < trail.size()) return false;
+    const auto useful = [&](Vec p) {
+      return std::hypot(p.x - origin.x, p.z - origin.z) >= 3.f && (!loop || !loop->Crosses(p, p, 1.5f));
+    };
+    if (wall && !wall->Finished()) {
+      WallSearch::Probe* choice = nullptr;
+      float least = std::numeric_limits<float>::infinity();
+      for (auto& side : wall->sides) {
+        if (side.done || side.path.empty() || !useful(side.path.back())) continue;
+        const Vec p = side.path.back();
+        const float left = std::hypot(p.x - target.x, p.z - target.z);
+        if (left < least) choice = &side, least = left;
+      }
+      if (!choice) return false;
+      path = std::move(choice->path);
+      const auto face = wall->face;
+      wall.emplace().face = face;
+      open = {};
+      cells.clear();
+    } else {
+      if (progress < 0 || !useful(cells[progress].at)) return false;
+      best = progress;
+      FinishSearch();
+    }
+    return true;
   }
 
   // The detour can emerge beyond the old turn. Look for a checked
@@ -388,7 +552,9 @@ struct Detour {
       checked = 0;
     }
     if (wall && !wall->Finished()) {
-      wall->Advance(origin, step, connect, path);
+      wall->Advance(origin, [&](Vec from, Vec& to) {
+        return !DoublesBack(from, to) && step(from, to);
+      }, connect, path);
       if (!path.empty()) {
         connected = true;
         open = {};
@@ -405,6 +571,9 @@ struct Detour {
     } else {
       const float value = score(here.at) - .25f * here.cost;
       if (value > bestScore) bestScore = value, best = index;
+      // A better-scoring nearby cell must not hide a usable longer stride.
+      if (value > progressScore && std::hypot(here.at.x - origin.x, here.at.z - origin.z) >= 3.f)
+        progressScore = value, progress = index;
       const int x = index % kWidth, z = index / kWidth;
       for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
@@ -422,10 +591,7 @@ struct Detour {
       }
       if (++expanded < 480 && !open.empty()) return;
     }
-    for (int i = best; i >= 0 && cells[i].parent != i; i = cells[i].parent) path.push_back(cells[i].at);
-    std::reverse(path.begin(), path.end());
-    open = {};
-    cells.clear();
+    FinishSearch();
   }
 };
 

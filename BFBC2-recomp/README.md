@@ -160,6 +160,9 @@ menu on foot or in a vehicle. On the deploy and kit screens, Change focus /
 match menu (default Tab) opens it and Back (default Escape) goes back.
 
 The live scoreboard shows dead players in red until they revive or respawn.
+While holding the scoreboard key, right-click to free the mouse, click a
+player and choose **Add as friend** to save them to your local friends list.
+Right-click again to return to aiming.
 Round results keep their normal colors. In Rush and Squad Rush the attacker
 or defender banner plays only at the start of your first deployment each round.
 

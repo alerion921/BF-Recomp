@@ -386,11 +386,11 @@ bool KeyHeld(rex::hid::IInputSystem& in, uint32_t code) {
   return key.given;
 }
 
-bool score_right = false, score_pointer = false, swallow_right = false;
+bool score_right = false, score_pointer = false, swallow_right = false, swallow_left = false;
 bool SourceHeld(rex::hid::IInputSystem& in, const rex::InputSource& s) {
   if (s.type == rex::InputSourceType::kMouseWheel) return s.sign > 0 ? g.wheel_up > 0 : g.wheel_down > 0;
   if (s.type != rex::InputSourceType::kKey) return false;  // pad inputs are the controller's
-  if ((score_pointer && s.code <= 6) || (swallow_right && s.code == 2)) return false;
+  if ((score_pointer && s.code <= 6) || (swallow_right && s.code == 2) || (swallow_left && s.code == 1)) return false;
   if (s.modifiers != rex::KeyModifiers::kNone) {
     const auto held = static_cast<uint8_t>(in.GetModifiers()), want = static_cast<uint8_t>(s.modifiers);
     if ((held & want) != want) return false;
@@ -1033,6 +1033,8 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
     score_pointer = bridge->score_mouse.load();
     if (score_pointer && wheel) bridge->score_wheel.fetch_add(wheel);
   }
+  // Releasing the scoreboard before releasing a click must not fire a weapon.
+  swallow_left = (score_pointer || swallow_left) && KeyHeld(*in, 1);
   score_right = right;
 #endif
   g.pending_wheel = score_pointer ? 0 : std::clamp(g.pending_wheel + wheel, -4, 4);

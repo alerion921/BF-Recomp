@@ -2,6 +2,7 @@
 // a surveyed BF2_SHARQI_PENINSULA .nav to exercise real pool geometry.
 #include "../src/bfbc2_bot_ladders.h"
 #include "../src/bfbc2_bot_detour.h"
+#include "../src/bfbc2_bot_objectives.h"
 #include "../src/bfbc2_bot_traffic.h"
 #include "../src/bfbc2_capacity.h"
 #include <cassert>
@@ -9,13 +10,352 @@
 
 using namespace bfbc2::bot_navigation;
 
+static void CheckLeadership() {
+  SquadGroup bots;
+  bots.Add({11, 1, false, true, true, 0}, {}, 0);
+  assert(!bots.Elect({}) && bots.leader == 11);
+  SquadGroup first;
+  first.Add({11, 1, false, true, true, 0}, bots, 1);
+  first.Add({22, 1, true, false, false, 1}, bots, 1);
+  assert(first.Elect(bots) && first.leader == 22 && first.locked);
+  SquadGroup joined;
+  joined.Add({33, 1, true, true, false, 2}, first, 2);
+  joined.Add({22, 1, true, false, false, 1}, first, 2);
+  joined.Add({11, 1, false, false, false, 0}, first, 2);
+  assert(joined.Elect(first) && joined.leader == 22 && joined.locked);
+  SquadGroup left;
+  left.Add({11, 1, false, true, false, 0}, joined, 3);
+  left.Add({33, 1, true, false, false, 2}, joined, 3);
+  assert(left.Elect(joined) && left.leader == 33 && left.locked);
+  SquadGroup reused;
+  reused.Add({44, 1, true, false, false, 4}, left, 4);
+  assert(reused.Elect(left) && reused.leader == 44 && !reused.locked);
+}
+
+static void CheckFlagOrders() {
+  const Vec flag{0, 0, 8};
+  std::vector<Goal> goals{Goal::Flag(10, flag, 2, true), Goal::Flag(20, {50, 0, 0}, 0, false)};
+  const auto unassigned = [](const Goal&) { return 0; };
+  assert(CaptureTarget(goals, 2, {}, unassigned) == &goals[1]);
+  assert(CaptureTarget(goals, 1, {}, unassigned) == &goals[0]);
+  assert(CaptureTarget(goals, 1, {20, 0, 0}, unassigned) == &goals[1]);
+  assert(CaptureTarget(goals, 1, {}, [](const Goal& g) { return g.entity == 10 ? 3 : 0; }) == &goals[1]);
+  // A spot is an order only for the leader, including when aiming at the icon.
+  assert(!PingTarget(goals, {}, 0, .2f, false));
+  assert(PingTarget(goals, {}, 0, .2f, true) == &goals[0]);
+  assert(PingTarget(goals, {}, -1.57f, 0, true) == &goals[1]);
+  assert(!PingTarget(goals, {}, .5f, 0, true));
+  const SquadOrder attack{SquadOrder::kCapture, 1, 10, 1, 45};
+  const SquadOrder follow{SquadOrder::kFollow, 2, 10, 1, 65};
+  assert(attack.Active(goals, 1));
+  // Neutralization switches the raising team before the flag is theirs.
+  goals[0] = Goal::Flag(10, flag, 1, false);
+  assert(attack.Active(goals, 60) && follow.Active(goals, 60));
+  assert(CaptureTarget(goals, 1, {}, unassigned) == &goals[0]);
+  goals[0] = Goal::Flag(10, flag, 1, true);
+  assert(!attack.Active(goals, 61) && !follow.Active(goals, 61));
+  assert(CaptureTarget(goals, 1, {}, unassigned) == &goals[1]);
+  const SquadOrder defend{SquadOrder::kDefend, 1, 10, 1, 70};
+  assert(defend.Active(goals, 61) && !defend.Active(goals, 70));
+  goals[1] = Goal::Flag(20, {50, 0, 0}, 1, true);
+  assert(!CaptureAvailable(goals, 1) && CaptureAvailable(goals, 2));
+  assert(!CaptureTarget(goals, 1, {}, unassigned));
+  assert(CaptureTarget(goals, 2, {}, unassigned) == &goals[0]);
+  goals = {{Goal::kArm, 30, flag}};
+  assert(!CaptureTarget(goals, 2, {}, unassigned));
+  assert(!attack.Active(goals, 1) && !CaptureAvailable(goals, 1));
+  assert(!PingTarget(goals, {}, 0, 0, false) && PingTarget(goals, {}, 0, 0, true));
+  const SquadOrder station{SquadOrder::kStation, 1, 30, 1, 45};
+  assert(station.Active(goals, 44) && !station.Active(goals, 45));
+  goals = {{Goal::kDisarm, 40, flag}};
+  assert(!station.Active(goals, 1) && !CaptureAvailable(goals, 2));
+}
+
+static void CheckConquestPush() {
+  std::vector<Goal> goals{Goal::Flag(10, {}, 0, false), Goal::Flag(20, {180, 0, 0}, 2, true)};
+  auto& first = goals[0];
+  const auto busy = [](const Goal& g) { return g.entity == 20 ? 8 : 0; };
+  first.group.Arrive(11, 1);
+  first.group.Arrive(11, 1);
+  first.group.Arrive(14, 1, false);  // crossing on another assignment
+  assert(!MoveOn(goals, first, 1, 13));
+  first.group.Arrive(12, 1);
+  first.group.Arrive(13, 1);
+  assert(!MoveOn(goals, first, 1, 11) && !MoveOn(goals, first, 1, 12));
+  assert(MoveOn(goals, first, 1, 13) && MoveOn(goals, first, 1, 64));
+  assert(CaptureTarget(goals, 1, {}, busy) == &goals[1]);
+  first.group.Arrive(21, 2);
+  assert(!MoveOn(goals, first, 1, 13));  // contested, stay and fight
+  assert(CaptureTarget(goals, 1, {}, busy) == &first);
+
+  first = Goal::Flag(10, {}, 1, true);
+  first.group.Arrive(21, 2);
+  first.group.Arrive(22, 2);
+  assert(!first.Covered(2));
+  first.group.Arrive(23, 2);
+  assert(first.Covered(2) && first.Capturing(2, 23));
+  assert(!MoveOn(goals, first, 2, 24));  // no other flag to take
+  assert(CaptureTarget(goals, 2, {}, busy) == &first);
+
+  // A loss starts at neutralization, not only when the other team finishes.
+  first = Goal::Flag(10, {}, 2, false, &first);
+  assert(first.lost_by == 1 && !first.Covered(2));
+  first = Goal::Flag(10, {}, 2, true, &first);
+  first = Goal::Flag(10, {}, 2, true, &first);
+  const auto empty = [](const Goal&) { return 0; };
+  assert(CaptureTarget(goals, 1, {120, 0, 0}, empty) == &first);
+  assert(CaptureTarget(goals, 1, {120, 0, 0}, [](const Goal& g) { return g.entity == 10 ? 3 : 0; }) == &goals[1]);
+  first = Goal::Flag(10, {}, 1, true, &first);
+  assert(first.lost_by == 2 && !first.CaptureFor(1));
+
+  assert(FlagSpawnCost(35, 30) < FlagSpawnCost(140, 30));
+  assert(FlagSpawnCost(35, 30) < FlagSpawnCost(15, 2));
+  GroundCrew crew{32, 0, 0};
+  for (int i = 0; i < crew.alive && crew.CanRide(); ++i) ++crew.mounted;
+  assert(crew.CanDrive());  // passengers cannot consume every driver slot
+  for (int i = 0; i < crew.alive && crew.CanDrive(); ++i) ++crew.mounted, ++crew.drivers;
+  assert(crew.drivers > 0 && crew.mounted <= crew.alive / 2);
+  const GroundCrew lone{1, 0, 0};
+  assert(lone.CanDrive() && !lone.CanRide());
+}
+
+static void CheckObjectiveDuties() {
+  auto flag = Goal::Flag(10, {}, 0, false);
+  assert(NeedsWorker(flag, 1, 11, false, 0, 2));
+  assert(!NeedsWorker(flag, 1, 14, false, 0, 3));
+  flag.group.Arrive(11, 1);
+  flag.group.Arrive(12, 1);
+  assert(NeedsWorker(flag, 1, 11, false, 0, 3));
+  assert(!NeedsWorker(flag, 1, 13, false, 0, 0));
+  assert(NeedsWorker(flag, 1, 13, true, 0, 3));  // explicit squad order
+  flag = Goal::Flag(10, {}, 1, true);
+  assert(!NeedsWorker(flag, 1, 11, false, 0, 0));
+  assert(NeedsWorker(flag, 2, 21, false, 0, 0));
+
+  const Goal arm{Goal::kArm, 20, {}, 0, 2};
+  assert(NeedsWorker(arm, 2, 21, false, 0, 1));
+  assert(!NeedsWorker(arm, 2, 23, false, 0, 2));
+  assert(!NeedsWorker(arm, 1, 11, false, 0, 0));
+  const Goal defuse{Goal::kDisarm, 30, {}, 0, 1};
+  assert(NeedsWorker(defuse, 1, 11, false, 11, 3));
+  assert(!NeedsWorker(defuse, 1, 12, false, 11, 0));
+  assert(!NeedsWorker(defuse, 2, 21, false, 0, 0));
+  assert(SupportDuty(.2f, false, false) == Duty::kHunt);
+  assert(SupportDuty(.2f, true, false) == Duty::kPatrol);
+  assert(SupportDuty(.9f, true, false) == Duty::kAmbush);
+  assert(SupportDuty(.9f, false, true) == Duty::kPatrol);
+}
+
+static void CheckWalkingRoutes() {
+  NavGrid* grid = nav_create("flag", 0, 0, 42, 3, 3);
+  assert(grid && grid->w == 14);
+  unsigned char drive[14 * NAV_LAYERS]{};
+  for (int i = 0; i < grid->w; ++i) {
+    const int node = i * NAV_LAYERS;
+    grid->flags[node] = NAV_WALKABLE;
+    grid->edges[node] = (i ? 1 << 4 : 0) | (i + 1 < grid->w ? 1 : 0);
+    drive[node] = 1;
+  }
+  const Vec from{1.5f, 0, 1.5f}, flag{40.5f, 0, 1.5f};
+  const auto wall = [](const float*, const float* to, float*, float*) -> int { return to[0] >= 15; };
+  const auto step = WalkStride(grid, wall, from, flag);
+  assert(step && step->x > from.x && step->x < 15);
+  grid->edges[NAV_LAYERS] = 1 << 4;
+  const auto short_step = WalkStride(grid, nullptr, from, flag);
+  assert(short_step && short_step->x == 4.5f);  // take the last connected cell, not the gap
+  assert(!WalkStride(grid, nullptr, *short_step, flag));
+  grid->edges[NAV_LAYERS] |= 1;
+
+  // No straight exit. Only the side opposite the first choice has a floor.
+  const auto opening = [](Vec at, Vec& p) {
+    if (p.z <= at.z + .5f) return false;
+    p.y = .25f;
+    return true;
+  };
+  assert(!WalkOut(from, flag, 0, opening));
+  const auto exit = WalkOut(from, flag, 1, opening);
+  assert(exit && exit->x > from.x && exit->z > from.z && exit->y == .25f);
+  const auto along_wall = WalkOut(from, flag, -1, [](Vec at, Vec& p) { return p.x <= at.x; });
+  assert(along_wall && along_wall->z > from.z + .9f);
+  assert(!WalkOut(from, flag, -1, [](Vec, Vec&) { return false; }));
+  assert(!WalkOut(from, *short_step, 1, [](Vec, Vec&) { return true; }));
+
+  // Record the order in which the planner actually checks the routes.
+  static std::vector<int> order;
+  const auto clear = [](const float*, const float*, float*, float*) {
+    const int owner = nav_active_path_owner();
+    if (order.empty() || order.back() != owner) order.push_back(owner);
+    return 0;
+  };
+  for (bool balanced : {false, true}) {
+    nav_cancel_paths();
+    order.clear();
+    for (int owner : {0, 1, 64, 65}) {
+      nav_set_path_owner(owner);
+      nav_set_path_mask(owner >= 64 ? drive : nullptr);
+      float points[12];
+      nav_find_path(grid, clear, from.x, from.y, from.z, 10.5f, 0, 1.5f, points, 4);
+      assert(nav_last_deferred());
+    }
+    nav_set_path_owner(-1);
+    nav_set_path_mask(nullptr);
+    for (int i = 0; i < 100 && nav_pending_paths(); ++i) {
+      if (balanced) nav_process_paths_balanced(2);
+      else nav_process_paths(2);
+    }
+    assert(!nav_pending_paths());
+    if (balanced) assert((order == std::vector<int>{64, 0, 65, 1}));
+    else assert((order == std::vector<int>{64, 65, 0, 1}));
+  }
+
+  // A disconnected driving start yields for a rescue scan. The walker
+  // must get a turn first, without overwriting the driver's visited nodes.
+  drive[2 * NAV_LAYERS] = 0;
+  static float walker_start;
+  const auto probe = [](const float* a, const float*, float*, float*) {
+    const int owner = nav_active_path_owner();
+    if (order.empty() || order.back() != owner) order.push_back(owner);
+    if (owner == 0 && !walker_start) walker_start = a[0];
+    return 0;
+  };
+  float points[12];
+  const auto poll = [&](int owner, float x) {
+    nav_set_path_owner(owner);
+    nav_set_path_mask(owner == 64 ? drive : nullptr);
+    const int n = nav_find_path(grid, probe, x, 0, from.z, owner == 64 ? flag.x : 4.5f, 0, flag.z, points, 4);
+    nav_set_path_mask(nullptr);
+    nav_set_path_owner(-1);
+    return n;
+  };
+  for (bool cancel : {false, true}) {
+    nav_cancel_paths();
+    order.clear();
+    walker_start = 0;
+    poll(64, from.x);
+    poll(0, 13.5f);
+    assert(nav_path_waiting(64) && nav_path_waiting(0));
+    nav_process_paths_balanced(8);
+    assert(!nav_path_waiting(64) && nav_path_waiting(0) && nav_pending_paths() == 2);
+    if (cancel) nav_cancel_path(64);
+    poll(0, 10.5f);
+    for (int i = 0; i < 100 && nav_pending_paths(); ++i) nav_process_paths_balanced(8);
+    assert(!nav_pending_paths() && !order.empty() && order.front() == 0 && walker_start == 10.5f);
+    assert(poll(0, 10.5f) == 1 && points[0] == 4.5f);
+    if (cancel) {
+      assert(order.size() == 1);
+    } else {
+      assert(order.back() == 64 && poll(64, from.x) == 2);
+      assert(points[0] == 10.5f && points[3] == flag.x);
+    }
+  }
+  nav_free(grid);
+}
+
+static void CheckShortLedges() {
+  const auto level = [](float) { return std::optional<float>{10.f}; };
+  const auto curb = [](float) { return std::optional<float>{9.5f}; };
+  const auto lower = [](float) { return std::optional<float>{6.f}; };
+  assert(VaultAttempt::LandingDrop(10, 1, true, false, level) == 0.f);
+  assert(!VaultAttempt::LandingDrop(10, .7f, false, true, level));
+  assert(VaultAttempt::LandingDrop(10, .7f, false, false, curb) == .5f);
+  assert(VaultAttempt::LandingDrop(10, 1, true, false, lower) == 4.f);
+
+  // Sharqi terrace: the first ray can hit the top of the low wall;
+  // the street beyond it is six metres below the soldier.
+  const auto terrace = [](float d) { return std::optional<float>{d < 2 ? 147.7f : 141.1f}; };
+  assert(!VaultAttempt::LandingDrop(147.1f, 1, true, false, terrace));
+  const auto drop = VaultAttempt::LandingDrop(147.1f, 1, true, true, terrace);
+  assert(drop && std::abs(*drop - 6.f) < .01f);
+  const auto narrow = [](float d) -> std::optional<float> {
+    if (d > 2) return std::nullopt;
+    return 9.f;
+  };
+  const auto cliff = [](float d) { return std::optional<float>{d < 2 ? 10.f : 3.f}; };
+  assert(!VaultAttempt::LandingDrop(10, 1, true, true, narrow));
+  assert(!VaultAttempt::LandingDrop(10, 1, true, true, cliff));
+
+  const VaultAttempt jump{{1, 1, 1}, 4, 0, .65};
+  assert(jump.Following(.4, 0));
+  assert(jump.Following(1, -6));
+  assert(!jump.Following(1, 0));
+  assert(!jump.Following(2, -6));
+}
+
+static void CheckRoofExit() {
+  const Vec roof{278, 178.4f, -78}, flag{103, 152.3f, -85};
+  const auto clear = [](Vec, Vec) { return true; };
+  const auto blocked = [](Vec, Vec) { return false; };
+  const auto no_lip = [](Vec, Vec) { return false; };
+  const auto street = [](Vec) { return std::optional<float>{146.9f}; };
+  const auto edge = [](Vec p) { return std::optional<float>{p.z < -75 ? 178.4f : 152.6f}; };
+  assert(RoofExit::Probe({278, 178.4f, -81}, flag, 0, edge, clear, no_lip, clear) == RoofExit::kApproach);
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, no_lip, clear) == RoofExit::kApproach);
+  // A thick parapet starts before the drop. Walk up to it, not through it.
+  const auto before_wall = [](Vec, Vec to) { return to.z < -76.1f; };
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, no_lip, before_wall) == RoofExit::kApproach);
+  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, no_lip, before_wall) == RoofExit::kJump);
+  assert(RoofExit::Probe(roof, flag, 0, edge, clear, no_lip, blocked) == RoofExit::kNone);
+  assert(RoofExit::Probe({278, 178.4f, -77}, flag, 0, edge, clear, no_lip, blocked) == RoofExit::kJump);
+  // Sharqi: the sloping facade obscures the ground directly beyond the
+  // low wall. The bot cannot walk any closer, but can jump out over it.
+  const Vec corner{278.2f, 178.4f, -79.7f};
+  const auto facade = [](Vec p) -> std::optional<float> {
+    if (p.x > 274.f) return std::nullopt;
+    return 146.9f;
+  };
+  const auto parapet = [](Vec from, Vec to) { return to.x < from.x - 1.f; };
+  const float west = std::atan2(flag.x - corner.x, flag.z - corner.z);
+  assert(RoofExit::Probe(corner, flag, west, facade, clear, parapet, blocked) == RoofExit::kJump);
+  assert(RoofExit::Probe(corner, flag, west, facade, clear, no_lip, blocked) == RoofExit::kNone);
+  assert(RoofExit::Probe(corner, flag, west, facade, blocked, parapet, blocked) == RoofExit::kNone);
+  assert(RoofExit::Probe({280, 178.4f, -78}, flag, west, facade, clear, parapet, blocked) == RoofExit::kJump);
+  assert(RoofExit::Probe(roof, flag, 0, street, blocked, no_lip, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(roof, {274, 178.4f, -70}, 0, street, clear, no_lip, clear) == RoofExit::kNone);
+  const auto ledge = [](Vec) { return std::optional<float>{170.f}; };
+  const auto missing = [](Vec) { return std::optional<float>{}; };
+  assert(RoofExit::Probe(corner, flag, west, ledge, clear, parapet, clear) == RoofExit::kNone);
+  assert(RoofExit::Probe(corner, flag, west, missing, clear, parapet, clear) == RoofExit::kNone);
+}
+
+static void CheckStalledTravel() {
+  StalledTravel travel;
+  const Vec roof{278, 178.4f, -78};
+  assert(!travel.Due(roof, 0, true));
+  assert(!travel.NextProbe(roof, 1));
+  assert(travel.NextProbe(roof, 1.5) == 0.f);
+  assert(!travel.NextProbe(roof, 1.6));
+  const auto left = travel.NextProbe(roof, 2), right = travel.NextProbe(roof, 2.5);
+  assert(left && right && *left * *right < 0);
+  assert(!travel.Stranded(2.5) && travel.Stranded(5));
+  assert(!travel.NextProbe({278, 172.4f, -78}, 6));
+  assert(!travel.Due({279, 179.3f, -78}, 30, true));
+  assert(!travel.NextProbe(roof, 30));
+  assert(travel.Due(roof, 30.1, true));
+  assert(!travel.Due(roof, 31, false));
+  assert(!travel.NextProbe(roof, 40) && !travel.Stranded(40));
+  assert(!travel.Due(roof, 55, true));
+  assert(!travel.Due({281, 178.4f, -78}, 84, true));
+  assert(!travel.Due({281, 178.4f, -78}, 86, true));
+  assert(!travel.Due({281, 152.6f, -78}, 115, true));
+  assert(StalledTravel::SameSpawn(roof, {290, 179, -75}));
+  assert(!StalledTravel::SameSpawn(roof, {278, 147, -78}));
+  assert(!StalledTravel::SameSpawn(roof, {230, 179, -78}));
+}
+
 static void CheckFenceRoute() {
-  assert(FenceResponse(true, true, false, true, false) == FenceAction::kMelee);
+  assert(FenceResponse(true, true, false, true, false) == FenceAction::kFire);
   assert(FenceResponse(true, true, false, true, true) == FenceAction::kFire);
-  assert(FenceResponse(true, false, true, true, true) == FenceAction::kMelee);
+  assert(FenceResponse(true, false, false, true, true) == FenceAction::kFire);
+  assert(FenceResponse(true, false, true, true, false) == FenceAction::kMelee);
   assert(FenceResponse(true, false, false, true, false) == FenceAction::kAvoid);
   assert(FenceResponse(true, true, true, false, true) == FenceAction::kAvoid);
   assert(FenceResponse(false, true, true, true, true) == FenceAction::kAvoid);
+  assert(SamePanel({1, 1, 1}, {1.05f, 1.1f, 1}));
+  assert(!SamePanel({1, 1, 1}, {1, 1, .5f}));
+  const VaultAttempt vault{{1, 1, 1}, 5};
+  assert(vault.FailedHere({1.4f, .65f, 1}, 4));
+  assert(!vault.FailedHere({1, 3, 1}, 4));
+  assert(!vault.FailedHere({1, 1, 1}, 5));
   // The front row has a fence. The back row is a longer, open detour.
   NavGrid* grid = nav_create("fence", 0, 0, 6, 6, 3);
   assert(grid);
@@ -218,6 +558,21 @@ static void CheckTraffic() {
   assert(TankExit(.2f, 1, [](float angle) { return angle < -3; }) < -3);
   assert(TankExit(-2.4f, 1, [](float) { return true; }) == -2.4f);
   assert(!TankExit(.2f, 1, [](float) { return false; }));
+
+  RoadReports roads;
+  const Vec end{0, 0, 40};
+  roads.Report({0, 0, 25}, 1);
+  roads.Report({1, 0, 12}, 2);
+  roads.Report({0, 6, 6}, 3);  // overpass
+  roads.Report({0, 0, -4}, 4);
+  const auto* block = roads.Ahead({}, end, tank.width, 5);
+  assert(block && block->z == 12);
+  assert(!roads.Ahead({}, {20, 0, 20}, car.width, 5));
+  assert(!roads.Ahead({}, {0, 0, 10}, car.width, 5));
+  assert(!roads.Ahead({}, end, tank.width, 21));
+  assert(BypassTurn(1, 12, [](float turn) { return turn < 0; }) == -.4f);
+  assert(BypassTurn(-1, 3, [](float) { return true; }) < -.9f);
+  assert(!BypassTurn(1, 12, [](float) { return false; }));
 }
 
 static void CheckDetour() {
@@ -323,6 +678,16 @@ static void CheckRoomEscape() {
 }
 
 static void CheckWallEscape() {
+  // A long continuation stalled at the wall. Reject both search spacings
+  // through that contact, but leave the side exit and the return leg open.
+  const Vec blocked{4, 0, 0};
+  assert(RepeatsBlockedStep({}, blocked, {}, {.25f, 0, 0}));
+  assert(RepeatsBlockedStep({}, blocked, {}, {.7f, 0, 0}));
+  assert(!RepeatsBlockedStep({}, blocked, {}, {0, 0, .7f}));
+  assert(!RepeatsBlockedStep({}, blocked, {1, 0, 0}, {}));
+  assert(!RepeatsBlockedStep({}, blocked, {0, 3, 0}, {1, 3, 0}));
+  assert(!RepeatsBlockedStep({}, blocked, {0, 0, .7f}, {1, 0, .7f}));
+
   // The only end of this wall is beyond the local flood. A return wall
   // forces the soldier west first, away from the objective to the east.
   float opening = 18;
@@ -387,6 +752,34 @@ static void CheckLongWall() {
   const auto normal = [](Vec) { return 1.f; };
   const auto along = [](Vec p) { return p.z; };
   Detour route;
+  // The best-scoring cell is right beside the soldier. Release a lower
+  // scoring stride only if its endpoint is outside the previous loop.
+  route.Begin({}, {3, 0, 0});
+  for (int i = 0; i < 7; ++i)
+    route.Advance(floor, reached, [](Vec p) { return -p.z; }, normal);
+  FootTrail loop;
+  loop.until = 12;
+  loop.points.push_back({0, 0, 3});
+  assert(!route.TakeProgress(&loop));
+  loop.points.front() = {};
+  assert(route.TakeProgress(&loop) && !route.connected && route.path.back().z == 3);
+
+  // A busy search can release a checked stretch, but not report it as
+  // a completed escape. Continue from the walked end, not the old origin.
+  for (bool wall : {false, true}) {
+    route.Begin({}, {3, 0, 0});
+    if (wall) route.wall.emplace().face = {{1, 1, 0}, {-1, 0, 0}};
+    assert(!route.TakeProgress());
+    for (int i = 0; i < 16 && !route.open.empty(); ++i) {
+      route.Advance(floor, reached, along, normal);
+      if (route.TakeProgress()) break;
+    }
+    assert(!route.connected && route.open.empty() && !route.path.empty());
+    const Vec end = route.path.back();
+    assert(end.x == 0 && end.z >= 3 && end.z < 6);
+    assert(route.Extend(end) && route.origin.z == end.z && route.DoublesBack(end, {}));
+    if (wall) assert(route.wall && !route.wall->turns && route.wall->face.hit.x == 1);
+  }
   route.Begin({}, {3, 0, 0});
   while (!route.open.empty()) route.Advance(floor, reached, along, normal);
   assert(!route.connected && !route.path.empty());
@@ -410,6 +803,14 @@ static void CheckLongWall() {
 }
 
 int main(int argc, char** argv) {
+  CheckLeadership();
+  CheckFlagOrders();
+  CheckConquestPush();
+  CheckObjectiveDuties();
+  CheckWalkingRoutes();
+  CheckShortLedges();
+  CheckRoofExit();
+  CheckStalledTravel();
   CheckFenceRoute();
   CheckBlockedSpawn();
   CheckCrossingWaypoints();

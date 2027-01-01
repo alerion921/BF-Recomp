@@ -38,8 +38,15 @@ int main() {
   lives.players[2] = {"Echo", 1, false, true};
   lives.players[3] = {"Bravo", 4, false, true};
   CHECK(lives.Dead("Profile", 2, true));
+  lives.players[0] = {"Host", 2, true, false};
+  CHECK(lives.Find("[FOX] Host", 2) == &lives.players[0]);
+  CHECK(!lives.Find("Host", 1));
   CHECK(!lives.Dead("Echo", 2));
   CHECK(lives.Dead("[FOX] Echo", 1));
+  CHECK(ScorePlayerName("  [FOX] Echo ") == "Echo");
+  CHECK(ScorePlayerName("[FOX]Echo") == "Echo");
+  CHECK(ScorePlayerName("[FOX]  ").empty());
+  CHECK(ScorePlayerName("Player One") == "Player One");
   CHECK(lives.Dead("Bravo", 4));
   CHECK(!lives.Dead("Missing", 1));
   lives.players[2].dead = false;

@@ -15,6 +15,7 @@
 #include "bfbc2_level_movie.h"
 #include "bfbc2_keybinds.h"
 #include "bfbc2_menu_stage.h"
+#include "bfbc2_pc_pages.h"
 #include "bfbc2_start_menu.h"
 #include "bfbc2_ui_bridge.h"
 
@@ -28,6 +29,7 @@ struct PageView::Canvas : look::Ink {
   Stage s;
   float mx, my;
   int wheel = 0;
+  bool browsing = false;
   std::vector<Hit>* hits;
 
   Canvas(const Stage& stage, float x, float y, std::vector<Hit>* out) : Ink(look::InkOf(stage)), s(stage), mx(x), my(y), hits(out) {}
@@ -132,6 +134,7 @@ void PageView::Update(bool covered) {
   UiBridge& bridge = GetUiBridge();
   Take(page_, {&bridge.page_sheet});
   Take(dialog_, {&bridge.dialog_sheet});
+  if (!bridge.quick_board || !bridge.score_mouse || !page_up()) score_player_.clear();
   quiet_ = covered && !dialog_.lines.empty() && Field(dialog_.lines.front(), 3) == "1" && Field(dialog_.lines.front(), 2).starts_with("TCR_");
   const double now = ImGui::GetTime();
   if (const uint32_t updates = bridge.updates.load(); updates != updates_) {
@@ -226,7 +229,7 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
   for (int i = scroll.first; i < std::min(count, scroll.first + room); ++i, y += height) {
     const Row& row = list.rows[size_t(i)];
     const bool off = Has(row.flags, 'd'), heading = Has(row.flags, 'h'), here = Has(row.flags, 's') && !heading;
-    const bool takes = !off && !heading && !Has(row.flags, 'x');
+    const bool takes = !off && !heading && !Has(row.flags, 'x') && (!c.browsing || !row.player.empty());
     const bool over = takes && c.Over(x, y, w, height - 2);
     const float ty = y + (height - 2 - 18) * 0.5f - 2;
     if (heading) {
@@ -244,7 +247,15 @@ void PageView::DrawList(const Canvas& c, const List& list, float x, float w, flo
                         : Has(row.flags, 'm') && !(here && list.focus)   ? c.note
                         : Has(row.flags, 'q') && !(here && list.focus) ? s.Color(150, 214, 120)
                                                                        : look::On(s, here, list.focus, off);
-    if (takes) c.Take(x, y, w, height - 2, MakeAction(UiAction::kRow, uint32_t(list.id), uint32_t(row.index)));
+    if (c.browsing) {
+      if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        score_player_ = row.player;
+        score_add_failed_ = false;
+      }
+      if (!row.player.empty() && row.player == score_player_) s.Box(x, y, 4, height - 2, c.orange);
+    } else if (takes) {
+      c.Take(x, y, w, height - 2, MakeAction(UiAction::kRow, uint32_t(list.id), uint32_t(row.index)));
+    }
     if (Has(row.flags, 'v')) {
       // A value with its arrows on the right half.
       const float vx = x + w * 0.5f, vw = w * 0.5f - 8;
@@ -698,6 +709,7 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   const bool quick = bridge.quick_board.load() && !dialog_up();
   const bool browsing = quick && bridge.score_mouse.load();
   if (browsing) {
+    c.browsing = true;
     c.mx = bridge.mouse_x.load();
     c.my = bridge.mouse_y.load();
     c.wheel = std::clamp(bridge.score_wheel.exchange(0), -12, 12);
@@ -742,6 +754,8 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
       row.flags = Field(line, 2);
       if (line.size() > 3) row.cells.assign(line.begin() + 3, line.end());
       lists.back().rows.push_back(std::move(row));
+    } else if (kind == "player" && browsing && !lists.empty() && !lists.back().rows.empty()) {
+      lists.back().rows.back().player = Field(line, 1);
     } else if (kind == "panel") {
       panels.push_back({Field(line, 1), std::max(0.1f, Real(Field(line, 2), 1)), {}});
     } else if (kind == "head" || kind == "text" || kind == "pair" || kind == "bar" || kind == "note" || kind == "image" || kind == "button" || kind == "choice") {
@@ -752,7 +766,8 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   }
 
   const bool host = social && GetUiBridge().is_host.load(std::memory_order_relaxed);
-  look::Title(s, FieldText(Field(*title, 1)), FieldText(Field(*title, 2)), social && !half ? right - (host ? 444 : 254) : right);
+  look::Title(s, FieldText(Field(*title, 1)), FieldText(Field(*title, 2)),
+              browsing ? right - 470 : social && !half ? right - (host ? 444 : 254) : right);
   if (tickets) {
     const auto colors = icons::Colors();
     // Match the deployment map's 248-unit square on the 1280 x 720 stage.
@@ -972,7 +987,30 @@ void PageView::DrawSheet(ImGuiIO& io, MenuBackdrop& backdrop, const Doc& doc, bo
   std::vector<look::Prompt> shown;
   if (quick) {
     shown.push_back({"RMB", browsing ? "RETURN TO AIM" : "FREE MOUSE"});
-    if (browsing) shown.push_back({"WHEEL", "SCROLL TEAM"});
+    if (browsing) {
+      shown.push_back({"WHEEL", "SCROLL TEAM"});
+      shown.push_back({"LMB", "SELECT PLAYER"});
+      if (!score_player_.empty() && std::ranges::none_of(lists, [&](const List& l) {
+            return std::ranges::find(l.rows, score_player_, &Row::player) != l.rows.end();
+          })) score_player_.clear();
+      if (!score_player_.empty()) {
+        constexpr float w = 202, y = 65, h = 40;
+        const float x = right - w;
+        auto state = pc_.MatchFriend(score_player_);
+        const bool over = state == PcPages::FriendState::kAvailable && c.Over(x, y, w, h);
+        if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+          score_add_failed_ = !pc_.AddMatchFriend(score_player_);
+          state = pc_.MatchFriend(score_player_);
+        }
+        const bool enabled = state == PcPages::FriendState::kAvailable;
+        const char* label = state == PcPages::FriendState::kSelf ? "You" : enabled ? "Add as friend" : "On friends list";
+        c.Fit(x - 250, y + 9, 236, score_player_, 18, c.white, 'r');
+        look::Plate(s, x, y, w, h, over && enabled, true, over && enabled);
+        look::Words(s, x, y, w, h, label, look::On(s, over && enabled, true, !enabled), 'c');
+        about = score_player_;
+        hint = score_add_failed_ ? "Could not add this player. Check your friends list." : "Friends are saved on this PC only.";
+      }
+    }
   }
   for (const Line* prompt : prompts) shown.push_back({KeyOf(uint32_t(Int(Field(*prompt, 1)))), Upper(FieldText(Field(*prompt, 2)))});
   std::vector<ImVec4> areas;

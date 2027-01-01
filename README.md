@@ -55,6 +55,16 @@ This unofficial project uses ReXGlue to recompile the game on your PC from your 
 
 **Default controls:** `F1` opens options, `Esc` pauses or goes back, `Enter` confirms, `Tab` shows the scoreboard and `M` opens the map. Change **Menu shortcuts** independently of infantry and vehicle bindings under **Controls**.
 
+**Add a friend:** Hold the scoreboard key, right-click to free the mouse, click a player, then choose **Add as friend**. This saves the name on your PC without sending a friend request.
+
+**Squads with bots:** In hosted two-team matches, the first human in a squad takes the lead. Later arrivals don't replace them. If the leader leaves, the longest-serving remaining human takes over. Everyone can spot, but only the leader can issue objective orders.
+
+**Conquest orders:** Aim at a flag and press **Communicate / spot** (`Q` by default). Your squad's bots attack a neutral or enemy flag until it's fully captured, then move on to the next available flag. Mark a friendly flag to defend it for 45 seconds. A new mark replaces the previous order.
+
+**Hosted Conquest:** Without a player order, two teammates can finish an uncontested neutral flag and three can take an enemy flag. Later arrivals push the next open flag. Nearby infantry and a ground vehicle respond to lost flags when available. Drivers keep their vehicles during the push, and bots favor team spawns near the fight without spawning right beside enemies when a safer option is available.
+
+**Hosted bot roles:** In Conquest, Rush and Squad Rush, bots not needed on the flag or bomb rotate between hunting nearby opponents, patrolling approaches and watching from cover. Rush attackers send a small group to plant, and defenders prioritize a designated defuser when a charge is live. In four-team Squad Deathmatch, bots hunt opponents instead of following leftover map objectives.
+
 ## Features
 
 | Play and host | What you can do |
