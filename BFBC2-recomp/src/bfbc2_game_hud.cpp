@@ -213,6 +213,7 @@ void InVehicle(Apt& apt, uint32_t game, uint32_t root, uint32_t maps, Hud::Vehic
 // The tip on the screen after a death. The game draws lots anew each time that extern.gameTip is read (sub_82D6B338, and
 // it loads the list for it), so it is read once for each death, as its own movie does.
 bool g_tip_read = false;
+uint8_t g_tip_number = 0;
 std::string g_tip[2];
 
 // extern.killScreenInfo[0]: 0 the name, 1 the rank's number, 2 its name, 3 its picture, 4 the weapon, 6 and 7 the
@@ -222,10 +223,14 @@ void Killer(Apt& apt, uint32_t game, Hud::Killer& to) {
   const uint32_t info = apt.At(apt.Member(game, "killScreenInfo"), 0);
   if (!g_tip_read) {
     g_tip_read = true;
+    if (++g_tip_number == 0) ++g_tip_number;
     const uint32_t tip = apt.Member(game, "gameTip");
     g_tip[0] = Text(apt, tip, 1);
     g_tip[1] = Text(apt, tip, 0);
   }
+  to.tip_number = g_tip_number;
+  const double attack = apt.Number(game, "isAttacker", -1);
+  to.tip_attacker = attack == 1 ? 1 : attack == 0 ? 0 : -1;
   Copy(to.tip[0], sizeof(to.tip[0]), g_tip[0]);
   Copy(to.tip[1], sizeof(to.tip[1]), g_tip[1]);
   to.suicide = apt.Number(apt.At(info, 11), 0) != 0;
@@ -794,14 +799,16 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   const bool on = bridge.hud_on.load();
   g_bridge = &bridge;
   // What the marks that conquest and rush share stand for (bfbc2_icons.cpp).
+  const uint32_t game = level ? pages::Extern(apt) : 0;
+  std::string mode_id;
   if (level) {
-    const uint32_t match = pages::Extern(apt);
-    bridge.campaign = True(apt, match, "singleplayer");
-    const std::string mode = apt.String(apt.Member(match, "gameModeID"));
-    bridge.conquest = !bridge.campaign && mode == "conquest";
-    bridge.rush = !bridge.campaign && (mode == "goldrush" || mode == "squadrush");
+    bridge.campaign = True(apt, game, "singleplayer");
+    mode_id = apt.String(apt.Member(game, "gameModeID"));
+    if (mode_id == "undefined" || mode_id == "null") mode_id.clear();
+    bridge.conquest = !bridge.campaign && mode_id == "conquest";
+    bridge.rush = !bridge.campaign && (mode_id == "goldrush" || mode_id == "squadrush");
   }
-  PollExtra(apt, bridge, root, level ? pages::Extern(apt) : 0, level, on);
+  PollExtra(apt, bridge, root, game, level, on);
   Layer layer = level && (on || hidden) ? LayerOf(apt, root) : Layer::kOther;
   const bool hardcore = layer == Layer::kHardcore, victory = layer == Layer::kVictory;
   if (hardcore) layer = Layer::kPlaying;
@@ -820,6 +827,8 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   }
   if (!level) {
     end_pending = false;
+    g_tip_read = false;
+    g_tip_number = 0;
     while (bridge.tactical_lock.test_and_set(std::memory_order_acquire)) {}
     bridge.tactical = {};
     bridge.tactical_lock.clear(std::memory_order_release);
@@ -833,8 +842,7 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   }
   const uint32_t shared = apt.Member(root, "mcS"), mode = apt.Member(root, "mcG");
   const uint32_t ammo = apt.Member(shared, "ammoBar"), grenades = apt.Member(shared, "grenades"), squad = apt.Member(shared, "squad");
-  const uint32_t game = pages::Extern(apt);
-  const bool alone = True(apt, game, "singleplayer");
+  const bool alone = bridge.campaign;
   const bool conquest = bridge.conquest;
   for (const uint32_t clip : {ammo, grenades, apt.Member(shared, "damage"), apt.Member(shared, "vehDamage")}) apt.Hide(clip, on);
   const uint32_t feed = apt.Member(shared, "deatServerMessage"), own = apt.Member(shared, "deathLocalMessage");
@@ -865,10 +873,14 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   if (alone) {
     for (const uint32_t clip : {updated, finished, missions, death, apt.Member(mode, "mapInfo1")}) apt.Hide(clip, on);
   }
-  const bool killed = layer == Layer::kKilled && !alone && apt.String(apt.Member(game, "gameModeID")) != "onslaught";
+  // Converted maps can have a gameModeID without a mapInfo row. During
+  // play (not loading), the second mapInfo field is also a mode ID.
+  const uint32_t map_info = apt.At(apt.Member(game, "mapInfo"), 0);
+  if (layer == Layer::kKilled && mode_id.empty() && apt.Defined(map_info)) mode_id = Text(apt, map_info, 1);
+  const bool killed = layer == Layer::kKilled && !alone && mode_id != "onslaught";
   if (killed) apt.Hide(apt.ChildWith(shared, "killedGametipHeader"), on);  // the clip with all of that screen has no name
   // Onslaught has conquest's map frame, under its round's time.
-  if (conquest || apt.String(apt.Member(game, "gameModeID")) == "onslaught") {
+  if (conquest || mode_id == "onslaught") {
     for (const char* name : {"mapInfo1", "mapInfo1_NAM", "mapInfo1_NAM_HC"}) apt.Hide(apt.Member(mode, name), on);
     apt.Hide(apt.Member(mode, "mmFrame"), map_on);
   }
@@ -923,10 +935,8 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
   }
 
   Hud now{};
-  if (const uint32_t info = apt.At(apt.Member(game, "mapInfo"), 0); apt.Defined(info)) {
-    Copy(now.map_name, sizeof(now.map_name), Text(apt, info, 0));
-    Copy(now.mode_id, sizeof(now.mode_id), apt.String(apt.Member(game, "gameModeID")));
-  }
+  Copy(now.mode_id, sizeof(now.mode_id), mode_id);
+  if (apt.Defined(map_info)) Copy(now.map_name, sizeof(now.map_name), Text(apt, map_info, 0));
   now.killed = layer == Layer::kKilled;
   now.hardcore = hardcore;
   now.item_kit = -1;
@@ -1019,7 +1029,7 @@ void Poll(Apt& apt, UiBridge& bridge, uint32_t root, bool level) {
       now.order_fade = std::clamp(std::min(float(frame) / 30, float(224 - frame) / 30), 0.f, 1.f);
     }
   }
-  if (apt.Defined(timer) && !alone && apt.String(apt.Member(game, "gameModeID")) == "onslaught") {
+  if (apt.Defined(timer) && !alone && mode_id == "onslaught") {
     const uint32_t field = apt.Path(timer, {"timer", "timer", "field"});
     Copy(now.timer, sizeof(now.timer), apt.Caption(field));
     Copy(now.best, sizeof(now.best), apt.Caption(apt.Member(timer, "best")));

@@ -10,6 +10,7 @@
 
 #include <rex/logging/log_category.h>
 
+#include "bfbc2_game_tips.h"
 #include "bfbc2_game_ui.h"
 #include "bfbc2_host_kits.h"
 #include "bfbc2_kits.h"
@@ -865,12 +866,8 @@ struct Builder {
   std::string Mode() {
     std::string mode = Text(apt, apt.At(Game("mapInfo"), 0), 1);
     if (place.level_page == "loading") mode = apt.String(Game("gameModeID"));  // there it is the map's description
-    return mode == "squadrush"   ? "@MP_LOADING_GAME_MODE_SQGR"
-           : mode == "goldrush"  ? "@MP_LOADING_GAME_MODE_GR"
-           : mode == "tdm"       ? "@MP_LOADING_GAME_MODE_TDM"
-           : mode == "conquest"  ? "@MP_LOADING_GAME_MODE_CQ"
-           : mode == "onslaught" ? "@MAINMENU_COOP"
-                                 : "@MAINMENU_MP";
+    const auto title = game_tips::Keys(mode).title;
+    return title.empty() ? "@MAINMENU_MP" : Key(title);
   }
 
   void Members(int id, uint32_t squad, std::string_view title, int selected, bool focus) {
@@ -1811,20 +1808,20 @@ void TeamKeys(Apt& apt, bool loading, std::string& team, std::string& objective)
   if (mode == "goldrush" || mode == "squadrush") {
     const bool attack = apt.Number(apt.Member(game, loading ? "loadIsAttacker" : "isAttacker"), 0) == 1;
     team = attack ? "MP_LOADING_TEAM_GR_1" : "MP_LOADING_TEAM_GR_2";
-    objective = attack ? "MP_LOADING_OBJECTIVE_GR_1" : "MP_LOADING_OBJECTIVE_GR_2";
+    objective = game_tips::Objective(mode, attack);
   } else if (mode == "tdm") {
     const double number = loading ? apt.Number(apt.At(faction, 2), 1) : apt.Number(apt.At(apt.Member(game, "myTeam"), 0), 1);
     team = "MP_LOADING_TEAM_TDM_" + Whole(number - 1);
-    objective = "MP_LOADING_OBJECTIVE_TDM";
+    objective = game_tips::Objective(mode, -1);
   } else if (mode == "onslaught") {
     team = "MP_LOADING_OBJECTIVE_HEADER";
-    objective = "MP_LOADING_OBJECTIVE_COOP";
+    objective = game_tips::Objective(mode, -1);
   } else {
     const int side = int(apt.Number(apt.At(faction, 0), 1));
     const bool vietnam = apt.String(apt.Member(game, "mod")) == "VIETNAM";
     team = side == 2 ? vietnam ? "MP_LOADING_TEAM_NAM_CQ_2" : "MP_LOADING_TEAM_CQ_2"
            : side == 3 ? "MP_LOADING_TEAM_CQ_3" : "MP_LOADING_TEAM_CQ_1";
-    objective = "MP_LOADING_OBJECTIVE_CQ";
+    objective = game_tips::Objective("conquest", -1);
   }
 }
 

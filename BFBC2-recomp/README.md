@@ -155,6 +155,12 @@ default) or click it. During play, Pause / menu (default Escape) opens the
 menu on foot or in a vehicle. On the deploy and kit screens, Change focus /
 match menu (default Tab) opens it and Back (default Escape) goes back.
 
+The multiplayer death screen keeps the game's own tips. If a custom map
+provides no tip or shows a placeholder, the PC HUD rotates through available
+objective, mode and squad advice from the installed game. Rush and Squad Rush
+use the player's attacking or defending role for objective tips. If the mode
+or role is unknown, the HUD skips advice that depends on it.
+
 The native gameplay input hooks cover the base game, Update 3 and Title
 Update 6. The PC menu bridge targets Title Update 6.
 
