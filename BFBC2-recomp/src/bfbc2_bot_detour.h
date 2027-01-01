@@ -59,6 +59,17 @@ inline bool NearLeg(Vec p, Vec from, Vec to, float radius) {
   return std::abs(p.y - (from.y + t * (to.y - from.y))) <= 1.2f && sx * sx + sz * sz < radius * radius;
 }
 
+// A measured route can still snag a shoulder. Remember the first stride
+// that failed, not the distant waypoint, and allow retreat or a side step.
+inline bool RepeatsBlockedStep(Vec at, Vec blocked, Vec from, Vec to) {
+  const float dx = blocked.x - at.x, dz = blocked.z - at.z;
+  if ((to.x - from.x) * dx + (to.z - from.z) * dz <= 0) return false;
+  const float length = std::hypot(dx, dz);
+  if (length < .1f) return false;
+  const Vec stride{at.x + .45f * dx / length, at.y, at.z + .45f * dz / length};
+  return NearLeg(stride, from, to, .22f);
+}
+
 // Unlike a waypoint timer, this survives replanning and local detours.
 // Two excursions and returns distinguish pacing from a single U-turn.
 struct FootTrail {

@@ -2,12 +2,64 @@
 // a surveyed BF2_SHARQI_PENINSULA .nav to exercise real pool geometry.
 #include "../src/bfbc2_bot_ladders.h"
 #include "../src/bfbc2_bot_detour.h"
+#include "../src/bfbc2_bot_objectives.h"
 #include "../src/bfbc2_bot_traffic.h"
 #include "../src/bfbc2_capacity.h"
 #include <cassert>
 #include <cstdio>
 
 using namespace bfbc2::bot_navigation;
+
+static void CheckLeadership() {
+  SquadGroup bots;
+  bots.Add({11, 1, false, true, true, 0}, {}, 0);
+  assert(!bots.Elect({}) && bots.leader == 11);
+  SquadGroup first;
+  first.Add({11, 1, false, true, true, 0}, bots, 1);
+  first.Add({22, 1, true, false, false, 1}, bots, 1);
+  assert(first.Elect(bots) && first.leader == 22 && first.locked);
+  SquadGroup joined;
+  joined.Add({33, 1, true, true, false, 2}, first, 2);
+  joined.Add({22, 1, true, false, false, 1}, first, 2);
+  joined.Add({11, 1, false, false, false, 0}, first, 2);
+  assert(joined.Elect(first) && joined.leader == 22 && joined.locked);
+  SquadGroup left;
+  left.Add({11, 1, false, true, false, 0}, joined, 3);
+  left.Add({33, 1, true, false, false, 2}, joined, 3);
+  assert(left.Elect(joined) && left.leader == 33 && left.locked);
+  SquadGroup reused;
+  reused.Add({44, 1, true, false, false, 4}, left, 4);
+  assert(reused.Elect(left) && reused.leader == 44 && !reused.locked);
+}
+
+static void CheckFlagOrders() {
+  const Vec flag{0, 0, 8};
+  std::vector<Goal> goals{Goal::Flag(10, flag, 2, true), Goal::Flag(20, {50, 0, 0}, 0, false)};
+  // A spot is an order only for the leader, including when aiming at the icon.
+  assert(!PingTarget(goals, {}, 0, .2f, false));
+  assert(PingTarget(goals, {}, 0, .2f, true) == &goals[0]);
+  assert(PingTarget(goals, {}, -1.57f, 0, true) == &goals[1]);
+  assert(!PingTarget(goals, {}, .5f, 0, true));
+  const SquadOrder attack{SquadOrder::kCapture, 1, 10, 1, 45};
+  const SquadOrder follow{SquadOrder::kFollow, 2, 10, 1, 65};
+  assert(attack.Active(goals, 1));
+  // Neutralization switches the raising team before the flag is theirs.
+  goals[0] = Goal::Flag(10, flag, 1, false);
+  assert(attack.Active(goals, 60) && follow.Active(goals, 60));
+  goals[0] = Goal::Flag(10, flag, 1, true);
+  assert(!attack.Active(goals, 61) && !follow.Active(goals, 61));
+  const SquadOrder defend{SquadOrder::kDefend, 1, 10, 1, 70};
+  assert(defend.Active(goals, 61) && !defend.Active(goals, 70));
+  goals[1] = Goal::Flag(20, {50, 0, 0}, 1, true);
+  assert(!CaptureAvailable(goals, 1) && CaptureAvailable(goals, 2));
+  goals = {{Goal::kArm, 30, flag}};
+  assert(!attack.Active(goals, 1) && !CaptureAvailable(goals, 1));
+  assert(!PingTarget(goals, {}, 0, 0, false) && PingTarget(goals, {}, 0, 0, true));
+  const SquadOrder station{SquadOrder::kStation, 1, 30, 1, 45};
+  assert(station.Active(goals, 44) && !station.Active(goals, 45));
+  goals = {{Goal::kDisarm, 40, flag}};
+  assert(!station.Active(goals, 1) && !CaptureAvailable(goals, 2));
+}
 
 static void CheckFenceRoute() {
   assert(FenceResponse(true, true, false, true, false) == FenceAction::kMelee);
@@ -323,6 +375,16 @@ static void CheckRoomEscape() {
 }
 
 static void CheckWallEscape() {
+  // A long continuation stalled at the wall. Reject both search spacings
+  // through that contact, but leave the side exit and the return leg open.
+  const Vec blocked{4, 0, 0};
+  assert(RepeatsBlockedStep({}, blocked, {}, {.25f, 0, 0}));
+  assert(RepeatsBlockedStep({}, blocked, {}, {.7f, 0, 0}));
+  assert(!RepeatsBlockedStep({}, blocked, {}, {0, 0, .7f}));
+  assert(!RepeatsBlockedStep({}, blocked, {1, 0, 0}, {}));
+  assert(!RepeatsBlockedStep({}, blocked, {0, 3, 0}, {1, 3, 0}));
+  assert(!RepeatsBlockedStep({}, blocked, {0, 0, .7f}, {1, 0, .7f}));
+
   // The only end of this wall is beyond the local flood. A return wall
   // forces the soldier west first, away from the objective to the east.
   float opening = 18;
@@ -410,6 +472,8 @@ static void CheckLongWall() {
 }
 
 int main(int argc, char** argv) {
+  CheckLeadership();
+  CheckFlagOrders();
   CheckFenceRoute();
   CheckBlockedSpawn();
   CheckCrossingWaypoints();

@@ -58,6 +58,7 @@
 #include "bfbc2_settings_access.h"
 #include "bfbc2_bot_detour.h"
 #include "bfbc2_bot_ladders.h"
+#include "bfbc2_bot_objectives.h"
 #include "bfbc2_bot_traffic.h"
 #include "bfbc2_host.h"
 #include "bfbc2_progression.h"
@@ -135,6 +136,11 @@ using bfbc2::bot_navigation::Ladder;
 using bfbc2::bot_navigation::Crossing;
 using bfbc2::bot_navigation::FenceAction;
 using bfbc2::bot_navigation::WallFace;
+using bfbc2::bot_navigation::Goal;
+using bfbc2::bot_navigation::SquadGroup;
+using bfbc2::bot_navigation::SquadOrder;
+using bfbc2::bot_navigation::CaptureAvailable;
+using bfbc2::bot_navigation::PingTarget;
 float Flat(const Vec& a, const Vec& b) { return std::hypot(a.x - b.x, a.z - b.z); }
 float Far(const Vec& a, const Vec& b) { return std::hypot(Flat(a, b), a.y - b.y); }
 float Heading(const Vec& from, const Vec& to) { return std::atan2(to.x - from.x, to.z - from.z); }
@@ -216,18 +222,12 @@ struct Someone {
   uint32_t body = 0;                             // his soldier, dead or alive
   uint32_t vehicle = 0;
   int team = 0, seat = 0;
-  bool ours = false, person = false;
+  bool ours = false, person = false, order_down = false;
+  uint32_t squad = ~0u;
+  double joined_squad = 0;
   float health = 0;
   Vec at, motion;  // metres per second, sampled once for the whole team
   double revive_until = 0;
-};
-struct Goal {
-  enum Kind { kFlag, kArm, kDisarm } kind = kFlag;
-  uint32_t entity = 0;
-  Vec at;
-  int owner = 0;
-  int interaction_team = 0;
-  float hold = 0;
 };
 struct Ride {
   enum Kind { kOther, kCar, kTank, kBoat, kHeli, kGun, kRocketGun, kPlane } kind = kOther;
@@ -243,16 +243,12 @@ struct Ride {
 };
 constexpr uint32_t kSquad = 0x34, kSquadFlags = 0xAC8, kNoSquad = 24;
 bool Leader(uint32_t p) { return (Byte(p + kSquadFlags) & 0x80) != 0; }
-struct SquadOrder {
-  uint32_t leader = 0, goal = 0;
-  double until = 0;
-  bool held = false;
-};
 struct Match {
   bool protect_team = true;
   bool destruction = true;
   double sample_at = 0;
   std::array<SquadOrder, kNoSquad> orders{};
+  std::array<SquadGroup, kNoSquad> squads{};
   double squads_at = 0;
   int rush_logs = 0;
   std::unordered_map<uint32_t, double> live_since;  // each charge that can be defused
@@ -313,6 +309,7 @@ struct Bot {
   Vec goal, from, leg;
   bool has_goal = false, asked = false;
   uint32_t goal_entity = 0, ordered = 0, excluded = kNoSquad;
+  bool flag_ping = false;
   int squad_team = 0;
   Goal::Kind goal_kind = Goal::kFlag;
   float hold = 0;
@@ -342,12 +339,11 @@ struct Bot {
     float closest = 0;
     bool active = false, reposition = false, escaping = false, tried_stand = false;
   } recovery;
-  struct DeadEnd { Vec at, blocked; double until = 0; };
+  struct DeadEnd { Vec at, blocked; double until = 0; bool stalled = false; };
   std::array<DeadEnd, 4> dead_ends{};
   size_t next_dead_end = 0;
   double retry_exit = 0;
   float flag_distance = 0;
-  double guard_until = 0;
   float progress_left = 0, leg_left = 0;
   double progress_at = 0;
   struct FenceAttempt {
@@ -1784,7 +1780,24 @@ bool Threatened(const Goal& goal, int team) {
   return std::ranges::any_of(g_match.all, [&](const Someone& one) { return one.soldier && one.team && one.team != team && Flat(one.at, goal.at) < 40; });
 }
 
-// A flag that its side has is no goal, unless somebody comes for it. 0: there is nothing to take.
+// A threatened friendly flag is a fallback, not a reason to stop a capture push.
+const Goal* CurrentGoal(const Bot& bot) {
+  if (!bot.goal_entity) return nullptr;
+  const auto it = std::ranges::find(g_match.goals, bot.goal_entity, &Goal::entity);
+  if (it == g_match.goals.end() || it->kind != bot.goal_kind) return nullptr;
+  if (it->kind == Goal::kFlag && it->owner == bot.team && !bot.flag_ping) {
+    if (CaptureAvailable(g_match.goals, bot.team)) return nullptr;
+    if (!bot.vehicle && !bot.ordered && !Threatened(*it, bot.team)) return nullptr;
+  }
+  return &*it;
+}
+
+bool NeedsObjective(const Bot& bot, const Goal* current) {
+  if (bot.goal_entity) return !current;
+  // Stop patrolling as soon as a flag opens, without cancelling a rescue or boarding.
+  return bot.errand == Bot::kNothing && bot.charge == Bot::kNoCharge && CaptureAvailable(g_match.goals, bot.team);
+}
+
 const Goal* ChooseGoal(const Bot& bot, const Vec& from) {
   // An armed station takes priority over a previous order to defend another.
   const Goal* urgent = nullptr;
@@ -1807,20 +1820,15 @@ const Goal* ChooseGoal(const Bot& bot, const Vec& from) {
   }
   const Goal* best = nullptr;
   float least = std::numeric_limits<float>::max();
+  const bool capture = CaptureAvailable(g_match.goals, bot.team);
   for (const Goal& goal : g_match.goals) {
+    if (goal.kind == Goal::kFlag && goal.owner == bot.team && (capture || !Threatened(goal, bot.team))) continue;
     float cost = Flat(from, goal.at) + Random(0, 90);
     // Not all of them to the same place
     for (const Bot& other : g_bots) {
       if (&other != &bot && other.state == Bot::kAlive && other.team == bot.team && other.goal_entity == goal.entity) cost += 25;
     }
-    if (goal.kind == Goal::kFlag) {
-      if (goal.owner == bot.team) {
-        if (!Threatened(goal, bot.team)) continue;
-        cost += g_match.carrier ? 350.f : 60.f;
-      }
-    } else if (goal.interaction_team == bot.team) {
-      cost -= 120;
-    }
+    if (goal.kind != Goal::kFlag && goal.interaction_team == bot.team) cost -= 120;
     if (cost < least) least = cost, best = &goal;
   }
   return best;
@@ -1833,7 +1841,7 @@ bool Spawn(Bot& bot) {
   uint32_t spawn = Word(begin + 4 * (g_random() % count));
   // Mostly the one next to where there is something to do.
   const bool live = std::ranges::any_of(g_match.goals, [&](const Goal& g) { return g.kind == Goal::kDisarm && g.interaction_team == bot.team; });
-  if (Chance(live ? 0.93f : 0.65f)) {
+  if (bot.flag_ping || Chance(live ? 0.93f : 0.65f)) {
     if (const Goal* goal = ChooseGoal(bot, Place(spawn))) {
       float least = std::numeric_limits<float>::max();
       for (uint32_t at = begin; at < end; at += 4) {
@@ -2118,7 +2126,8 @@ bool GoesByWater(const Ride& ride, const Vec& goal) {
 // Something to drive to a goal that is far, a seat next to one of its side, or a gun that stands there.
 bool FindRide(Bot& bot, float left) {
   const auto* bridge = bfbc2::GameUiBridge();
-  if (g_now < bot.no_ride || (bridge && bridge->hosting.infantry_only.load())) return false;
+  if (g_now < bot.no_ride || (bridge && bridge->hosting.infantry_only.load()) ||
+      (bot.flag_ping && !g_match.carrier)) return false;
   const Ride* best = nullptr;
   int seat = 0, drivers = 0, flying = 0, afloat = 0;
   float least = std::numeric_limits<float>::max();
@@ -2138,6 +2147,8 @@ bool FindRide(Bot& bot, float left) {
     const float far = Far(bot.at, ride.at);
     const bool gun = ride.kind == Ride::kGun || ride.kind == Ride::kRocketGun;
     const bool flies = Aircraft(ride), swims = ride.kind == Ride::kBoat;
+    if (bot.flag_ping && !swims) continue;
+    if (gun && bot.goal_entity && bot.goal_kind == Goal::kFlag && !bot.defends) continue;
     const float seek = gun ? 16.f : ride.team ? (flies ? 40.f : 24.f) : flies ? 80.f : left > 90.f ? 85.f : 60.f;
     if (far > seek || std::abs(bot.at.y - ride.at.y) > 12) continue;
     int free = -1;
@@ -2199,7 +2210,6 @@ void NewGoal(Bot& bot) {
     if (ride && ride->health > 0 && !ride->who[size_t(bot.errand_seat)] && g_now < bot.errand_until) return;
     EndErrand(bot);
   }
-  bot.guard_until = 0;
   bot.trail = {};
   bot.work_since = bot.retry_work = 0;
   bot.has_goal = false;
@@ -2429,7 +2439,10 @@ void BeginDetour(Bot& bot, bool reposition = false) {
       }
     }
   }
-  if (!r.reposition) bot.dead_ends[bot.next_dead_end++ % bot.dead_ends.size()] = {bot.at, bot.leg, g_now + 12};
+  if (!r.reposition) {
+    const bool stalled = bot.goal_entity && bot.goal_kind == Goal::kFlag && (r.retries || bot.stuck);
+    bot.dead_ends[bot.next_dead_end++ % bot.dead_ends.size()] = {bot.at, bot.leg, g_now + 12, stalled};
+  }
   bot.escape_until = bot.wall_until = bot.was_at = bot.progress_at = 0;
 }
 
@@ -2437,6 +2450,13 @@ void SearchExit(Bot& bot) {
   auto& route = bot.recovery.route;
   const bool escaping = bot.recovery.escaping;
   const bool outside = escaping && !bot.trail.Crosses(route.origin, route.origin);
+  const auto stalled = [&](Vec from, Vec to) {
+    if (!bot.goal_entity || bot.goal_kind != Goal::kFlag) return false;
+    return std::ranges::any_of(bot.dead_ends, [&](const Bot::DeadEnd& dead) {
+      return dead.stalled && g_now < dead.until &&
+             bfbc2::bot_navigation::RepeatsBlockedStep(dead.at, dead.blocked, from, to);
+    });
+  };
   const auto step = [&](const Vec& from, Vec& to) {
     // The only doorway is still usable from inside. Once clear, don't
     // let the search cut back through the room to a valid endpoint.
@@ -2447,7 +2467,7 @@ void SearchExit(Bot& bot) {
             Far(from, dead.at) < .75f) return false;
       }
     }
-    if (!FloorStep(from, to)) return false;
+    if (stalled(from, to) || !FloorStep(from, to)) return false;
     if (!route.wall || route.wall->Finished()) return true;
     const float length = Flat(from, to);
     if (length < .01f) return true;
@@ -2458,7 +2478,7 @@ void SearchExit(Bot& bot) {
                 {to.x + extra * (to.x - from.x), to.y + 1.15f, to.z + extra * (to.z - from.z)}, 0x18);
   };
   const auto returns = [&](Vec from, Vec to) {
-    return bfbc2::bot_navigation::NearLeg(route.origin, from, to, .8f) ||
+    return stalled(from, to) || bfbc2::bot_navigation::NearLeg(route.origin, from, to, .8f) ||
            route.DoublesBack(from, to) || (escaping && bot.trail.Crosses(from, to));
   };
   const auto connect = [&](const Vec& at) {
@@ -2917,8 +2937,11 @@ bool Walk(Bot& bot, float& heading, float& left) {
     bot.approach = -1;
     return false;
   }
+  // A connected flag approach can still lead back to the same wall.
+  const bool track_exit = bot.goal_entity && bot.goal_kind == Goal::kFlag
+      ? bot.recovery.route.open.empty() : !bot.recovery.route.connected;
   if ((bot.errand == Bot::kNothing || bot.errand == Bot::kBoard) && !bot.work_since &&
-      !bot.recovery.reposition && !bot.recovery.escaping && !bot.recovery.route.connected &&
+      !bot.recovery.reposition && !bot.recovery.escaping && track_exit &&
       !bot.fence.until && bot.charge == Bot::kNoCharge && std::abs(bot.fall) < 3 &&
       int(bot.on) != bot.ladder_exit && bot.trail.Record(bot.at, g_now)) {
     NewWay(bot);
@@ -4187,41 +4210,19 @@ void Fly(Bot& bot, const Ride& ride, Input& input) {
   if (!sinks || high > 3) input.level[kYaw] = -(Turn(want_heading - ride.heading) * 1.5f - bot.turn_rate * 0.3f);
 }
 
-// A waypoint is only an approach point. Ownership comes from the live flag.
-// Keep the objective through a crossing, the capture and a short defense.
-bool KeepCapture(Bot& bot) {
-  if (!bot.goal_entity || bot.goal_kind != Goal::kFlag || !bot.has_goal ||
-      (bot.ordered && bot.ordered != bot.goal_entity)) return false;
-  const auto it = std::ranges::find(g_match.goals, bot.goal_entity, &Goal::entity);
-  if (it == g_match.goals.end()) return false;
-  const float left = Flat(bot.at, it->at);
-  const bool near_flag = left < 9 && std::abs(bot.at.y - it->at.y) < 6;
-  if (it->owner != bot.team) {
-    bot.defends = false;
-    bot.guard_until = 0;
-    if (near_flag || (left + 12 < bot.flag_distance && bot.goal_until > 0)) {
-      bot.flag_distance = left;
-      bot.goal_until = std::max(bot.goal_until, g_now + 24);
-    }
-    return near_flag;
+// Extend a capture while closing in or on the point, not merely because the
+// destination is still far away. CurrentGoal releases it on full ownership.
+bool KeepCapture(Bot& bot, const Goal* goal) {
+  if (!goal || goal->kind != Goal::kFlag || !bot.has_goal) return false;
+  const float left = Flat(bot.at, goal->at);
+  const bool near_flag = left < 9 && std::abs(bot.at.y - goal->at.y) < 6;
+  bot.defends = goal->owner == bot.team;
+  if (!bot.defends && (near_flag || (left + 12 < bot.flag_distance && bot.goal_until > 0))) {
+    bot.flag_distance = left;
+    bot.goal_until = std::max(bot.goal_until, g_now + 24);
   }
-  if (bot.vehicle) return false;
-  if (!bot.defends && near_flag) {
-    bot.defends = true;
-    bot.guard_until = g_now + (Threatened(*it, bot.team) ? Random(8, 14) : Random(2, 5));
-    bot.goal_until = bot.guard_until;
-  }
-  if (bot.defends && near_flag && Threatened(*it, bot.team))
-    bot.guard_until = std::max(bot.guard_until, g_now + 5);
-  if (bot.guard_until > g_now) {
-    bot.goal_until = std::max(bot.goal_until, bot.guard_until);
-    return true;
-  }
-  if (!bot.ordered && !Threatened(*it, bot.team))
-    bot.goal_until = std::min(bot.goal_until, g_now + 1);
   return near_flag;
 }
-
 
 void Sit(Bot& bot, const Someone& self) {
   Input input;
@@ -4307,6 +4308,13 @@ void Sit(Bot& bot, const Someone& self) {
     Push(bot, input);
     return;
   }
+  const bool parked_passenger = seat > 0 && (ride.kind == Ride::kCar || ride.kind == Ride::kTank) &&
+      ride.speed < 1 && g_now - bot.moved_at > 5;
+  if (can_leave && bot.flag_ping && (stands || parked_passenger)) {
+    GetOut(bot, "squad flag order");
+    Push(bot, input);
+    return;
+  }
   if (stands) {
     Shoot(bot, ride, seat, input);
     if (bot.target) bot.idle_since = g_now;
@@ -4316,16 +4324,9 @@ void Sit(Bot& bot, const Someone& self) {
     Push(bot, input);
     return;
   }
-  if (ride.kind == Ride::kBoat) KeepCapture(bot);
-  if (g_now >= bot.goal_until || (bot.goal_entity && std::ranges::none_of(g_match.goals, [&](const Goal& g) { return g.entity == bot.goal_entity; }))) NewGoal(bot);
-  // The flag that it drives to is its own by now and nobody is there: on to the next.
-  if (seat == 0 && !bot.ordered && bot.goal_kind == Goal::kFlag && !bot.target) {
-    const auto goal = std::ranges::find(g_match.goals, bot.goal_entity, &Goal::entity);
-    if (goal != g_match.goals.end() && goal->owner == bot.team && !bot.defends && Flat(ride.at, goal->at) < (ride.kind == Ride::kHeli ? 130 : 60) && g_now - bot.in_since > 15 &&
-        std::ranges::any_of(g_match.goals, [&](const Goal& g) { return g.owner != bot.team; })) {
-      bot.goal_until = std::min(bot.goal_until, g_now + 4);
-    }
-  }
+  const Goal* current = CurrentGoal(bot);
+  if (ride.kind == Ride::kBoat) KeepCapture(bot, current);
+  if (g_now >= bot.goal_until || NeedsObjective(bot, current)) NewGoal(bot);
   if (seat == 0 && (ride.kind == Ride::kCar || ride.kind == Ride::kTank)) {
     if (ride.kind == Ride::kTank) Shoot(bot, ride, seat, input);
     if (can_leave) Drive(bot, ride, input);
@@ -4657,23 +4658,20 @@ void Live(Bot& bot, const Someone& self) {
   if (visible) bot.enemy_at = enemy->at;
   const float enemy_far = enemy ? Far(bot.at, bot.enemy_at) : 1000;
 
-  const bool holding_flag = KeepCapture(bot);
-  // The goal that it had may be done.
-  const bool gone = bot.goal_entity && std::ranges::none_of(g_match.goals, [&](const Goal& g) {
-    return g.entity == bot.goal_entity && g.kind == bot.goal_kind &&
-           (g.kind != Goal::kFlag || g.owner != bot.team || bot.ordered || Threatened(g, bot.team) || bot.guard_until > g_now);
-  });
+  const Goal* current = CurrentGoal(bot);
+  const bool holding_flag = KeepCapture(bot, current);
+  const bool retarget = NeedsObjective(bot, current);
   const bool urgent = (!bot.goal_entity || bot.goal_kind != Goal::kDisarm) && !bot.work_since &&
       std::ranges::any_of(g_match.goals, [&](const Goal& g) {
         return g.kind == Goal::kDisarm && g.interaction_team == bot.team;
       });
-  if (gone || urgent || g_now >= bot.goal_until) {
+  if (retarget || urgent || g_now >= bot.goal_until) {
     // A detour is not a change of orders. A completed or newly armed
     // station, however, takes precedence even if the old goal was far away.
-    const bool en_route = bot.no_way < 4 &&
-        (bot.asked || bot.approach >= 0 || bot.on < bot.way.size() || Flat(bot.at, bot.goal) > 14);
+    const bool en_route = bot.no_way < 4 && (bot.asked || bot.approach >= 0 || bot.on < bot.way.size() ||
+        (bot.goal_kind != Goal::kFlag && Flat(bot.at, bot.goal) > 14));
     const bool finishing_detour = bot.recovery.active && bot.goal_until > 0 && bot.errand == Bot::kNothing;
-    if (!gone && !urgent && bot.has_goal && (finishing_detour || (bot.goal_entity && en_route)))
+    if (!retarget && !urgent && bot.has_goal && (finishing_detour || (bot.goal_entity && en_route)))
       bot.goal_until = g_now + (bot.goal_entity ? 18 : 1);
     else
       NewGoal(bot);
@@ -4717,13 +4715,16 @@ void Live(Bot& bot, const Someone& self) {
   }
   const bool rush_priority = bot.goal_entity && bot.goal_kind != Goal::kFlag &&
       (bot.goal_kind == Goal::kDisarm || (bot.work && left < 30));
+  const bool advancing = bot.goal_entity && bot.goal_kind == Goal::kFlag && !bot.defends;
+  const bool near_capture = holding_flag || (advancing && left < 48);
+  const bool directed = bot.goal_entity && bot.flag_ping;
   const bool medic = bot.second == Tool::kDefibrillator || bot.fifth == Tool::kDefibrillator;
-  const bool helps = (!holding_flag || medic) && !rush_priority &&
-      Help(bot, visible && enemy_far < (medic ? 16.f : 45.f), left, holding_flag);
+  const bool helps = (!near_capture || medic) && !rush_priority && !directed &&
+      Help(bot, visible && enemy_far < (medic ? 16.f : 45.f), left, near_capture);
   const bool reviving = bot.errand == Bot::kRevive;
   if (Word(bot.player + kVehicle)) return Push(bot, {});  // it sits now
   if (helps) walks = false;
-  if (!rush_priority && !reviving && !bot.recovery.active) Hunt(bot, holding_flag);
+  if (!rush_priority && !reviving && !bot.recovery.active) Hunt(bot, near_capture || directed);
   Input input;
   float want_yaw = bot.yaw, want_pitch = 0;
   bool fire = false;
@@ -4884,7 +4885,7 @@ void Live(Bot& bot, const Someone& self) {
     if (far > 28 && visible && g_now >= bot.grenade_until) input.Press(kZoom);
     // Not into him, and slower while it shoots far. To a live charge it goes on, whoever stands there.
     if (visible && far < (bot.work && !covers && bot.goal_kind == Goal::kDisarm ? 1.5f : 6.f)) walks = false;
-    if (!bot.recovery.active && !bot.work && bot.slow && visible && far > 30) walks = false;
+    if (!bot.recovery.active && !bot.work && !advancing && !bot.flag_ping && bot.slow && visible && far > 30) walks = false;
   } else if (!working && walks) {
     want_yaw = -heading;
   }
@@ -5174,6 +5175,7 @@ bool See(uint32_t players) {
   if (other_level) {
     ForgetWalking();
     m.orders = {};
+    m.squads = {};
     m.squads_at = 0;
     m.rush_logs = m.carrier_logs = 0;
     m.live_since.clear();
@@ -5204,6 +5206,8 @@ bool See(uint32_t players) {
       one.team = int(Word(one.player + kTeam));
       one.ours = Ours(one.player);
       one.person = !one.ours && !Byte(one.player + kIsComputer);
+      one.squad = Word(one.player + kSquad);
+      one.joined_squad = g_now;
       one.body = Word(one.player + kSoldier);
       if (one.body) {
         one.health = Real(one.body + 0x34);
@@ -5220,18 +5224,20 @@ bool See(uint32_t players) {
         if (!Good(one.at)) one.body = 0;
         else if (one.health > 0) one.soldier = one.body;
       }
-      if (one.soldier && !one.vehicle && elapsed > .001f && elapsed < .25f) {
-        const auto prev = std::ranges::find(m.previous, one.soldier, &Someone::soldier);
-        if (prev != m.previous.end() && !prev->vehicle && prev->player == one.player) {
-          const float vx = (one.at.x - prev->at.x) / elapsed, vz = (one.at.z - prev->at.z) / elapsed;
-          if (vx * vx + vz * vz < 144.f) one.motion = {vx, 0, vz};
+      // Server commands may refresh this snapshot more than once per tick.
+      const auto prev = std::ranges::find(m.previous, one.player, &Someone::player);
+      if (prev != m.previous.end() && prev->team == one.team && prev->number == one.number && prev->person == one.person) {
+        if (one.squad == prev->squad) one.joined_squad = prev->joined_squad;
+        if (one.soldier && one.soldier == prev->soldier) {
+          one.order_down = prev->order_down;
+          if (!one.vehicle && !prev->vehicle && elapsed > .001f && elapsed < .25f) {
+            const float vx = (one.at.x - prev->at.x) / elapsed, vz = (one.at.z - prev->at.z) / elapsed;
+            if (vx * vx + vz * vz < 144.f) one.motion = {vx, 0, vz};
+          }
         }
-      }
-      // A detached corpse can outlive its player->soldier link. Keep only the last
-      // position for a short rescue window, never dereference the old soldier.
-      if (!one.soldier && !one.vehicle && one.team) {
-        const auto prev = std::ranges::find(m.previous, one.player, &Someone::player);
-        if (prev != m.previous.end() && prev->team == one.team && prev->number == one.number && !prev->vehicle) {
+        // A detached corpse can outlive its player->soldier link. Keep only the last
+        // position for a short rescue window, never dereference the old soldier.
+        if (!one.soldier && !one.vehicle && one.team && !prev->vehicle) {
           one.revive_until = prev->soldier ? g_now + 7.0 : prev->revive_until;
           if (!one.body && one.revive_until > g_now) one.at = prev->at;
         }
@@ -5330,9 +5336,10 @@ void FindGoals() {
   }
   if (!charges || (m.carrier && m.goals.empty())) {  // the flags of such a match are only the two bases
     for (const uint32_t entity : All(kFlagClass)) {
-      // As sub_82E544D0 does nothing with it.
       if (!Byte(entity + 0xAD) || Byte(Word(entity + 0xC) + 0x13A)) continue;
-      m.goals.push_back({Goal::kFlag, entity, Place(entity), int(Word(entity + 0x7C))});
+      // TU6 82E3C1F8 switches +7C to the raising team at neutralization.
+      // Only 82E51C10 sets +AC when the flag reaches the top.
+      m.goals.push_back(Goal::Flag(entity, Place(entity), int(Word(entity + 0x7C)), Byte(entity + 0xAC) != 0));
     }
   }
   std::erase_if(m.goals, [](const Goal& g) { return !Good(g.at); });
@@ -5431,27 +5438,22 @@ void RemoveMate() {
 void ArrangeSquads() {
   // Squad IDs are global. TU6 uses 24 for unassigned and tests all
   // players (including the opposing side) when electing the first leader.
-  struct Group { int team = 0, count = 0; uint32_t first = 0, human = 0, leader = 0; };
-  std::array<Group, kNoSquad> groups{};
+  std::array<SquadGroup, kNoSquad> groups{};
   for (const auto& one : g_match.all) {
     const auto id = Word(one.player + kSquad);
     if (id >= kNoSquad) continue;
+    const auto flags = Byte(one.player + kSquadFlags);
+    groups[id].Add({one.player, one.team, one.person, (flags & 0x80) != 0, (flags & 0x10) != 0, one.joined_squad},
+                   g_match.squads[id], g_now);
+  }
+  for (uint32_t id = 0; id < kNoSquad; ++id) {
     auto& group = groups[id];
-    if (!group.count) group.team = one.team;
-    if (group.team != one.team) group.team = -1;
-    ++group.count;
-    if (!group.first) group.first = one.player;
-    if (one.person && !group.human) group.human = one.player;
-    if (Leader(one.player)) group.leader = one.player;
+    if (group.Elect(g_match.squads[id])) Call(&sub_82C11C88, {group.leader, 1, uint32_t(group.locked)});
   }
-  for (auto& group : groups) {
-    if (group.team <= 0) continue;
-    if (!group.leader || (group.human && Ours(group.leader))) {
-      const auto priv = group.leader ? (Byte(group.leader + kSquadFlags) >> 4) & 1u : 0u;
-      group.leader = group.human ? group.human : group.first;
-      Call(&sub_82C11C88, {group.leader, 1, priv});
-    }
-  }
+  g_match.squads = groups;
+  // Leadership and order permissions change this step; bot placement can wait.
+  if (g_now < g_match.squads_at) return;
+  g_match.squads_at = g_now + 1;
   for (auto& bot : g_bots) {
     if (bot.state == Bot::kGone || bot.state == Bot::kLeaving) continue;
     const auto* self = PlayerOf(bot.player);
@@ -5462,75 +5464,80 @@ void ArrangeSquads() {
     }
     const auto current = Word(bot.player + kSquad);
     const bool assigned = current < kNoSquad && groups[current].team == self->team && groups[current].count <= 4;
-    if (assigned && (groups[current].human || Leader(bot.player))) continue;
+    if (assigned && (groups[current].human || (Leader(bot.player) && groups[current].count > 1))) continue;
     uint32_t best = kNoSquad;
     // Move a follower from a bot-only squad when a human opens a squad.
     int score = assigned ? 7 : -1;
     for (uint32_t id = 0; id < kNoSquad; ++id) {
       const auto& group = groups[id];
       if (id == current || id == bot.excluded || group.count >= 4 || (group.count && group.team != self->team)) continue;
-      if (group.leader && (Byte(group.leader + kSquadFlags) & 0x10)) continue;
+      if (group.locked) continue;
       const int value = (group.human ? 8 : 0) + group.count;
       if (value > score) best = id, score = value;
     }
     if (best == kNoSquad) continue;
     Call(&sub_82C171B0, {bot.player, best});
-    if (current < kNoSquad) --groups[current].count;
+    if (current < kNoSquad && !--groups[current].count) groups[current] = {};
     groups[best].team = self->team;
     ++groups[best].count;
   }
 }
 
 void SquadOrders() {
-  for (const auto& one : g_match.all) {
-    const auto id = Word(one.player + kSquad);
-    if (id >= kNoSquad || !Leader(one.player)) continue;
+  for (uint32_t id = 0; id < kNoSquad; ++id) {
     auto& order = g_match.orders[id];
-    if (order.leader != one.player) order = {one.player};
+    if (!order.goal) continue;
+    const auto* issuer = PlayerOf(order.issuer);
+    if (!issuer || issuer->team != order.team || Word(issuer->player + kSquad) != id || !Leader(issuer->player) ||
+        (order.kind == SquadOrder::kFollow ? !issuer->ours : !issuer->person) ||
+        !order.Active(g_match.goals, g_now)) order = {};
+  }
+  for (auto& one : g_match.all) {
+    const auto id = Word(one.player + kSquad);
+    if (id >= kNoSquad || !one.soldier || !one.team) continue;
+    auto& order = g_match.orders[id];
     if (one.ours) {
-      for (const auto& bot : g_bots) {
-        if (bot.player != one.player || !one.soldier || !bot.goal_entity) continue;
-        order.goal = bot.goal_entity;
-        order.until = g_now + 4;
-      }
+      if (!Leader(one.player)) continue;
+      const auto bot = std::ranges::find(g_bots, one.player, &Bot::player);
+      if (bot != g_bots.end() && bot->team == one.team && !bot->flag_ping && CurrentGoal(*bot))
+        order = {SquadOrder::kFollow, one.player, bot->goal_entity, one.team, g_now + 4};
       continue;
     }
-    if (!one.person || !one.soldier) continue;
-    // Current EntryInputState (82CCF1F8). EiaOrder immediately follows
-    // ThrowGrenade. Only accept a mark aimed at an active objective.
+    if (!one.person) continue;
+    // EiaOrder comes from the player's bound Communicate / spot action.
+    // Edges belong to players, not to the squad or whoever leads it.
     const auto input = Word(one.player + kInput);
     const auto state = input ? Word(input + 0x140) : 0;
     const bool down = state && (Word(state + 0x6C) & (1u << 30));
-    const bool pressed = down && !order.held;
-    order.held = down;
+    const bool pressed = down && !one.order_down;
+    one.order_down = down;
     if (!pressed) continue;
-    const float yaw = Real(state + 0x78), pitch = Real(state + 0x7C);
-    float best = 0.095f;
-    for (const auto& goal : g_match.goals) {
-      const float far = Flat(one.at, goal.at);
-      const float aim = std::atan2(goal.at.y - one.at.y, std::max(far, 1.f));
-      const float error = std::hypot(Turn(Heading(one.at, goal.at) + yaw), pitch - aim);
-      if (error < best) {
-        best = error;
-        order.goal = goal.entity;
-        order.until = g_now + 45;
-      }
-    }
+    const Goal* goal = PingTarget(g_match.goals, one.at, Real(state + 0x78), Real(state + 0x7C), Leader(one.player));
+    if (!goal) continue;
+    const auto kind = goal->kind != Goal::kFlag ? SquadOrder::kStation :
+                      goal->CaptureFor(one.team) ? SquadOrder::kCapture : SquadOrder::kDefend;
+    order = {kind, one.player, goal->entity, one.team, g_now + 45};
+    if (order.FlagPing())
+      REXLOG_INFO("[Bots] team {} squad {}: player {} marked flag at {:.1f} {:.1f} {:.1f} to {}",
+                  one.team, id, one.number, goal->at.x, goal->at.y, goal->at.z, goal->CaptureFor(one.team) ? "capture" : "defend");
   }
   for (auto& bot : g_bots) {
-    if (bot.state == Bot::kGone || bot.state == Bot::kLeaving) continue;
+    if (bot.state == Bot::kGone || bot.state == Bot::kLeaving || bot.work_since) continue;
     const auto id = Word(bot.player + kSquad);
     uint32_t goal = 0;
+    bool flag_ping = false;
     if (id < kNoSquad) {
       const auto& order = g_match.orders[id];
-      const auto* leader = PlayerOf(order.leader);
-      if (leader && leader->player != bot.player && leader->team == bot.team && order.until > g_now &&
-          Leader(leader->player) && Word(leader->player + kSquad) == id &&
-          std::ranges::any_of(g_match.goals, [&](const Goal& g) { return g.entity == order.goal; }))
+      if (order.goal && order.issuer != bot.player && order.team == int(Word(bot.player + kTeam))) {
         goal = order.goal;
+        flag_ping = order.FlagPing();
+      }
     }
-    if (goal != bot.ordered && !bot.work_since) {
+    if (goal != bot.ordered || flag_ping != bot.flag_ping) {
       bot.ordered = goal;
+      bot.flag_ping = flag_ping;
+      if (flag_ping && bot.errand != Bot::kNothing) EndErrand(bot);
+      if (flag_ping && bot.goal_entity == goal) continue;
       bot.goal_entity = 0;
       bot.goal_until = 0;
     }
@@ -5577,10 +5584,7 @@ void Step(uint32_t players) {
   FindGoals();
   const int teams = TeamsInPlay();
   if (hosted && teams == 2) {
-    if (g_now >= g_match.squads_at) {
-      g_match.squads_at = g_now + 1;
-      ArrangeSquads();
-    }
+    ArrangeSquads();
     SquadOrders();
   }
   if (g_now >= g_match.bounds_at) {
@@ -5688,7 +5692,6 @@ void Step(uint32_t players) {
         bot.fence = {};
         bot.fence_again = 0;
         bot.ladder_retry = bot.ladder_probe = bot.edge_until = 0;
-        bot.guard_until = 0;
         bot.goal_entity = 0;
         bot.ride_check = 0;
         bot.no_ride = g_now + (g_match.carrier ? 0.f : 0.5f);

@@ -55,6 +55,10 @@ This unofficial project uses ReXGlue to recompile the game on your PC from your 
 
 **Default controls:** `F1` opens options, `Esc` pauses or goes back, `Enter` confirms, `Tab` shows the scoreboard and `M` opens the map. Change **Menu shortcuts** independently of infantry and vehicle bindings under **Controls**.
 
+**Squads with bots:** In hosted two-team matches, the first human in a squad takes the lead. Later arrivals don't replace them. If the leader leaves, the longest-serving remaining human takes over. Everyone can spot, but only the leader can issue objective orders.
+
+**Conquest orders:** Aim at a flag and press **Communicate / spot** (`Q` by default). Your squad's bots attack a neutral or enemy flag until it's fully captured, then move on to the next available flag. Mark a friendly flag to defend it for 45 seconds. A new mark replaces the previous order.
+
 ## Features
 
 | Play and host | What you can do |
