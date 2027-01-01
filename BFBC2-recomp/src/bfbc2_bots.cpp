@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <optional>
 #include <queue>
 #include <random>
 #include <set>
@@ -133,6 +134,7 @@ using bfbc2::bot_navigation::Vec;
 using bfbc2::bot_navigation::Ladder;
 using bfbc2::bot_navigation::Crossing;
 using bfbc2::bot_navigation::FenceAction;
+using bfbc2::bot_navigation::WallFace;
 float Flat(const Vec& a, const Vec& b) { return std::hypot(a.x - b.x, a.z - b.z); }
 float Far(const Vec& a, const Vec& b) { return std::hypot(Flat(a, b), a.y - b.y); }
 float Heading(const Vec& from, const Vec& to) { return std::atan2(to.x - from.x, to.z - from.z); }
@@ -677,7 +679,7 @@ struct Walking {
   std::unordered_map<uint32_t, RouteSample> memory;
   std::set<std::pair<int, int>> failed_fences;
   std::vector<Vec> failed_panels;
-  struct Exit { Vec origin, target; std::vector<Vec> path; };
+  struct Exit { Vec origin, target; std::vector<Vec> path; std::optional<WallFace> wall; };
   std::vector<Exit> exits;
   struct Track {
     Vec at;
@@ -2379,6 +2381,23 @@ bool FailedWorkSpot(const Bot& bot, const Vec& at) {
   return bot.work && g_now < bot.retry_work && Far(at, bot.failed_work) < .8f;
 }
 
+std::optional<WallFace> BlockingWall(const Bot& bot, Vec target) {
+  const float distance = Flat(bot.at, target);
+  if (distance < .5f) return std::nullopt;
+  const float t = std::min(1.f, 4.f / distance);
+  const Vec from{bot.at.x, bot.at.y + 1.15f, bot.at.z};
+  const Vec to{from.x + t * (target.x - from.x), from.y, from.z + t * (target.z - from.z)};
+  Vec hit, normal;
+  if (!Ray(from, to, 0x18, &hit, &normal, bot.soldier) || !Good(hit) || !Good(normal) ||
+      std::abs(normal.y) > .5f || NearRide(hit)) return std::nullopt;
+  const float length = std::hypot(normal.x, normal.z);
+  if (length < .5f) return std::nullopt;
+  const float scale = ((to.x - from.x) * normal.x + (to.z - from.z) * normal.z > 0 ? -1.f : 1.f) / length;
+  const WallFace face{hit, {normal.x * scale, 0, normal.z * scale}};
+  if (!face.Across(target)) return std::nullopt;
+  return face;
+}
+
 void BeginDetour(Bot& bot, bool reposition = false) {
   auto& r = bot.recovery;
   Vec target = r.route.target;
@@ -2396,9 +2415,15 @@ void BeginDetour(Bot& bot, bool reposition = false) {
   r.on = 0;
   r.moved = 0;
   r.route.Begin(bot.at, target, r.retries % 2 != 0, std::move(r.route.passed));
+  if (!r.reposition) {
+    if (const auto face = BlockingWall(bot, target)) r.route.wall.emplace().face = *face;
+  }
   if (!r.retries && !r.reposition && !r.escaping) {
     for (auto it = g_walk.exits.rbegin(); it != g_walk.exits.rend(); ++it) {
-      if (Far(it->origin, bot.at) < .4f && Far(it->target, target) < 3) {
+      if (r.route.wall && it->wall) {
+        r.route.trail = r.route.wall->face.Join(bot.at, *it->wall, it->path);
+        if (!r.route.trail.empty()) break;
+      } else if (Far(it->origin, bot.at) < .4f && Far(it->target, target) < 3) {
         r.route.trail = it->path;
         break;
       }
@@ -2416,12 +2441,21 @@ void SearchExit(Bot& bot) {
     // The only doorway is still usable from inside. Once clear, don't
     // let the search cut back through the room to a valid endpoint.
     if (outside && bot.trail.Crosses(from, to)) return false;
-    if (escaping && !bot.recovery.retries) return FloorStep(from, to);
-    for (const auto& dead : bot.dead_ends) {
-      if (g_now < dead.until && Far(dead.blocked, dead.at) < 1 && Far(to, dead.blocked) < .35f &&
-          Far(from, dead.at) < .75f) return false;
+    if (!escaping || bot.recovery.retries) {
+      for (const auto& dead : bot.dead_ends) {
+        if (g_now < dead.until && Far(dead.blocked, dead.at) < 1 && Far(to, dead.blocked) < .35f &&
+            Far(from, dead.at) < .75f) return false;
+      }
     }
-    return FloorStep(from, to);
+    if (!FloorStep(from, to)) return false;
+    if (!route.wall || route.wall->Finished()) return true;
+    const float length = Flat(from, to);
+    if (length < .01f) return true;
+    // Leave space to turn at the end of a stride, not just to get the
+    // centre of the soldier there with a shoulder embedded in the wall.
+    const float extra = .3f / length;
+    return !Ray({from.x, from.y + 1.15f, from.z},
+                {to.x + extra * (to.x - from.x), to.y + 1.15f, to.z + extra * (to.z - from.z)}, 0x18);
   };
   const auto returns = [&](Vec from, Vec to) {
     return bfbc2::bot_navigation::NearLeg(route.origin, from, to, .8f) ||
@@ -2471,7 +2505,8 @@ void SearchExit(Bot& bot) {
         BodyClear(at, route.target)) return true;
     if (left < 1.5f && bot.goal_entity && Far(route.target, bot.goal) < .1f && Far(at, bot.goal) < 1.8f)
       return ObjectiveInReach(at, bot.goal, bot.goal_kind == Goal::kFlag);
-    if (moved < 2 || bot.approach >= 0) return false;
+    const bool across = route.wall && route.wall->face.Across(at);
+    if (moved < 2 || (bot.approach >= 0 && !across)) return false;
     // Walk the checked stretch beyond the turn before letting a nearby
     // objective approach or a new grid search take over again.
     const auto through = [&](Vec target, int steps) {
@@ -2492,24 +2527,33 @@ void SearchExit(Bot& bot) {
       route.continuation = from;
       return true;
     };
-    if (bot.recovery.resume >= bot.way.size()) {
-      if (a && a->ready && !a->nodes.empty()) return false;
-      if (left < 5 || (!escaping && left > Flat(route.origin, route.target) + 2)) return false;
-      return through(route.target, 7);
+    if (bot.recovery.resume < bot.way.size()) {
+      // Rejoin a saved leg only where the grid AND live geometry agree.
+      // A clear view over a pit or through a window is not a route.
+      if (!g_walk.ready) return false;
+      const auto resume = bfbc2::bot_navigation::Detour::Rejoin(
+          bot.way, bot.recovery.resume, bot.ladder_exit, [&](Vec target) {
+            if (returns(at, target)) return false;
+            const float from[] = {at.x, at.y, at.z}, to[] = {target.x, target.y, target.z};
+            return nav_direct_route(g_walk.grid, &MapRay, from, to) != 0 && through(target, 3);
+          });
+      if (resume) {
+        bot.recovery.resume = *resume;
+        route.target = bot.way[*resume];
+        return true;
+      }
+      if (!across || bot.ladder_exit >= 0) return false;
     }
-    // Rejoin a saved leg only where the grid AND live geometry agree.
-    // A clear view over a pit or through a window is not a route.
-    if (!g_walk.ready) return false;
-    const auto resume = bfbc2::bot_navigation::Detour::Rejoin(
-        bot.way, bot.recovery.resume, bot.ladder_exit, [&](Vec target) {
-          if (returns(at, target)) return false;
-          const float from[] = {at.x, at.y, at.z}, to[] = {target.x, target.y, target.z};
-          return nav_direct_route(g_walk.grid, &MapRay, from, to) != 0 && through(target, 3);
-        });
-    if (!resume) return false;
-    bot.recovery.resume = *resume;
-    route.target = bot.way[*resume];
-    return true;
+    // Rounding a long wall can take us farther from the destination.
+    // Walk a checked stretch on the far side, then replan from there.
+    if (route.wall) {
+      if (!across || !through(route.target, 7)) return false;
+      bot.recovery.resume = bot.way.size();
+      return true;
+    }
+    if (a && a->ready && !a->nodes.empty()) return false;
+    if (left < 5 || (!escaping && left > Flat(route.origin, route.target) + 2)) return false;
+    return through(route.target, 7);
   };
   const auto score = [&](const Vec& at) {
     // No connection yet (including while the map builds): prefer a new
@@ -2565,7 +2609,7 @@ bool RecoverWalk(Bot& bot, float& heading) {
   if (!route.open.empty()) return false;
   // A door between two half-metre samples can look like a sealed room.
   if (!route.connected && route.path.empty() && !r.reposition && route.spacing == bfbc2::bot_navigation::Detour::kStep) {
-    route.Begin(bot.at, route.target, true, std::move(route.passed));
+    route.Restart(bot.at, true);
     return false;
   }
   // A breach is a last resort. Only try one if the local search couldn't
@@ -2588,20 +2632,26 @@ bool RecoverWalk(Bot& bot, float& heading) {
       r.moved = 0;
       return false;
     }
+    const bool wall_exit = route.connected && route.wall && !route.path.empty() &&
+                           route.wall->face.Across(route.path.back()) && route.wall->face.Across(bot.at);
     if (g_walk.exit_logs < 24) {
       ++g_walk.exit_logs;
       REXLOG_INFO("[Bots] {} detour at {:.1f} {:.1f} {:.1f}: {} steps, {}",
                   IndexOf(bot), route.origin.x, route.origin.y, route.origin.z, route.path.size(),
                   leaving_loop ? "leaving loop" :
                   !route.connected ? "no connection" : r.reposition ? "new interaction spot" :
-                  r.join >= 0 ? "joined objective approach" : "resumed route");
+                  r.join >= 0 ? "joined objective approach" :
+                  wall_exit ? (route.checked ? "reused wall exit" : "walked around wall") : "resumed route");
     }
     // Credit an escape only once the soldier actually walked it. A partial
     // search, an abandoned path or an interaction retry isn't a shortcut.
-    if (route.connected && !r.reposition && !r.escaping && Flat(route.origin, bot.at) >= 2) {
-      if (route.best >= 0) {
+    const bool clear_of_loop = !r.escaping || (wall_exit && !bot.trail.Crosses(bot.at, bot.at));
+    if (route.connected && !r.reposition && clear_of_loop && Flat(route.origin, bot.at) >= 2) {
+      if (!route.checked) {
         if (g_walk.exits.size() == 64) g_walk.exits.erase(g_walk.exits.begin());
-        g_walk.exits.push_back({route.origin, route.target, route.path});
+        std::optional<WallFace> wall;
+        if (wall_exit) wall = route.wall->face;
+        g_walk.exits.push_back({route.origin, route.target, route.path, wall});
       }
       int last = nav_cell_index(g_walk.grid, route.origin.x, route.origin.z);
       for (const Vec& p : route.path) {
@@ -2792,7 +2842,7 @@ void AvoidObstacle(Bot& bot, float& heading, float left) {
     return;
   }
   if (blocked && Good(hit) && Good(wall) && std::hypot(wall.x, wall.z) > 0.5f) {
-    if ((bot.goal_entity || bot.on < bot.way.size()) && !jumpable && Flat(hit, bot.leg) > .2f && CanDetour(bot)) {
+    if ((bot.errand == Bot::kNothing || bot.on < bot.way.size()) && !jumpable && Flat(hit, bot.leg) > .2f && CanDetour(bot)) {
       // The far side of a wall may be a perfectly good route. Penalize
       // repeated approaches on this side, not a cell through the wall.
       if (g_walk.stairs && std::ranges::any_of(bot.dead_ends, [&](const Bot::DeadEnd& dead) {
@@ -4622,8 +4672,9 @@ void Live(Bot& bot, const Someone& self) {
     // station, however, takes precedence even if the old goal was far away.
     const bool en_route = bot.no_way < 4 &&
         (bot.asked || bot.approach >= 0 || bot.on < bot.way.size() || Flat(bot.at, bot.goal) > 14);
-    if (!gone && !urgent && bot.has_goal && bot.goal_entity && (bot.recovery.active || en_route))
-      bot.goal_until = g_now + 18;
+    const bool finishing_detour = bot.recovery.active && bot.goal_until > 0 && bot.errand == Bot::kNothing;
+    if (!gone && !urgent && bot.has_goal && (finishing_detour || (bot.goal_entity && en_route)))
+      bot.goal_until = g_now + (bot.goal_entity ? 18 : 1);
     else
       NewGoal(bot);
   }

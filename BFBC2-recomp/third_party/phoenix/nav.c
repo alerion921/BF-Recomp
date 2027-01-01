@@ -685,6 +685,16 @@ static void node_pos(const NavGrid *g, int node, float *out)
     out[1] = g->height[node];
 }
 
+// A wall may split the cell containing a spawn. The first node is also
+// the fallback waypoint when no shortcut from the actual position fits.
+static int infantry_start_clear(const NavGrid *g, NavRayFn ray, int node, float x, float y, float z)
+{
+    if (g_pathMask || !ray || isnan(y)) return 1;
+    float from[3] = {x, y, z}, to[3];
+    node_pos(g, node, to);
+    return nav_segment_clear(ray, from, to);
+}
+
 // Walkable ground near (x, y, z) (same cell rules as path planning). Returns 1 and the ground point in out.
 int nav_snap(const NavGrid *g, float x, float y, float z, float *out)
 {
@@ -1636,7 +1646,8 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
     float hw = ASTAR_HEURISTIC_WEIGHT * (g_pathMask ? 1.0f : g_roadMask ? 0.6f : 1.0f);
     int maxExpanded = 60000;   // (an unreachable goal used to search a whole big map - ~100 ms - and bots retried every second)
     gs[start] = 0; from[start] = -1; stamp[start] = curStamp;
-    heap_push(heap, &hn, 0, start);
+    // A blocked snap uses the same checked alternatives as a boxed-in start.
+    if (infantry_start_clear(g, ray, start, sx, sy, sz)) heap_push(heap, &hn, 0, start);
     while (hn > 0) {
         int cur = heap_pop(heap, &hn).node;
         if (CLOSED(cur)) continue;

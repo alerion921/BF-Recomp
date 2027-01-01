@@ -67,6 +67,53 @@ static void CheckFenceRoute() {
   nav_free(grid);
 }
 
+static void CheckBlockedSpawn() {
+  // The spawn snaps across the wall into the row leading straight to
+  // the objective. Back up to the west cell and leave via the back row.
+  NavGrid* grid = nav_create("spawn", 0, 0, 9, 6, 3);
+  assert(grid);
+  constexpr int a = 0, b = NAV_LAYERS, goal = 2 * NAV_LAYERS, c = 3 * NAV_LAYERS, d = 4 * NAV_LAYERS;
+  for (int node : {a, b, goal, c, d}) grid->flags[node] = NAV_WALKABLE;
+  grid->edges[a] = 1 << 2;
+  grid->edges[b] = (1 << 2) | (1 << 0);
+  grid->edges[goal] = 1 << 4;
+  grid->edges[c] = (1 << 6) | (1 << 0);
+  grid->edges[d] = (1 << 6) | (1 << 4);
+  const auto wall = [](const float* from, const float* to, float*, float*) -> int {
+    if ((from[0] < 3.75f) == (to[0] < 3.75f)) return 0;
+    const float t = (3.75f - from[0]) / (to[0] - from[0]);
+    return from[2] + t * (to[2] - from[2]) < 3;
+  };
+  const float spawn[]{3.1f, 0, 1.5f};
+  for (bool sealed : {false, true}) {
+    if (sealed) grid->flags[a] = grid->flags[c] = 0;
+    for (int owner : {-1, 2}) {
+      nav_set_path_owner(owner);
+      float points[24];
+      int n = 0;
+      for (int i = 0; i < 100; ++i) {
+        n = nav_find_path(grid, wall, spawn[0], spawn[1], spawn[2], 7.5f, 0, 1.5f, points, 8);
+        if (!nav_last_deferred()) break;
+        nav_process_paths(2);
+      }
+      assert(!nav_last_deferred());
+      if (sealed) {
+        assert(n == 0);
+        continue;
+      }
+      assert(n > 0 && points[0] < spawn[0]);
+      const float* previous = spawn;
+      for (int i = 0; i < n; ++i) {
+        assert(nav_segment_clear(wall, previous, points + 3 * i));
+        previous = points + 3 * i;
+      }
+      assert(previous[0] == 7.5f && previous[2] == 1.5f);
+    }
+  }
+  nav_set_path_owner(-1);
+  nav_free(grid);
+}
+
 static void CheckCrossingWaypoints() {
   // Even with clear rays right now, smoothing must retain the actual
   // approach and landing of a crossing in the middle of a straight route.
@@ -275,6 +322,53 @@ static void CheckRoomEscape() {
   assert(!trail.Reenters(outside, inside));
 }
 
+static void CheckWallEscape() {
+  // The only end of this wall is beyond the local flood. A return wall
+  // forces the soldier west first, away from the objective to the east.
+  float opening = 18;
+  const auto floor = [&](Vec, Vec& p) {
+    if (p.x > .5f && p.x < 1.8f && p.z < opening) return false;
+    return !(p.x > -3 && p.x <= .5f && p.z > 2 && p.z < 3);
+  };
+  const WallFace face{{1, 1.15f, 0}, {-1, 0, 0}};
+  const auto search = [&](Detour& route) {
+    const auto connect = [&](Vec p) {
+      assert(face.Across(p));
+      return p.x >= 2;
+    };
+    const auto normal = [](Vec) { return 1.f; };
+    while (!route.open.empty()) route.Advance(floor, connect, normal, normal);
+    assert(route.connected && !route.path.empty() && !route.expanded);
+    Vec from = route.origin;
+    for (Vec p : route.path) {
+      assert(floor(from, p) && std::hypot(p.x - from.x, p.z - from.z) <= .71f);
+      from = p;
+    }
+    assert(from.x >= 2 && from.z >= opening);
+  };
+  Detour first;
+  first.Begin({}, {6, 0, 0});
+  first.wall.emplace().face = face;
+  search(first);
+  assert(std::any_of(first.path.begin(), first.path.end(), [](Vec p) { return p.x <= -3; }));
+
+  // Another spawn, a different objective, but the same wall. Recheck
+  // the connector and the old route, then find a new exit if it closed.
+  const Vec spawn{-.75f, 0, 7};
+  const WallFace nearby{{1, 1.15f, 7}, {-1, 0, 0}};
+  for (bool closed : {false, true}) {
+    if (closed) opening = 21;
+    Detour next;
+    next.Begin(spawn, {10, 0, 4});
+    next.wall.emplace().face = nearby;
+    next.trail = nearby.Join(spawn, face, first.path);
+    assert(!next.trail.empty());
+    search(next);
+    assert((next.wall->turns > 0) == closed);
+  }
+  assert(nearby.Join(spawn, {face.hit, {1, 0, 0}}, first.path).empty());
+}
+
 static void CheckLongWall() {
   // The exit comes out past a turn. Take the clear onward leg rather
   // than returning to the doorway, but never skip a ladder's foot.
@@ -317,11 +411,13 @@ static void CheckLongWall() {
 
 int main(int argc, char** argv) {
   CheckFenceRoute();
+  CheckBlockedSpawn();
   CheckCrossingWaypoints();
   CheckApproach();
   CheckTraffic();
   CheckDetour();
   CheckRoomEscape();
+  CheckWallEscape();
   CheckLongWall();
   Crossing c{{{0, 0, 0}, 0, 1, 3.6f}};
   assert(!c.Measure([](Vec&, float, float) { return false; }));
