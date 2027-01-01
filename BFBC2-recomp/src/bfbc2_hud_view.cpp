@@ -928,20 +928,15 @@ void TacticalViewport(const Pen& p, float vx, float vy, float vw, float vh, cons
     s.Box(gx, vy, 1, vh, s.Color(255, 255, 255, i == 5 ? 20 : 10));
     s.Box(vx, gy, vw, 1, s.Color(255, 255, 255, i == 5 ? 20 : 10));
   }
-  if (tac.valid) {
-    auto& bridge = GetUiBridge();
-    char level[sizeof(bridge.loading_level)]{};
-    while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
-    std::memcpy(level, bridge.loading_level, sizeof(level));
-    bridge.loading_lock.clear(std::memory_order_release);
-    std::string id(level);
-    for (char& c : id) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    const bool converted = id.starts_with("bf2_") || id.starts_with("bf3_") ||
-                           id.starts_with("bf1943_") || id.starts_with("bfbc1_");
-    const auto* map = converted ? game_images::Find("levels/" + id + "/ui/minimaptexture", false) : nullptr;
-    // Converted overviews are 2048 metres wide. One pixel per metre, both
-    // axes reversed. Use the same projection for every overlay and direction.
-    // Lock that frame so walking players cannot slide the picture.
+  // Terrain belongs to the level, not the current soldier or objective list.
+  auto& bridge = GetUiBridge();
+  char level[sizeof(bridge.loading_level)]{};
+  while (bridge.loading_lock.test_and_set(std::memory_order_acquire)) {}
+  std::memcpy(level, bridge.loading_level, sizeof(level) - 1);
+  bridge.loading_lock.clear(std::memory_order_release);
+  const auto* map = level[0] ? game_images::Find(std::string("levels/") + level + "/ui/minimaptexture", false) : nullptr;
+  if (map || tac.valid) {
+    // Keep the full texture in a fixed world frame, independent of moving markers.
     const float min_x = map ? -1024.f : tac.min_x, max_x = map ? 1024.f : tac.max_x;
     const float min_z = map ? -1024.f : tac.min_z, max_z = map ? 1024.f : tac.max_z;
     const float cx = (min_x + max_x) * .5f, cz = (min_z + max_z) * .5f;
@@ -951,6 +946,10 @@ void TacticalViewport(const Pen& p, float vx, float vy, float vw, float vh, cons
     const auto py = [&](float wz) { return vy + vh * .5f + (cz - wz) * scale; };
     s.list->PushClipRect(s.At(vx, vy), s.At(vx + vw, vy + vh), true);
     if (map) s.list->AddImage(map->texture->GetTexRef(), s.At(px(1024), py(1024)), s.At(px(-1024), py(-1024)));
+    if (!tac.valid) {
+      s.list->PopClipRect();
+      return;
+    }
     const auto atlas = MinimapAtlas(tac.rush ? false : true);
     const auto blit = [&](std::string_view name, float wx, float wz, float heading, float size) {
       if (!atlas.texture) return;
