@@ -81,6 +81,23 @@ inline bool MoveOn(const std::vector<Goal>& goals, const Goal& goal, int team, u
          std::ranges::any_of(goals, [team](const Goal& g) { return g.CaptureFor(team) && !g.Covered(team); });
 }
 
+enum class Duty { kObjective, kHunt, kPatrol, kAmbush };
+
+// Re-evaluate the job when a capture slot opens or a new defuser is selected,
+// but keep the same support role until the current patrol finishes.
+inline bool NeedsWorker(const Goal& goal, int team, uint32_t player, bool flagOrder, uint32_t defuser, int ahead) {
+  if (goal.kind == Goal::kFlag)
+    return flagOrder || goal.Capturing(team, player) || (goal.CaptureFor(team) && !goal.Covered(team) && ahead < 3);
+  if (goal.interaction_team != team) return false;
+  return goal.kind == Goal::kArm ? ahead < 2 : !defuser || defuser == player;
+}
+
+inline Duty SupportDuty(float roll, bool urgent, bool vehicle) {
+  if (!urgent && roll < .45f) return Duty::kHunt;
+  if (vehicle || roll < (urgent ? .65f : .8f)) return Duty::kPatrol;
+  return Duty::kAmbush;
+}
+
 template <class Assigned>
 const Goal* CaptureTarget(const std::vector<Goal>& goals, int team, Vec from, Assigned assigned) {
   const Goal* best = nullptr;
@@ -112,15 +129,16 @@ struct GroundCrew {
 
 // Take a checked stretch of open ground without waiting for a whole-map
 // search. A blocked or disconnected start still needs the normal planner.
-inline std::optional<Vec> FlagStride(const NavGrid* grid, NavRayFn ray, Vec from, Vec target) {
+inline std::optional<Vec> WalkStride(const NavGrid* grid, NavRayFn ray, Vec from, Vec target) {
   const float dx = target.x - from.x, dz = target.z - from.z;
   const float left = std::hypot(dx, dz);
   const float start[] = {from.x, from.y, from.z};
-  for (float reach : {24.f, 12.f, 6.f}) {
+  for (float reach : {24.f, 12.f, 6.f, 3.f}) {
     if (left < reach + 4) continue;
     float next[3];
     if (!nav_snap(grid, from.x + dx * reach / left, from.y, from.z + dz * reach / left, next)) continue;
-    if (std::hypot(next[0] - target.x, next[2] - target.z) > left - reach * .75f) continue;
+    if (std::hypot(next[0] - target.x, next[2] - target.z) > left - reach * .75f ||
+        std::hypot(next[0] - from.x, next[2] - from.z) > reach + 2.f) continue;
     if (nav_direct_route(grid, ray, start, next)) return Vec{next[0], next[1], next[2]};
   }
   return std::nullopt;

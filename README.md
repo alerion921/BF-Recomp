@@ -63,6 +63,8 @@ This unofficial project uses ReXGlue to recompile the game on your PC from your 
 
 **Hosted Conquest:** Without a player order, two teammates can finish an uncontested neutral flag and three can take an enemy flag. Later arrivals push the next open flag. Nearby infantry and a ground vehicle respond to lost flags when available. Drivers keep their vehicles during the push, and bots favor team spawns near the fight without spawning right beside enemies when a safer option is available.
 
+**Hosted bot roles:** In Conquest, Rush and Squad Rush, bots not needed on the flag or bomb rotate between hunting nearby opponents, patrolling approaches and watching from cover. Rush attackers send a small group to plant, and defenders prioritize a designated defuser when a charge is live. In four-team Squad Deathmatch, bots hunt opponents instead of following leftover map objectives.
+
 ## Features
 
 | Play and host | What you can do |

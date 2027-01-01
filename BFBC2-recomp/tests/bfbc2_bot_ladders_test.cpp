@@ -119,7 +119,34 @@ static void CheckConquestPush() {
   assert(lone.CanDrive() && !lone.CanRide());
 }
 
-static void CheckFlagRoutes() {
+static void CheckObjectiveDuties() {
+  auto flag = Goal::Flag(10, {}, 0, false);
+  assert(NeedsWorker(flag, 1, 11, false, 0, 2));
+  assert(!NeedsWorker(flag, 1, 14, false, 0, 3));
+  flag.group.Arrive(11, 1);
+  flag.group.Arrive(12, 1);
+  assert(NeedsWorker(flag, 1, 11, false, 0, 3));
+  assert(!NeedsWorker(flag, 1, 13, false, 0, 0));
+  assert(NeedsWorker(flag, 1, 13, true, 0, 3));  // explicit squad order
+  flag = Goal::Flag(10, {}, 1, true);
+  assert(!NeedsWorker(flag, 1, 11, false, 0, 0));
+  assert(NeedsWorker(flag, 2, 21, false, 0, 0));
+
+  const Goal arm{Goal::kArm, 20, {}, 0, 2};
+  assert(NeedsWorker(arm, 2, 21, false, 0, 1));
+  assert(!NeedsWorker(arm, 2, 23, false, 0, 2));
+  assert(!NeedsWorker(arm, 1, 11, false, 0, 0));
+  const Goal defuse{Goal::kDisarm, 30, {}, 0, 1};
+  assert(NeedsWorker(defuse, 1, 11, false, 11, 3));
+  assert(!NeedsWorker(defuse, 1, 12, false, 11, 0));
+  assert(!NeedsWorker(defuse, 2, 21, false, 0, 0));
+  assert(SupportDuty(.2f, false, false) == Duty::kHunt);
+  assert(SupportDuty(.2f, true, false) == Duty::kPatrol);
+  assert(SupportDuty(.9f, true, false) == Duty::kAmbush);
+  assert(SupportDuty(.9f, false, true) == Duty::kPatrol);
+}
+
+static void CheckWalkingRoutes() {
   NavGrid* grid = nav_create("flag", 0, 0, 42, 3, 3);
   assert(grid && grid->w == 14);
   unsigned char drive[14 * NAV_LAYERS]{};
@@ -131,10 +158,12 @@ static void CheckFlagRoutes() {
   }
   const Vec from{1.5f, 0, 1.5f}, flag{40.5f, 0, 1.5f};
   const auto wall = [](const float*, const float* to, float*, float*) -> int { return to[0] >= 15; };
-  const auto step = FlagStride(grid, wall, from, flag);
+  const auto step = WalkStride(grid, wall, from, flag);
   assert(step && step->x > from.x && step->x < 15);
   grid->edges[NAV_LAYERS] = 1 << 4;
-  assert(!FlagStride(grid, nullptr, from, flag));  // clear rays cannot bridge a missing walking link
+  const auto short_step = WalkStride(grid, nullptr, from, flag);
+  assert(short_step && short_step->x == 4.5f);  // take the last connected cell, not the gap
+  assert(!WalkStride(grid, nullptr, *short_step, flag));
   grid->edges[NAV_LAYERS] |= 1;
 
   // Record the order in which the planner actually checks the routes.
@@ -168,12 +197,19 @@ static void CheckFlagRoutes() {
 }
 
 static void CheckFenceRoute() {
-  assert(FenceResponse(true, true, false, true, false) == FenceAction::kMelee);
+  assert(FenceResponse(true, true, false, true, false) == FenceAction::kFire);
   assert(FenceResponse(true, true, false, true, true) == FenceAction::kFire);
-  assert(FenceResponse(true, false, true, true, true) == FenceAction::kMelee);
+  assert(FenceResponse(true, false, false, true, true) == FenceAction::kFire);
+  assert(FenceResponse(true, false, true, true, false) == FenceAction::kMelee);
   assert(FenceResponse(true, false, false, true, false) == FenceAction::kAvoid);
   assert(FenceResponse(true, true, true, false, true) == FenceAction::kAvoid);
   assert(FenceResponse(false, true, true, true, true) == FenceAction::kAvoid);
+  assert(SamePanel({1, 1, 1}, {1.05f, 1.1f, 1}));
+  assert(!SamePanel({1, 1, 1}, {1, 1, .5f}));
+  const VaultAttempt vault{{1, 1, 1}, 5};
+  assert(vault.FailedHere({1.4f, .65f, 1}, 4));
+  assert(!vault.FailedHere({1, 3, 1}, 4));
+  assert(!vault.FailedHere({1, 1, 1}, 5));
   // The front row has a fence. The back row is a longer, open detour.
   NavGrid* grid = nav_create("fence", 0, 0, 6, 6, 3);
   assert(grid);
@@ -376,6 +412,21 @@ static void CheckTraffic() {
   assert(TankExit(.2f, 1, [](float angle) { return angle < -3; }) < -3);
   assert(TankExit(-2.4f, 1, [](float) { return true; }) == -2.4f);
   assert(!TankExit(.2f, 1, [](float) { return false; }));
+
+  RoadReports roads;
+  const Vec end{0, 0, 40};
+  roads.Report({0, 0, 25}, 1);
+  roads.Report({1, 0, 12}, 2);
+  roads.Report({0, 6, 6}, 3);  // overpass
+  roads.Report({0, 0, -4}, 4);
+  const auto* block = roads.Ahead({}, end, tank.width, 5);
+  assert(block && block->z == 12);
+  assert(!roads.Ahead({}, {20, 0, 20}, car.width, 5));
+  assert(!roads.Ahead({}, {0, 0, 10}, car.width, 5));
+  assert(!roads.Ahead({}, end, tank.width, 21));
+  assert(BypassTurn(1, 12, [](float turn) { return turn < 0; }) == -.4f);
+  assert(BypassTurn(-1, 3, [](float) { return true; }) < -.9f);
+  assert(!BypassTurn(1, 12, [](float) { return false; }));
 }
 
 static void CheckDetour() {
@@ -581,7 +632,8 @@ int main(int argc, char** argv) {
   CheckLeadership();
   CheckFlagOrders();
   CheckConquestPush();
-  CheckFlagRoutes();
+  CheckObjectiveDuties();
+  CheckWalkingRoutes();
   CheckFenceRoute();
   CheckBlockedSpawn();
   CheckCrossingWaypoints();

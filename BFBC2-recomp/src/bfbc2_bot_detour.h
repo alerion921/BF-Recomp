@@ -30,9 +30,23 @@ inline bool MarkedFence(const NavGrid& grid, int from, int to) {
 enum class FenceAction { kAvoid, kMelee, kFire };
 
 inline FenceAction FenceResponse(bool destruction, bool marked, bool stalled, bool thinPanel, bool passesBullets) {
-  if (!destruction || !thinPanel || (!marked && !stalled)) return FenceAction::kAvoid;
-  return marked && passesBullets ? FenceAction::kFire : FenceAction::kMelee;
+  if (!destruction || !thinPanel || (!marked && !stalled && !passesBullets)) return FenceAction::kAvoid;
+  return marked || passesBullets ? FenceAction::kFire : FenceAction::kMelee;
 }
+
+inline bool SamePanel(Vec face, Vec hit) {
+  return std::hypot(face.x - hit.x, face.z - hit.z) < .16f && std::abs(face.y - hit.y) < .18f;
+}
+
+struct VaultAttempt {
+  Vec obstacle;
+  double until = 0;
+
+  bool FailedHere(Vec hit, double now) const {
+    return now < until && std::hypot(hit.x - obstacle.x, hit.z - obstacle.z) < 1.25f &&
+           std::abs(hit.y - obstacle.y) < .8f;
+  }
+};
 
 inline bool AtStep(Vec at, Vec step) {
   return std::hypot(at.x - step.x, at.z - step.z) < .23f && std::abs(at.y - step.y) < .65f;

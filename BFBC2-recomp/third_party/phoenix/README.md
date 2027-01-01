@@ -8,18 +8,21 @@ Required Notice: Copyright 2026 sumemailadress-eng (https://github.com/sumemaila
 
 Used by src/bfbc2_bots.cpp (library bfbc2_walking in CMakeLists.txt). The routes folder is for vehicles and not used yet.
 
-The local planner keeps doorway and fence waypoints during smoothing. Infantry prefer a walkable detour. After a
-failed local search, they can try melee on a thin, bullet-blocking panel with clear ground behind it. Only surveyed
-crossings with clear bullet rays can receive a short burst. These geometry checks do not identify the material.
-Disabling destruction excludes fence crossings, not offset doorways.
+The local planner keeps doorway and fence waypoints during smoothing. Infantry check headroom and the landing
+before jumping a low obstacle. A failed jump at the same spot sends them looking for a passage instead of
+jumping in place. They can shoot a surveyed or bullet-permeable thin panel, or try melee followed by a burst
+when a thin panel stops both walking and bullets. The final shot may hit the intended panel, not another
+obstruction. They check the opening again and avoid failed crossings. These probes don't identify the material.
+Disabling destruction excludes breaches and fence crossings, not offset doorways.
 Successful passages and repeated obstructions affect the per-map `.nav.routes` scores in the `walking` directory.
 Escape paths are shared only for the current level. Nearby spawns facing the same wall can join a route another
 soldier walked, even with a different objective. They recheck the connection, every saved step and the way onward.
-Temporary traffic diversions are per driver, not closures written to the map.
+Drivers share fixed obstruction reports for 18 seconds. Pedestrians and moving traffic trigger local diversions,
+not shared road closures.
 
-In hosted Conquest, queued route searches alternate between infantry and drivers when both are waiting.
-Infantry can start toward a flag on a short stretch of connected ground after checking live clearance.
-Other modes retain driver-first scheduling.
+In hosted matches, queued route searches alternate between infantry and drivers when both are waiting.
+Infantry can start on a checked stretch of ground while a search runs from the end of that stretch.
+Ground vehicles plan toward a nearby drivable point and check their final approach locally.
 
 If a spawn's nearest walking-map node is across a wall, infantry try a reachable starting node instead. At a
 blocking wall they trace both directions within the local search budget before committing to a side. The exit
@@ -34,7 +37,8 @@ If a soldier steps past a turn onto its clear outgoing leg, the follower advance
 Detours can rejoin up to two waypoints farther along the route when the walking map and live clearance agree,
 without skipping ladder mounts. New side errands wait until the detour finishes.
 
-Healthy tank drivers stay aboard in stalled traffic or when routing fails. They check behind, back up if possible,
-turn the hull toward a clear lane and pull out before replanning. Local driving rejects lanes that end farther
-from the objective. Ground drivers wait between Rush sectors and defend a flag rather than chasing into an enemy
-base when all flags are held. These are routing precautions, not a test against the game's combat-area polygons.
+Healthy ground drivers stay aboard in stalled traffic or when routing fails. They check alternate lanes, back up
+when clear, and replan around reported obstructions. With destruction enabled they may try a slow push through
+a thin, bullet-permeable panel after checking the exit across the hull. Ground drivers wait between Rush sectors
+and screen the approaches when all flags are held. These are routing precautions, not a test against the game's
+combat-area polygons.
