@@ -150,6 +150,10 @@ By default, use arrows or WASD to navigate menus, Enter or Space to confirm, Esc
 or Backspace to return, and Q/E to change tabs. Click a row to select it,
 right-click to go back, or scroll with the wheel. R, Y and F activate
 the additional actions shown on each page. Gameplay bindings are separate.
+When **Enter battle** appears after loading, use Confirm (Enter or Space by
+default) or click it. During play, Pause / menu (default Escape) opens the
+menu on foot or in a vehicle. On the deploy and kit screens, Change focus /
+match menu (default Tab) opens it and Back (default Escape) goes back.
 
 The native gameplay input hooks cover the base game, Update 3 and Title
 Update 6. The PC menu bridge targets Title Update 6.

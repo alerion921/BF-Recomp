@@ -590,6 +590,15 @@ void PageView::DrawPage(ImGuiIO& io, MenuBackdrop& backdrop, bool menus_up, bool
   if (loads && covers) {
     if (cover_.version != page_.version) cover_ = page_;
     cover_at_ = now;
+    if (!menus_up && !raw && !dialog_up() && !bridge.screen_open.load() &&
+        menukeys::Pressed(menukeys::Confirm)) {
+      for (const Line& line : page_.lines) {
+        if (line[0] == "button" && Int(Field(line, 1)) == int(apt::kA)) {
+          bridge.enter_battle = true;
+          break;
+        }
+      }
+    }
   }
   const bool keep = loads && !page_up() && !cover_.lines.empty() && now - cover_at_ < 1.5;
   const bool server = bridge.joining.load() || bridge.online_page.load();

@@ -1058,8 +1058,17 @@ void Bfbc2VehicleInput(PPCRegister& mapper, PPCRegister& state_reg) {
                               : held[aForward] || held[aBack] || held[aLeft] || held[aRight] ||
                                     held[aClimb] || held[aDescend] || held[aYawLeft] || held[aYawRight] ||
                                     held[aUavUp] || held[aUavDown];
-  const bool menu_pressed = menu_key && !g.menu_key_was;
+  bool menu_pressed = menu_key && !g.menu_key_was;
   g.menu_key_was = menu_key;
+#ifdef BFBC2_TU6_EFFECTS
+  // The PC menu owns this edge even when the current layout has no menu node.
+  if (menu_pressed) {
+    if (auto* bridge = bfbc2::GameUiBridge()) {
+      bridge->pause_asked = true;
+      menu_pressed = false;
+    }
+  }
+#endif
 
   const auto bits_value = memory->Load<rex::be_u64>(state + 0x68);
   uint64_t bits = bits_value ? static_cast<uint64_t>(*bits_value) : 0;

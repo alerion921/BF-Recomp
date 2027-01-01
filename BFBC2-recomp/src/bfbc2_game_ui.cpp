@@ -1081,7 +1081,8 @@ bool LoadingKey(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, uint32_t root, u
   if (g.level_page != "loading" || !apt.Defined(apt.Member(root, "jsquestion"))) return false;
   const bool asks = apt.Number(apt.Member(root, "showSquadQuestion"), 0) != 0 && !apt.Defined(apt.Member(root, "squadDecision"));
   if (code == kA) {
-    if (apt.Number(apt.Member(root, "gameIsReady"), 0) == 0 || g.squad_sent) return true;
+    if (apt.Number(apt.Member(root, "gameIsReady"), 0) == 0 || g.squad_sent ||
+        apt.Defined(apt.Member(root, "sentEnterInGame"))) return true;
     g.squad_sent = true;
     PlaySound(apt, ui, bfbc2::kSoundSelect);
     apt.Press(ui, asks && !g.squad ? kB : kA);
@@ -1172,6 +1173,12 @@ bool SocialKey(Apt& apt, uint32_t common, uint32_t code) {
   return false;
 }
 
+void OpenMatchMenu(Apt& apt, uint32_t root) {
+  g.loadout_pending = g.loadout_from_pause = false;
+  g.built = {};
+  apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+}
+
 // Store the selection directly. Sending the normal accept event also queues
 // newspawn, which opens after exitPageMenu has already returned to play.
 bool FinishPauseKit(Apt& apt, bfbc2::UiBridge& bridge, uint32_t root, uint32_t code) {
@@ -1235,7 +1242,7 @@ void ClickPage(Apt& apt, uint32_t ui, bfbc2::UiBridge& bridge, const bfbc2::page
           bfbc2::hud::ExpectTeam(3 - team);
           apt.Invoke(ui, "_root.fscommandProxy", {"selectTeam", team == 1 ? "2" : "1"});
         }
-      } else if (b == int(bfbc2::apt::kMatchMenu)) apt.InvokeOn(apt.Member(place.root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      } else if (b == int(bfbc2::apt::kMatchMenu)) OpenMatchMenu(apt, place.root);
       else if (b == int(bfbc2::apt::kOptionsPage)) bridge.options_asked = true;
       else if (!LoadingKey(apt, ui, bridge, place.root, uint32_t(b))) {
         if (b == int(kB) && !place.in_level) bridge.back_sheet = bridge.page_sheet.version.load();
@@ -1435,7 +1442,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     const uint32_t menu = apt.Member(common, "currentMenu");
     const int type = apt.Defined(menu) ? apt.TypeOf(menu) : -1;
     bool up = type == kTypeString || type == kTypeArray;
-    bool start = false, movie_open = false;
+    bool start = false, movie_open = false, match_over = false;
     place.menu = menu;
     place.in_level = in_level;
     const bool level_there = apt.Defined(apt.Member(root, "mcMenu"));
@@ -1498,22 +1505,21 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       // The big map key opens and closes the full map while the match is played.
       const uint32_t big_presses = bfbc2::g_bigmap_presses.load(std::memory_order_relaxed);
       const uint32_t game = Extern(apt);
-      const bool over = apt.Number(apt.Member(game, "hudState"), -1) ==
-                        apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
+      match_over = apt.Number(apt.Member(game, "hudState"), -1) ==
+                   apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
       if (big_presses != g.bigmap_seen) {
         g.bigmap_seen = big_presses;
-        if (!menu_up && !over && !start && place.level_page != "lightboard" && !g.active &&
+        if (!menu_up && !match_over && !start && place.level_page != "lightboard" && !g.active &&
             apt.Number(apt.Member(game, "singleplayer"), 0) == 0)
           bridge->big_map = !bridge->big_map.load(std::memory_order_relaxed);
       }
-      if (menu_up || over || start || g.active || place.level_page == "lightboard") bridge->big_map = false;
+      if (menu_up || match_over || start || g.active || place.level_page == "lightboard") bridge->big_map = false;
       // The scoreboard's key: the pad's button for it reaches the game's movies only while they have the keyboard.
       const bool score = Clock::now().time_since_epoch().count() - bfbc2::g_score_key.load(std::memory_order_relaxed) <
                          std::chrono::duration_cast<Clock::duration>(milliseconds(150)).count();
       if (score != g.score) {
-        const uint32_t movie = apt.Member(root, "mcMenu"), game = Extern(apt);
-        const bool over = apt.Number(apt.Member(game, "hudState"), -1) == apt.Number(apt.Member(root, "HUD_STATE_VICTORY_SCREEN"), -2);
-        if (score && !menu_up && !over && apt.Number(apt.Member(game, "singleplayer"), 0) == 0) {
+        const uint32_t movie = apt.Member(root, "mcMenu");
+        if (score && !menu_up && !match_over && apt.Number(apt.Member(game, "singleplayer"), 0) == 0) {
           // The game's own scoreboard is not seen: it would stand there until ours is read from it.
           apt.Hide(movie, true);
           g.score_hidden = true;
@@ -1540,6 +1546,8 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       }
     } else if (loading) {
       place.level_page = "loading";
+      // The multiplayer briefing takes input before currentMenu is populated.
+      if (apt.Defined(apt.Member(root, "jsquestion"))) up = true;
       if (g.level_page != "loading") g.squad = 1, g.squad_sent = false;
       place.squad = g.squad;
       // The match is about to be entered by itself: with the answer that is chosen.
@@ -1636,6 +1644,10 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
       bridge->dialog_focus = accept == codes.end() ? 0 : int(accept - codes.begin());
     }
     bridge->raw = raw;
+    if (bridge->enter_battle.exchange(false) && loading && !screen && !bridge->covered.load() &&
+        !raw && g.dialog_text.empty()) {
+      LoadingKey(apt, ui, *bridge, root, kA);
+    }
     // Ours is there for it: the game's own box and its dark plate are not drawn, from the first one on.
     if (!raw) apt.Hide(apt.Path(dice, {"Dialog", "dialogClip"}), true);
     const int options_page = up ? OptionsPage(apt, menu) : 0;
@@ -1697,6 +1709,12 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     } else if (g.active && (now - g.closed > milliseconds(1500) || !AnyHeld(*in))) {
       // A key that closed the menu is let go before the soldier hears the keyboard again.
       Activate(false);
+    }
+    // Consume even when another screen won the race: never replay Escape after it closes.
+    if (bridge->pause_asked.exchange(false) && in_level && level_there && !match_over &&
+        !movie_open && !g.active && !g.score && !dialog && !screen && !bridge->covered.load()) {
+      bridge->big_map = false;
+      OpenMatchMenu(apt, root);
     }
     bridge->menu = g.active;
     bridge->quick_board = in_level && g.score && g.level_page == "lightboard" && !g.active &&
@@ -1876,8 +1894,7 @@ void Frame(PPCContext& ctx, uint8_t* base, uint32_t ui) {
     }
     if (code == kB) leaves();
     if (code == kStart && in_level && (g.level_page == "spawn" || g.level_page == "newspawn")) {
-      g.loadout_pending = g.loadout_from_pause = false;
-      apt.InvokeOn(apt.Member(root, "mcMenu"), "gotoPageMenu", {apt.Make("start")});
+      OpenMatchMenu(apt, root);
       continue;
     }
     apt.Press(ui, code);

@@ -79,6 +79,7 @@ struct UiBridge {
   // The server answered: the level's page or the level is there. give_up: go back to the menu instead of waiting on.
   std::atomic<bool> options_asked{false};  // the options, from a page of the match
   std::atomic<bool> level_known{false}, give_up{false};
+  std::atomic<bool> enter_battle{false};
   // The level that loads, as its folder is called; empty: not known yet.
   std::atomic_flag loading_lock = ATOMIC_FLAG_INIT;
   char loading_level[64]{};
@@ -108,6 +109,7 @@ struct UiBridge {
   Pause pause_info{};
   std::atomic<bool> pause{false};       // it is up
   std::atomic<int> pause_choose{0};     // choose one: PauseRow::choose
+  std::atomic<bool> pause_asked{false};  // gameplay's Pause / menu binding
   std::atomic<bool> pause_back{false};  // go back to the game
 
   // A page of the game's as text, for bfbc2_page_view.cpp (its fields: bfbc2_game_pages.h). version 0: none.
