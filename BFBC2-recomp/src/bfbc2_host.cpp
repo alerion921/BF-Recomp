@@ -220,8 +220,8 @@ int PlayersOf(const Plan& p) {
   return p.players;
 }
 
-// Replicated object numbering is fixed at boot. Our builds always boot with the
-// 64-slot layout so host settings and map picks never need a restart.
+// Replicated object numbering is fixed at boot. Only the client can switch
+// to PS Restored's 24-slot layout; a dedicated child always uses 64 slots.
 bool LargeMatches() {
   static const bool large = [] {
     if (ServerMode()) return true;

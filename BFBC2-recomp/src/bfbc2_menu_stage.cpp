@@ -262,6 +262,7 @@ constexpr HintText kHints[] = {
     {"host/maps", "Enter puts a map on the list or takes it off. They are played in the order in which you chose them."},
     {"host/kind", "Show only the maps of one mode."},
     {"host/start", "Start with these maps and settings. Temporary gear access ends when the host stops."},
+    {"host/start_dedicated", "Host for Remastered players without restarting or changing your saved host type. Restart in Remastered mode to join it yourself."},
     {"host/join_own", "Play on the server that runs on this PC."},
     {"host/stop", "Ends the server. Whoever plays on it is disconnected."},
     {"friends/friends", "Enter goes to the server where this friend plays."},

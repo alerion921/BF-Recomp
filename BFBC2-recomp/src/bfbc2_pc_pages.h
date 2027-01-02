@@ -111,7 +111,7 @@ class PcPages {
   void UseMaster(const std::string& master);
   void AskMatches();
   void SaveAdded();
-  void StartHosting(bool listed);
+  void StartHosting(host::Where access, bool dedicated);
   void Question(std::string title, std::string text, std::vector<std::string> buttons, std::function<void(int)> done);
   void DrawQuestion(ImGuiIO& io, const Shown& c);
   void Back();
