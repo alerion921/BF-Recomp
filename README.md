@@ -53,6 +53,10 @@ This unofficial project uses ReXGlue to recompile the game on your PC from your 
 | With friends | Choose **Allow others** when hosting. Friends can open **Multiplayer > Server browser > Players' matches** and add your server address or select it from a shared master server. |
 | On PS Restored | Enable **PS Restored** in the gameplay options and use **Multiplayer > Server browser > PS Restored**. Accept the compatibility restart if prompted. Player-hosted matches have a separate list. |
 
+**Hosting without restarting:** Remastered supports up to 64 slots **including** bots. If you're in PS Restored compatibility mode, choose **Host game > Allow others > Start dedicated server** to host in the background without changing your saved host type. To play on that server yourself, switch back to Remastered mode. The server stays up during the compatibility restart.
+
+**Console crossplay:** The [PS Restored setup guide](https://psrestored.online/bfbc2/play) gives `31.58.58.145` as a PS3 DNS resolver, not a master server address. The plugin lets you join PS Restored matches. It doesn't register your server with them. Matching maps and weapons alone won't let PS3 or Xbox 360 players join a Remastered host: the original 24-slot and Remastered 64-slot network layouts differ, even if you set a lower player limit.
+
 **Default controls:** `F1` opens options, `Esc` pauses or goes back, `Enter` confirms, `Tab` shows the scoreboard and `M` opens the map. Change **Menu shortcuts** independently of infantry and vehicle bindings under **Controls**.
 
 **Add a friend:** Hold the scoreboard key, right-click to free the mouse, click a player, then choose **Add as friend**. This saves the name on your PC without sending a friend request.

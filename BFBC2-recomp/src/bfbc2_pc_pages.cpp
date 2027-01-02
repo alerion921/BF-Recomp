@@ -1240,7 +1240,7 @@ void PcPages::DrawMatches(const Shown& c, float top) {
 
 // ---- Hosting
 
-void PcPages::StartHosting(bool listed) {
+void PcPages::StartHosting(host::Where access, bool dedicated) {
   if (preparing_match_.valid() || plan_.maps.empty()) return;
   host::Plan& p = plan_;
   if (!armory::Available(p.weapons)) {
@@ -1248,17 +1248,24 @@ void PcPages::StartHosting(bool listed) {
          "the page Game files, or choose other weapons.", true);
     return;
   }
+  if (p.where != access) {
+    p.where = access;
+    if (!host::Save(host::PlanFile(), p)) {
+      Note("Could not save the host settings.", true);
+      return;
+    }
+  }
   armory::Limit({});  // a match that was joined before could have had fewer DLCs
-  if (p.where != host::Where::kThisPc) p.where = listed ? host::Where::kInternet : host::Where::kLan;
-  host::Save(host::PlanFile(), p);
   host::Plan now = p;
+  now.dedicated = dedicated;  // A one-off server need not change the saved host type.
   now.players = host::PlayersOf(p);
   now.start = std::min(now.start, now.players);
-  if (p.dedicated) {
+  if (now.dedicated) {
     std::string error;
     if (host::StartServer(now, error)) {
       p.unlocks = host::Rule::kOff;
-      Note("Your server starts. It is ready in a moment.");
+      Note(host::LargeMatches() ? "Your server starts. It is ready in a moment."
+                                : "Server starting. Stay in PS Restored mode or restart to join your server.");
     } else Note(error, true);
   } else {
     try {
@@ -1545,7 +1552,7 @@ void PcPages::DrawHost(const Shown& c) {
   }
   const bool ready = online_.PrivateReady();
   const bool port_good = std::atoi(port_text_.c_str()) == p.port;
-  const bool can = !p.maps.empty() && port_good && !levels.empty() && (p.dedicated ? !running : ready);
+  const bool configured = !p.maps.empty() && port_good && !levels.empty();
   if (running) {
     if (form_.Button("join_own", mx, y, half, "Join your server", !ready || server.state != "playing", 'c', 40)) {
       if (CheckCapacity(host::kMaxSlots))
@@ -1558,21 +1565,32 @@ void PcPages::DrawHost(const Shown& c) {
     }
     y += 48;
   }
-  if (form_.Button("start", mx, y, mw, p.dedicated ? running ? "The server is running" : "Start the server" : "Start the match", !can, 'c', 40)) {
+  // The dedicated process starts with its own Remastered layout even when this client uses PS Restored's.
+  const bool needs_restart = !p.dedicated && !host::LargeMatches();
+  const bool offer_server = needs_restart && !running && p.where != host::Where::kThisPc;
+  const char* start_label = p.dedicated ? (running ? "The server is running" : "Start the server")
+                                       : needs_restart ? "Restart for in-game play" : "Start the match";
+  const bool start = form_.Button("start", mx, y, offer_server ? half : mw, start_label,
+                                  !configured || (p.dedicated ? running : !ready), 'c', 40);
+  const bool start_server = offer_server && form_.Button("start_dedicated", mx + half + 8, y, half,
+                                                        "Start dedicated server", !configured, 'c', 40);
+  if (start || start_server) {
+    const bool dedicated = p.dedicated || start_server;
     if (!host::Save(host::PlanFile(), p)) {
       Note("Could not save the host settings.", true);
       return;
     }
-    if (!p.dedicated && !CheckCapacity(host::kMaxSlots)) return;
+    if (!dedicated && !CheckCapacity(host::kMaxSlots)) return;
     if (p.where == host::Where::kThisPc) {
-      StartHosting(false);
+      StartHosting(host::Where::kThisPc, dedicated);
     } else {
       const std::string master = host::MasterUrl();
       Question("Add it to the master server?",
-               "PS Restored only lists its own servers. " + (master.empty() ? std::string("Choose a master server in Network before listing.")
-                                                                             : "Yes: everybody who uses " + host::MasterName(master) + " sees yours.") +
-                   " No: others add your address to their list.",
-               {"Yes", "No", "Cancel"}, [this, master](int button) {
+               "This match is for Remastered players. It won't appear in PS Restored's console browser. " +
+                   (master.empty() ? std::string("Choose a master server in Network before listing.")
+                                   : "Yes: list it on " + host::MasterName(master) + ".") +
+                   " No: players can join by address or LAN.",
+               {"Yes", "No", "Cancel"}, [this, master, dedicated](int button) {
                  if (button == 2) return;
                  if (button == 0 && master.empty()) {
                    Note("Choose a master server first, or add one with Edit.", true);
@@ -1580,7 +1598,7 @@ void PcPages::DrawHost(const Shown& c) {
                    form_.Choose(masters_.empty() ? "masters" : "master");
                    return;
                  }
-                 StartHosting(button == 0);
+                 StartHosting(button == 0 ? host::Where::kInternet : host::Where::kLan, dedicated);
                });
     }
   }

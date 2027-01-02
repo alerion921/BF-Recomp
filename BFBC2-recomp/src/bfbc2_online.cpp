@@ -338,21 +338,21 @@ std::string ModeName(const std::string& map) {
 
 // ---- Hosting and joining ----
 
-bool Host(PPCContext& ctx, uint8_t* base, const std::string& level, bool local) {
+bool Host(PPCContext& ctx, uint8_t* base, const std::string& level, bool from_menu) {
   PPCFunc* handler = g_menu.original.load();
   const uint32_t self = g.menu_this.load();
   const uint32_t map = GuestString(level);
-  if (!handler || !map || (local && !self)) {
+  if (!handler || !map || (from_menu && !self)) {
     REXLOG_ERROR("[Online] cannot host {}: the menu is not hooked yet", level);
     return false;
   }
   if (!self) {
     REXLOG_WARN("[Online] the main menu has not been used yet; hosting without its object");
   }
-  REXLOG_INFO("[Online] hosting {} (menu 0x{:08X}, unlisted={})", level, self, local);
-  g.hosting = !local;
+  REXLOG_INFO("[Online] hosting {} (menu 0x{:08X}, from_menu={})", level, self, from_menu);
+  g.hosting = !from_menu;
   CallGuest(ctx, base, handler, self, kHostActionName, map);
-  if (local) return true;  // No LAN beacon or master announcement.
+  if (from_menu) return true;  // Menu hosts already started any requested beacon and master listing.
   Announce("hosting " + level);
   if (auto* owner = g.owner.load()) {
     const host::Plan plan = host::PlanFromSettings();
